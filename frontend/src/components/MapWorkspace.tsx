@@ -50,6 +50,7 @@ import type {
 import { getZ15TilesForBbox } from "../utils/coordTransform.ts";
 
 export type MapWorkspaceProps = {
+  staticMode?: boolean;
   tracks: TrackMetadata[];
   setTracks: React.Dispatch<React.SetStateAction<TrackMetadata[]>>;
   visitedRegions: VisitedRegion[];
@@ -86,6 +87,7 @@ const MODE_TABS = [
 ] as const;
 
 export default function MapWorkspace({
+  staticMode = false,
   tracks,
   setTracks,
   visitedRegions,
@@ -105,11 +107,15 @@ export default function MapWorkspace({
 }: MapWorkspaceProps) {
   const isMobile = useIsMobile();
 
-  const [isBootstrapping, setIsBootstrapping] = useState(!hasBootstrapped);
+  const [isBootstrapping, setIsBootstrapping] = useState(
+    !staticMode && !hasBootstrapped
+  );
   const [bootError, setBootError] = useState<string | null>(null);
   const [rebuildStatus, setRebuildStatus] = useState<string | null>(null);
 
-  const [mode, setMode] = useState<MapVisualizationMode>("fog");
+  const [mode, setMode] = useState<MapVisualizationMode>(
+    staticMode ? "tracks" : "fog"
+  );
   const [fogStyle, setFogStyle] = useState<FogRenderStyle>("hybrid");
   const [useGcj02, setUseGcj02] = useState(false);
   const [showRailway, setShowRailway] = useState(true);
@@ -210,12 +216,17 @@ export default function MapWorkspace({
   }, [fogPack, setFogPack, setHasBootstrapped, setStats, setTracks]);
 
   useEffect(() => {
+    if (staticMode) {
+      setHasBootstrapped(true);
+      setIsBootstrapping(false);
+      return;
+    }
     if (!hasBootstrapped) {
       loadBootstrapAndFog();
     } else {
       setIsBootstrapping(false);
     }
-  }, [hasBootstrapped, loadBootstrapAndFog]);
+  }, [hasBootstrapped, loadBootstrapAndFog, setHasBootstrapped, staticMode]);
 
   // Auto-fit map viewport to the user's tracks on initial load
   useEffect(() => {
@@ -643,6 +654,7 @@ export default function MapWorkspace({
     >
       {/* Full-viewport MapLibre + 60fps Fog + Global Regions LOD */}
       <FogMapView
+        disableRegionTiles={staticMode}
         mode={mode}
         useGcj02={useGcj02}
         showRailway={showRailway}
@@ -1160,7 +1172,7 @@ export default function MapWorkspace({
                 className="pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground shadow-md transition-colors hover:bg-primary/90"
               >
                 <Bluetooth className="h-3.5 w-3.5" />
-                <span>设备 / 入库</span>
+                <span>{staticMode ? "返回设备" : "设备 / 入库"}</span>
               </button>
             </div>
           </div>

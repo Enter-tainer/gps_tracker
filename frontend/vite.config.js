@@ -13,6 +13,7 @@ process.env.TEMP = tmpDir;
 process.env.TMP = tmpDir;
 
 const basePath = process.env.VITE_BASE_PATH || '/';
+const isStaticMode = process.env.VITE_STATIC_MODE === 'true';
 
 export default defineConfig({
   base: basePath,
@@ -36,12 +37,16 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      useCredentials: true,
+      useCredentials: !isStaticMode,
       includeAssets: ['icons/favicon.ico', 'icons/apple-touch-icon-180x180.png', 'icons/icon-192.png', 'icons/icon-512.png'],
       manifest: {
-        name: 'Traceveil — Personal GPS Archive',
-        short_name: 'Traceveil',
-        description: 'Personal GPS Fog of War visualizer and BLE tracker console',
+        name: isStaticMode
+          ? 'Traceveil — BLE Device Console'
+          : 'Traceveil — Personal GPS Archive',
+        short_name: isStaticMode ? 'Traceveil BLE' : 'Traceveil',
+        description: isStaticMode
+          ? 'Offline-ready Web Bluetooth console for Traceveil GPS tracker'
+          : 'Personal GPS Fog of War visualizer and BLE tracker console',
         theme_color: '#f8fafc',
         background_color: '#f8fafc',
         display: 'standalone',
@@ -67,8 +72,10 @@ export default defineConfig({
         dir: 'ltr'
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,ico,png,svg,mjs,wasm}'],
-        navigateFallback: null,
+        globPatterns: isStaticMode
+          ? ['**/*.{js,css,html,ico,png,svg,mjs,wasm}']
+          : ['**/*.{js,css,ico,png,svg,mjs,wasm}'],
+        navigateFallback: isStaticMode ? `${basePath}index.html` : null,
         cleanupOutdatedCaches: true,
         runtimeCaching: [
           {

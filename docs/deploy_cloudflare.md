@@ -11,8 +11,9 @@ browser ──► gps-fog-tracker (Worker)
 ```
 
 `wrangler.jsonc` is the source of truth for the bindings (`frontend/wrangler.jsonc`).
-GitHub Pages (`deploy-frontend.yml`) still publishes the same `dist/` as a static demo,
-but it has **no API** — `/api/*` there returns 404, so pages is only the shell.
+GitHub Pages (`deploy-frontend.yml`) builds with `VITE_BASE_PATH` and `VITE_STATIC_MODE=true`
+as a public, offline-capable BLE device console (BLE control, A-GNSS, Find My key
+management, GPX download, and local track preview, without cloud `/api/*` features).
 
 ## 1. One-time infrastructure
 

@@ -1,5 +1,13 @@
 ﻿/// <reference types="vite/client" />
 
+interface ImportMetaEnv {
+  readonly VITE_STATIC_MODE?: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+
 interface BluetoothRemoteGATTCharacteristic extends EventTarget {
   readonly value?: DataView;
   startNotifications(): Promise<BluetoothRemoteGATTCharacteristic>;

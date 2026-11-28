@@ -51,6 +51,7 @@ import { formatFileSize } from "../utils/helpers.ts";
 
 type DeviceSyncModalProps = {
   variant?: "modal" | "page";
+  staticMode?: boolean;
   isOpen?: boolean;
   onClose?: () => void;
   onOpenMap?: () => void;
@@ -154,6 +155,7 @@ const formatSysInfo = (info: SysInfo | null) => {
 
 export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   variant = "modal",
+  staticMode = false,
   isOpen = true,
   onClose,
   onOpenMap,
@@ -739,7 +741,11 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold tracking-tight text-foreground">
-                  {isPage ? "Traceveil · 设备与入库" : "设备同步与轨迹入库中心"}
+                  {isPage
+                    ? staticMode
+                      ? "Traceveil · 蓝牙设备控制台"
+                      : "Traceveil · 设备与入库"
+                    : "设备同步与轨迹入库中心"}
                 </h2>
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
@@ -790,7 +796,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             {(
               [
                 ["ble", "蓝牙设备 & SD 卡", Bluetooth],
-                ["upload", "轨迹上传入库", Upload],
+                ...(staticMode
+                  ? []
+                  : ([["upload", "轨迹上传入库", Upload]] as const)),
                 ["findmy", "Find My 密钥", Key],
                 ["logs", `运行日志 (${logEntries.length})`, Terminal]
               ] as const
@@ -1113,15 +1121,17 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
 
                           {!isDir && (
                             <div className="flex flex-wrap gap-1.5">
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleBleSyncToCloud(entry)}
-                                className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-40"
-                              >
-                                <CloudUpload className="h-3 w-3" />
-                                入库
-                              </button>
+                              {!staticMode && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleBleSyncToCloud(entry)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-40"
+                                >
+                                  <CloudUpload className="h-3 w-3" />
+                                  入库
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={isBusy}

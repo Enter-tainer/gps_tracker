@@ -74,6 +74,7 @@ export type FitPadding = {
 };
 
 type FogMapViewProps = {
+  disableRegionTiles?: boolean;
   mode: MapVisualizationMode;
   useGcj02: boolean;
   showRailway?: boolean;
@@ -471,6 +472,7 @@ function emptyFeatureCollection(): GeoJSON.FeatureCollection {
 }
 
 export const FogMapView: React.FC<FogMapViewProps> = ({
+  disableRegionTiles = false,
   mode,
   useGcj02,
   showRailway = true,
@@ -534,6 +536,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   const activePointerIdRef = useRef<number | null>(null);
 
   const propsRef = useRef({
+    disableRegionTiles,
     mode,
     useGcj02,
     showRailway,
@@ -556,6 +559,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     onActiveLodChange
   });
   propsRef.current = {
+    disableRegionTiles,
     mode,
     useGcj02,
     showRailway,
@@ -994,7 +998,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       }
     };
 
-    if (!map.getSource(REGION_SOURCE_ID)) {
+    if (!propsRef.current.disableRegionTiles && !map.getSource(REGION_SOURCE_ID)) {
       map.addSource(REGION_SOURCE_ID, {
         type: "vector",
         tiles: [getRegionsTileTemplateUrl(regionsTileVersionRef.current)],
@@ -1036,85 +1040,87 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       );
     }
 
-    const tierConfigs: Array<{
-      tier: "l0" | "l1" | "l2" | "l3";
-      minzoom: number;
-      maxzoom: number;
-    }> = [
-      { tier: "l0", minzoom: 0, maxzoom: 4.5 },
-      { tier: "l1", minzoom: 3.2, maxzoom: 6.9 },
-      { tier: "l2", minzoom: 5.6, maxzoom: 8.9 },
-      { tier: "l3", minzoom: 7.6, maxzoom: 22 }
-    ];
+    if (!propsRef.current.disableRegionTiles) {
+      const tierConfigs: Array<{
+        tier: "l0" | "l1" | "l2" | "l3";
+        minzoom: number;
+        maxzoom: number;
+      }> = [
+        { tier: "l0", minzoom: 0, maxzoom: 4.5 },
+        { tier: "l1", minzoom: 3.2, maxzoom: 6.9 },
+        { tier: "l2", minzoom: 5.6, maxzoom: 8.9 },
+        { tier: "l3", minzoom: 7.6, maxzoom: 22 }
+      ];
 
-    for (const cfg of tierConfigs) {
-      const fillId = `regions-${cfg.tier}-fill`;
-      const lineId = `regions-${cfg.tier}-line`;
-      if (!map.getLayer(fillId)) {
-        map.addLayer(
-          {
-            id: fillId,
-            type: "fill",
-            source: REGION_SOURCE_ID,
-            "source-layer": cfg.tier,
-            minzoom: cfg.minzoom,
-            maxzoom: cfg.maxzoom,
-            paint: {
-              "fill-color": REGION_HEAT_COLOR_EXPR,
-              "fill-opacity": buildTierFillOpacityExpr(
-                cfg.tier,
-                data.fogOpacity,
-                data.fogStyle
-              )
-            }
-          },
-          firstSymbolId
-        );
+      for (const cfg of tierConfigs) {
+        const fillId = `regions-${cfg.tier}-fill`;
+        const lineId = `regions-${cfg.tier}-line`;
+        if (!map.getLayer(fillId)) {
+          map.addLayer(
+            {
+              id: fillId,
+              type: "fill",
+              source: REGION_SOURCE_ID,
+              "source-layer": cfg.tier,
+              minzoom: cfg.minzoom,
+              maxzoom: cfg.maxzoom,
+              paint: {
+                "fill-color": REGION_HEAT_COLOR_EXPR,
+                "fill-opacity": buildTierFillOpacityExpr(
+                  cfg.tier,
+                  data.fogOpacity,
+                  data.fogStyle
+                )
+              }
+            },
+            firstSymbolId
+          );
+        }
+        if (!map.getLayer(lineId)) {
+          map.addLayer(
+            {
+              id: lineId,
+              type: "line",
+              source: REGION_SOURCE_ID,
+              "source-layer": cfg.tier,
+              minzoom: cfg.minzoom,
+              maxzoom: cfg.maxzoom,
+              paint: {
+                "line-color": REGION_LINE_COLOR_EXPR,
+                "line-width": [
+                  "case",
+                  ["boolean", ["feature-state", "selected"], false],
+                  2.4,
+                  ["boolean", ["feature-state", "visited"], false],
+                  1.3,
+                  0.55
+                ],
+                "line-opacity": buildTierLineOpacityExpr(cfg.tier, data.fogStyle)
+              }
+            },
+            firstSymbolId
+          );
+        }
       }
-      if (!map.getLayer(lineId)) {
+
+      if (!map.getLayer("regions-l3-context-line")) {
         map.addLayer(
           {
-            id: lineId,
+            id: "regions-l3-context-line",
             type: "line",
             source: REGION_SOURCE_ID,
-            "source-layer": cfg.tier,
-            minzoom: cfg.minzoom,
-            maxzoom: cfg.maxzoom,
+            "source-layer": "l3",
+            minzoom: 9.8,
+            maxzoom: 22,
             paint: {
-              "line-color": REGION_LINE_COLOR_EXPR,
-              "line-width": [
-                "case",
-                ["boolean", ["feature-state", "selected"], false],
-                2.4,
-                ["boolean", ["feature-state", "visited"], false],
-                1.3,
-                0.55
-              ],
-              "line-opacity": buildTierLineOpacityExpr(cfg.tier, data.fogStyle)
+              "line-color": "rgba(148, 163, 184, 0.25)",
+              "line-width": 0.8,
+              "line-opacity": ["interpolate", ["linear"], ["zoom"], 9.8, 0, 10.8, 0.45]
             }
           },
           firstSymbolId
         );
       }
-    }
-
-    if (!map.getLayer("regions-l3-context-line")) {
-      map.addLayer(
-        {
-          id: "regions-l3-context-line",
-          type: "line",
-          source: REGION_SOURCE_ID,
-          "source-layer": "l3",
-          minzoom: 9.8,
-          maxzoom: 22,
-          paint: {
-            "line-color": "rgba(148, 163, 184, 0.25)",
-            "line-width": 0.8,
-            "line-opacity": ["interpolate", ["linear"], ["zoom"], 9.8, 0, 10.8, 0.45]
-          }
-        },
-        firstSymbolId
-      );
     }
 
     if (!map.getLayer("heatmap-layer")) {
@@ -1774,7 +1780,9 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         showTerrain: initialShowTerrain,
         demSource
       }),
-      fetchRegionsTileVersion()
+      propsRef.current.disableRegionTiles
+        ? Promise.resolve(null)
+        : fetchRegionsTileVersion()
     ]).then(
       ([initialStyle, tileVersion]) => {
         if (cancelled || !containerRef.current) return;

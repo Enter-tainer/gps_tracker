@@ -18,11 +18,19 @@ import type {
 
 const MapWorkspace = lazy(() => import("./components/MapWorkspace.tsx"));
 
+const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === "true";
+const BASE_PREFIX = (import.meta.env.BASE_URL || "/").replace(/\/+$/, "");
+
 type AppRoute = "/" | "/map";
 
 function readRoute(): AppRoute {
   if (typeof window === "undefined") return "/";
-  return window.location.pathname.startsWith("/map") ? "/map" : "/";
+  const pathname = window.location.pathname;
+  const rel =
+    BASE_PREFIX && pathname.startsWith(BASE_PREFIX)
+      ? pathname.slice(BASE_PREFIX.length) || "/"
+      : pathname;
+  return rel.startsWith("/map") ? "/map" : "/";
 }
 
 const EMPTY_STATS: BootstrapStats = {
@@ -54,8 +62,12 @@ export default function App() {
   const [hasBootstrapped, setHasBootstrapped] = useState(false);
 
   const navigate = useCallback((nextRoute: AppRoute) => {
-    if (window.location.pathname !== nextRoute) {
-      window.history.pushState(null, "", nextRoute);
+    if (!IS_STATIC_MODE) {
+      const targetPath =
+        nextRoute === "/map" ? `${BASE_PREFIX}/map` : `${BASE_PREFIX}/`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, "", targetPath);
+      }
     }
     if (nextRoute === "/map") {
       setHasVisitedMap(true);
@@ -191,7 +203,14 @@ export default function App() {
       <div className={route === "/" ? "contents" : "hidden"}>
         <DeviceSyncModal
           variant="page"
-          onOpenMap={() => navigate("/map")}
+          staticMode={IS_STATIC_MODE}
+          onOpenMap={
+            IS_STATIC_MODE
+              ? tracks.length > 0
+                ? () => navigate("/map")
+                : undefined
+              : () => navigate("/map")
+          }
           fogPack={fogPack}
           existingVisitedRegions={visitedRegions}
           ensureFogPack={ensureFogPack}
@@ -213,6 +232,7 @@ export default function App() {
             }
           >
             <MapWorkspace
+              staticMode={IS_STATIC_MODE}
               tracks={tracks}
               setTracks={setTracks}
               visitedRegions={visitedRegions}
