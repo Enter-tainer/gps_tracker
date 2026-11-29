@@ -1,0 +1,23 @@
+[package]
+name = "firmware-sim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false }
+embedded-hal-async = "1.0"
+gpsl0-core = { path = "../../gpsl0/gpsl0-core" }
+libm = "0.2"
+littlefs-rust-core = { version = "0.1.0", default-features = false, features = ["no_malloc"] }
+nmea = { version = "0.7", default-features = false, features = ["GNSS"] }
+
+[dev-dependencies]
+pollster = "0.4"
+
+[features]
+default = ["host-test"]
+host-test = []
+board-v1 = []
+board-v2 = []
+gps-lc76g-pa = []
+gps-l76k = []

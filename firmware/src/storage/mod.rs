@@ -1,0 +1,1005 @@
+#[cfg(feature = "board-v2")]
+pub mod gpsl0_compact;
+pub mod gpz;
+#[cfg(feature = "board-v2")]
+pub mod lfs_store;
+pub mod nor_w25q128;
+
+#[cfg(feature = "board-v1")]
+pub mod sd_fat;
+
+#[cfg(feature = "board-v1")]
+#[allow(unused_imports)]
+pub use sd_fat::{
+    append_gpx_point, close_file, delete_file, delete_findmy_sk_cache, enter_usb_mode,
+    exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file, read_file,
+    read_findmy_keys, read_findmy_sk_cache, reset_transfer_state, set_gps_time,
+    trigger_compaction, with_usb_card, write_findmy_keys, write_findmy_sk_cache, ListDirOutcome,
+    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
+};
+#[cfg(feature = "board-v1")]
+#[allow(unused_imports)]
+pub(crate) use sd_fat::SdSpiDevice;
+
+#[cfg(feature = "board-v2")]
+mod v2_nor {
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use embassy_futures::yield_now;
+    use embassy_nrf::gpio::{Level, Output, OutputDrive};
+    use embassy_nrf::spim::{self, Frequency, MODE_0};
+    use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+    use embassy_sync::mutex::Mutex;
+    use embassy_sync::signal::Signal;
+    use embassy_time::{Duration, Instant, Timer};
+    use gpsl0_core::stream::StreamingEncoderV3;
+    use static_cell::ConstStaticCell;
+
+    use super::gpsl0_compact::{compact_gpz_file, CompactFs};
+    use super::gpz::{
+        format_track_cpath, unix_to_date, GpsDataEncoder, GpxPointInternal, ENCODER_BUFFER_SIZE,
+        FULL_BLOCK_INTERVAL,
+    };
+    use super::lfs_store::LfsWorkspace;
+    use super::nor_w25q128::{
+        NorError, NorFlashBus, CMD_BLOCK_ERASE_64K, CMD_DEEP_POWER_DOWN, CMD_JEDEC_ID,
+        CMD_PAGE_PROGRAM, CMD_READ_DATA, CMD_READ_SR1, CMD_RELEASE_POWER_DOWN,
+        CMD_SECTOR_ERASE_4K, CMD_WRITE_ENABLE,
+    };
+    use crate::board::{self, AonFlashPeripherals};
+    use crate::Irqs;
+
+    pub const MAX_PATH_LENGTH: usize = 64;
+    pub const FINDMY_KEY_SIZE: usize = 68;
+    pub const FINDMY_SK_CACHE_SIZE: usize = 36;
+
+    const FINDMY_KEY_PATH: &[u8] = b"/FINDMY.KEY\0";
+    const FINDMY_SKC_PATH: &[u8] = b"/FINDMY.SKC\0";
+    const FINDMY_TMP_PATH: &[u8] = b"/_fm.tmp\0";
+
+    #[derive(Clone)]
+    pub enum ListDirOutcome {
+        Entry {
+            is_dir: bool,
+            name: [u8; MAX_PATH_LENGTH],
+            name_len: usize,
+            size: u32,
+        },
+        Done,
+        Error,
+    }
+
+    struct W25q128Spim<'d> {
+        spi: spim::Spim<'d>,
+        cs: Output<'d>,
+        last_op_timeout_ms: u64,
+    }
+
+    impl<'d> W25q128Spim<'d> {
+        fn new(p: &'d mut AonFlashPeripherals) -> Self {
+            let mut cfg = spim::Config::default();
+            cfg.frequency = Frequency::M8;
+            cfg.mode = MODE_0;
+            cfg.orc = 0xFF;
+            let spi = spim::Spim::new(
+                p.spi.reborrow(),
+                Irqs,
+                p.sck.reborrow(),
+                p.miso.reborrow(),
+                p.mosi.reborrow(),
+                cfg,
+            );
+            let cs = Output::new(p.cs.reborrow(), Level::High, OutputDrive::Standard);
+            Self {
+                spi,
+                cs,
+                last_op_timeout_ms: 500,
+            }
+        }
+
+        fn cmd_addr(&mut self, opcode: u8, addr: u32) -> Result<(), NorError> {
+            let hdr = [
+                opcode,
+                ((addr >> 16) & 0xFF) as u8,
+                ((addr >> 8) & 0xFF) as u8,
+                (addr & 0xFF) as u8,
+            ];
+            self.cs.set_low();
+            let res = self.spi.blocking_write(&hdr);
+            self.cs.set_high();
+            res.map_err(|_| NorError::BusError)
+        }
+    }
+
+    impl<'d> Drop for W25q128Spim<'d> {
+        fn drop(&mut self) {
+            self.cs.set_high();
+        }
+    }
+
+    impl<'d> NorFlashBus for W25q128Spim<'d> {
+        fn wake_from_dpd(&mut self) -> Result<(), NorError> {
+            let cmd = [CMD_RELEASE_POWER_DOWN];
+            self.cs.set_low();
+            let res = self.spi.blocking_write(&cmd);
+            self.cs.set_high();
+            cortex_m::asm::delay(640); // tRES1 >= 3 us (~10 us at 64 MHz)
+            res.map_err(|_| NorError::BusError)
+        }
+
+        fn enter_dpd(&mut self) -> Result<(), NorError> {
+            let cmd = [CMD_DEEP_POWER_DOWN];
+            self.cs.set_low();
+            let res = self.spi.blocking_write(&cmd);
+            self.cs.set_high();
+            cortex_m::asm::delay(320); // tDP >= 3 us (~5 us at 64 MHz) before pin release
+            res.map_err(|_| NorError::BusError)
+        }
+
+        fn read_jedec_id(&mut self) -> Result<[u8; 3], NorError> {
+            let cmd = [CMD_JEDEC_ID];
+            let mut id = [0u8; 3];
+            self.cs.set_low();
+            let r1 = self.spi.blocking_write(&cmd);
+            let r2 = if r1.is_ok() {
+                self.spi.blocking_read(&mut id)
+            } else {
+                Ok(())
+            };
+            self.cs.set_high();
+            r1.and(r2).map_err(|_| NorError::BusError)?;
+            Ok(id)
+        }
+
+        fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), NorError> {
+            let hdr = [
+                CMD_READ_DATA,
+                ((addr >> 16) & 0xFF) as u8,
+                ((addr >> 8) & 0xFF) as u8,
+                (addr & 0xFF) as u8,
+            ];
+            self.cs.set_low();
+            let r1 = self.spi.blocking_write(&hdr);
+            let r2 = if r1.is_ok() && !buf.is_empty() {
+                self.spi.blocking_read(buf)
+            } else {
+                Ok(())
+            };
+            self.cs.set_high();
+            r1.and(r2).map_err(|_| NorError::BusError)
+        }
+
+        fn write_enable(&mut self) -> Result<(), NorError> {
+            let cmd = [CMD_WRITE_ENABLE];
+            self.cs.set_low();
+            let res = self.spi.blocking_write(&cmd);
+            self.cs.set_high();
+            res.map_err(|_| NorError::BusError)
+        }
+
+        fn page_program(&mut self, addr: u32, data: &[u8]) -> Result<(), NorError> {
+            if data.is_empty() || data.len() > 256 {
+                return Err(NorError::BusError);
+            }
+            self.last_op_timeout_ms = 500;
+            let mut frame = [0u8; 260];
+            frame[0] = CMD_PAGE_PROGRAM;
+            frame[1] = ((addr >> 16) & 0xFF) as u8;
+            frame[2] = ((addr >> 8) & 0xFF) as u8;
+            frame[3] = (addr & 0xFF) as u8;
+            frame[4..4 + data.len()].copy_from_slice(data);
+            self.cs.set_low();
+            let res = self.spi.blocking_write(&frame[..4 + data.len()]);
+            self.cs.set_high();
+            res.map_err(|_| NorError::BusError)
+        }
+
+        fn sector_erase_4k(&mut self, addr: u32) -> Result<(), NorError> {
+            self.last_op_timeout_ms = 500;
+            self.cmd_addr(CMD_SECTOR_ERASE_4K, addr)
+        }
+
+        fn block_erase_64k(&mut self, addr: u32) -> Result<(), NorError> {
+            self.last_op_timeout_ms = 2500;
+            self.cmd_addr(CMD_BLOCK_ERASE_64K, addr)
+        }
+
+        fn wait_ready(&mut self) -> Result<(), NorError> {
+            let cmd = [CMD_READ_SR1];
+            let mut sr = [0u8; 1];
+            let deadline = Instant::now() + Duration::from_millis(self.last_op_timeout_ms);
+            loop {
+                self.cs.set_low();
+                let r1 = self.spi.blocking_write(&cmd);
+                let r2 = if r1.is_ok() {
+                    self.spi.blocking_read(&mut sr)
+                } else {
+                    Ok(())
+                };
+                self.cs.set_high();
+                r1.and(r2).map_err(|_| NorError::BusError)?;
+                if (sr[0] & 0x01) == 0 {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(NorError::Timeout);
+                }
+                cortex_m::asm::delay(640);
+            }
+        }
+    }
+
+    struct NorRuntime {
+        periphs: Option<AonFlashPeripherals>,
+        present: bool,
+        lfs: Pin<&'static mut LfsWorkspace>,
+        encoder: GpsDataEncoder,
+        pending_buf: [u8; 320],
+        pending_len: usize,
+        pending_ymd: Option<(u16, u8, u8)>,
+        open_cpath: [u8; MAX_PATH_LENGTH + 4],
+        open_cpath_len: usize,
+        open_ymd: Option<(u16, u8, u8)>,
+        dir_cpath: [u8; MAX_PATH_LENGTH + 4],
+        dir_cpath_len: usize,
+        dir_cursor: usize,
+        compacting_ymd: Option<(u16, u8, u8)>,
+        compacting_aborted: bool,
+    }
+
+    static NOR_RT: Mutex<CriticalSectionRawMutex, Option<NorRuntime>> = Mutex::new(None);
+    static LFS_WORKSPACE: ConstStaticCell<LfsWorkspace> =
+        ConstStaticCell::new(LfsWorkspace::new_zeroed());
+    static GPSL0_ENCODER: ConstStaticCell<StreamingEncoderV3> =
+        ConstStaticCell::new(StreamingEncoderV3::new_unconfigured());
+    static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
+    static TODAY_YMD_PACKED: AtomicU32 = AtomicU32::new(0);
+    static COMPACT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+    #[inline]
+    fn pack_ymd(y: u16, m: u8, d: u8) -> u32 {
+        ((y as u32) << 16) | ((m as u32) << 8) | (d as u32)
+    }
+
+    #[inline]
+    fn unpack_ymd(v: u32) -> Option<(u16, u8, u8)> {
+        if v == 0 {
+            return None;
+        }
+        Some(((v >> 16) as u16, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8))
+    }
+
+    fn advance_today_ymd(y: u16, m: u8, d: u8) {
+        let packed = pack_ymd(y, m, d);
+        let mut cur = TODAY_YMD_PACKED.load(Ordering::Relaxed);
+        while packed > cur {
+            match TODAY_YMD_PACKED.compare_exchange_weak(
+                cur,
+                packed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    COMPACT_SIGNAL.signal(());
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn with_lfs<R>(
+        rt: &mut NorRuntime,
+        f: impl FnOnce(Pin<&mut LfsWorkspace>, &mut W25q128Spim<'_>, bool) -> R,
+    ) -> Option<R> {
+        let p = rt.periphs.as_mut()?;
+        let write_locked = crate::battery::is_flash_write_locked();
+        let out = {
+            let mut bus = W25q128Spim::new(p);
+            f(rt.lfs.as_mut(), &mut bus, write_locked)
+        };
+        board::release_v2_flash_pins_hi_z(p);
+        Some(out)
+    }
+
+    /// Initialize W25Q128 LittleFS on `board-v2` (pinned in `.bss`; degrades gracefully if unpopulated).
+    pub fn init_nor_flash(periphs: AonFlashPeripherals) {
+        let rt = NorRuntime {
+            periphs: Some(periphs),
+            present: false,
+            lfs: Pin::static_mut(LFS_WORKSPACE.take()),
+            encoder: GpsDataEncoder::new(FULL_BLOCK_INTERVAL),
+            pending_buf: [0; 320],
+            pending_len: 0,
+            pending_ymd: None,
+            open_cpath: [0; MAX_PATH_LENGTH + 4],
+            open_cpath_len: 0,
+            open_ymd: None,
+            dir_cpath: [0; MAX_PATH_LENGTH + 4],
+            dir_cpath_len: 0,
+            dir_cursor: 0,
+            compacting_ymd: None,
+            compacting_aborted: false,
+        };
+
+        if let Ok(mut guard) = NOR_RT.try_lock() {
+            *guard = Some(rt);
+            if let Some(pinned) = guard.as_mut() {
+                match with_lfs(pinned, |lfs, bus, locked| lfs.mount_or_format(bus, locked)) {
+                    Some(Ok(())) => {
+                        pinned.present = true;
+                        defmt::info!("W25Q128 LittleFS mounted cleanly (16 MiB, 4 KiB blocks)");
+                    }
+                    Some(Err(NorError::InvalidJedecId(id))) => {
+                        defmt::warn!(
+                            "W25Q128 not detected (JEDEC={:02X} {:02X} {:02X}); storage disabled (bare board mode)",
+                            id[0],
+                            id[1],
+                            id[2]
+                        );
+                    }
+                    Some(Err(e)) => {
+                        defmt::warn!(
+                            "W25Q128 LittleFS mount error: {:?}; storage disabled",
+                            defmt::Debug2Format(&e)
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    pub fn set_gps_time(year: u16, month: u8, day: u8, _hour: u8, _minute: u8, _second: u8) {
+        if year >= 2025 {
+            advance_today_ymd(year, month, day);
+        }
+    }
+
+    pub fn trigger_compaction() {
+        COMPACT_SIGNAL.signal(());
+    }
+
+    pub async fn reset_transfer_state() {
+        let mut guard = NOR_RT.lock().await;
+        if let Some(rt) = guard.as_mut() {
+            rt.open_cpath_len = 0;
+            rt.open_ymd = None;
+            rt.dir_cpath_len = 0;
+            rt.dir_cursor = 0;
+        }
+    }
+
+    fn flush_pending_inner(rt: &mut NorRuntime) -> bool {
+        if !rt.present || rt.pending_len == 0 {
+            rt.pending_len = 0;
+            return true;
+        }
+        let Some((y, m, d)) = rt.pending_ymd else {
+            rt.pending_len = 0;
+            return false;
+        };
+        let mut cpath = [0u8; 32];
+        let clen = format_track_cpath(y, m, d, b"gpz", &mut cpath);
+        let mut copy = [0u8; 320];
+        let len = rt.pending_len;
+        copy[..len].copy_from_slice(&rt.pending_buf[..len]);
+
+        let res = with_lfs(rt, |mut lfs, bus, locked| {
+            lfs.as_mut().ensure_ym_dirs(bus, locked, y, m)?;
+            lfs.append_bytes(bus, locked, &cpath[..clen + 1], &copy[..len])
+        });
+        match res {
+            Some(Ok(())) => {
+                rt.pending_len = 0;
+                true
+            }
+            Some(Err(e)) => {
+                defmt::warn!("W25Q128 LittleFS flush error: {:?}", defmt::Debug2Format(&e));
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub async fn append_gpx_point(
+        timestamp: u32,
+        latitude: f64,
+        longitude: f64,
+        altitude_m: f32,
+    ) -> bool {
+        let Some(ymd) = unix_to_date(timestamp) else {
+            return false;
+        };
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+
+        if rt.compacting_ymd == Some(ymd) {
+            rt.compacting_aborted = true;
+        }
+
+        let mut rolled_over = false;
+        if let Some(prev_ymd) = rt.pending_ymd {
+            if prev_ymd != ymd {
+                if !flush_pending_inner(rt) {
+                    return false;
+                }
+                rt.encoder.clear();
+                rolled_over = true;
+            }
+        }
+        rt.pending_ymd = Some(ymd);
+
+        if rt.pending_len + ENCODER_BUFFER_SIZE > rt.pending_buf.len() {
+            if !flush_pending_inner(rt) {
+                return false;
+            }
+        }
+
+        let pt = GpxPointInternal::from_raw(timestamp, latitude, longitude, altitude_m);
+        let n = rt.encoder.encode(pt);
+        if n == 0 {
+            return false;
+        }
+        rt.pending_buf[rt.pending_len..rt.pending_len + n].copy_from_slice(rt.encoder.buffer());
+        rt.pending_len += n;
+
+        if rolled_over {
+            advance_today_ymd(ymd.0, ymd.1, ymd.2);
+        }
+
+        if rt.pending_len >= 256 {
+            return flush_pending_inner(rt);
+        }
+        true
+    }
+
+    pub async fn flush_sd_cache() -> bool {
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        flush_pending_inner(rt)
+    }
+
+    fn trim_slashes(mut p: &[u8]) -> &[u8] {
+        while p.first() == Some(&b'/') {
+            p = &p[1..];
+        }
+        while p.last() == Some(&b'/') {
+            p = &p[..p.len() - 1];
+        }
+        p
+    }
+
+    fn basename_of(path: &[u8]) -> &[u8] {
+        let trimmed = trim_slashes(path);
+        match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(i) => &trimmed[i + 1..],
+            None => trimmed,
+        }
+    }
+
+    fn is_protected_name(path: &[u8]) -> bool {
+        let base = basename_of(path);
+        base.is_empty()
+            || base == b"."
+            || base == b".."
+            || base.first() == Some(&b'_')
+            || base.eq_ignore_ascii_case(b"FINDMY.KEY")
+            || base.eq_ignore_ascii_case(b"FINDMY.SKC")
+    }
+
+    fn to_lfs_cpath(path: &[u8], out: &mut [u8; MAX_PATH_LENGTH + 4]) -> usize {
+        let trimmed = trim_slashes(path);
+        let mut pos = 0usize;
+        out[pos] = b'/';
+        pos += 1;
+        if !trimmed.is_empty() {
+            let copy = trimmed.len().min(MAX_PATH_LENGTH + 1);
+            out[pos..pos + copy].copy_from_slice(&trimmed[..copy]);
+            pos += copy;
+        }
+        out[pos] = 0;
+        pos
+    }
+
+    fn parse_ymd_from_path(path: &[u8]) -> Option<((u16, u8, u8), bool)> {
+        let base = basename_of(path);
+        if base.len() < 12 || base[8] != b'.' || !base[..8].iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let s = core::str::from_utf8(&base[..8]).ok()?;
+        let y = s[0..4].parse::<u16>().ok()?;
+        let m = s[4..6].parse::<u8>().ok()?;
+        let d = s[6..8].parse::<u8>().ok()?;
+        let is_gpz = base[8..].eq_ignore_ascii_case(b".gpz");
+        Some(((y, m, d), is_gpz))
+    }
+
+    pub async fn list_dir_next(path: &[u8]) -> ListDirOutcome {
+        let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
+        let clen = to_lfs_cpath(path, &mut cpath);
+
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return ListDirOutcome::Error;
+        };
+        if !rt.present {
+            return ListDirOutcome::Done;
+        }
+
+        if rt.pending_len > 0 {
+            let _ = flush_pending_inner(rt);
+        }
+
+        if rt.dir_cpath_len != clen || rt.dir_cpath[..clen] != cpath[..clen] {
+            rt.dir_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
+            rt.dir_cpath_len = clen;
+            rt.dir_cursor = 0;
+        }
+
+        let target_idx = rt.dir_cursor;
+        match with_lfs(rt, |lfs, bus, _| {
+            lfs.list_dir_at(bus, &cpath[..clen + 1], target_idx)
+        }) {
+            Some(Ok(Some((is_dir, name, name_len, size)))) => {
+                rt.dir_cursor += 1;
+                ListDirOutcome::Entry {
+                    is_dir,
+                    name,
+                    name_len,
+                    size,
+                }
+            }
+            Some(Ok(None)) | Some(Err(NorError::NotFound)) => {
+                rt.dir_cursor = 0;
+                ListDirOutcome::Done
+            }
+            _ => {
+                rt.dir_cursor = 0;
+                ListDirOutcome::Error
+            }
+        }
+    }
+
+    pub async fn open_file(path: &[u8]) -> Option<u32> {
+        if is_protected_name(path) {
+            return None;
+        }
+        let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
+        let clen = to_lfs_cpath(path, &mut cpath);
+
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut()?;
+        if !rt.present {
+            return None;
+        }
+        let _ = flush_pending_inner(rt);
+
+        if matches!(
+            with_lfs(rt, |lfs, bus, _| lfs.is_dir(bus, &cpath[..clen + 1])),
+            Some(Ok(true))
+        ) {
+            return None;
+        }
+
+        let size = with_lfs(rt, |lfs, bus, _| lfs.file_size(bus, &cpath[..clen + 1]))??;
+        rt.open_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
+        rt.open_cpath_len = clen;
+        rt.open_ymd = parse_ymd_from_path(path).map(|(ymd, _)| ymd);
+        if rt.open_ymd.is_some() && rt.open_ymd == rt.compacting_ymd {
+            rt.compacting_aborted = true;
+        }
+        Some(size)
+    }
+
+    pub async fn read_file(offset: u32, out: &mut [u8]) -> Result<usize, ()> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut().ok_or(())?;
+        if !rt.present || rt.open_cpath_len == 0 {
+            return Err(());
+        }
+        let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
+        let clen = rt.open_cpath_len;
+        cpath[..clen + 1].copy_from_slice(&rt.open_cpath[..clen + 1]);
+        match with_lfs(rt, |lfs, bus, _| {
+            lfs.read_file_chunk(bus, &cpath[..clen + 1], offset, out)
+        }) {
+            Some(Ok(n)) => Ok(n),
+            _ => Err(()),
+        }
+    }
+
+    pub async fn close_file() -> bool {
+        let mut guard = NOR_RT.lock().await;
+        if let Some(rt) = guard.as_mut() {
+            rt.open_cpath_len = 0;
+            rt.open_ymd = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn delete_file(path: &[u8]) -> bool {
+        if is_protected_name(path) {
+            return false;
+        }
+        let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
+        let clen = to_lfs_cpath(path, &mut cpath);
+
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present || rt.open_cpath_len > 0 {
+            return false;
+        }
+        if matches!(
+            with_lfs(rt, |lfs, bus, _| lfs.is_dir(bus, &cpath[..clen + 1])),
+            Some(Ok(true))
+        ) {
+            return false;
+        }
+
+        let parsed = parse_ymd_from_path(path);
+        if let Some((ymd, _)) = parsed {
+            if rt.compacting_ymd == Some(ymd) {
+                rt.compacting_aborted = true;
+            }
+        }
+
+        let removed = matches!(
+            with_lfs(rt, |lfs, bus, locked| {
+                lfs.remove_path(bus, locked, &cpath[..clen + 1])
+            }),
+            Some(Ok(()))
+        );
+        if removed {
+            if let Some((ymd, true)) = parsed {
+                if rt.pending_ymd == Some(ymd) {
+                    rt.pending_len = 0;
+                    rt.pending_ymd = None;
+                    rt.encoder.clear();
+                }
+            }
+        }
+        removed
+    }
+
+    pub async fn read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut()?;
+        if !rt.present {
+            return None;
+        }
+        let mut buf = [0u8; FINDMY_KEY_SIZE];
+        match with_lfs(rt, |lfs, bus, _| lfs.read_file_chunk(bus, FINDMY_KEY_PATH, 0, &mut buf)) {
+            Some(Ok(n)) if n == FINDMY_KEY_SIZE => Some(buf),
+            _ => None,
+        }
+    }
+
+    pub async fn write_findmy_keys(data: &[u8; FINDMY_KEY_SIZE]) -> bool {
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+        matches!(
+            with_lfs(rt, |lfs, bus, locked| {
+                lfs.write_file_atomic(bus, locked, FINDMY_KEY_PATH, FINDMY_TMP_PATH, data)
+            }),
+            Some(Ok(()))
+        )
+    }
+
+    pub async fn delete_findmy_sk_cache() -> bool {
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+        matches!(
+            with_lfs(rt, |lfs, bus, locked| {
+                lfs.remove_path(bus, locked, FINDMY_SKC_PATH)
+            }),
+            Some(Ok(()))
+        )
+    }
+
+    pub async fn read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut()?;
+        if !rt.present {
+            return None;
+        }
+        let mut buf = [0u8; FINDMY_SK_CACHE_SIZE];
+        match with_lfs(rt, |lfs, bus, _| lfs.read_file_chunk(bus, FINDMY_SKC_PATH, 0, &mut buf)) {
+            Some(Ok(n)) if n == FINDMY_SK_CACHE_SIZE => Some(buf),
+            _ => None,
+        }
+    }
+
+    pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+        matches!(
+            with_lfs(rt, |lfs, bus, locked| {
+                lfs.write_file_atomic(bus, locked, FINDMY_SKC_PATH, FINDMY_TMP_PATH, data)
+            }),
+            Some(Ok(()))
+        )
+    }
+
+    struct McuCompactFs;
+
+    impl CompactFs for McuCompactFs {
+        fn is_write_locked(&self) -> bool {
+            crate::battery::is_flash_write_locked()
+        }
+
+        async fn read_chunk(
+            &mut self,
+            path_cstr: &[u8],
+            offset: u32,
+            out: &mut [u8],
+        ) -> Result<usize, NorError> {
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut().ok_or(NorError::BusError)?;
+            with_lfs(rt, |lfs, bus, _| lfs.read_file_chunk(bus, path_cstr, offset, out))
+                .ok_or(NorError::BusError)?
+        }
+
+        async fn with_append_session<R>(
+            &mut self,
+            path_cstr: &[u8],
+            f: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), NorError>) -> R,
+        ) -> Result<R, NorError> {
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut().ok_or(NorError::BusError)?;
+            if !rt.present {
+                return Err(NorError::BusError);
+            }
+            if crate::battery::is_flash_write_locked() {
+                return Err(NorError::LowBatteryWriteLocked);
+            }
+            if rt.compacting_aborted {
+                return Err(NorError::Aborted);
+            }
+            let mut flush = |bytes: &[u8]| -> Result<(), NorError> {
+                with_lfs(rt, |lfs, bus, locked| {
+                    lfs.append_bytes(bus, locked, path_cstr, bytes)
+                })
+                .ok_or(NorError::BusError)?
+            };
+            Ok(f(&mut flush))
+        }
+
+        async fn write_new_bytes(
+            &mut self,
+            path_cstr: &[u8],
+            data: &[u8],
+        ) -> Result<(), NorError> {
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut().ok_or(NorError::BusError)?;
+            with_lfs(rt, |lfs, bus, locked| {
+                lfs.write_new_file(bus, locked, path_cstr, data)
+            })
+            .ok_or(NorError::BusError)?
+        }
+
+        async fn remove(&mut self, path_cstr: &[u8]) -> Result<(), NorError> {
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut().ok_or(NorError::BusError)?;
+            with_lfs(rt, |lfs, bus, locked| {
+                lfs.remove_path(bus, locked, path_cstr)
+            })
+            .ok_or(NorError::BusError)?
+        }
+
+        async fn file_size(&mut self, path_cstr: &[u8]) -> Option<u32> {
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut()?;
+            with_lfs(rt, |lfs, bus, _| lfs.file_size(bus, path_cstr))?
+        }
+
+        async fn finalize_compaction(
+            &mut self,
+            src_cstr: &[u8],
+            dst_cstr: &[u8],
+            tmp_out_cstr: &[u8],
+            tmp_pay_cstr: &[u8],
+            year: u16,
+            month: u8,
+            day: u8,
+        ) -> Result<(), NorError> {
+            let ymd = (year, month, day);
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut().ok_or(NorError::BusError)?;
+            if !rt.present {
+                return Err(NorError::BusError);
+            }
+            if crate::battery::is_flash_write_locked() {
+                return Err(NorError::LowBatteryWriteLocked);
+            }
+            let aborted = rt.compacting_aborted
+                || rt.open_ymd == Some(ymd)
+                || rt.pending_ymd == Some(ymd);
+            with_lfs(rt, |mut lfs, bus, locked| {
+                if aborted {
+                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_out_cstr);
+                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_pay_cstr);
+                    return Err(NorError::Aborted);
+                }
+                if lfs.as_mut().exists(bus, dst_cstr) {
+                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_out_cstr);
+                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_pay_cstr);
+                    return Err(NorError::AlreadyExists);
+                }
+                lfs.as_mut()
+                    .rename_path(bus, locked, tmp_out_cstr, dst_cstr)?;
+                let _ = lfs.as_mut().remove_path(bus, locked, tmp_pay_cstr);
+                match lfs.as_mut().remove_path(bus, locked, src_cstr) {
+                    Ok(()) | Err(NorError::NotFound) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })
+            .ok_or(NorError::BusError)?
+        }
+
+        async fn remove_empty_source(
+            &mut self,
+            src_cstr: &[u8],
+            year: u16,
+            month: u8,
+            day: u8,
+        ) -> Result<(), NorError> {
+            let ymd = (year, month, day);
+            let mut guard = NOR_RT.lock().await;
+            let rt = guard.as_mut().ok_or(NorError::BusError)?;
+            if !rt.present {
+                return Err(NorError::BusError);
+            }
+            let aborted = rt.compacting_aborted
+                || rt.open_ymd == Some(ymd)
+                || rt.pending_ymd == Some(ymd);
+            with_lfs(rt, |lfs, bus, locked| {
+                if aborted {
+                    return Err(NorError::Aborted);
+                }
+                match lfs.remove_path(bus, locked, src_cstr) {
+                    Ok(()) | Err(NorError::NotFound) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })
+            .ok_or(NorError::BusError)?
+        }
+
+        async fn yield_now(&mut self) {
+            yield_now().await;
+        }
+    }
+
+    /// Background task on `board-v2`: converts completed prior-day `.gpz` tracks to `.gpsl0`
+    /// with cooperative async yielding (`embassy_futures::yield_now`).
+    #[embassy_executor::task]
+    pub async fn compaction_task() {
+        let encoder = GPSL0_ENCODER.take();
+        let stage_buf = COMPACT_STAGE_BUF.take();
+        let mut fs = McuCompactFs;
+        let mut failed_after_ymd: Option<(u16, u8, u8)> = None;
+        let mut last_today_packed: u32 = 0;
+
+        loop {
+            COMPACT_SIGNAL.wait().await;
+
+            loop {
+                let today_packed = TODAY_YMD_PACKED.load(Ordering::Relaxed);
+                let Some(today) = unpack_ymd(today_packed) else {
+                    break;
+                };
+                if today_packed != last_today_packed {
+                    last_today_packed = today_packed;
+                    failed_after_ymd = None;
+                }
+                if crate::battery::is_flash_write_locked() {
+                    defmt::debug!("GPSL0 compaction deferred: low battery flash write lock");
+                    break;
+                }
+
+                let next_target = {
+                    let mut guard = NOR_RT.lock().await;
+                    match guard.as_mut() {
+                        Some(rt) if rt.present => {
+                            let skip_open = rt.open_ymd;
+                            let target = with_lfs(rt, |lfs, bus, _| {
+                                lfs.find_oldest_pending_gpz(bus, today, skip_open, failed_after_ymd)
+                            })
+                            .flatten();
+                            if let Some(ymd) = target {
+                                rt.compacting_ymd = Some(ymd);
+                                rt.compacting_aborted = false;
+                            }
+                            target
+                        }
+                        _ => None,
+                    }
+                };
+
+                let Some((y, m, d)) = next_target else {
+                    break;
+                };
+
+                defmt::info!("Compacting {:04}-{:02}-{:02}.gpz -> GPSL0 v3", y, m, d);
+                let res = compact_gpz_file(&mut fs, encoder, stage_buf, y, m, d).await;
+
+                {
+                    let mut guard = NOR_RT.lock().await;
+                    if let Some(rt) = guard.as_mut() {
+                        rt.compacting_ymd = None;
+                        rt.compacting_aborted = false;
+                    }
+                }
+
+                match res {
+                    Ok(stats) => {
+                        defmt::info!(
+                            "GPSL0 v3 compacted {:04}-{:02}-{:02}: {} pts, {}B -> {}B (yields={})",
+                            stats.year,
+                            stats.month,
+                            stats.day,
+                            stats.n_points,
+                            stats.gpz_bytes,
+                            stats.gpsl0_bytes,
+                            stats.yields
+                        );
+                    }
+                    Err(NorError::LowBatteryWriteLocked) => {
+                        defmt::debug!("GPSL0 compaction paused: low battery flash write lock");
+                        break;
+                    }
+                    Err(NorError::Aborted) => {
+                        defmt::debug!("GPSL0 compaction aborted/preempted; will retry later");
+                        Timer::after_secs(5).await;
+                    }
+                    Err(e) => {
+                        defmt::warn!(
+                            "GPSL0 compaction failed for {:04}-{:02}-{:02}: {:?}",
+                            y,
+                            m,
+                            d,
+                            defmt::Debug2Format(&e)
+                        );
+                        failed_after_ymd = Some((y, m, d));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "board-v2")]
+#[allow(unused_imports)]
+pub use v2_nor::{
+    append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
+    flush_sd_cache, init_nor_flash, list_dir_next, open_file, read_file, read_findmy_keys,
+    read_findmy_sk_cache, reset_transfer_state, set_gps_time, trigger_compaction,
+    write_findmy_keys, write_findmy_sk_cache, ListDirOutcome, FINDMY_KEY_SIZE,
+    FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
+};

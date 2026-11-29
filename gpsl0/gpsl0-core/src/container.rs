@@ -126,6 +126,11 @@ impl Crc32Hasher {
     }
 
     #[inline]
+    pub(crate) const fn zeroed() -> Self {
+        Self { state: 0 }
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.state = 0xFFFF_FFFF;
     }

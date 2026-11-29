@@ -1,30 +1,49 @@
 use embassy_nrf::{peripherals, Peri};
 
+/// Hardware resource mapping for v1 (ProMicro nRF52840 + SD card + L76K + LIS3DH + BMP280).
 pub struct Board {
     pub led: Peri<'static, peripherals::P0_15>,
     pub button: Peri<'static, peripherals::P1_00>,
+
+    // GPS (L76K on UARTE0)
     pub gps_uart_rx: Peri<'static, peripherals::P0_22>,
     pub gps_uart_tx: Peri<'static, peripherals::P0_20>,
     pub gps_en: Peri<'static, peripherals::P0_24>,
+    pub uarte0: Peri<'static, peripherals::UARTE0>,
+
+    // Shared I2C bus (LIS3DH + BMP280 + OLED)
     pub i2c_sda: Peri<'static, peripherals::P1_04>,
     pub i2c_scl: Peri<'static, peripherals::P0_11>,
+    pub twispi0: Peri<'static, peripherals::TWISPI0>,
+
+    // SD Card SPI (SPI3) - matches HEAD:firmware/src/board.rs
     pub spi_miso: Peri<'static, peripherals::P0_02>,
     pub spi_mosi: Peri<'static, peripherals::P1_15>,
     pub spi_sck: Peri<'static, peripherals::P1_11>,
     pub spi_cs: Peri<'static, peripherals::P1_13>,
-    pub battery_adc: Peri<'static, peripherals::P0_31>,
-    pub v3v3_en: Peri<'static, peripherals::P0_13>,
+    pub spi3: Peri<'static, peripherals::SPI3>,
+
+    // Unused / extra UART pins on v1 carrier
     pub serial2_rx: Peri<'static, peripherals::P0_06>,
     pub serial2_tx: Peri<'static, peripherals::P0_08>,
-    pub uarte0: Peri<'static, peripherals::UARTE0>,
-    pub twispi0: Peri<'static, peripherals::TWISPI0>,
-    pub spi3: Peri<'static, peripherals::SPI3>,
-    pub usbd: Peri<'static, peripherals::USBD>,
+
+    // Battery ADC
+    pub battery_adc: Peri<'static, peripherals::P0_31>,
     pub saadc: Peri<'static, peripherals::SAADC>,
+
+    // 3.3V_EN
+    pub v3v3_en: Peri<'static, peripherals::P0_13>,
+
+    // USBD
+    pub usbd: Peri<'static, peripherals::USBD>,
+
+    // Timer/PPI for BufferedUarte
     pub timer1: Peri<'static, peripherals::TIMER1>,
     pub ppi_ch8: Peri<'static, peripherals::PPI_CH8>,
     pub ppi_ch9: Peri<'static, peripherals::PPI_CH9>,
     pub ppi_group1: Peri<'static, peripherals::PPI_GROUP1>,
+
+    // BLE / MPSL resources
     pub rng: Peri<'static, peripherals::RNG>,
     pub mpsl: nrf_mpsl::Peripherals<'static>,
     pub sdc: nrf_sdc::Peripherals<'static>,
@@ -38,21 +57,21 @@ impl Board {
             gps_uart_rx: p.P0_22,
             gps_uart_tx: p.P0_20,
             gps_en: p.P0_24,
+            uarte0: p.UARTE0,
             i2c_sda: p.P1_04,
             i2c_scl: p.P0_11,
+            twispi0: p.TWISPI0,
             spi_miso: p.P0_02,
             spi_mosi: p.P1_15,
             spi_sck: p.P1_11,
             spi_cs: p.P1_13,
-            battery_adc: p.P0_31,
-            v3v3_en: p.P0_13,
+            spi3: p.SPI3,
             serial2_rx: p.P0_06,
             serial2_tx: p.P0_08,
-            uarte0: p.UARTE0,
-            twispi0: p.TWISPI0,
-            spi3: p.SPI3,
-            usbd: p.USBD,
+            battery_adc: p.P0_31,
             saadc: p.SAADC,
+            v3v3_en: p.P0_13,
+            usbd: p.USBD,
             timer1: p.TIMER1,
             ppi_ch8: p.PPI_CH8,
             ppi_ch9: p.PPI_CH9,

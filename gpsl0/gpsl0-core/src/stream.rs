@@ -281,6 +281,21 @@ impl AxisState {
         }
     }
 
+    const fn zeroed() -> Self {
+        Self {
+            x_prev2: 0,
+            x_prev: 0,
+            x_hat_q8: 0,
+            v_hat_q8: 0,
+            v_prev: 0,
+            v_prev2: 0,
+            e_prev: 0,
+            last_nz_sign: 0,
+            last_nz_is1: false,
+            zero_gap: 0,
+        }
+    }
+
     #[inline]
     fn from_pair(x0: i32, x1: i32, dt0: i32) -> Self {
         let v0 = x1.wrapping_sub(x0);
@@ -341,6 +356,21 @@ impl TrackState {
             lat: AxisState::empty(),
             lon: AxisState::empty(),
             alt: AxisState::empty(),
+            e_dt_prev: 0,
+            zero_run: 0,
+        }
+    }
+
+    const fn zeroed() -> Self {
+        Self {
+            t_prev: 0,
+            dt_prev: 0,
+            dt_prev2: 0,
+            dt_prev3: 0,
+            dt_base: 0,
+            lat: AxisState::zeroed(),
+            lon: AxisState::zeroed(),
+            alt: AxisState::zeroed(),
             e_dt_prev: 0,
             zero_run: 0,
         }
@@ -628,9 +658,20 @@ fn encode_residual_stream<S: ByteSink>(
     Ok(())
 }
 
+const DEFAULT_STREAM_V3_OPTS: StreamV3Options = StreamV3Options {
+    coord_quantum: 100,
+    coord_exact: false,
+    alt_quantum: 10,
+    alt_exact: false,
+    block_points: 32768,
+    sync_blocks: 0,
+    coord_mode: CoordMode::TnClamped,
+    alt_mode: AltMode::D1,
+};
+
 struct StreamCoreV3 {
     rc: RangeEncoderV2Core,
-    opts: StreamV3Options,
+    opts: Option<StreamV3Options>,
     state: TrackState,
     seed0_t: i32,
     seed0_lat: i32,
@@ -651,18 +692,9 @@ struct StreamCoreV3 {
 impl StreamCoreV3 {
     const fn new_unconfigured() -> Self {
         Self {
-            rc: RangeEncoderV2Core::new(RC_V2_FROZEN),
-            opts: StreamV3Options {
-                coord_quantum: 100,
-                coord_exact: false,
-                alt_quantum: 10,
-                alt_exact: false,
-                block_points: 32768,
-                sync_blocks: 0,
-                coord_mode: CoordMode::TnClamped,
-                alt_mode: AltMode::D1,
-            },
-            state: TrackState::empty(),
+            rc: RangeEncoderV2Core::zeroed(),
+            opts: None,
+            state: TrackState::zeroed(),
             seed0_t: 0,
             seed0_lat: 0,
             seed0_lon: 0,
@@ -672,7 +704,7 @@ impl StreamCoreV3 {
             total_points: 0,
             block_start_ts: 0,
             block_end_ts: 0,
-            block_crc: Crc32Hasher::new(),
+            block_crc: Crc32Hasher::zeroed(),
             block_byte_len: 0,
             payload_offset: 0,
             in_sync_block: false,
@@ -685,6 +717,7 @@ impl StreamCoreV3 {
         opts: StreamV3Options,
         cells: Option<&mut [u16]>,
     ) -> Result<(), StreamError<Infallible>> {
+        self.configured = false;
         opts.validate().map_err(StreamError::InvalidInput)?;
         if let Some(c) = cells {
             let active = layout_for(opts.coord_quantum).total_slots;
@@ -693,8 +726,8 @@ impl StreamCoreV3 {
             }
             c[..active].fill(PACKED_INIT_V3);
         }
-        self.rc.reset();
-        self.opts = opts;
+        self.rc.reset_with_params(RC_V2_FROZEN);
+        self.opts = Some(opts);
         self.state = TrackState::empty();
         self.seed0_t = 0;
         self.seed0_lat = 0;
@@ -722,20 +755,23 @@ impl StreamCoreV3 {
         alt: i32,
         sink: &mut S,
     ) -> Result<Option<Gpsl0BlockEntry>, StreamError<S::Error>> {
+        let Some(opts) = self.opts else {
+            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+        };
         if !self.configured {
             return Err(StreamError::InvalidInput("encoder must be reset before use"));
         }
-        let layout = layout_for(self.opts.coord_quantum);
-        let lat_q = quantize_coord_scalar(lat, self.opts.coord_quantum, self.opts.coord_exact)
+        let layout = layout_for(opts.coord_quantum);
+        let lat_q = quantize_coord_scalar(lat, opts.coord_quantum, opts.coord_exact)
             .map_err(StreamError::InvalidInput)?;
-        let lon_q = quantize_coord_scalar(lon, self.opts.coord_quantum, self.opts.coord_exact)
+        let lon_q = quantize_coord_scalar(lon, opts.coord_quantum, opts.coord_exact)
             .map_err(StreamError::InvalidInput)?;
-        let alt_q = quantize_alt_scalar(alt, self.opts.alt_quantum, self.opts.alt_exact)
+        let alt_q = quantize_alt_scalar(alt, opts.alt_quantum, opts.alt_exact)
             .map_err(StreamError::InvalidInput)?;
 
         if self.block_pos == 0 {
             let sync = self.block_idx == 0
-                || (self.opts.sync_blocks > 0 && self.block_idx % self.opts.sync_blocks == 0);
+                || (opts.sync_blocks > 0 && self.block_idx % opts.sync_blocks == 0);
             self.in_sync_block = sync;
             if sync && self.block_idx > 0 {
                 cells[..layout.total_slots].fill(PACKED_INIT_V3);
@@ -792,7 +828,7 @@ impl StreamCoreV3 {
                     &mut self.rc,
                     cells,
                     layout,
-                    &self.opts,
+                    &opts,
                     &mut self.state,
                     &mut bs,
                     t,
@@ -804,7 +840,7 @@ impl StreamCoreV3 {
         }
 
         self.block_pos += 1;
-        if self.block_pos == self.opts.block_points {
+        if self.block_pos == opts.block_points {
             let entry = self.close_current_block(sink)?;
             Ok(Some(entry))
         } else {
@@ -853,22 +889,23 @@ impl StreamCoreV3 {
     }
 
     fn make_header(&self, entries: &[Gpsl0BlockEntry]) -> Gpsl0HeaderV2 {
+        let opts = self.opts.as_ref().unwrap_or(&DEFAULT_STREAM_V3_OPTS);
         let n_blocks = entries.len() as u32;
-        let sync_blocks = if self.opts.sync_blocks > 0 && n_blocks > 0 && self.opts.sync_blocks > n_blocks {
+        let sync_blocks = if opts.sync_blocks > 0 && n_blocks > 0 && opts.sync_blocks > n_blocks {
             n_blocks
         } else {
-            self.opts.sync_blocks
+            opts.sync_blocks
         };
         Gpsl0HeaderV2 {
             version: 2,
-            tier0: self.opts.coord_quantum == 1,
+            tier0: opts.coord_quantum == 1,
             has_alt: true,
-            alt_damped: !matches!(self.opts.alt_mode, AltMode::D1),
-            coord_mode: self.opts.coord_mode as u8,
-            coord_quantum: self.opts.coord_quantum,
-            alt_quantum: self.opts.alt_quantum,
+            alt_damped: !matches!(opts.alt_mode, AltMode::D1),
+            coord_mode: opts.coord_mode as u8,
+            coord_quantum: opts.coord_quantum,
+            alt_quantum: opts.alt_quantum,
             n_points: self.total_points,
-            block_points: self.opts.block_points,
+            block_points: opts.block_points,
             sync_blocks,
             n_blocks,
             model_id: V3_MODEL_ID,
@@ -893,7 +930,9 @@ impl StreamingEncoderV3 {
     /// Must be followed by [`StreamingEncoderV3::reset`] before calling `push_point`.
     pub const fn new_unconfigured() -> Self {
         Self {
-            cells: [PACKED_INIT_V3; V3_TOTAL_SLOTS],
+            // Keep 61.6 KiB table zero-initialized so StaticCell/static places it in .bss, not Flash .data;
+            // reset() always fills the active slots with PACKED_INIT_V3 before encoding.
+            cells: [0; V3_TOTAL_SLOTS],
             core: StreamCoreV3::new_unconfigured(),
         }
     }
@@ -915,7 +954,10 @@ impl StreamingEncoderV3 {
 
     #[inline]
     pub const fn options(&self) -> &StreamV3Options {
-        &self.core.opts
+        match self.core.opts.as_ref() {
+            Some(opts) => opts,
+            None => &DEFAULT_STREAM_V3_OPTS,
+        }
     }
 
     /// Push one GPS sample `(t, lat, lon, alt)` in raw units (`s`, `1e-7 deg`, `0.1 m`).

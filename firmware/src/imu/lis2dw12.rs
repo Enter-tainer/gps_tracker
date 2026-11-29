@@ -1,0 +1,230 @@
+//! Async `LIS2DW12TR` driver (ST DS11811) over `embedded_hal_async::i2c::I2c`.
+//!
+//! Used directly by both the nRF52840 firmware (`TWISPI0`) and `tools/firmware_sim`.
+
+use embedded_hal_async::i2c::I2c;
+
+pub const LIS2DW12_ADDR_HIGH: u8 = 0x19; // SA0 -> 3.3V_AON (v2.1 wiring)
+pub const LIS2DW12_ADDR_LOW: u8 = 0x18;
+pub const LIS2DW12_WHO_AM_I: u8 = 0x44;
+pub const LIS3DH_WHO_AM_I: u8 = 0x33;
+
+#[allow(dead_code)]
+pub mod reg {
+    pub const OUT_T_L: u8 = 0x0D;
+    pub const OUT_T_H: u8 = 0x0E;
+    pub const WHO_AM_I: u8 = 0x0F;
+    pub const CTRL1: u8 = 0x20;
+    pub const CTRL2: u8 = 0x21;
+    pub const CTRL3: u8 = 0x22;
+    pub const CTRL4_INT1_PAD_CTRL: u8 = 0x23;
+    pub const CTRL5_INT2_PAD_CTRL: u8 = 0x24;
+    pub const CTRL6: u8 = 0x25;
+    pub const OUT_T: u8 = 0x26;
+    pub const STATUS: u8 = 0x27;
+    pub const OUT_X_L: u8 = 0x28;
+    pub const OUT_X_H: u8 = 0x29;
+    pub const OUT_Y_L: u8 = 0x2A;
+    pub const OUT_Y_H: u8 = 0x2B;
+    pub const OUT_Z_L: u8 = 0x2C;
+    pub const OUT_Z_H: u8 = 0x2D;
+    pub const TAP_THS_X: u8 = 0x30;
+    pub const TAP_THS_Y: u8 = 0x31;
+    pub const TAP_THS_Z: u8 = 0x32;
+    pub const INT_DUR: u8 = 0x33;
+    pub const WAKE_UP_THS: u8 = 0x34;
+    pub const WAKE_UP_DUR: u8 = 0x35;
+    pub const FREE_FALL: u8 = 0x36;
+    pub const STATUS_DUP: u8 = 0x37;
+    pub const WAKE_UP_SRC: u8 = 0x38;
+    pub const TAP_SRC: u8 = 0x39;
+    pub const SIXD_SRC: u8 = 0x3A;
+    pub const ALL_INT_SRC: u8 = 0x3B;
+    pub const CTRL7: u8 = 0x3F;
+}
+
+/// Verified register bitmasks (DS11811).
+#[allow(dead_code)]
+pub mod bits {
+    // CTRL1: ODR[3:0] | MODE[1:0] | LP_MODE[1:0]
+    pub const ODR_25HZ: u8 = 0x30;
+    pub const ODR_400HZ: u8 = 0x70;
+    pub const MODE_LP: u8 = 0x00;
+    pub const LP_MODE_1_12BIT: u8 = 0x00;
+
+    // CTRL2
+    pub const CTRL2_SOFT_RESET: u8 = 0x40;
+    pub const CTRL2_BDU: u8 = 0x08;
+    pub const CTRL2_IF_ADD_INC: u8 = 0x04;
+
+    // CTRL3
+    pub const CTRL3_LIR: u8 = 0x10;
+
+    // CTRL4_INT1_PAD_CTRL (INT1 only: WU, FF, TAP, 6D)
+    pub const INT1_WU: u8 = 0x20;
+    pub const INT1_FF: u8 = 0x10;
+    pub const INT1_TAP: u8 = 0x08; // Double tap
+
+    // CTRL5_INT2_PAD_CTRL (INT2 only: SLEEP_STATE, SLEEP_CHG)
+    pub const INT2_SLEEP_STATE: u8 = 0x80;
+    pub const INT2_SLEEP_CHG: u8 = 0x40;
+
+    // WAKE_UP_THS
+    pub const WAKE_UP_SINGLE_DOUBLE_TAP: u8 = 0x80;
+    pub const WAKE_UP_SLEEP_ON: u8 = 0x40;
+
+    // CTRL7
+    pub const CTRL7_INTERRUPTS_ENABLE: u8 = 0x20;
+
+    // ALL_INT_SRC (0x3B) bits
+    pub const SRC_SLEEP_CHANGE: u8 = 0x20;
+    pub const SRC_6D: u8 = 0x10;
+    pub const SRC_DOUBLE_TAP: u8 = 0x08;
+    pub const SRC_SINGLE_TAP: u8 = 0x04;
+    pub const SRC_WU: u8 = 0x02;
+    pub const SRC_FF: u8 = 0x01;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImuInterrupts {
+    pub wakeup: bool,
+    pub freefall: bool,
+    pub double_tap: bool,
+    pub sleep_changed: bool,
+    pub raw_all_int_src: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AccelSample {
+    pub x_g: f32,
+    pub y_g: f32,
+    pub z_g: f32,
+}
+
+pub struct Lis2dw12<I2C> {
+    i2c: I2C,
+    addr: u8,
+}
+
+impl<I2C: I2c> Lis2dw12<I2C> {
+    pub fn new(i2c: I2C, addr: u8) -> Self {
+        Self { i2c, addr }
+    }
+
+    #[allow(dead_code)]
+    pub fn release(self) -> I2C {
+        self.i2c
+    }
+
+    pub async fn read_reg(&mut self, r: u8) -> Result<u8, I2C::Error> {
+        let mut out = [0u8; 1];
+        self.i2c.write_read(self.addr, &[r], &mut out).await?;
+        Ok(out[0])
+    }
+
+    pub async fn write_reg(&mut self, r: u8, val: u8) -> Result<(), I2C::Error> {
+        self.i2c.write(self.addr, &[r, val]).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn who_am_i(&mut self) -> Result<u8, I2C::Error> {
+        self.read_reg(reg::WHO_AM_I).await
+    }
+
+    /// Issue soft-reset (`CTRL2.SOFT_RESET`) to clear stale configuration across warm MCU resets.
+    #[allow(dead_code)]
+    pub async fn soft_reset(&mut self) -> Result<(), I2C::Error> {
+        self.write_reg(reg::CTRL2, bits::CTRL2_SOFT_RESET).await
+    }
+
+    /// Initialize `LIS2DW12` at 400 Hz Low-Power Mode 1 (±2 g) with latched `INT1`
+    /// (`Wake-up + Double-Tap + Free-fall`). 400 Hz satisfies ST AN5038 double-tap timing
+    /// for `INT_DUR = 0x79` (`SHOCK=20ms`, `QUIET=20ms`, `LATENCY=560ms`).
+    pub async fn configure_low_power_interrupts(&mut self) -> Result<(), I2C::Error> {
+        // BDU + auto-increment register address
+        self.write_reg(reg::CTRL2, bits::CTRL2_BDU | bits::CTRL2_IF_ADD_INC)
+            .await?;
+        // 400 Hz, LP Mode 1 (12-bit)
+        self.write_reg(
+            reg::CTRL1,
+            bits::ODR_400HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT,
+        )
+        .await?;
+        // CTRL3: active-HIGH push-pull, latched INT1 (`LIR = 1`) so short tap/FF pulses are never missed
+        self.write_reg(reg::CTRL3, bits::CTRL3_LIR).await?;
+        // CTRL6: ±2g full scale (0x00 => ~0.976 mg/LSB at 12-bit)
+        self.write_reg(reg::CTRL6, 0x00).await?;
+
+        // Wake-up + Double-tap (keep SLEEP_ON=0 so ODR stays 400Hz for double-tap & LIR=1 remains valid)
+        // WAKE_UP_THS: DOUBLE_TAP=1, WK_THS=3 (~94 mg)
+        self.write_reg(
+            reg::WAKE_UP_THS,
+            bits::WAKE_UP_SINGLE_DOUBLE_TAP | 3,
+        )
+        .await?;
+        // WAKE_UP_DUR: FF_DUR5=0, WAKE_DUR=0, STATIONARY=0, SLEEP_DUR=0
+        self.write_reg(reg::WAKE_UP_DUR, 0x00).await?;
+        // TAP_THS_X/Y/Z: threshold 9 (~560 mg), all 3 axes enabled in TAP_THS_Z
+        self.write_reg(reg::TAP_THS_X, 9).await?;
+        self.write_reg(reg::TAP_THS_Y, 9).await?;
+        self.write_reg(reg::TAP_THS_Z, 0xE0 | 9).await?;
+        // INT_DUR: LATENCY=7 (560ms), QUIET=2 (20ms), SHOCK=1 (10ms) at 400Hz
+        self.write_reg(reg::INT_DUR, 0x79).await?;
+        // FREE_FALL: FF_DUR=6 (~15ms at 400Hz), FF_THS=3 (~312 mg)
+        self.write_reg(reg::FREE_FALL, (6 << 3) | 3).await?;
+
+        // Route events to INT1 only (INT2 unused while LIR=1)
+        self.write_reg(
+            reg::CTRL4_INT1_PAD_CTRL,
+            bits::INT1_WU | bits::INT1_FF | bits::INT1_TAP,
+        )
+        .await?;
+        self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
+        // Master interrupt enable
+        self.write_reg(reg::CTRL7, bits::CTRL7_INTERRUPTS_ENABLE)
+            .await?;
+        Ok(())
+    }
+
+    /// Read 3-axis acceleration in `g` (±2g, 12-bit left-justified in 16-bit two's complement).
+    pub async fn read_accel_g(&mut self) -> Result<AccelSample, I2C::Error> {
+        let mut raw = [0u8; 6];
+        self.i2c
+            .write_read(self.addr, &[reg::OUT_X_L], &mut raw)
+            .await?;
+        // 12-bit left-aligned: (i16 >> 4) has range -2048..+2047; at ±2g, 1 LSB = 2/2048 = 1/1024 g (~0.976 mg)
+        const G_PER_LSB: f32 = 2.0 / 2048.0;
+        let x = (i16::from_le_bytes([raw[0], raw[1]]) >> 4) as f32 * G_PER_LSB;
+        let y = (i16::from_le_bytes([raw[2], raw[3]]) >> 4) as f32 * G_PER_LSB;
+        let z = (i16::from_le_bytes([raw[4], raw[5]]) >> 4) as f32 * G_PER_LSB;
+        Ok(AccelSample {
+            x_g: x,
+            y_g: y,
+            z_g: z,
+        })
+    }
+
+    /// Read 12-bit internal temperature in Celsius (`25.0 + (raw_12bit / 16.0)`).
+    pub async fn read_temperature_c(&mut self) -> Result<f32, I2C::Error> {
+        let mut raw = [0u8; 2];
+        self.i2c
+            .write_read(self.addr, &[reg::OUT_T_L], &mut raw)
+            .await?;
+        let val = i16::from_le_bytes(raw) >> 4;
+        Ok(25.0 + (val as f32) / 16.0)
+    }
+
+    /// Read `ALL_INT_SRC` (and `WAKE_UP_SRC` / `TAP_SRC` to clear status).
+    pub async fn read_interrupt_sources(&mut self) -> Result<ImuInterrupts, I2C::Error> {
+        let all = self.read_reg(reg::ALL_INT_SRC).await?;
+        let _ = self.read_reg(reg::WAKE_UP_SRC).await?;
+        let _ = self.read_reg(reg::TAP_SRC).await?;
+        Ok(ImuInterrupts {
+            wakeup: (all & bits::SRC_WU) != 0,
+            freefall: (all & bits::SRC_FF) != 0,
+            double_tap: (all & bits::SRC_DOUBLE_TAP) != 0,
+            sleep_changed: (all & bits::SRC_SLEEP_CHANGE) != 0,
+            raw_all_int_src: all,
+        })
+    }
+}

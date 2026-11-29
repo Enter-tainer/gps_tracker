@@ -53,17 +53,21 @@ embedded-hal = "1.0"
 heapless = "0.9"
 libm = "0.2"
 # 注意：以下驱动版本可能随时间更新，建议去 crates.io 确认
-bmp280-rs = "0.1"
+bmp280-rs = { version = "0.1", optional = true }
 lis3dh = "0.4.4"
-embedded-sdmmc = "0.9"
-usb-device = "0.3.2"
-nrf-usbd = "0.3.0"
+embedded-sdmmc = { version = "0.9", optional = true }
+usb-device = { version = "0.3.2", optional = true }
+nrf-usbd = { version = "0.3.0", optional = true }
 nrf-pac = { version = "0.4.0", features = ["nrf52840"] }
 nmea = { version = "0.7", default-features = false, features = ["GNSS", "defmt-03"] }
 chrono = { version = "0.4", default-features = false }
 static_cell = "2.1"
-usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb", "scsi"] }
+usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb", "scsi"], optional = true }
 tzdb = { version = "0.7", default-features = false, features = ["alloc"] }
+
+# --- Storage & GPSL0 Compression (board-v2) ---
+gpsl0-core = { path = "../gpsl0/gpsl0-core", default-features = false, optional = true }
+littlefs-rust-core = { version = "0.1.0", default-features = false, features = ["no_malloc"], optional = true }
 
 # --- Find My (Apple Offline Finding) ---
 p224 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }
@@ -71,11 +75,15 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 
 # 优化配置：发布模式下尽可能优化体积和速度
 [features]
-default = ["i2c-spi", "findmy"]
+default = ["board-v1", "gps-l76k", "i2c-spi", "findmy"]
+board-v1 = ["dep:bmp280-rs", "dep:embedded-sdmmc", "dep:usb-device", "dep:nrf-usbd", "dep:usbd-storage"]
+board-v2 = ["embassy-nrf/nfc-pins-as-gpio", "dep:gpsl0-core", "dep:littlefs-rust-core"]
+gps-lc76g-pa = []
+gps-l76k = []
 i2c-spi = []
 findmy = ["dep:p224", "dep:sha2"]
 host-test = []
-extended_addressing = ["usbd-storage/extended_addressing"]
+extended_addressing = ["usbd-storage?/extended_addressing"]
 
 [profile.release]
 codegen-units = 1

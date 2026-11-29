@@ -217,6 +217,16 @@ pub async fn close_file() -> bool {
     logger.close_transfer_file()
 }
 
+pub async fn reset_transfer_state() {
+    let mut logger = SD_LOGGER.lock().await;
+    if let Some(logger) = logger.as_mut() {
+        let _ = logger.close_transfer_file();
+        logger.finish_listing();
+    }
+}
+
+pub fn trigger_compaction() {}
+
 pub async fn delete_file(path: &[u8]) -> bool {
     let mut logger = SD_LOGGER.lock().await;
     let Some(logger) = logger.as_mut() else {

@@ -1,0 +1,142 @@
+//! Pure-Rust IMU motion filter (stationary vs moving + freefall detection).
+//!
+//! Shared directly with `tools/firmware_sim`.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionEvent {
+    None,
+    StartedMoving,
+    StoppedMoving,
+    FreefallDetected,
+}
+
+#[derive(Clone, Debug)]
+pub struct MotionFilter {
+    lp: [f32; 3],
+    initialized: bool,
+    e_ema: f32,
+    planar_ema: f32,
+    still_cnt: u16,
+    move_cnt: u16,
+    planar_move_cnt: u16,
+    moving: bool,
+    freefall_cnt: u8,
+}
+
+impl MotionFilter {
+    pub const STILL_COUNT_THRESHOLD: u16 = 120; // ~6 s at 50 ms
+    pub const MOVE_COUNT_THRESHOLD: u16 = 8;
+    pub const PLANAR_MOVE_COUNT_THRESHOLD: u16 = 20;
+    pub const FREEFALL_THRESHOLD_G: f32 = 0.45;
+    pub const FREEFALL_MIN_SAMPLES: u8 = 3;
+
+    pub const fn new() -> Self {
+        Self {
+            lp: [0.0, 0.0, 0.0],
+            initialized: false,
+            e_ema: 0.0,
+            planar_ema: 0.0,
+            still_cnt: 0,
+            move_cnt: 0,
+            planar_move_cnt: 0,
+            // Match initial SmCore::moving = true so sitting still from boot emits StoppedMoving.
+            moving: true,
+            freefall_cnt: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn is_moving(&self) -> bool {
+        self.moving
+    }
+
+    #[allow(dead_code)]
+    pub fn force_moving(&mut self, moving: bool) {
+        self.moving = moving;
+        self.still_cnt = 0;
+        self.move_cnt = 0;
+        self.planar_move_cnt = 0;
+    }
+
+    /// Feed one `(ax, ay, az)` sample in `g`. Returns whether motion state changed or freefall occurred.
+    pub fn update(&mut self, ax: f32, ay: f32, az: f32) -> MotionEvent {
+        if !self.initialized {
+            self.lp = [ax, ay, az];
+            self.initialized = true;
+            return MotionEvent::None;
+        }
+
+        // Gravity low-pass (alpha = 0.05 at 20 Hz)
+        const LP_ALPHA: f32 = 0.05;
+        self.lp[0] += LP_ALPHA * (ax - self.lp[0]);
+        self.lp[1] += LP_ALPHA * (ay - self.lp[1]);
+        self.lp[2] += LP_ALPHA * (az - self.lp[2]);
+
+        let dx = ax - self.lp[0];
+        let dy = ay - self.lp[1];
+        let dz = az - self.lp[2];
+
+        let mag = libm::sqrtf(ax * ax + ay * ay + az * az);
+        if mag < Self::FREEFALL_THRESHOLD_G {
+            self.freefall_cnt = self.freefall_cnt.saturating_add(1);
+            if self.freefall_cnt == Self::FREEFALL_MIN_SAMPLES {
+                return MotionEvent::FreefallDetected;
+            }
+        } else {
+            self.freefall_cnt = 0;
+        }
+
+        let energy = libm::sqrtf(dx * dx + dy * dy + dz * dz);
+        // Orientation-independent planar projection perpendicular to estimated gravity vector g_hat
+        let g_norm = libm::sqrtf(
+            self.lp[0] * self.lp[0] + self.lp[1] * self.lp[1] + self.lp[2] * self.lp[2],
+        );
+        let planar = if g_norm > 0.1 {
+            let gx = self.lp[0] / g_norm;
+            let gy = self.lp[1] / g_norm;
+            let gz = self.lp[2] / g_norm;
+            let proj = dx * gx + dy * gy + dz * gz;
+            let px = dx - proj * gx;
+            let py = dy - proj * gy;
+            let pz = dz - proj * gz;
+            libm::sqrtf(px * px + py * py + pz * pz)
+        } else {
+            energy
+        };
+
+        self.e_ema = self.e_ema * 0.85 + energy * 0.15;
+        self.planar_ema = self.planar_ema * 0.85 + planar * 0.15;
+
+        let active_now = self.e_ema > 0.045;
+        let planar_active = self.planar_ema > 0.032;
+
+        if active_now {
+            self.move_cnt = self.move_cnt.saturating_add(1);
+            self.still_cnt = 0;
+        } else {
+            self.move_cnt = 0;
+            self.still_cnt = self.still_cnt.saturating_add(1);
+        }
+
+        if planar_active {
+            self.planar_move_cnt = self.planar_move_cnt.saturating_add(1);
+        } else {
+            self.planar_move_cnt = 0;
+        }
+
+        if !self.moving
+            && (self.move_cnt >= Self::MOVE_COUNT_THRESHOLD
+                || self.planar_move_cnt >= Self::PLANAR_MOVE_COUNT_THRESHOLD)
+        {
+            self.moving = true;
+            return MotionEvent::StartedMoving;
+        }
+
+        if self.moving && self.still_cnt >= Self::STILL_COUNT_THRESHOLD {
+            self.moving = false;
+            return MotionEvent::StoppedMoving;
+        }
+
+        MotionEvent::None
+    }
+}

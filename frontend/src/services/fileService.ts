@@ -1,6 +1,7 @@
 ﻿import type { Logger } from "../hooks/useLogger";
 import type { FileEntry } from "../types/ble";
 import { createGpsDecoder } from "./gpsDecoder";
+import { decodeGpsl0ToPoints, initGpsl0Wasm } from "./gpsl0/index";
 import { createGpxConverter } from "./gpxConverter";
 import type { GpxPreviewer } from "./gpxConverter";
 import type { createBleService } from "./bleService";
@@ -89,36 +90,38 @@ export function createFileService(
         }
       }
 
+      if (receivedBytes !== effectiveFileSize) {
+        throw new Error(
+          `Incomplete download for ${fileName}: received ${receivedBytes} of ${effectiveFileSize} bytes.`
+        );
+      }
+
       if (effectiveFileSize > 0) {
-        updateStatus(`Downloaded ${fileName}: ${Math.round((receivedBytes / effectiveFileSize) * 100)}% complete.`);
+        updateStatus(`Downloaded ${fileName}: 100% complete.`);
       } else {
         updateStatus(`Downloaded ${fileName}: empty file.`);
       }
 
-      if (fileChunks.length > 0) {
-        const totalReceived = fileChunks.reduce((acc, chunk) => acc + chunk.byteLength, 0);
-        if (totalReceived !== receivedBytes) {
-          logger.error(`Internal mismatch: receivedBytes=${receivedBytes}, chunksTotal=${totalReceived}`);
-        }
-
-        const finalBuffer = new Uint8Array(totalReceived);
-        let currentOffset = 0;
-        for (const chunk of fileChunks) {
-          finalBuffer.set(chunk, currentOffset);
-          currentOffset += chunk.byteLength;
-        }
-
-        return finalBuffer.buffer;
-      }
-
-      if (effectiveFileSize === 0 && receivedBytes === 0) {
+      if (effectiveFileSize === 0) {
         logger.log("Downloaded an empty file successfully.");
         return new ArrayBuffer(0);
       }
 
-      throw new Error(
-        `Download failed or file empty. Received ${receivedBytes} of ${effectiveFileSize} bytes.`
-      );
+      const totalReceived = fileChunks.reduce((acc, chunk) => acc + chunk.byteLength, 0);
+      if (totalReceived !== effectiveFileSize) {
+        throw new Error(
+          `Internal buffer mismatch for ${fileName}: expected ${effectiveFileSize}, got ${totalReceived} bytes.`
+        );
+      }
+
+      const finalBuffer = new Uint8Array(totalReceived);
+      let currentOffset = 0;
+      for (const chunk of fileChunks) {
+        finalBuffer.set(chunk, currentOffset);
+        currentOffset += chunk.byteLength;
+      }
+
+      return finalBuffer.buffer;
     } catch (error) {
       logger.error(`Error during raw download of ${filePath}: ${error}`);
       updateStatus(`Error downloading ${filePath}`);
@@ -173,7 +176,13 @@ export function createFileService(
         return;
       }
 
-      const points = gpsDecoder.decode(rawFileBuffer);
+      let points;
+      if (fileName.toLowerCase().endsWith(".gpsl0")) {
+        await initGpsl0Wasm();
+        points = decodeGpsl0ToPoints(new Uint8Array(rawFileBuffer));
+      } else {
+        points = gpsDecoder.decode(rawFileBuffer);
+      }
       if (!points || points.length === 0) {
         logger.error(`GPX conversion: no valid points decoded for ${fileName}.`);
         updateStatus(`No valid points for GPX conversion in ${fileName}.`);
