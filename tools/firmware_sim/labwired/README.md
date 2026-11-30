@@ -206,3 +206,26 @@ the probe (`--trace`; the first attempt produced no `trace.json` — use `run`
 rather than `test`), and if it is an emulator CPU bug, report it upstream with
 this repro. `tools/firmware_sim/probe-rtc/` has both probes: `rtc-probe` (timer)
 and `nmea` (this one).
+
+## Fixed: Thumb-32 literal LDR decoded as indexed writeback (the post-RX crash)
+
+Root cause of the crash/hang after the first NMEA line, found with the 30-line
+probe and the instruction trace (`probe-rtc/src/bin/nmea.rs`, `--trace`):
+
+`1111 1000 U 101 1111 Rt imm12` is `LDR.W Rt, [PC, #±imm12]` (the literal-pool
+form, emitted by rustc for negative offsets in `nmea`/`nom`). The decoder's T4
+pattern `(h1 & 0xFFF0) == 0xF850` also matches that encoding, so it decoded it as
+a **pre-indexed writeback** load with `Rn = PC` — the address was written back
+into PC, and the core either hung at that PC or executed garbage that faulted in
+`memcmp` (`BFAR=0x28C0_F85F`).
+
+Fix: decode `(h1 & 0xFF7F) == 0xF85F` as a new `Instruction::LdrLit32 { rt,
+imm12, add }` (base `Align(PC+4,4)`, U bit selects +/-) before the T4 pattern.
+Verified: the 30-line probe now returns from `nmea::parse_bytes` and keeps
+ticking, and the traceveil firmware no longer faults on NMEA reception.
+
+Remaining emulator gap: the EasyDMA RX path delivers host bytes in bursts; after
+~5 s (about 1 KB) of replay the buffered driver stops reading. Next: pace bytes
+into the DMA at the configured baud rate (one RXDRDY per byte, `frame_cycles`
+apart) instead of draining the whole host queue in one event, so embassy's
+double-buffer bookkeeping matches silicon.

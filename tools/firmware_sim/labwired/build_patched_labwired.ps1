@@ -2,7 +2,7 @@
 #
 # The stock v0.26.0 release cannot host this firmware: two nRF52840 model bugs make
 # the run stall (see README "Emulator patches"). This script clones the upstream
-# source once, applies `patches/labwired-nrf52840-rtc-uart-rx.patch`, and builds a
+# source once, applies `patches/labwired-nrf52840-cpu-rtc-uart.patch`, and builds a
 # CLI whose `target/debug/labwired` is the one the harness runs against.
 #
 #   pwsh tools/firmware_sim/labwired/build_patched_labwired.ps1
@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$patch = Join-Path $PSScriptRoot "patches/labwired-nrf52840-rtc-uart-rx.patch"
+$patch = Join-Path $PSScriptRoot "patches/labwired-nrf52840-cpu-rtc-uart.patch"
 
 if (-not (Test-Path (Join-Path $Work ".git"))) {
     git clone --depth 1 --filter=blob:none --no-checkout https://github.com/w1ne/labwired-core $Work
@@ -52,3 +52,4 @@ try {
 } finally {
     Pop-Location
 }
+
