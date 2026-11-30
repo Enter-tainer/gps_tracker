@@ -1,0 +1,12 @@
+schema_version: "1.0"
+# Minimal-embassy-time probe: does LabWired's nRF52840 model deliver RTC1 compare
+# interrupts? The firmware logs one defmt line per 100 ms; two virtual seconds
+# should show ~20 ticks. Built from probe-rtc/ (see its Cargo.toml for why).
+inputs:
+  firmware: "probe-rtc/target/thumbv7em-none-eabihf/release/rtc-probe"
+  chip: "nrf52840"
+limits:
+  max_steps: 50000000
+  max_cycles: 128000000
+  wall_time_ms: 120000
+assertions: []

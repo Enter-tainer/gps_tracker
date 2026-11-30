@@ -359,6 +359,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         Ok(n) if n > 0 => {
                             let now = Instant::now();
                             let now_ms = now.as_millis();
+                            #[cfg(feature = "sim")]
+                            defmt::info!("sim rx: {} byte(s) at {}ms", n, now_ms);
                             for &b in &read_buf[..n] {
                                 #[cfg(feature = "gps-l76k")]
                                 if proto.caps().agnss_protocol == AgnssProtocol::Casic {
@@ -487,6 +489,20 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         let action = sm.tick_1s_ex(fix_ok, avg_spd, saw_sky, agnss_active);
                         sync_system_info(&fix_tracker, &sm, agnss_active, fix_ok, avg_spd, now_ms)
                             .await;
+
+                        // Simulator builds have no RTT decoder at run time and no BLE
+                        // console, so the state machine's progress is otherwise invisible
+                        // to an emulator run. One line per tick is cheap and makes the
+                        // emulator gate assertable after `defmt-print`.
+                        #[cfg(feature = "sim")]
+                        defmt::info!(
+                            "sim tick: state={:?} fix={} sats={} max_snr={} spd={}",
+                            defmt::Debug2Format(&sm.state),
+                            fix_ok,
+                            strong_sats,
+                            max_snr,
+                            avg_spd
+                        );
                         KEEP_ALIVE_REMAINING_S
                             .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
 

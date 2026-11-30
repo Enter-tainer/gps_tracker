@@ -141,3 +141,47 @@ armed and then never re-triggered. Next steps, in order:
 * decode the GPZ with `gt gps` and compare against the source track;
 * BLE (mock HCI: connect → NUS command → pull a file) belongs on the host, not in
   the emulator — `tools/ble_sim` is the place for it.
+
+## Emulator patches (needed until upstream fixes landed)
+
+The stock v0.26.0 release stalls in two places. Both are model bugs in
+`crates/core/src/peripherals/nrf52/`, captured as
+[patches/labwired-nrf52840-rtc-uart-rx.patch](patches/labwired-nrf52840-rtc-uart-rx.patch)
+and rebuilt with [build_patched_labwired.ps1](build_patched_labwired.ps1):
+
+1. **RTC1 re-arms pile up.** Every MMIO write to the RTC re-queued a wake with a
+   fresh arming token at a slightly different deadline (the 24-bit OVRFLW compare
+   drifts with the counter). The scheduler has no cancel, so `live_per_peripheral`
+   climbed past its ceiling of 8 and the model stopped delivering alarms: the
+   window "RTC1 alarms" above. Fix: only arm a wake that is not already queued
+   within a few cycles, and keep at most one far-future wake in flight.
+2. **nRF52 UARTE never pulses RXDRDY through PPI.** Embassy's `BufferedUarte`
+   counts received bytes in `TIMER1` via the `EVENTS_RXDRDY -> TASKS_COUNT`
+   channel, so an EasyDMA RX drain that only latches the event register consumes
+   nothing as far as the driver is concerned. Fix: report one `fired_events`
+   RXDRDY per byte copied, so the PPI chain advances the counter.
+
+Verified with a minimal probe (`probe-rtc/`): with the RTC patch the probe prints
+`rtc probe tick 1..N` every 100 ms; without it, only `rtc probe boot`.
+
+## Current state after the patches
+
+* boot, defmt/RTT, timer-driven tasks: **working**
+* GNSS UART injection: bytes reach the firmware (`sim rx: 128 byte(s)` from the
+  `sim`-gated log in `gnss/mod.rs`) and the state machine ticks
+  (`sim tick: state=..., fix=...` every second)
+* **open:** the first NMEA read is followed by a precise BusFault inside
+  `compiler_builtins::mem::compare_bytes` (`BFAR=0x28C0F85F`), i.e. a `memcmp`
+  over a bad pointer. Needs a bisect (GGA-only vs RMC-only vs GSV; with/without
+  padding) to tell a firmware bug from a model artefact.
+* SD card: still `SD idle clock preamble failed` — no FAT32 image is attached yet
+  (`external_devices` in `traceveil-v1.yaml` shows where it goes).
+
+## Files added after the first round
+
+| Path | What |
+|---|---|
+| `probe-rtc/` | minimal embassy-time nRF52840 firmware (100 ms defmt tick) that separates model bugs from board config |
+| `probe-rtc.yaml` | runner script for the probe |
+| `gen_nmea_script.py` | GPX / synthetic track -> test script with `uart_injections` (1 Hz GGA+RMC(+GSV), schema 1.2) |
+| `track-4s.yaml`, `track-20s.yaml` | generated replay scripts |
