@@ -229,3 +229,27 @@ Remaining emulator gap: the EasyDMA RX path delivers host bytes in bursts; after
 into the DMA at the configured baud rate (one RXDRDY per byte, `frame_cycles`
 apart) instead of draining the whole host queue in one event, so embassy's
 double-buffer bookkeeping matches silicon.
+
+## Working: polled legacy UART under `feature = "sim"`
+
+`BufferedUarte` needs the UARTE EasyDMA + PPI + TIMER1 chain, and the model does
+not reproduce its wake handshake (bytes trickle at ~35 B/s and whole sentences
+never arrive). The simulator build now talks to the same peripheral in its
+legacy UART personality (`firmware/src/gnss/sim_uart.rs`: `ENABLE = UART`,
+poll `EVENTS_RXDRDY`, read `RXD`, write `TXD`). Only that module and the two
+sim-gated branches in `gnss/mod.rs` differ; NMEA framing, the fix/GSV trackers,
+the state machine and storage are the production code.
+
+With the 1 Hz NMEA replay from `track-20s.yaml` the real ELF now walks the state
+machine end to end:
+
+```
+sim tick: state=S1Sniffing  fix=false  <- sniffing, no fix yet
+sim tick: state=S1Sniffing  fix=false  sats=2
+sim tick: state=S3Tracking  fix=true   spd=28.9   <- GGA+RMC parsed, fix valid
+sim tick: state=S5HighSpeed fix=true              <- 15.6 kn > 20 km/h gate
+```
+
+Run: `labwired test --script tools/firmware_sim/labwired/track-20s.yaml --rtt`
+then decode the RTT log with `defmt-print -e <sim elf>`; CI can grep for
+`state="S3Tracking" fix=true`.
