@@ -114,3 +114,52 @@ jobs:
 
       - name: Host firmware simulator tests
         run: cargo test --locked --manifest-path tools/firmware_sim/Cargo.toml
+  # Emulator gate (TECH-111): runs the real firmware ELF in LabWired, replays a
+  # 1 Hz NMEA track into the GNSS UART, requires the state machine to reach
+  # tracking, then decodes the GPZ file the firmware wrote to the emulated
+  # microSD card and checks it against the injected track. The LabWired models
+  # need the patches in tools/firmware_sim/labwired/patches (see UPSTREAM.md);
+  # ci_build_labwired.sh builds a patched CLI from a pinned upstream commit.
+  firmware-emulator-gate:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .labwired-src -> .labwired-src/target
+            firmware -> firmware/target-sim
+
+      - name: Build patched LabWired CLI
+        run: echo "LABWIRED_BIN=$(bash tools/firmware_sim/labwired/ci_build_labwired.sh)" >> "$GITHUB_ENV"
+
+      - name: Install defmt-print
+        run: cargo install defmt-print --locked
+
+      - name: Build simulator firmware
+        run: cargo build --release --no-default-features --features board-v1,gps-l76k,i2c-spi,sim
+        working-directory: firmware
+        env:
+          CARGO_TARGET_DIR: target-sim
+
+      - name: Emulator gate
+        run: python3 tools/firmware_sim/labwired/gate.py --skip-build --keep
+        env:
+          LABWIRED_BIN: ${{ env.LABWIRED_BIN }}
+
+      - name: Upload gate output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-gate-out
+          path: tools/firmware_sim/labwired/gate-out
+          if-no-files-found: ignore

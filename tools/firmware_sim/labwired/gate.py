@@ -35,7 +35,10 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--labwired", default=os.environ.get("LABWIRED_BIN", "labwired"))
-    ap.add_argument("--defmt-print", default=str(Path.home() / ".cargo" / "bin" / "defmt-print.exe"))
+    default_defmt = shutil.which("defmt-print") or str(
+        Path.home() / ".cargo" / "bin" / ("defmt-print.exe" if os.name == "nt" else "defmt-print")
+    )
+    ap.add_argument("--defmt-print", default=default_defmt)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--skip-build", action="store_true")
     args = ap.parse_args()
@@ -110,3 +113,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
