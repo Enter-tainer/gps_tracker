@@ -122,7 +122,10 @@ peripherals:
   # PIN_CNF at 0x50000700..0x5000077c.
   - id: "gpio1"
     type: "gpio"
-    base_address: 0x50000800
+    # nRF52840 PS: P0 registers at 0x50000000, P1 at 0x50000300 (the stock
+    # LabWired descriptor puts P1 at 0x50000800, so every P1 write from the
+    # firmware misses it and P1 pins never move - e.g. the microSD CS).
+    base_address: 0x50000300
     size: "768B"
     config:
       profile: "nrf52"
@@ -412,6 +415,7 @@ peripherals:
     irq: 42
 
     config:
+
 
 
 

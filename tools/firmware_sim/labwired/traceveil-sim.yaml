@@ -1,0 +1,21 @@
+# Simulator board used by the emulator runs: board-v1 wiring, no GNSS device.
+#
+# The simulator build reads NMEA through uart_injections into UARTE0's RX queue
+# (firmware/src/gnss/sim_uart.rs polls the legacy UART personality), so the
+# board does not need the declarative `neo6m-gps` device attached; attaching it
+# would take the RX bytes away from the guest.
+#
+# microSD is on SPI3 with CS P1.13 (firmware/src/board/v1.rs). The image is a
+# partitioned FAT32 volume from make_fat32.py, so embedded-sdmmc can mount it
+# and the logger can write GPZ points. Written blocks come back as the
+# `sd_card` inspect artifact in result.json.
+name: "traceveil-sim"
+chip: "chips/nrf52840-traceveil.yaml"
+
+external_devices:
+  - id: "sd"
+    type: "microsd"
+    connection: "spi3"
+    config:
+      cs_pin: "P1.13"
+      image: "images/traceveil-fat32.img"
