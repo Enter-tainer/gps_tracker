@@ -319,7 +319,10 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
     assert_eq!(sm.state, SmState::S1Sniffing);
 
-    for _ in 0..6 {
+    // `SmCore` starts in S0Boot: the first tick only promotes to S1Sniffing and does
+    // not count as a sniff second. The 8 s `gsv_sniff_window_s` therefore elapses on
+    // the 8th tick *after* that promotion (7 more Nones, then the sleep).
+    for _ in 0..7 {
         assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
     }
     assert_eq!(

@@ -1,0 +1,22 @@
+schema_version: "1.0"
+# Emulator boot gate (TECH-111).
+#
+# Runs the BLE-free simulator build on the nRF52840 model for two virtual seconds and
+# requires a clean run: the ELF loads, the reset vector is found, `embassy_nrf::init`
+# completes, and no feature hits a fidelity gap (unmapped MMIO / undecoded
+# instruction). The defmt/RTT stream is captured to `rtt.log`; decode it with
+# `defmt-print -e <sim elf> < rtt.log` to read the boot line and state machine
+# transitions.
+#
+# `rtt_contains` is deliberately not used: defmt-rtt emits encoded frames, so the
+# raw capture is not the log text.
+inputs:
+  firmware: "../../../firmware/target-sim/thumbv7em-none-eabihf/release/gps-tracker-firmware"
+  system: "traceveil-v2.yaml"
+limits:
+  max_steps: 50000000
+  max_cycles: 128000000
+  wall_time_ms: 120000
+assertions:
+  - expected_stop_reason: max_cycles
+  - fidelity_clean: true

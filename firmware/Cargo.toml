@@ -10,6 +10,7 @@ path = "src/main.rs"
 [[bin]]
 name = "ble-dual-adv-test"
 path = "src/bin/ble_dual_adv_test.rs"
+required-features = ["ble"]
 
 [dependencies]
 # --- Embassy 核心 ---
@@ -22,8 +23,10 @@ embassy-futures = "0.1.2"
 embassy-embedded-hal = "0.6.0"
 
 # --- 蓝牙 (Nordic SDC + TrouBLE Host) ---
-nrf-mpsl = { version = "0.4.0", features = ["defmt", "nrf52840", "critical-section-impl"] }
-nrf-sdc = { version = "0.4.0", features = ["defmt", "nrf52840", "multirole"] }
+# Optional so the emulator/host build can leave the closed radio stack out; see
+# the `ble` feature. Everything BLE-adjacent (MPSL, SDC, TrouBLE, HCI) hangs off it.
+nrf-mpsl = { version = "0.4.0", features = ["defmt", "nrf52840", "critical-section-impl"], optional = true }
+nrf-sdc = { version = "0.4.0", features = ["defmt", "nrf52840", "multirole"], optional = true }
 trouble-host = { version = "0.8.0", default-features = false, features = [
     "defmt",
     "peripheral",
@@ -33,8 +36,8 @@ trouble-host = { version = "0.8.0", default-features = false, features = [
     "default-packet-pool-mtu-251",
     "default-packet-pool-size-8",
     "connection-params-update",
-] }
-bt-hci = { version = "0.10", features = ["uuid", "defmt"] }
+], optional = true }
+bt-hci = { version = "0.10", features = ["uuid", "defmt"], optional = true }
 rand_core = "0.9"
 critical-section = "1.2"
 
@@ -81,8 +84,28 @@ board-v2 = ["embassy-nrf/nfc-pins-as-gpio", "dep:gpsl0-core", "dep:littlefs-rust
 gps-lc76g-pa = []
 gps-l76k = []
 i2c-spi = []
-findmy = ["dep:p224", "dep:sha2"]
+# The BLE stack: MPSL + SDC + TrouBLE host. An emulator cannot host SDC (it needs the
+# radio's 625 us timing), so simulator builds drop this feature and cover the GATT/NUS
+# and file-protocol logic on the host instead (tools/ble_sim).
+ble = ["dep:nrf-mpsl", "dep:nrf-sdc", "dep:trouble-host", "dep:bt-hci"]
+findmy = ["ble", "dep:p224", "dep:sha2"]
 host-test = []
+# Emulator/host build knobs.
+#
+# `embassy_nrf::init()` programs UICR (PSELRESET, NFCPINS, ...) and calls
+# `SCB::sys_reset()` when a write actually took effect. On real hardware UICR is
+# already programmed in production, so those writes are no-ops; a simulator resets
+# its peripheral models on SYSRESETREQ, so the same write succeeds on every boot and
+# the firmware reboots forever before reaching `main`. Asking for the reset pin as
+# GPIO makes the PSELRESET value all-ones, which an erased UICR already holds, so
+# the write is skipped. Naming the behaviour is honest: the simulated board's reset
+# pin is not the chip reset.
+#
+# The critical-section symbols normally come from `nrf-mpsl`'s
+# `critical-section-impl`; without BLE there is no MPSL, so the plain Cortex-M
+# single-core implementation takes over. Pair `sim` with `--no-default-features`
+# (i.e. without `ble`): two implementations of the same symbols would collide.
+sim = ["embassy-nrf/reset-pin-as-gpio", "cortex-m/critical-section-single-core"]
 extended_addressing = ["usbd-storage?/extended_addressing"]
 
 [profile.release]

@@ -76,3 +76,8 @@ frontend/.wrangler/
 # EDA 工程自动备份（嘉立创 EDA 会在工程目录生成 *_backup/*.epro2）
 # ---------------------------------------------------------------------------
 hardware/pcb/**/*_backup/
+# Emulator build output (BLE-free simulator ELF; firmware/Cargo.toml `sim` feature)
+target-sim/
+
+# LabWired run artifacts (tools/firmware_sim/labwired)
+tools/firmware_sim/labwired/out*/

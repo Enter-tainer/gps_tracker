@@ -1,0 +1,143 @@
+# LabWired emulator harness (TECH-111)
+
+Run the **real firmware ELF** on a simulated nRF52840 — no board, no probe.
+
+```
++--------------+     +----------------------+     +---------------------+
+| cargo build  | --> | labwired test/run    | --> | rtt.log  (defmt)    |
+| (sim feature)|     | traceveil-v*.yaml    |     | result.json         |
++--------------+     +----------------------+     +---------------------+
+                                |
+                     defmt-print -e <elf> < rtt.log
+```
+
+Status: **the image boots and runs; time-driven tasks do not yet wake.** See
+"Known blocker: RTC1 alarms" below — that is the one thing standing between this
+harness and the TECH-111 acceptance criteria.
+
+## Why a separate "sim" build
+
+The shipped image links Nordic's closed **SDC** (SoftDevice Controller) through
+`nrf-mpsl`, whose init asserts on this simulator and calls
+`NVIC_SystemReset()`. An emulator cannot host SDC anyway: it needs the radio's
+625 µs time slots. So the emulator build drops the stack at compile time:
+
+```powershell
+cd firmware
+$env:CARGO_TARGET_DIR = "target-sim"
+cargo build --release --no-default-features --features board-v1,gps-l76k,i2c-spi,sim
+```
+
+`sim` is documented in `firmware/Cargo.toml`. It is the same source with:
+* the `ble` feature off — MPSL / SDC / TrouBLE / bt-hci are not linked,
+* `embassy-nrf/reset-pin-as-gpio`, so `embassy_nrf::init()` does not try to program
+  `UICR.PSELRESET` (see "UICR reboot loop" below),
+* `cortex-m/critical-section-single-core` instead of MPSL's critical-section impl.
+
+The **production** build is unchanged: `cargo build --release` still links the
+BLE stack.
+
+## Running
+
+`labwired` v0.26.0 lives in `~/.local/bin`. Everything below is relative to the
+repository root.
+
+```powershell
+# 1. build the simulator image (see above)
+# 2. boot gate: 2 virtual seconds, clean run
+~/.local/bin/labwired.exe test --script tools/firmware_sim/labwired/boot.yaml `
+    --rtt --output-dir tools/firmware_sim/labwired/out-gate --no-uart-stdout
+
+# 3. read the firmware log
+~/.cargo/bin/defmt-print.exe -e firmware/target-sim/thumbv7em-none-eabihf/release/gps-tracker-firmware `
+    < tools/firmware_sim/labwired/out-gate/rtt.log
+```
+
+`boot.yaml` asserts `expected_stop_reason: max_cycles` and `fidelity_clean: true`
+(no unmapped MMIO, no undecoded instruction). `rtt_contains` is **not** usable
+here: defmt-rtt emits encoded frames, so the raw capture is not the log text —
+decode offline, as above.
+
+`v1-boot.yaml` is the board-v1 manifest with the GNSS receiver and the microSD
+card attached:
+
+```powershell
+~/.local/bin/labwired.exe test --script tools/firmware_sim/labwired/v1-boot.yaml `
+    --rtt --output-dir tools/firmware_sim/labwired/out-v1 --no-uart-stdout
+```
+
+## Files
+
+| Path | What |
+|---|---|
+| `traceveil-v2.yaml` | board v2 (LC76G-PA / LIS2DW12 / W25Q128) — stock chip descriptor |
+| `traceveil-v1.yaml` | board v1 (L76K / LIS3DH / microSD) with `external_devices` |
+| `chips/nrf52840-traceveil.yaml` | copy of LabWired's nRF52840 descriptor whose **flash base is 0x27000**, the app's link address |
+| `boot.yaml` | boot gate (2 virtual seconds, fidelity-clean) |
+| `v1-boot.yaml` | board-v1 boot with GNSS + SD devices attached |
+
+### Why a copied chip descriptor
+
+`firmware/memory.x` links the app at **0x27000** (the low flash belongs to the
+MBR / Adafruit UF2 bootloader). The bundled `nrf52840` descriptor has flash base
+`0x0`, and LabWired's fast-boot reads `(SP, PC)` from `flash.base`:
+
+```
+vector table @0x00027000: 200207d0 00027101 ...   <- real, in the ELF
+vector table @0x00000000: FFFFFFFF FFFFFFFF ...   <- erased flash, what it read
+-> "Memory access violation at 0xfffffffe"
+```
+
+`memory_overrides: {reset_vector_offset: "0x27000"}` does **not** help: the
+relocation only runs when the flash-base vectors are *invalid*, and an erased
+0xFFFFFFFF pair is accepted as valid. Hence the descriptor copy with
+`flash.base: 0x00027000`. `debug_schema:` entries were stripped (they point into
+the LabWired repository). `uart0` is declared as the generic `uart` model with
+`profile: nrf52` because the external-device resolver can only attach a stream
+device to that model, not to `nrf52840_uart`.
+
+## Findings so far
+
+1. **The image loads and boots.** `defmt` over SEGGER RTT works end to end
+   (`--rtt` + `defmt-print`), and `fidelity_clean` passes for the boot phase.
+2. **MPSL cannot run here.** Nordic's `mpsl_init` hits an internal assert and
+   resets the core: an instruction trace shows `SYSRESETREQ` written from
+   `mpsl_init`'s assert formatter (`0x726a4` → `0x725e0` → AIRCR). This is why the
+   sim build drops `ble`.
+3. **UICR reboot loop.** `embassy_nrf::init()` programs `UICR.PSELRESET` and calls
+   `SCB::sys_reset()` when the write takes effect. Real boards have UICR burnt in
+   production; the simulator resets its peripheral models on `SYSRESETREQ`, so the
+   write succeeds on every boot and the firmware reboots forever before `main`
+   (receipt: 340 boots inside 50M instructions). `sim` avoids it via
+   `reset-pin-as-gpio` (writes all-ones, a no-op on erased UICR).
+
+## Known blocker: RTC1 alarms
+
+After boot the executor parks and never wakes again. Evidence:
+
+* coverage over a 10 s virtual run: `gnss::__gnss_task_task` polled **once**,
+  `RtcDriver::now` called 3244×, `RtcDriver::set_alarm` called 6×;
+* `--breakpoint` on the `RTC1` vector (`0x3fe9c`) halts at cycle 3.43 M — the
+  handler *does* run at least once;
+* afterwards `idle_ff` skips 99.999 % of device cycles up to the `max_cycles`
+  limit (1000 virtual seconds, and separately 3.7 virtual hours), with no further
+  wake and no state-machine log line.
+
+So the first alarm fires but later alarms never do: the embassy-time queue is
+armed and then never re-triggered. Next steps, in order:
+
+1. Reproduce with a 30-line `embassy-time` blink firmware to tell a LabWired RTC1
+   regression apart from a traceveil-specific descriptor problem
+   (`crates/firmware-nrf52840-rtt*` in the LabWired repo are candidates).
+2. If it reproduces, file it upstream with the ELF and a trace; or patch the RTC
+   model and build the CLI from source.
+3. Fallback: Renode, whose `platforms/cpus/nrf52840.repl` has RTC/TIMER/PPI but
+   lacks TEMP/NVMC/SAADC/SPIM3 — it only has to host the BLE-free build too.
+
+## What still needs the acceptance criteria (TECH-111)
+
+* feed a fixed GPX track as 1 Hz NMEA into `uart0`, watch the GNSS state machine
+  move S1 → S3 → sleep, and check the storage image for GPZ / GPSL0;
+* decode the GPZ with `gt gps` and compare against the source track;
+* BLE (mock HCI: connect → NUS command → pull a file) belongs on the host, not in
+  the emulator — `tools/ble_sim` is the place for it.

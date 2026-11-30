@@ -7,14 +7,18 @@ on:
       - main
     paths:
       - "firmware/**"
+      - "gpsl0/**"
       - "tools/ble_sim/**"
+      - "tools/firmware_sim/**"
       - "tools/src/gps_tracker_tools/uf2.py"
       - "uf2conv.py"
       - ".github/workflows/build-firmware-uf2.yml"
   pull_request:
     paths:
       - "firmware/**"
+      - "gpsl0/**"
       - "tools/ble_sim/**"
+      - "tools/firmware_sim/**"
       - "tools/src/gps_tracker_tools/uf2.py"
       - "uf2conv.py"
       - ".github/workflows/build-firmware-uf2.yml"
@@ -88,3 +92,25 @@ jobs:
 
       - name: Host dual-advertising simulator tests
         run: cargo test --locked --manifest-path tools/ble_sim/Cargo.toml
+
+  # Host-side behavioural simulator: compiles the real `firmware/src/**` modules for
+  # the host and exercises GNSS state machine, NMEA/CASIC parsing, GPZ/GPSL0 codecs,
+  # LittleFS-on-W25Q128 and the BLE file protocol. No emulator, no hardware.
+  firmware-sim-tests:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tools/firmware_sim -> tools/firmware_sim/target
+
+      - name: Host firmware simulator tests
+        run: cargo test --locked --manifest-path tools/firmware_sim/Cargo.toml

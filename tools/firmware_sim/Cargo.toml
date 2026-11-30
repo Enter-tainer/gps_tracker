@@ -21,3 +21,15 @@ board-v1 = []
 board-v2 = []
 gps-lc76g-pa = []
 gps-l76k = []
+
+# littlefs-rust-core is a straight port of littlefs' C, which relies on unsigned
+# wrap-around (`lfs_alignup(0xFFFF_FFFF, modulus)` on a blank 0xFF chip during
+# format). The firmware builds with `overflow-checks = false` in release, so the
+# host simulator must use the same arithmetic or it panics where the device
+# silently wraps. Keep this narrowed to the vendored crate: our own code still
+# gets overflow checks.
+[profile.dev.package."littlefs-rust-core"]
+overflow-checks = false
+
+[profile.test.package."littlefs-rust-core"]
+overflow-checks = false
