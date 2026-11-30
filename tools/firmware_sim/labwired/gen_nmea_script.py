@@ -195,6 +195,9 @@ def main() -> int:
     ap.add_argument("--alt-m", type=float, default=3600.0)
     ap.add_argument("--fix-from-s", type=int, default=2)
     ap.add_argument("--sats", type=int, default=8)
+    ap.add_argument("--only", choices=["all", "gga", "rmc", "gsv", "gga+rmc"], default="all",
+                    help="which sentence families to inject (bisect aid)")
+    ap.add_argument("--count", type=int, default=0, help="limit the number of samples (0 = all)")
     args = ap.parse_args()
 
     build_script(
@@ -218,6 +221,7 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 
 

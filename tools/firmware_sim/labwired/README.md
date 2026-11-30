@@ -185,3 +185,24 @@ Verified with a minimal probe (`probe-rtc/`): with the RTC patch the probe print
 | `probe-rtc.yaml` | runner script for the probe |
 | `gen_nmea_script.py` | GPX / synthetic track -> test script with `uart_injections` (1 Hz GGA+RMC(+GSV), schema 1.2) |
 | `track-4s.yaml`, `track-20s.yaml` | generated replay scripts |
+
+## Open issue: nmea::parse_bytes misbehaves on the simulated core
+
+The BusFault after the first received line is now a **30-line repro**:
+[probe-rtc/src/bin/nmea.rs](probe-rtc/src/bin/nmea.rs) builds one
+`$GPTXT,hello*01` sentence and calls `nmea::parse_bytes`. On the same sentence:
+
+* host (`tools/firmware_sim/tests/nmea_probe.rs`): parses fine, no panic;
+* traceveil firmware in the emulator: precise BusFault in
+  `compiler_builtins::mem::compare_bytes`, `r0=0x2003BFD3` (valid),
+  `r1=0x28C0F85F` (wild), `r2=3` — the verdict in `result.json.fault_verdict`
+  has the full register frame;
+* the small probe binary: never reaches the next `defmt` line and burns the whole
+  step budget instead of idling — a spin rather than a fault.
+
+So the sentence, the parser and the firmware are all fine on the host, and the
+behaviour differs inside the emulated Cortex-M4. Next steps: instruction trace of
+the probe (`--trace`; the first attempt produced no `trace.json` — use `run`
+rather than `test`), and if it is an emulator CPU bug, report it upstream with
+this repro. `tools/firmware_sim/probe-rtc/` has both probes: `rtc-probe` (timer)
+and `nmea` (this one).

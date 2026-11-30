@@ -13,6 +13,7 @@ cortex-m-rt = "0.7"
 defmt = "1"
 defmt-rtt = "1"
 panic-probe = { version = "1", features = ["print-defmt"] }
+nmea = { version = "0.7", default-features = false, features = ["GNSS"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
 embassy-nrf = { version = "0.11", default-features = false, features = [
@@ -28,3 +29,4 @@ embassy-nrf = { version = "0.11", default-features = false, features = [
 debug = 2
 lto = "fat"
 opt-level = "z"
+

@@ -400,6 +400,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 }
 
                                 if let Some(line) = line_buf.push_byte(b) {
+                                    #[cfg(feature = "sim")]
+                                    defmt::info!(
+                                        "sim line: len={} first={:02x}",
+                                        line.len(),
+                                        line.first().copied().unwrap_or(0)
+                                    );
                                     if proto.caps().supports_pqtmepe {
                                         match nmea_stream::parse_pqtmepe_status(line) {
                                             PqtmepeParse::Valid(epe) => {
