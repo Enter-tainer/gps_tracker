@@ -253,3 +253,30 @@ sim tick: state=S5HighSpeed fix=true              <- 15.6 kn > 20 km/h gate
 Run: `labwired test --script tools/firmware_sim/labwired/track-20s.yaml --rtt`
 then decode the RTT log with `defmt-print -e <sim elf>`; CI can grep for
 `state="S3Tracking" fix=true`.
+
+## microSD: where it stands
+
+`traceveil-sim.yaml` attaches the `microsd` twin to SPI3 with a FAT32 image from
+`make_fat32.py`. The stock nRF52840 chip descriptor is *correct* as shipped: P1
+is a compact window at 0x50000800 whose offsets are P1 block offsets shifted by
+0x500 (P0 keeps 0x50000000..0x500007FF visible). Do not "fix" that base to
+0x50000300 - that was tried and it breaks every P1 output (and faults on
+P1.DETECTMODE).
+
+With the stock window the card model does see traffic: the firmware's first
+ESTABLISH of CS/CMD0 shows up as `[sd] select` / `[sd] cmd 40` (enable with
+`LABWIRED_SD_DEBUG=1`). Two problems remain:
+
+1. Out of ~66k CS windows in the first virtual second only four assemble a
+   six-byte command frame. embedded-sdmmc writes each command as one six-byte
+   `Operation::Write` inside one `SpiDevice::transaction`, so the bytes are not
+   reaching the device's `transfer()` on the EasyDMA SPI path. Symptom:
+   `open_raw_volume` returns `DeviceError(CardNotFound)` because the card never
+   leaves its idle state.
+2. While that fails, the driver retries with blocking delays: the boot burns
+   ~15 virtual seconds (and the power task reacts to the time jump).
+
+Next: make the nRF52 SPIM model feed every byte of an EasyDMA TX buffer to the
+selected `SpiDevice` (the per-byte `transfer()` path works, since CMD0 gets
+through sometimes), then mount should complete and `sd_card`'s `written_lbas`
+will hold the GPZ blocks.
