@@ -1454,7 +1454,7 @@ index dae07f26..1bdc1393 100644
  }
 +
 diff --git a/crates/core/src/peripherals/nrf52/rtc.rs b/crates/core/src/peripherals/nrf52/rtc.rs
-index bca55e16..35773b5f 100644
+index bca55e16..79fc5221 100644
 --- a/crates/core/src/peripherals/nrf52/rtc.rs
 +++ b/crates/core/src/peripherals/nrf52/rtc.rs
 @@ -3,7 +3,7 @@
@@ -1497,7 +1497,7 @@ index bca55e16..35773b5f 100644
  
  const OFF_TASKS_START: u64 = 0x000;
  const OFF_TASKS_STOP: u64 = 0x004;
-@@ -238,6 +238,42 @@ impl Nrf52Rtc {
+@@ -238,6 +238,49 @@ impl Nrf52Rtc {
              .any(|&at| at >= now && at <= deadline)
      }
  
@@ -1526,12 +1526,19 @@ index bca55e16..35773b5f 100644
 +            return None;
 +        }
 +        let far = self.cycles_per_second().saturating_mul(4);
-+        if delay > far
-+            && self
++        if delay > far {
++            if self
 +                .live_wakes
 +                .iter()
 +                .any(|&at| at > now && at.saturating_sub(now) > far)
-+        {
++            {
++                return None;
++            }
++        } else if self.live_wakes.iter().any(|&at| at > now && at <= due) {
++            // A wake already queued fires no later than this one and re-arms
++            // itself through `on_event`; adding another token for a later
++            // deadline only piles entries up until the scheduler's per-
++            // peripheral ceiling trips (seen on long 1 Hz alarm runs).
 +            return None;
 +        }
 +        Some(due)
@@ -1540,7 +1547,7 @@ index bca55e16..35773b5f 100644
      /// INTEN/EVTEN compare-bit mask: bits 16..16+num_cc.
      fn compare_mask(&self) -> u32 {
          let bits = (1u32 << self.num_cc) - 1;
-@@ -245,7 +281,7 @@ impl Nrf52Rtc {
+@@ -245,7 +288,7 @@ impl Nrf52Rtc {
      }
  
      /// Shared advance used by both drive modes: consume `cycles` CPU cycles,
@@ -1549,7 +1556,7 @@ index bca55e16..35773b5f 100644
      /// new value. Mutates only `Cell`-held state (callable from `&self`).
      ///
      /// Returns `(irq, fired_mask)` where `fired_mask` uses INTEN/EVTEN bit
-@@ -353,7 +389,7 @@ impl Nrf52Rtc {
+@@ -353,7 +396,7 @@ impl Nrf52Rtc {
          fired_events
      }
  
@@ -1558,7 +1565,7 @@ index bca55e16..35773b5f 100644
      /// Idempotent; a `now` older than the anchor is ignored. Fired events /
      /// IRQs accumulate into pending Cells for the event drain.
      fn advance_to(&self, now: u64) {
-@@ -373,7 +409,7 @@ impl Nrf52Rtc {
+@@ -373,7 +416,7 @@ impl Nrf52Rtc {
      }
  
      /// Pull "now" from the bus-published clock and advance. No-op without an
@@ -1567,7 +1574,7 @@ index bca55e16..35773b5f 100644
      fn sync_from_clock(&self) {
          if self.scheduler_mode() {
              if let Some(clock) = self.clock.as_ref() {
-@@ -519,7 +555,7 @@ impl Peripheral for Nrf52Rtc {
+@@ -519,7 +562,7 @@ impl Peripheral for Nrf52Rtc {
                      self.lfclk_accum.set(0);
                  }
              OFF_TASKS_TRIGOVRFLW
@@ -1576,7 +1583,7 @@ index bca55e16..35773b5f 100644
                  // 16 ticks later. Useful for test programs.
                  if value & 1 != 0 => {
                      self.counter.set(0x00FF_FFF0);
-@@ -544,7 +580,7 @@ impl Peripheral for Nrf52Rtc {
+@@ -544,7 +587,7 @@ impl Peripheral for Nrf52Rtc {
              // COUNTER is RO.
              OFF_COUNTER => {}
              OFF_PRESCALER
@@ -1585,7 +1592,7 @@ index bca55e16..35773b5f 100644
                  if !self.running => {
                      self.prescaler = value & PRESCALER_MASK;
                  }
-@@ -587,7 +623,7 @@ impl Peripheral for Nrf52Rtc {
+@@ -587,7 +630,7 @@ impl Peripheral for Nrf52Rtc {
      /// deliberately no-ops and the counter advances only via `sync_to` /
      /// `advance_to`, which reads the bus-published cycle clock. That clock is
      /// frozen while the forced walk runs, so `now <= anchor` on every call and
@@ -1594,7 +1601,7 @@ index bca55e16..35773b5f 100644
      /// compare_and_pends_irq` saw EVENTS_COMPARE[0] stay 0 through all 10000
      /// forced ticks. Invisible under `-p labwired-core` (feature off, so
      /// `scheduler_mode()` is false and the legacy walk runs), and only failing
-@@ -661,10 +697,10 @@ impl Peripheral for Nrf52Rtc {
+@@ -661,10 +704,10 @@ impl Peripheral for Nrf52Rtc {
              }
          };
          if let Some(now) = self.clock.as_ref().map(|c| c.now()) {
@@ -1608,7 +1615,7 @@ index bca55e16..35773b5f 100644
          }
          self.arm_seq = self.arm_seq.wrapping_add(1);
          vec![(delay, self.arm_seq)]
-@@ -690,10 +726,13 @@ impl Peripheral for Nrf52Rtc {
+@@ -690,10 +733,13 @@ impl Peripheral for Nrf52Rtc {
          let next = self
              .cycles_until_next_event()
              .map(|d| d.saturating_sub(1))
@@ -1626,7 +1633,7 @@ index bca55e16..35773b5f 100644
          crate::sched::EventResult {
              raise_own_irq: irq,
              fired_events: self.fired_mask_to_events(fired_mask),
-@@ -761,7 +800,7 @@ mod tests {
+@@ -761,7 +807,7 @@ mod tests {
      fn cc_above_num_cc_reads_zero() {
          // RTC0 has 3 CCs; CC[3] is absent.
          let mut r = Nrf52Rtc::new(); // default num_cc=3
@@ -1635,7 +1642,7 @@ index bca55e16..35773b5f 100644
          assert_eq!(r.read_u32(OFF_CC0 + 3 * 4).unwrap(), 0);
      }
  
-@@ -1214,7 +1253,7 @@ mod tests {
+@@ -1214,7 +1260,7 @@ mod tests {
              r.attach_cycle_clock(clock.clone());
              r.write_u32(OFF_PRESCALER, 0).unwrap();
              r.write_u32(OFF_TASKS_START, 1).unwrap();
@@ -1644,7 +1651,7 @@ index bca55e16..35773b5f 100644
              assert!(r.uses_scheduler());
              clock.publish(10);
              // write-path sync would also work; read-side must advance alone.
-@@ -1228,7 +1267,7 @@ mod tests {
+@@ -1228,7 +1274,7 @@ mod tests {
          #[test]
          fn without_clock_stays_on_legacy_tick_path() {
              let r = Nrf52Rtc::new();
@@ -1653,10 +1660,11 @@ index bca55e16..35773b5f 100644
          }
  
          #[test]
-@@ -1263,3 +1302,5 @@ mod tests {
+@@ -1263,3 +1309,6 @@ mod tests {
          }
      }
  }
++
 +
 +
 diff --git a/crates/core/src/peripherals/nrf52/uarte.rs b/crates/core/src/peripherals/nrf52/uarte.rs

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -36,6 +37,14 @@ def injected(i: int) -> tuple[float, float]:
     return lat, lon
 
 
+_TRKPT = re.compile(r'<trkpt[^>]*lat="([-0-9.]+)"[^>]*lon="([-0-9.]+)"')
+
+
+def gpx_track(path: Path) -> list[tuple[float, float]]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return [(float(m.group(1)), float(m.group(2))) for m in _TRKPT.finditer(text)]
+
+
 def metres(a: tuple[float, float], b: tuple[float, float]) -> float:
     dlat = (b[0] - a[0]) * 111_320.0
     dlon = (b[1] - a[1]) * 111_320.0 * math.cos(math.radians(a[0]))
@@ -47,18 +56,23 @@ def main() -> int:
     ap.add_argument("gpz", type=Path)
     ap.add_argument("--count", type=int, default=0, help="injected sample count (0 = from the file)")
     ap.add_argument("--max-metres", type=float, default=3.0, help="allowed distance to the injected point")
+    ap.add_argument("--gpx", type=Path, help="compare against this GPX track instead of the synthetic line")
+    ap.add_argument("--skip", type=int, default=FIRST_POINT_SAMPLE,
+                    help="GPX samples before the first logged point")
     args = ap.parse_args()
 
+    track = gpx_track(args.gpx) if args.gpx else None
     records = gps_format.GpsFormatDecoder().decode_file(args.gpz.read_bytes())
     if not records:
         raise SystemExit("GPZ file decoded to no points")
-    count = args.count or len(records)
+    if track is not None and len(records) + args.skip > len(track):
+        raise SystemExit(f"GPZ has {len(records)} points but the GPX only {len(track)}")
 
     worst = 0.0
     worst_at = 0
     for n, record in enumerate(records):
         data = record["data"]
-        lat, lon = injected(FIRST_POINT_SAMPLE + n)
+        lat, lon = track[args.skip + n] if track is not None else injected(FIRST_POINT_SAMPLE + n)
         d = metres((lat, lon), (data["latitude"], data["longitude"]))
         if d > worst:
             worst, worst_at = d, n
@@ -78,4 +92,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

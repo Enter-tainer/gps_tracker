@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Small fixed track used to exercise the GPX -> NMEA path of the emulator gate.
+     A short climb around 30.9N 101.0E (roughly the Danling range the ticket
+     mentions), one point per second, 8 m/s. -->
+<gpx version="1.1" creator="traceveil-sim-fixture" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>fixture-danling</name>
+    <trkseg>
+      <trkpt lat="30.9074" lon="101.0000"><ele>3600.0</ele></trkpt>
+      <trkpt lat="30.9075" lon="101.0001"><ele>3601.2</ele></trkpt>
+      <trkpt lat="30.9076" lon="101.0002"><ele>3602.4</ele></trkpt>
+      <trkpt lat="30.9077" lon="101.0003"><ele>3603.6</ele></trkpt>
+      <trkpt lat="30.9078" lon="101.0004"><ele>3604.8</ele></trkpt>
+      <trkpt lat="30.9079" lon="101.0005"><ele>3606.0</ele></trkpt>
+      <trkpt lat="30.9080" lon="101.0006"><ele>3607.2</ele></trkpt>
+      <trkpt lat="30.9081" lon="101.0007"><ele>3608.4</ele></trkpt>
+      <trkpt lat="30.9082" lon="101.0008"><ele>3609.6</ele></trkpt>
+      <trkpt lat="30.9083" lon="101.0009"><ele>3610.8</ele></trkpt>
+      <trkpt lat="30.9084" lon="101.0010"><ele>3612.0</ele></trkpt>
+      <trkpt lat="30.9085" lon="101.0011"><ele>3613.2</ele></trkpt>
+      <trkpt lat="30.9086" lon="101.0012"><ele>3614.4</ele></trkpt>
+      <trkpt lat="30.9087" lon="101.0013"><ele>3615.6</ele></trkpt>
+      <trkpt lat="30.9088" lon="101.0014"><ele>3616.8</ele></trkpt>
+      <trkpt lat="30.9089" lon="101.0015"><ele>3618.0</ele></trkpt>
+      <trkpt lat="30.9090" lon="101.0016"><ele>3619.2</ele></trkpt>
+      <trkpt lat="30.9091" lon="101.0017"><ele>3620.4</ele></trkpt>
+      <trkpt lat="30.9092" lon="101.0018"><ele>3621.6</ele></trkpt>
+      <trkpt lat="30.9093" lon="101.0019"><ele>3622.8</ele></trkpt>
+      <trkpt lat="30.9094" lon="101.0020"><ele>3624.0</ele></trkpt>
+      <trkpt lat="30.9095" lon="101.0021"><ele>3625.2</ele></trkpt>
+      <trkpt lat="30.9096" lon="101.0022"><ele>3626.4</ele></trkpt>
+      <trkpt lat="30.9097" lon="101.0023"><ele>3627.6</ele></trkpt>
+      <trkpt lat="30.9098" lon="101.0024"><ele>3628.8</ele></trkpt>
+      <trkpt lat="30.9099" lon="101.0025"><ele>3630.0</ele></trkpt>
+      <trkpt lat="30.9100" lon="101.0026"><ele>3631.2</ele></trkpt>
+      <trkpt lat="30.9101" lon="101.0027"><ele>3632.4</ele></trkpt>
+      <trkpt lat="30.9102" lon="101.0028"><ele>3633.6</ele></trkpt>
+      <trkpt lat="30.9103" lon="101.0029"><ele>3634.8</ele></trkpt>
+      <trkpt lat="30.9104" lon="101.0030"><ele>3636.0</ele></trkpt>
+      <trkpt lat="30.9105" lon="101.0031"><ele>3637.2</ele></trkpt>
+      <trkpt lat="30.9106" lon="101.0032"><ele>3638.4</ele></trkpt>
+      <trkpt lat="30.9107" lon="101.0033"><ele>3639.6</ele></trkpt>
+      <trkpt lat="30.9108" lon="101.0034"><ele>3640.8</ele></trkpt>
+      <trkpt lat="30.9109" lon="101.0035"><ele>3642.0</ele></trkpt>
+      <trkpt lat="30.9110" lon="101.0036"><ele>3643.2</ele></trkpt>
+      <trkpt lat="30.9111" lon="101.0037"><ele>3644.4</ele></trkpt>
+      <trkpt lat="30.9112" lon="101.0038"><ele>3645.6</ele></trkpt>
+      <trkpt lat="30.9113" lon="101.0039"><ele>3646.8</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

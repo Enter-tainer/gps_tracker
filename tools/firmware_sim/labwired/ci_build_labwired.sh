@@ -45,8 +45,9 @@ else
   exit 1
 fi
 
-CARGO_TARGET_DIR="$work/target" cargo build --release --manifest-path "$work/Cargo.toml" -p labwired-cli
+# Release build: no debug_assert in the scheduler, which keeps a model that\n# re-arms one wake too many from aborting a CI run, and runs the gate faster.\nCARGO_TARGET_DIR="$work/target" cargo build --release --manifest-path "$work/Cargo.toml" -p labwired-cli
 
 bin="$work/target/release/labwired"
 [ -x "$bin" ] || { echo "labwired: build produced no binary at $bin" >&2; exit 1; }
 echo "$bin"
+

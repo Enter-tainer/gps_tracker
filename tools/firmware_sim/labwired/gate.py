@@ -76,7 +76,9 @@ def main() -> int:
         return 1
 
     # 3. Run the replay (110 s track + silence so the GNSS session flushes).
-    script = HERE / "track-sd-110.yaml"
+    # A fixed GPX track (fixtures/fixture-danling.gpx) replayed at 1 Hz, then
+    # silence so the GNSS session flushes its GPZ cache to the card.
+    script = HERE / "track-fixture.yaml"
     ran = run(
         [labwired, "test", "--script", script, "--rtt", "--no-uart-stdout",
          "--inspect-bytes-max", "65536", "--output-dir", OUT],
@@ -94,12 +96,15 @@ def main() -> int:
         return 1
     print("ok: state machine reached tracking with a valid fix")
 
-    # 5. GPZ written to the emulated card must match the injected track.
+    # 5. GPZ written to the emulated card must match the injected GPX track.
     gpz = OUT / "track.gpz"
     for step in (
         [sys.executable, HERE / "extract_gpz.py", "--result", OUT / "result.json",
          "--image", image, "--out", gpz],
-        [sys.executable, HERE / "verify_gpz.py", gpz],
+        [
+            sys.executable, HERE / "verify_gpz.py", gpz,
+            "--gpx", HERE / "fixtures" / "fixture-danling.gpx",
+        ],
     ):
         if run(step).returncode != 0:
             print(f"FAIL: {step[1]}", file=sys.stderr)
@@ -113,4 +118,7 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
 
