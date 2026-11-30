@@ -307,3 +307,20 @@ cache when the session ends) writes real blocks:
 the base image and pulls the file out through FAT32; decoding the GPZ with
 `gt gps` and comparing it to the injected track is the remaining acceptance
 check. Run with `--inspect-bytes-max 65536` so the artifact carries the blocks.
+
+## End-to-end gate
+
+[gate.py](gate.py) is the CI-shaped entry point:
+
+    python tools/firmware_sim/labwired/gate.py --labwired <patched labwired>
+
+Steps: build the simulator ELF, generate the FAT32 card, replay `track-sd-110.yaml`
+(1 Hz GGA/RMC via uart_injections + silence so the GNSS session flushes the GPZ
+cache), require `state="S3Tracking" fix=true` in the decoded defmt log, then
+`extract_gpz.py` (result.json written blocks + base image -> FAT32 -> file) and
+`verify_gpz.py` (decode with `gps_tracker_tools.gps_format`, compare every point
+with the injected track; tolerance 3 m).
+
+Measured on this machine: 108 points stored, worst offset **0.72 m** from the
+injected track (GPZ V1 1e5 quantisation is ~1.1 m), wall time a few seconds with
+the patched CLI already built.

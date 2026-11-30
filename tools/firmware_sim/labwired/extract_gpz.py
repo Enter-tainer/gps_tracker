@@ -68,24 +68,31 @@ def fat32_file(img: bytes) -> tuple[str, bytes]:
             nxt = struct.unpack_from("<I", img, fat_start + cluster * 4)[0] & 0x0FFFFFFF
             cluster = nxt
 
-    entries = []
-    for cluster in chain(root_cluster):
-        base = cluster_offset(cluster)
-        for i in range(cluster_bytes // 32):
-            entry = img[base + i * 32 : base + (i + 1) * 32]
-            if entry[0] == 0:
-                break
-            if entry[0] == 0xE5 or entry[11] == 0x0F:
-                continue  # deleted / LFN
-            name = entry[0:8].decode("ascii", "replace").rstrip()
-            ext = entry[8:11].decode("ascii", "replace").rstrip()
-            first = struct.unpack_from("<H", img, base + i * 32 + 26)[0]
-            size = struct.unpack_from("<I", img, base + i * 32 + 28)[0]
-            entries.append((f"{name}.{ext}", first, size))
+    def list_dir(cluster: int, prefix: str):
+        files = []
+        for c in chain(cluster):
+            base = cluster_offset(c)
+            for i in range(cluster_bytes // 32):
+                entry = img[base + i * 32 : base + (i + 1) * 32]
+                if entry[0] == 0:
+                    return files
+                if entry[0] == 0xE5 or entry[11] == 0x0F:
+                    continue  # deleted / long-file-name entry
+                name = entry[0:8].decode("ascii", "replace").rstrip()
+                ext = entry[8:11].decode("ascii", "replace").rstrip()
+                first = struct.unpack_from("<H", img, base + i * 32 + 26)[0]
+                size = struct.unpack_from("<I", img, base + i * 32 + 28)[0]
+                if entry[11] & 0x10:
+                    if name not in (".", ".."):
+                        files.extend(list_dir(first, f"{prefix}/{name}"))
+                else:
+                    files.append((f"{prefix}/{name}.{ext}", first, size))
+        return files
 
-    if not entries:
-        raise SystemExit("no files in the root directory")
-    name, first, size = max(entries, key=lambda e: e[2])
+    files = [f for f in list_dir(root_cluster, "") if f[2] > 0]
+    if not files:
+        raise SystemExit("no files on the card")
+    name, first, size = max(files, key=lambda e: e[2])
     out = bytearray()
     for cluster in chain(first):
         out.extend(img[cluster_offset(cluster) : cluster_offset(cluster) + cluster_bytes])
@@ -111,3 +118,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
