@@ -46,22 +46,29 @@ def ddmm(value: float, pos: str = "N", neg: str = "S") -> tuple[str, str]:
     return f"{deg:02d}{minutes:07.4f}", hemi
 
 
-def gga(lat: float, lon: float, alt_m: float, fix: int, sats: int) -> str:
+def utc_hms(seconds: int) -> str:
+    """NMEA time-of-day for `seconds` after midnight (UTC)."""
+    h, rem = divmod(seconds % 86400, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}{m:02d}{s:02d}.00"
+
+
+def gga(lat: float, lon: float, alt_m: float, fix: int, sats: int, t: int = 43200) -> str:
     lat_s, ns = ddmm(lat, "N", "S")
     lon_s, ew = ddmm(lon, "E", "W")
     body = (
-        f"GPGGA,120000.00,{lat_s},{ns},{lon_s},{ew},{fix},{sats:02d},1.0,"
+        f"GPGGA,{utc_hms(t)},{lat_s},{ns},{lon_s},{ew},{fix},{sats:02d},1.0,"
         f"{alt_m:.1f},M,0.0,M,,"
     )
     return nmea(body)
 
 
-def rmc(lat: float, lon: float, speed_kn: float, course_deg: float, fix: int) -> str:
+def rmc(lat: float, lon: float, speed_kn: float, course_deg: float, fix: int, t: int = 43200) -> str:
     lat_s, ns = ddmm(lat, "N", "S")
     lon_s, ew = ddmm(lon, "E", "W")
     status = "A" if fix else "V"
     body = (
-        f"GPRMC,120000.00,{status},{lat_s},{ns},{lon_s},{ew},"
+        f"GPRMC,{utc_hms(t)},{status},{lat_s},{ns},{lon_s},{ew},"
         f"{speed_kn:.1f},{course_deg:.1f},150526,,,A"
     )
     return nmea(body)
@@ -147,8 +154,8 @@ def build_script(
         else:
             _, lat, lon, alt = entry  # type: ignore[misc]
         cycle = (i + 2) * cpu_hz  # let the L76K baud upgrade finish first
-        payload = gga(lat, lon, alt, 1 if i >= fix_from_s else 0, sats)
-        payload += rmc(lat, lon, speed_ms * 1.94384, course_deg, 1 if i >= fix_from_s else 0)
+        payload = gga(lat, lon, alt, 1 if i >= fix_from_s else 0, sats, 43200 + i)
+        payload += rmc(lat, lon, speed_ms * 1.94384, course_deg, 1 if i >= fix_from_s else 0, 43200 + i)
         if i % 5 == 0:
             payload += gsv(sats)
         # Fill the UARTE EasyDMA RX buffer exactly: a full buffer raises ENDRX on
@@ -221,6 +228,8 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
 
 
 

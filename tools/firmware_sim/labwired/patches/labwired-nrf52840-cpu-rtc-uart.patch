@@ -1403,6 +1403,56 @@ index 15d97d26..67071e93 100644
      None
  }
 +
+diff --git a/crates/core/src/peripherals/components/microsd.rs b/crates/core/src/peripherals/components/microsd.rs
+index dae07f26..1bdc1393 100644
+--- a/crates/core/src/peripherals/components/microsd.rs
++++ b/crates/core/src/peripherals/components/microsd.rs
+@@ -10,12 +10,12 @@
+ //! addressing, 512-byte blocks) as SPI-mode drivers (SdFat, FatFs `mmc_spi`,
+ //! raw register code) see it:
+ //!
+-//! - Init: CMD0 → R1 0x01 (CRC checked), CMD8 → R7 echoing VHS and the check
+-//!   pattern (CRC checked), CMD55 + ACMD41 → 0x01 on the first poll, then
+-//!   0x00 once the host set HCS; CMD58 → R3 with OCR busy/CCS; CMD59 toggles
++//! - Init: CMD0 ? R1 0x01 (CRC checked), CMD8 ? R7 echoing VHS and the check
++//!   pattern (CRC checked), CMD55 + ACMD41 ? 0x01 on the first poll, then
++//!   0x00 once the host set HCS; CMD58 ? R3 with OCR busy/CCS; CMD59 toggles
+ //!   CRC checking for every other command and for data blocks.
+ //! - Registers: CMD9 CSD (v2.0), CMD10 CID, ACMD51 SCR, ACMD13 SD status, each
+-//!   as a data block with token 0xFE and a real CRC16. CMD13 → R2.
++//!   as a data block with token 0xFE and a real CRC16. CMD13 ? R2.
+ //! - Data: CMD17 / CMD18 (stream until CMD12), CMD24 / CMD25 (tokens 0xFE /
+ //!   0xFC, stop-tran 0xFD), data response 0x05 (0x0B on a CRC error while CRC
+ //!   is on) followed by busy (0x00) bytes, CMD32/33/38 erase, CMD16, ACMD23.
+@@ -549,9 +549,9 @@ impl SpiDevice for MicroSd {
+     fn cs_release(&mut self) {
+         self.selected = false;
+         self.cmd_buf.clear();
+-        // Unread response bytes and busy are gone once the host lets go;
+-        // a write in progress keeps its phase (the host resumes it).
+-        self.out.clear();
++        // EXPERIMENT: keep queued response bytes across CS edges. embedded-sdmmc
++        // drives every byte as its own SpiDevice transaction, so it re-asserts CS
++        // to clock a response it did not shift out inline.
+     }
+ 
+     fn is_selected(&self) -> bool {
+@@ -840,8 +840,8 @@ mod tests {
+ 
+     #[test]
+     fn crc7_matches_the_spec_examples() {
+-        assert_eq!(crc7(&[0x40, 0, 0, 0, 0]), 0x4A); // CMD0 → 0x95
+-        assert_eq!(crc7(&[0x48, 0, 0, 0x01, 0xAA]), 0x43); // CMD8 → 0x87
++        assert_eq!(crc7(&[0x40, 0, 0, 0, 0]), 0x4A); // CMD0 ? 0x95
++        assert_eq!(crc7(&[0x48, 0, 0, 0x01, 0xAA]), 0x43); // CMD8 ? 0x87
+         assert_eq!(crc16(&[0xFF; 512]), 0x7FA1);
+     }
+ 
+@@ -1047,3 +1047,4 @@ mod tests {
+         assert_eq!(a[0].bytes.as_deref(), Some(&[0x11u8; 512][..]));
+     }
+ }
++
 diff --git a/crates/core/src/peripherals/nrf52/rtc.rs b/crates/core/src/peripherals/nrf52/rtc.rs
 index bca55e16..35773b5f 100644
 --- a/crates/core/src/peripherals/nrf52/rtc.rs

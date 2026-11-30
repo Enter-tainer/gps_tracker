@@ -28,13 +28,17 @@ from pathlib import Path
 
 SECTOR = 512
 PART_LBA = 2048
-TOTAL_SECTORS = 32768  # 16 MiB
-PART_SECTORS = TOTAL_SECTORS - PART_LBA
+# embedded-sdmmc derives the FAT type from the cluster count (FAT12 under 4085,
+# FAT16 under 65525), so a FAT32 volume needs >= 65525 clusters. With 512-byte
+# clusters that is ~35 MiB - the smallest image that still mounts as FAT32.
+CLUSTERS = 70_000
 RESERVED = 32
 NUM_FATS = 2
-FAT_SECTORS = 32
-SECTORS_PER_CLUSTER = 8  # 4 KiB
+SECTORS_PER_CLUSTER = 1
 CLUSTER_BYTES = SECTOR * SECTORS_PER_CLUSTER
+FAT_SECTORS = ((CLUSTERS + 2) * 4 + SECTOR - 1) // SECTOR
+PART_SECTORS = RESERVED + NUM_FATS * FAT_SECTORS + CLUSTERS
+TOTAL_SECTORS = PART_LBA + PART_SECTORS
 ROOT_CLUSTER = 2
 EOC = 0x0FFFFFFF
 
@@ -145,3 +149,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -280,3 +280,30 @@ Next: make the nRF52 SPIM model feed every byte of an EasyDMA TX buffer to the
 selected `SpiDevice` (the per-byte `transfer()` path works, since CMD0 gets
 through sometimes), then mount should complete and `sd_card`'s `written_lbas`
 will hold the GPZ blocks.
+
+## microSD writes work: GPZ lands on the emulated card
+
+Two fixes were needed after the card was finally selectable:
+
+1. The microSD twin cleared its queued response bytes on `cs_release`.
+   embedded-sdmmc drives every byte as its own `SpiDevice` transaction, so it
+   re-asserts CS to clock the response it did not shift out inline; clearing the
+   queue there made every command response read back as 0xFF and the driver
+   retried CMD0 forever (the 6e4 single-byte CS windows). Keeping the response
+   queue across CS edges fixes card init: `CardNotFound` is gone.
+2. `make_fat32.py` now sizes the volume to at least 65525 clusters (512-byte
+   clusters, ~35 MiB), because embedded-sdmmc derives the FAT type from the
+   cluster count and rejected the previous 16 MiB / 3828-cluster image as
+   "FAT12 is unsupported".
+
+With both, boot logs `SD logger initialized` in ~1 ms, the 1 Hz replay reaches
+`S3Tracking`, and a 110 s track followed by silence (the GNSS task flushes the GPZ
+cache when the session ends) writes real blocks:
+
+    blocks_written: 18, written_lbas: [2049, 2080, 2627, 3174, 3175, 3176, 3177]
+
+(`FSInfo`, both FATs, the root directory and three data clusters).
+[extract_gpz.py](extract_gpz.py) rebuilds the card image from `result.json` +
+the base image and pulls the file out through FAT32; decoding the GPZ with
+`gt gps` and comparing it to the injected track is the remaining acceptance
+check. Run with `--inspect-bytes-max 65536` so the artifact carries the blocks.
