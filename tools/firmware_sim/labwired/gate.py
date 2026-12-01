@@ -90,7 +90,7 @@ def main() -> int:
     # 4. State machine must have reached tracking with a real fix.
     decoded = run([args.defmt_print, "-e", elf], stdin=open(OUT / "rtt.log", "rb"), capture_output=True)
     log = decoded.stdout.decode("utf-8", "replace")
-    if 'state="S3Tracking" fix=true' not in log and 'state="S5HighSpeed" fix=true' not in log:
+    if 'state="S3Tracking" fix=true' not in log:
         print("FAIL: state machine never reached tracking with a valid fix", file=sys.stderr)
         print("\n".join(log.splitlines()[-20:]), file=sys.stderr)
         return 1

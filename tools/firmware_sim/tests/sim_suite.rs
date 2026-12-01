@@ -66,7 +66,6 @@ fn test_board_and_gnss_caps_invariants() {
 
     assert_eq!(LC76G_PA_CAPS.chip, GnssChip::Lc76gPa);
     assert_eq!(LC76G_PA_CAPS.default_baud, 115200);
-    assert_eq!(LC76G_PA_CAPS.max_fix_rate_hz, 1);
     assert!(LC76G_PA_CAPS.reset_pulse_low_ms >= 110);
     assert_eq!(LC76G_PA_CAPS.backoff_schedule_s, [20, 40, 60]);
 
@@ -260,12 +259,9 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let mut ack_buf = [0u8; 32];
     let ack_len = format_nmea_command(b"PAIR001,650,0", &mut ack_buf).unwrap();
     assert!(lc.is_sleep_ack(&ack_buf[..ack_len]));
-    assert!(lc.build_fix_rate_cmd(5, &mut buf).is_none());
 
     let l76 = L76kProtocol;
     assert!(l76.build_sleep_cmd(&mut buf).is_none());
-    let r_len = l76.build_fix_rate_cmd(5, &mut buf).unwrap();
-    assert!(verify_nmea_sentence(&buf[..r_len]));
 
     let mut sm = SmCore::new(&LC76G_PA_CAPS);
     assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
@@ -356,6 +352,54 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     assert_eq!(sm.state, SmState::S1Acquiring);
     sm.tick_1s(true, 4.5, true);
     assert_eq!(sm.state, SmState::S3Tracking);
+}
+
+#[test]
+fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(true, 60.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+
+    // Smooth vehicle (car / train): IMU reports still, but valid fix has speed > 5 km/h
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    for _ in 0..90 {
+        assert_eq!(sm.tick_1s(true, 60.0, true), SmAction::None);
+        assert_eq!(sm.state, SmState::S3Tracking);
+        assert_eq!(sm.stillness_elapsed_s, 0);
+    }
+
+    // Vehicle stops (0 km/h with valid fix): stillness timer counts 60 s and sleeps
+    for _ in 0..59 {
+        assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+        assert_eq!(sm.state, SmState::S3Tracking);
+    }
+    assert_eq!(
+        sm.tick_1s(true, 0.0, true),
+        SmAction::PowerOffGps {
+            reason: SleepReason::Stillness,
+            next_sniff_in_s: None,
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
+
+    // Without a valid fix, high avg_speed_kmh does NOT prevent stillness counting
+    assert_eq!(
+        sm.on_user_wake(),
+        SmAction::PowerOnGps {
+            warm_restart: false
+        }
+    );
+    for _ in 0..59 {
+        assert_eq!(sm.tick_1s(false, 60.0, true), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 60.0, true),
+        SmAction::PowerOffGps {
+            reason: SleepReason::Stillness,
+            next_sniff_in_s: None,
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
 }
 
 // =========================================================================

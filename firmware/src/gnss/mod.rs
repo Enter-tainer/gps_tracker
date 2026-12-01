@@ -115,7 +115,7 @@ fn sm_to_wire_state(s: SmState) -> GpsState {
             GpsState::S1GpsSearchingFix
         }
         SmState::S2Sleep => GpsState::S2IdleGpsOff,
-        SmState::S3Tracking | SmState::S5HighSpeed => GpsState::S3TrackingFixed,
+        SmState::S3Tracking => GpsState::S3TrackingFixed,
     }
 }
 
@@ -529,12 +529,6 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
 
                         match action {
-                            SmAction::SetFixRateHz(hz) => {
-                                let mut cmd = [0u8; 64];
-                                if let Some(len) = proto.build_fix_rate_cmd(hz, &mut cmd) {
-                                    write_all_uart(&mut uart_tx, &cmd[..len]).await;
-                                }
-                            }
                             SmAction::PowerOffGps {
                                 reason,
                                 next_sniff_in_s,

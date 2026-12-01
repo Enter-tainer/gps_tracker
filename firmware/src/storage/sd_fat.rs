@@ -376,6 +376,8 @@ struct TransferState {
     listing_in_progress: bool,
     listing_dir_is_root: bool,
     list_index: usize,
+    listing_path: [u8; MAX_PATH_LENGTH],
+    listing_path_len: usize,
 }
 
 impl TransferState {
@@ -386,6 +388,8 @@ impl TransferState {
             listing_in_progress: false,
             listing_dir_is_root: true,
             list_index: 0,
+            listing_path: [0; MAX_PATH_LENGTH],
+            listing_path_len: 0,
         }
     }
 }
@@ -566,10 +570,6 @@ impl SdLogger {
             altitude_m_scaled_1e1: round_f32(altitude_m * 10.0) as i32,
         };
 
-        // Release any open listing directory before log rotation, which may open
-        // temporary directories (year/month) via ensure_log_directory.
-        self.finish_listing();
-
         if !self.rotate_log_file_if_needed(timestamp) {
             return false;
         }
@@ -681,6 +681,16 @@ impl SdLogger {
     }
 
     fn list_dir_next(&mut self, path: &[u8]) -> ListDirOutcome {
+        let norm = normalize_dir_path(path);
+        if norm.len() > MAX_PATH_LENGTH {
+            self.finish_listing();
+            return ListDirOutcome::Error;
+        }
+        if self.transfer.listing_in_progress
+            && &self.transfer.listing_path[..self.transfer.listing_path_len] != norm
+        {
+            self.finish_listing();
+        }
         if !self.transfer.listing_in_progress {
             let (dir, is_root) = match self.open_dir_from_path(path) {
                 Ok(result) => result,
@@ -690,6 +700,8 @@ impl SdLogger {
             self.transfer.listing_dir_is_root = is_root;
             self.transfer.listing_in_progress = true;
             self.transfer.list_index = 0;
+            self.transfer.listing_path[..norm.len()].copy_from_slice(norm);
+            self.transfer.listing_path_len = norm.len();
         }
 
         let dir = match self.transfer.listing_dir {
@@ -987,7 +999,20 @@ impl SdLogger {
         self.transfer.listing_in_progress = false;
         self.transfer.listing_dir_is_root = true;
         self.transfer.list_index = 0;
+        self.transfer.listing_path_len = 0;
     }
+}
+
+fn normalize_dir_path(path: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = path.len();
+    while start < end && path[start] == b'/' {
+        start += 1;
+    }
+    while end > start && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    &path[start..end]
 }
 
 #[derive(Clone)]

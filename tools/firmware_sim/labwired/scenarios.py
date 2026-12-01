@@ -370,17 +370,6 @@ def check_reacquire(log: str, files: list[tuple[str, bytes]], _out: Path) -> lis
     return errors
 
 
-def check_high_speed(log: str, _files, _out) -> list[str]:
-    return _assert_ordered_markers(
-        log,
-        [
-            'state="S3Tracking" fix=true',
-            'state="S5HighSpeed" fix=true',
-            'state="S3Tracking" fix=true',
-        ],
-    )
-
-
 SCENARIOS: dict[str, dict] = {
     "midnight": {
         "gen": dict(seconds=40, start_s=86390, date="150526", tail_s=150),
@@ -474,10 +463,6 @@ SCENARIOS: dict[str, dict] = {
     "reacquire": {
         "gen": dict(seconds=65, dropout_ranges="12:20,30:65", tail_s=10),
         "check": check_reacquire,
-    },
-    "high_speed": {
-        "gen": dict(seconds=45, speed_ms=3.0, speed_after="15:10.0,30:2.0", tail_s=10),
-        "check": check_high_speed,
     },
 }
 

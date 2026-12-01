@@ -10,10 +10,6 @@ pub trait GnssProtocol {
     /// Returns number of commands written (each ended with `\r\n`).
     fn build_init_commands(&self, out: &mut [[u8; 64]; 4], lens: &mut [usize; 4]) -> usize;
 
-    /// Command to set fix update rate (Hz), clamped to `caps().max_fix_rate_hz`.
-    /// Returns `Some(len)` if a command should be sent, `None` if already fixed at 1 Hz (LC76G PA).
-    fn build_fix_rate_cmd(&self, requested_hz: u8, out: &mut [u8; 64]) -> Option<usize>;
-
     /// If non-empty, send before entering sleep and await ACK up to timeout.
     fn build_sleep_cmd(&self, out: &mut [u8; 64]) -> Option<usize>;
 
@@ -37,11 +33,6 @@ impl GnssProtocol for Lc76gPaProtocol {
         lens[0] = n0;
         lens[1] = n1;
         2
-    }
-
-    fn build_fix_rate_cmd(&self, _requested_hz: u8, _out: &mut [u8; 64]) -> Option<usize> {
-        // LC76G(PA) max update rate is 1 Hz (`GNSS_CAPS.max_fix_rate_hz == 1`)
-        None
     }
 
     fn build_sleep_cmd(&self, out: &mut [u8; 64]) -> Option<usize> {
@@ -73,17 +64,6 @@ impl GnssProtocol for L76kProtocol {
         lens[1] = n1;
         lens[2] = n2;
         3
-    }
-
-    fn build_fix_rate_cmd(&self, requested_hz: u8, out: &mut [u8; 64]) -> Option<usize> {
-        let clamped = requested_hz.clamp(1, self.caps().max_fix_rate_hz);
-        let period_ms = 1000u16 / clamped as u16;
-        let body: &[u8] = match period_ms {
-            200 => b"PCAS02,200",
-            500 => b"PCAS02,500",
-            _ => b"PCAS02,1000",
-        };
-        format_nmea_command(body, out)
     }
 
     fn build_sleep_cmd(&self, _out: &mut [u8; 64]) -> Option<usize> {

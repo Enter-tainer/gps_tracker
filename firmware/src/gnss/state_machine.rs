@@ -12,7 +12,6 @@ pub enum SmState {
     S2Sleep,
     S3Tracking,
     S4Reacquire,
-    S5HighSpeed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +33,6 @@ pub enum SmAction {
         reason: SleepReason,
         next_sniff_in_s: Option<u32>,
     },
-    /// Request fix rate change (e.g. `1` Hz in S3 vs `5` Hz in S5 if module supports it).
-    SetFixRateHz(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -63,8 +60,7 @@ pub struct SmCore {
 
 pub const STILLNESS_SLEEP_SECS: u32 = 60;
 pub const REACQUIRE_TIMEOUT_SECS: u32 = 30;
-pub const HIGH_SPEED_ENTER_KMH: f32 = 20.0;
-pub const HIGH_SPEED_EXIT_KMH: f32 = 15.0;
+pub const STILLNESS_VEHICLE_SPEED_KMH: f32 = 5.0;
 
 impl SmCore {
     pub const fn new(caps: &'static GnssCaps) -> Self {
@@ -271,8 +267,10 @@ impl SmCore {
             return SmAction::None;
         }
 
-        // Stillness tracking (ignored while keep_alive_s > 0 or agnss_active)
-        if !self.moving && self.keep_alive_s == 0 && !agnss_active {
+        // Stillness tracking (ignored while keep_alive_s > 0, agnss_active,
+        // or moving in a smooth vehicle with a valid fix > 5 km/h)
+        let vehicle_moving = has_valid_fix && avg_speed_kmh > STILLNESS_VEHICLE_SPEED_KMH;
+        if !self.moving && !vehicle_moving && self.keep_alive_s == 0 && !agnss_active {
             self.stillness_elapsed_s = self.stillness_elapsed_s.saturating_add(1);
         } else {
             self.stillness_elapsed_s = 0;
@@ -380,37 +378,6 @@ impl SmCore {
                     return SmAction::None;
                 }
                 self.phase_elapsed_s += 1;
-                if avg_speed_kmh >= HIGH_SPEED_ENTER_KMH {
-                    self.state = SmState::S5HighSpeed;
-                    self.phase_elapsed_s = 0;
-                    if self.caps.max_fix_rate_hz > 1 {
-                        return SmAction::SetFixRateHz(self.caps.max_fix_rate_hz);
-                    }
-                }
-                SmAction::None
-            }
-
-            SmState::S5HighSpeed => {
-                if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
-                    return self.enter_sleep(SleepReason::Stillness, false);
-                }
-                if !has_valid_fix {
-                    self.fix_lost_elapsed_s = 1;
-                    self.state = SmState::S4Reacquire;
-                    self.phase_elapsed_s = 0;
-                    if self.caps.max_fix_rate_hz > 1 {
-                        return SmAction::SetFixRateHz(1);
-                    }
-                    return SmAction::None;
-                }
-                self.phase_elapsed_s += 1;
-                if avg_speed_kmh <= HIGH_SPEED_EXIT_KMH {
-                    self.state = SmState::S3Tracking;
-                    self.phase_elapsed_s = 0;
-                    if self.caps.max_fix_rate_hz > 1 {
-                        return SmAction::SetFixRateHz(1);
-                    }
-                }
                 SmAction::None
             }
 
