@@ -165,15 +165,14 @@ jobs:
         env:
           CARGO_TARGET_DIR: target-sim
 
+      # LABWIRED_BIN comes from the build step through $GITHUB_ENV; do not set it
+      # here with an expression like ${{ env.LABWIRED_BIN }}, which is resolved
+      # before that write happens and would override the path with an empty string.
       - name: Emulator gate
         run: python3 tools/firmware_sim/labwired/gate.py --skip-build --keep
-        env:
-          LABWIRED_BIN: ${{ env.LABWIRED_BIN }}
 
       - name: Corner-case scenarios
         run: python3 tools/firmware_sim/labwired/scenarios.py --skip-build
-        env:
-          LABWIRED_BIN: ${{ env.LABWIRED_BIN }}
 
       - name: Upload gate output
         if: always()
