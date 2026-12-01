@@ -156,6 +156,11 @@ jobs:
         env:
           LABWIRED_BIN: ${{ env.LABWIRED_BIN }}
 
+      - name: Corner-case scenarios
+        run: python3 tools/firmware_sim/labwired/scenarios.py --skip-build
+        env:
+          LABWIRED_BIN: ${{ env.LABWIRED_BIN }}
+
       - name: Upload gate output
         if: always()
         uses: actions/upload-artifact@v4
@@ -163,3 +168,4 @@ jobs:
           name: emulator-gate-out
           path: tools/firmware_sim/labwired/gate-out
           if-no-files-found: ignore
+

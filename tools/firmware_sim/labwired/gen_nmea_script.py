@@ -46,6 +46,13 @@ def ddmm(value: float, pos: str = "N", neg: str = "S") -> tuple[str, str]:
     return f"{deg:02d}{minutes:07.4f}", hemi
 
 
+def date_for(base: str, days: int) -> str:
+    """RMC date (`ddmmyy`) `days` after the base date, so a track can cross UTC midnight."""
+    y, m, d = int(base[4:6]) + 2000, int(base[2:4]), int(base[0:2])
+    shifted = dt.date(y, m, d) + dt.timedelta(days=days)
+    return f"{shifted.day:02d}{shifted.month:02d}{shifted.year % 100:02d}"
+
+
 def utc_hms(seconds: int) -> str:
     """NMEA time-of-day for `seconds` after midnight (UTC)."""
     h, rem = divmod(seconds % 86400, 3600)
@@ -63,20 +70,40 @@ def gga(lat: float, lon: float, alt_m: float, fix: int, sats: int, t: int = 4320
     return nmea(body)
 
 
-def rmc(lat: float, lon: float, speed_kn: float, course_deg: float, fix: int, t: int = 43200) -> str:
+def rmc(
+    lat: float,
+    lon: float,
+    speed_kn: float,
+    course_deg: float,
+    fix: int,
+    t: int = 43200,
+    date: str = "150526",
+) -> str:
     lat_s, ns = ddmm(lat, "N", "S")
     lon_s, ew = ddmm(lon, "E", "W")
     status = "A" if fix else "V"
     body = (
         f"GPRMC,{utc_hms(t)},{status},{lat_s},{ns},{lon_s},{ew},"
-        f"{speed_kn:.1f},{course_deg:.1f},150526,,,A"
+        f"{speed_kn:.1f},{course_deg:.1f},{date},,,A"
     )
     return nmea(body)
 
 
-def gsv(used: int) -> str:
-    """One GSV sentence with `used` strong satellites, so the 8 s sky sniff sees sky."""
-    body = f"GPGSV,1,1,{used:02d},01,000,{30 + used * 5},02,090,{28 + used * 5},03,180,{26 + used * 5},04,270,{24 + used * 5}"
+def gsv(used: int, snr: int = 0) -> str:
+    """One GSV sentence with `used` satellites.
+
+    With `snr = 0` the SNRs are comfortably strong (the 8 s sky sniff sees sky).
+    A positive `snr` pins the first satellite's SNR and steps down, so the
+    sniff sees a weak sky (`snr=10` is below the 22 dB strong threshold).
+    """
+    if snr:
+        s = [max(0, snr - 2 * i) for i in range(4)]
+    else:
+        s = [30 + used * 5, 28 + used * 5, 26 + used * 5, 24 + used * 5]
+    body = (
+        f"GPGSV,1,1,{used:02d},01,000,{s[0]},02,090,{s[1]},"
+        f"03,180,{s[2]},04,270,{s[3]}"
+    )
     return nmea(body)
 
 
@@ -124,6 +151,13 @@ def build_script(
     alt_m: float,
     fix_from_s: int,
     sats: int,
+    start_s: int = 43200,
+    date: str = "150526",
+    force_fix: int | None = None,
+    snr: int = 0,
+    jump_at: int = -1,
+    jump_s: int = 0,
+    tail_s: int = 0,
 ) -> int:
     lines: list[str] = [
         'schema_version: "1.2"',
@@ -154,23 +188,29 @@ def build_script(
         else:
             _, lat, lon, alt = entry  # type: ignore[misc]
         cycle = (i + 2) * cpu_hz  # let the L76K baud upgrade finish first
-        payload = gga(lat, lon, alt, 1 if i >= fix_from_s else 0, sats, 43200 + i)
-        payload += rmc(lat, lon, speed_ms * 1.94384, course_deg, 1 if i >= fix_from_s else 0, 43200 + i)
+        absolute_s = start_s + i + (jump_s if jump_at >= 0 and i >= jump_at else 0)
+        day, tod = divmod(absolute_s, 86400)
+        fix_flag = force_fix if force_fix is not None else (1 if i >= fix_from_s else 0)
+        payload = gga(lat, lon, alt, fix_flag, sats, tod)
+        payload += rmc(lat, lon, speed_ms * 1.94384, course_deg, fix_flag, tod, date_for(date, day))
         if i % 5 == 0:
-            payload += gsv(sats)
+            payload += gsv(sats, snr)
         # Fill the UARTE EasyDMA RX buffer exactly: a full buffer raises ENDRX on
         # real silicon, whereas a short burst relies on the RXTO timeout that the
         # driver produces through PPI + TIMER1. Padding with real (parseable)
         # GSV sentences keeps every byte valid NMEA.
         while len(payload) < 512:
-            payload += gsv(sats)
+            payload += gsv(sats, snr)
         escaped = payload.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
         lines.append("  - uart: \"uart0\"")
         lines.append(f'    bytes: "{escaped}"')
         lines.append(f"    trigger: !after_cycles {{ cycles: {cycle} }}")
         samples += 1
 
-    total_cycles = (max(1, samples) + 2) * cpu_hz
+    # `tail_s` keeps emulated time running after the last sentence: the GNSS
+    # session ends when the fix goes stale, and that is what flushes the GPZ
+    # cache to the card (and rotates the log file at a date change).
+    total_cycles = (max(1, samples) + 2 + tail_s) * cpu_hz
     lines[lines.index(f"  max_cycles: {0}  # filled in below")] = (
         f"  max_cycles: {total_cycles + cpu_hz}"
     )
@@ -205,6 +245,17 @@ def main() -> int:
     ap.add_argument("--only", choices=["all", "gga", "rmc", "gsv", "gga+rmc"], default="all",
                     help="which sentence families to inject (bisect aid)")
     ap.add_argument("--count", type=int, default=0, help="limit the number of samples (0 = all)")
+    ap.add_argument("--start-s", type=int, default=43200, help="UTC seconds of day for the first sample")
+    ap.add_argument("--date", default="150526", help="RMC date, ddmmyy")
+    ap.add_argument("--fix", choices=["auto", "valid", "invalid"], default="auto",
+                    help="force fix validity instead of --fix-from-s")
+    ap.add_argument("--snr", type=int, default=0,
+                    help="pin the GSV SNR base (0 = strong sky); weak values exercise the indoor path")
+    ap.add_argument("--jump-at", type=int, default=-1,
+                    help="from this sample on, shift the NMEA time-of-day (see --jump-s)")
+    ap.add_argument("--jump-s", type=int, default=0, help="seconds to shift for --jump-at")
+    ap.add_argument("--tail-s", type=int, default=0,
+                    help="extra emulated seconds after the last sentence (lets the session end and flush)")
     args = ap.parse_args()
 
     build_script(
@@ -222,6 +273,13 @@ def main() -> int:
         alt_m=args.alt_m,
         fix_from_s=args.fix_from_s,
         sats=args.sats,
+        start_s=args.start_s,
+        date=args.date,
+        force_fix=None if args.fix == "auto" else (1 if args.fix == "valid" else 0),
+        snr=args.snr,
+        jump_at=args.jump_at,
+        jump_s=args.jump_s,
+        tail_s=args.tail_s,
     )
     return 0
 

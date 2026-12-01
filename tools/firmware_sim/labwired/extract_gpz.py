@@ -45,7 +45,7 @@ def patched_image(base: bytes, lbas: list[int], blob: bytes) -> bytearray:
     return img
 
 
-def fat32_file(img: bytes) -> tuple[str, bytes]:
+def fat32_files(img: bytes) -> list[tuple[str, bytes]]:
     part_lba = struct.unpack_from("<I", img, 446 + 8)[0]
     part = part_lba * SECTOR
     bps = struct.unpack_from("<H", img, part + 11)[0]
@@ -90,32 +90,48 @@ def fat32_file(img: bytes) -> tuple[str, bytes]:
         return files
 
     files = [f for f in list_dir(root_cluster, "") if f[2] > 0]
-    if not files:
-        raise SystemExit("no files on the card")
-    name, first, size = max(files, key=lambda e: e[2])
-    out = bytearray()
-    for cluster in chain(first):
-        out.extend(img[cluster_offset(cluster) : cluster_offset(cluster) + cluster_bytes])
-    return name, bytes(out[:size])
+    out = []
+    for name, first, size in files:
+        data = bytearray()
+        for cluster in chain(first):
+            data.extend(img[cluster_offset(cluster) : cluster_offset(cluster) + cluster_bytes])
+        out.append((name, bytes(data[:size])))
+    return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--result", type=Path, required=True)
     ap.add_argument("--image", type=Path, required=True)
-    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--out", type=Path, help="write the largest file here")
+    ap.add_argument("--all", type=Path, help="write every file under this directory")
     args = ap.parse_args()
+    if not args.out and not args.all:
+        raise SystemExit("pass --out or --all")
 
     lbas, blob = load_written(args.result)
     img = patched_image(args.image.read_bytes(), lbas, blob)
     print(f"{len(lbas)} blocks written, card image {len(img)} bytes")
-    name, data = fat32_file(bytes(img))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
-    print(f"{name}: {len(data)} bytes -> {args.out}")
+    files = fat32_files(bytes(img))
+    if not files:
+        print("no files on the card")
+        return 0 if args.all else 1
+
+    if args.all:
+        for name, data in files:
+            path = args.all / name.lstrip("/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            print(f"{name}: {len(data)} bytes")
+    if args.out:
+        name, data = max(files, key=lambda e: len(e[1]))
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_bytes(data)
+        print(f"{name}: {len(data)} bytes -> {args.out}")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

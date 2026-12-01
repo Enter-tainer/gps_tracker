@@ -324,3 +324,26 @@ with the injected track; tolerance 3 m).
 Measured on this machine: 108 points stored, worst offset **0.72 m** from the
 injected track (GPZ V1 1e5 quantisation is ~1.1 m), wall time a few seconds with
 the patched CLI already built.
+
+## Corner-case scenarios
+
+[scenarios.py](scenarios.py) runs the same real ELF through the paths the happy
+path does not reach, each with its own assertion (scripts are generated on the
+fly, so they cannot drift from `gen_nmea_script.py`):
+
+| scenario | injection | what must happen |
+|---|---|---|
+| `midnight` | track starts 23:59:50 UTC, 40 samples, date advances with the clock | two daily files `/2026/05/20260515.GPZ` and `/2026/05/20260516.GPZ`; the halves are contiguous (23:59:59 -> 00:00:00) and monotonic; no "timestamp jump" warning |
+| `indoor` | GGA quality 0, RMC `V`, GSV SNRs 8..15 (below the 22 dB threshold) | `S2Sleep(IndoorNoSky)` with the 20 s then 40 s sniff backoff; nothing written to the card |
+| `jump` | NMEA time steps +2 h after sample 12 | `GPS log skipped: timestamp jump detected`; a single file holding only pre-jump points |
+| `battery` | emulator has no battery divider, so SAADC reads 0 | boot reports `bare/unpopulated divider -> VBAT=N/A` and tracking still starts |
+
+    python tools/firmware_sim/labwired/scenarios.py --skip-build   # LABWIRED_BIN or PATH
+
+The emulator's SAADC can take a millivolt level through
+`Peripheral::set_adc_channel_input`, but no script/stimulus path reaches it yet,
+so the battery *math* (ADC scale, LiPo table, EMA fast-step, low-battery
+hysteresis, rail teardown) is covered by host tests instead:
+`tools/firmware_sim/tests/corners.rs` (14 tests) plus the pre-existing
+`sim_suite.rs`. Those tests also pin the UTC date rollover (day / month / year /
+leap day / u32 max) that decides the daily GPZ file name.
