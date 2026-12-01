@@ -98,3 +98,8 @@ overflow-checks = false
 debug = 2
 lto = "fat"
 opt-level = "z" # 即使是 dev 模式也建议优化，否则 async 状态机可能会栈溢出
+
+# littlefs-rust-core translates C unsigned wrap-around (e.g. `lfs_alignup(0xFFFF_FFFF, modulus)`
+# on an erased 0xFF NOR flash sector) directly into `+`, which panics under dev overflow-checks.
+[profile.dev.package."littlefs-rust-core"]
+overflow-checks = false

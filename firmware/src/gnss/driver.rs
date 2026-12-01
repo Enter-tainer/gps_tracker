@@ -89,13 +89,15 @@ impl GnssProtocol for L76kProtocol {
 
     fn build_init_commands(&self, out: &mut [[u8; 64]; 4], lens: &mut [usize; 4]) -> usize {
         // Switch baud to 115200 is handled at startup before calling NMEA init;
-        // configure standard NMEA output rates (GGA, RMC, GSA, GSV) + GPS+BDS+GLONASS
-        let n0 = format_nmea_command(b"PCAS03,1,0,1,1,1,0,0,0,0,0,,,0,0,,,,0", &mut out[0])
-            .unwrap_or(0);
+        // configure proven 14-field $PCAS03 (GGA=1, GSV=1 for 8s sky sniffer, RMC=1, GSA=0),
+        // GPS+BDS+GLONASS ($PCAS04,7), and 1 Hz default fix rate ($PCAS02,1000).
+        let n0 = format_nmea_command(b"PCAS03,1,0,0,1,1,0,0,0,0,0,,,0,0", &mut out[0]).unwrap_or(0);
         let n1 = format_nmea_command(b"PCAS04,7", &mut out[1]).unwrap_or(0);
+        let n2 = format_nmea_command(b"PCAS02,1000", &mut out[2]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
-        2
+        lens[2] = n2;
+        3
     }
 
     fn build_warm_restart(&self, out: &mut [u8; 64]) -> usize {

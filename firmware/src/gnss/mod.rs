@@ -286,14 +286,18 @@ pub async fn gnss_task(mut hw: GnssHw) {
                     &mut rx_dma,
                     &mut tx_dma,
                 );
-                let (_rx, mut tx) = u.split();
+                let (mut rx, mut tx) = u.split();
+                // Wait for L76K AT6558R cold/backup boot UART readiness (first byte or 1200 ms)
+                // so $PCAS01,5 is never dropped before the receiver starts listening at 9600 baud.
+                let mut boot_buf = [0u8; 32];
+                let _ = select(rx.read(&mut boot_buf), Timer::after_millis(1200)).await;
                 let mut cmd_buf = [0u8; 64];
                 if let Some(len) = nmea_stream::format_nmea_command(b"PCAS01,5", &mut cmd_buf) {
                     write_all_uart(&mut tx, &cmd_buf[..len]).await;
-                    Timer::after_millis(100).await;
+                    Timer::after_millis(150).await;
                     write_all_uart(&mut tx, &cmd_buf[..len]).await;
                 }
-                Timer::after_millis(250).await;
+                Timer::after_millis(300).await;
             }
             config.baudrate = baud_to_nrf(proto.caps().target_baud);
         }
