@@ -372,7 +372,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
             Timer::after_millis(50).await;
         }
 
-        if power::is_low_batt_locked() || !power::is_rail_on() {
+        if crate::battery::is_low_battery() {
             want_on = false;
             board::release_v2_oled_pins_hi_z(&mut oled_p);
             power::release(RailLease::Oled).await;
@@ -408,7 +408,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                     .into_buffered_graphics_mode();
 
             let mut init_ok = display.init().is_ok();
-            if !init_ok && !power::is_low_batt_locked() && power::is_rail_on() {
+            if !init_ok {
                 Timer::after_millis(50).await;
                 init_ok = display.init().is_ok();
             }
@@ -427,15 +427,6 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                     render_logo(&mut display);
                     let logo_deadline = Instant::now() + embassy_time::Duration::from_millis(LOGO_DISPLAY_MS);
                     while display_on {
-                        if power::is_low_batt_locked() || !power::is_rail_on() {
-                            if power::is_rail_on() {
-                                turn_display_off(&mut display, &mut display_on);
-                            } else {
-                                display_on = false;
-                            }
-                            current_page = DisplayPage::Main;
-                            break;
-                        }
                         let now = Instant::now();
                         if now >= logo_deadline {
                             break;
@@ -444,11 +435,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                             Either::First(cmd) => {
                                 match cmd {
                                     DisplayCommand::TurnOff => {
-                                        if power::is_rail_on() {
-                                            turn_display_off(&mut display, &mut display_on);
-                                        } else {
-                                            display_on = false;
-                                        }
+                                        turn_display_off(&mut display, &mut display_on);
                                         current_page = DisplayPage::Main;
                                     }
                                     DisplayCommand::SetFindMyAddress(addr) => {
@@ -470,19 +457,9 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 let mut usb_mode = false;
 
                 while display_on {
-                    if power::is_low_batt_locked() || !power::is_rail_on() {
-                        if power::is_rail_on() {
-                            turn_display_off(&mut display, &mut display_on);
-                        }
-                        current_page = DisplayPage::Main;
-                        break;
-                    }
-
                     let elapsed = Instant::now().duration_since(last_activity).as_millis();
                     if elapsed >= DISPLAY_TIMEOUT_MS {
-                        if power::is_rail_on() {
-                            turn_display_off(&mut display, &mut display_on);
-                        }
+                        turn_display_off(&mut display, &mut display_on);
                         current_page = DisplayPage::Main;
                         break;
                     }
@@ -508,10 +485,6 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                     let wait_ms = rem_timeout.min(DISPLAY_UPDATE_INTERVAL_MS);
                     match select(DISPLAY_COMMANDS.receive(), Timer::after_millis(wait_ms)).await {
                         Either::First(cmd) => {
-                            if !power::is_rail_on() {
-                                current_page = DisplayPage::Main;
-                                break;
-                            }
                             handle_command(
                                 cmd,
                                 &mut display,
@@ -531,11 +504,6 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                     }
 
                     while let Ok(cmd) = DISPLAY_COMMANDS.try_receive() {
-                        if !power::is_rail_on() {
-                            display_on = false;
-                            current_page = DisplayPage::Main;
-                            break;
-                        }
                         handle_command(
                             cmd,
                             &mut display,

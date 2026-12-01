@@ -31,7 +31,6 @@ pub const LFS_LOOKAHEAD_SIZE: usize = 64; // 512 blocks per scan pass
 
 struct BusCtx<'a> {
     bus: &'a mut dyn NorFlashBus,
-    write_locked: bool,
 }
 
 unsafe extern "C" fn lfs_read_cb(
@@ -72,12 +71,12 @@ unsafe extern "C" fn lfs_prog_cb(
         return LFS_ERR_IO;
     }
     let ctx = unsafe { &mut *ctx_ptr };
-    if ctx.write_locked {
+    if ctx.bus.is_write_locked() {
         return LFS_ERR_IO;
     }
     let addr = block * FLASH_SECTOR_SIZE + off;
     let slice = unsafe { core::slice::from_raw_parts(buffer, size as usize) };
-    match program_bytes(ctx.bus, addr, slice, ctx.write_locked) {
+    match program_bytes(ctx.bus, addr, slice) {
         Ok(()) => LFS_ERR_OK,
         Err(_) => LFS_ERR_IO,
     }
@@ -92,7 +91,7 @@ unsafe extern "C" fn lfs_erase_cb(c: *const LfsConfig, block: u32) -> i32 {
         return LFS_ERR_IO;
     }
     let ctx = unsafe { &mut *ctx_ptr };
-    if ctx.write_locked {
+    if ctx.bus.is_write_locked() {
         return LFS_ERR_IO;
     }
     let addr = block * FLASH_SECTOR_SIZE;
@@ -268,7 +267,6 @@ impl LfsWorkspace {
     fn with_bus<T>(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         f: impl FnOnce(*mut LfsInner) -> Result<T, NorError>,
     ) -> Result<T, NorError> {
         let ptr = self.inner.get();
@@ -276,7 +274,7 @@ impl LfsWorkspace {
             return Err(NorError::BusError);
         }
         bus.wake_from_dpd()?;
-        let mut ctx = BusCtx { bus, write_locked };
+        let mut ctx = BusCtx { bus };
         let res = {
             unsafe {
                 (*ptr).cfg.context = (&raw mut ctx).cast::<c_void>();
@@ -288,10 +286,25 @@ impl LfsWorkspace {
         res
     }
 
+    fn with_write_bus<T>(
+        self: Pin<&mut Self>,
+        bus: &mut dyn NorFlashBus,
+        f: impl FnOnce(*mut LfsInner) -> Result<T, NorError>,
+    ) -> Result<T, NorError> {
+        if bus.is_write_locked() {
+            return Err(NorError::LowBatteryWriteLocked);
+        }
+        match self.with_bus(bus, f) {
+            Err(NorError::BusError) if bus.is_write_locked() => {
+                Err(NorError::LowBatteryWriteLocked)
+            }
+            other => other,
+        }
+    }
+
     pub fn mount_or_format(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
     ) -> Result<(), NorError> {
         let ptr = self.inner.get();
         bus.wake_from_dpd()?;
@@ -305,7 +318,7 @@ impl LfsWorkspace {
             init_cfg_once(ptr);
         }
 
-        let mut ctx = BusCtx { bus, write_locked };
+        let mut ctx = BusCtx { bus };
         let res = {
             unsafe {
                 (*ptr).cfg.context = (&raw mut ctx).cast::<c_void>();
@@ -315,7 +328,7 @@ impl LfsWorkspace {
             let mount_res = if err == LFS_ERR_OK {
                 Ok(())
             } else if err == LFS_ERR_CORRUPT {
-                if ctx.write_locked {
+                if ctx.bus.is_write_locked() {
                     Err(NorError::LowBatteryWriteLocked)
                 } else {
                     // Only format a genuinely blank chip (blocks 0 & 1 headers all 0xFF).
@@ -331,20 +344,20 @@ impl LfsWorkspace {
                         let fmt_err =
                             unsafe { lfs_format(&raw mut (*ptr).lfs, &raw const (*ptr).cfg) };
                         if fmt_err != LFS_ERR_OK {
-                            Err(map_lfs_err(fmt_err, ctx.write_locked))
+                            Err(map_lfs_err(fmt_err, ctx.bus.is_write_locked()))
                         } else {
                             let m2 =
                                 unsafe { lfs_mount(&raw mut (*ptr).lfs, &raw const (*ptr).cfg) };
                             if m2 == LFS_ERR_OK {
                                 Ok(())
                             } else {
-                                Err(map_lfs_err(m2, ctx.write_locked))
+                                Err(map_lfs_err(m2, ctx.bus.is_write_locked()))
                             }
                         }
                     }
                 }
             } else {
-                Err(map_lfs_err(err, ctx.write_locked))
+                Err(map_lfs_err(err, ctx.bus.is_write_locked()))
             };
 
             if mount_res.is_ok() {
@@ -352,7 +365,7 @@ impl LfsWorkspace {
                     (*ptr).mounted = true;
                 }
                 // Clean up orphaned temp files while flash is already awake in this BusCtx.
-                if !ctx.write_locked {
+                if !ctx.bus.is_write_locked() {
                     for tmp in [b"/_comp.pay\0".as_slice(), b"/_comp.out\0", b"/_fm.tmp\0"] {
                         let _ = unsafe { lfs_remove(&raw mut (*ptr).lfs, tmp.as_ptr()) };
                     }
@@ -367,26 +380,22 @@ impl LfsWorkspace {
     pub fn ensure_ym_dirs(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         year: u16,
         month: u8,
     ) -> Result<(), NorError> {
-        if write_locked {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
         let mut y_buf = [0u8; 8];
         let mut ym_buf = [0u8; 10];
         format_year_dir_cpath(year, &mut y_buf);
         format_ym_dir_cpath(year, month, &mut ym_buf);
 
-        self.with_bus(bus, write_locked, |ptr| unsafe {
+        self.with_write_bus(bus, |ptr| unsafe {
             let e1 = lfs_mkdir(&raw mut (*ptr).lfs, y_buf.as_ptr());
             if e1 != LFS_ERR_OK && e1 != LFS_ERR_EXIST {
-                return Err(map_lfs_err(e1, write_locked));
+                return Err(map_lfs_err(e1, false));
             }
             let e2 = lfs_mkdir(&raw mut (*ptr).lfs, ym_buf.as_ptr());
             if e2 != LFS_ERR_OK && e2 != LFS_ERR_EXIST {
-                return Err(map_lfs_err(e2, write_locked));
+                return Err(map_lfs_err(e2, false));
             }
             Ok(())
         })
@@ -395,24 +404,20 @@ impl LfsWorkspace {
     pub fn append_bytes(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         path_cstr: &[u8],
         data: &[u8],
     ) -> Result<(), NorError> {
         ensure_cstr(path_cstr)?;
-        if write_locked {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
         if data.is_empty() {
             return Ok(());
         }
-        self.with_bus(bus, write_locked, |ptr| unsafe {
+        self.with_write_bus(bus, |ptr| unsafe {
             let flags = lfs_open_flags::LFS_O_WRONLY
                 | lfs_open_flags::LFS_O_CREAT
                 | lfs_open_flags::LFS_O_APPEND;
             let e = open_file_a(ptr, path_cstr, flags);
             if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, write_locked));
+                return Err(map_lfs_err(e, false));
             }
             let w = lfs_file_write(
                 &raw mut (*ptr).lfs,
@@ -422,10 +427,10 @@ impl LfsWorkspace {
             );
             let ce = close_file_a(ptr);
             if w < 0 {
-                return Err(map_lfs_err(w, write_locked));
+                return Err(map_lfs_err(w, false));
             }
             if ce != LFS_ERR_OK {
-                return Err(map_lfs_err(ce, write_locked));
+                return Err(map_lfs_err(ce, false));
             }
             Ok(())
         })
@@ -434,21 +439,17 @@ impl LfsWorkspace {
     pub fn write_new_file(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         path_cstr: &[u8],
         data: &[u8],
     ) -> Result<(), NorError> {
         ensure_cstr(path_cstr)?;
-        if write_locked {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
-        self.with_bus(bus, write_locked, |ptr| unsafe {
+        self.with_write_bus(bus, |ptr| unsafe {
             let flags = lfs_open_flags::LFS_O_WRONLY
                 | lfs_open_flags::LFS_O_CREAT
                 | lfs_open_flags::LFS_O_TRUNC;
             let e = open_file_a(ptr, path_cstr, flags);
             if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, write_locked));
+                return Err(map_lfs_err(e, false));
             }
             let mut w = 0i32;
             if !data.is_empty() {
@@ -461,10 +462,10 @@ impl LfsWorkspace {
             }
             let ce = close_file_a(ptr);
             if w < 0 {
-                return Err(map_lfs_err(w, write_locked));
+                return Err(map_lfs_err(w, false));
             }
             if ce != LFS_ERR_OK {
-                return Err(map_lfs_err(ce, write_locked));
+                return Err(map_lfs_err(ce, false));
             }
             Ok(())
         })
@@ -473,16 +474,14 @@ impl LfsWorkspace {
     pub fn write_file_atomic(
         mut self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         final_cstr: &[u8],
         tmp_cstr: &[u8],
         data: &[u8],
     ) -> Result<(), NorError> {
         ensure_cstr(final_cstr)?;
         ensure_cstr(tmp_cstr)?;
-        self.as_mut()
-            .write_new_file(bus, write_locked, tmp_cstr, data)?;
-        self.rename_path(bus, write_locked, tmp_cstr, final_cstr)
+        self.as_mut().write_new_file(bus, tmp_cstr, data)?;
+        self.rename_path(bus, tmp_cstr, final_cstr)
     }
 
     pub fn read_file_chunk(
@@ -493,7 +492,7 @@ impl LfsWorkspace {
         out: &mut [u8],
     ) -> Result<usize, NorError> {
         ensure_cstr(path_cstr)?;
-        self.with_bus(bus, true, |ptr| unsafe {
+        self.with_bus(bus, |ptr| unsafe {
             let e = open_file_a(ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
             if e != LFS_ERR_OK {
                 return Err(map_lfs_err(e, false));
@@ -531,7 +530,7 @@ impl LfsWorkspace {
 
     pub fn file_size(self: Pin<&mut Self>, bus: &mut dyn NorFlashBus, path_cstr: &[u8]) -> Option<u32> {
         ensure_cstr(path_cstr).ok()?;
-        let res = self.with_bus(bus, true, |ptr| unsafe {
+        let res = self.with_bus(bus, |ptr| unsafe {
             let e = open_file_a(ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
             if e != LFS_ERR_OK {
                 return Err(map_lfs_err(e, false));
@@ -553,7 +552,7 @@ impl LfsWorkspace {
         if ensure_cstr(path_cstr).is_err() {
             return false;
         }
-        self.with_bus(bus, true, |ptr| unsafe {
+        self.with_bus(bus, |ptr| unsafe {
             let e = lfs_stat(&raw mut (*ptr).lfs, path_cstr.as_ptr(), &raw mut (*ptr).info);
             if e == LFS_ERR_OK {
                 Ok(())
@@ -570,7 +569,7 @@ impl LfsWorkspace {
         path_cstr: &[u8],
     ) -> Result<bool, NorError> {
         ensure_cstr(path_cstr)?;
-        self.with_bus(bus, true, |ptr| unsafe {
+        self.with_bus(bus, |ptr| unsafe {
             let e = lfs_stat(&raw mut (*ptr).lfs, path_cstr.as_ptr(), &raw mut (*ptr).info);
             if e == LFS_ERR_OK {
                 Ok(((*ptr).info.type_ as u32) == lfs_type::LFS_TYPE_DIR)
@@ -583,19 +582,15 @@ impl LfsWorkspace {
     pub fn remove_path(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         path_cstr: &[u8],
     ) -> Result<(), NorError> {
         ensure_cstr(path_cstr)?;
-        if write_locked {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
-        self.with_bus(bus, write_locked, |ptr| unsafe {
+        self.with_write_bus(bus, |ptr| unsafe {
             let e = lfs_remove(&raw mut (*ptr).lfs, path_cstr.as_ptr());
             if e == LFS_ERR_OK {
                 Ok(())
             } else {
-                Err(map_lfs_err(e, write_locked))
+                Err(map_lfs_err(e, false))
             }
         })
     }
@@ -603,21 +598,17 @@ impl LfsWorkspace {
     pub fn rename_path(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        write_locked: bool,
         old_cstr: &[u8],
         new_cstr: &[u8],
     ) -> Result<(), NorError> {
         ensure_cstr(old_cstr)?;
         ensure_cstr(new_cstr)?;
-        if write_locked {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
-        self.with_bus(bus, write_locked, |ptr| unsafe {
+        self.with_write_bus(bus, |ptr| unsafe {
             let e = lfs_rename(&raw mut (*ptr).lfs, old_cstr.as_ptr(), new_cstr.as_ptr());
             if e == LFS_ERR_OK {
                 Ok(())
             } else {
-                Err(map_lfs_err(e, write_locked))
+                Err(map_lfs_err(e, false))
             }
         })
     }
@@ -630,7 +621,7 @@ impl LfsWorkspace {
         target_idx: usize,
     ) -> Result<Option<(bool, [u8; 64], usize, u32)>, NorError> {
         ensure_cstr(dir_cstr)?;
-        self.with_bus(bus, true, |ptr| unsafe {
+        self.with_bus(bus, |ptr| unsafe {
             let e = lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, dir_cstr.as_ptr());
             if e != LFS_ERR_OK {
                 return Err(map_lfs_err(e, false));
@@ -705,7 +696,7 @@ impl LfsWorkspace {
                 let mut ym_cstr = [0u8; 10];
                 format_ym_dir_cpath(y, m, &mut ym_cstr);
 
-                let _ = self.as_mut().with_bus(bus, true, |ptr| unsafe {
+                let _ = self.as_mut().with_bus(bus, |ptr| unsafe {
                     if lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, ym_cstr.as_ptr())
                         != LFS_ERR_OK
                     {
@@ -751,7 +742,7 @@ impl LfsWorkspace {
         out: &mut [u16; 16],
     ) -> usize {
         let mut count = 0usize;
-        let _ = self.with_bus(bus, true, |ptr| unsafe {
+        let _ = self.with_bus(bus, |ptr| unsafe {
             if lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, b"/\0".as_ptr()) != LFS_ERR_OK
             {
                 return Ok(());
@@ -787,7 +778,7 @@ impl LfsWorkspace {
         let mut y_cstr = [0u8; 8];
         format_year_dir_cpath(year, &mut y_cstr);
         let mut count = 0usize;
-        let _ = self.with_bus(bus, true, |ptr| unsafe {
+        let _ = self.with_bus(bus, |ptr| unsafe {
             if lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, y_cstr.as_ptr()) != LFS_ERR_OK
             {
                 return Ok(());

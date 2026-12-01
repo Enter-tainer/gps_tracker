@@ -65,8 +65,7 @@ pub struct BoardCaps {
     pub bat_divider_den: u32,
     pub bat_idle_sample_secs: u32,
     pub bat_active_sample_secs: u32,
-    pub flash_write_lock_mv: u16,
-    pub low_batt_shutoff_mv: u16,
+    pub low_batt_mv: u16,
     pub low_batt_recover_mv: u16,
     pub gps_pin5_permanent_hi_z: bool,
 }
@@ -89,8 +88,7 @@ pub const V1_CAPS: BoardCaps = BoardCaps {
     bat_divider_den: 3,
     bat_idle_sample_secs: 60,
     bat_active_sample_secs: 60,
-    flash_write_lock_mv: 0,
-    low_batt_shutoff_mv: 0,
+    low_batt_mv: 0,
     low_batt_recover_mv: 0,
     gps_pin5_permanent_hi_z: false,
 };
@@ -115,8 +113,7 @@ pub const fn v2_caps(is_lc76g_pa: bool) -> BoardCaps {
         bat_divider_den: 1,
         bat_idle_sample_secs: 300,
         bat_active_sample_secs: 30,
-        flash_write_lock_mv: 2750,
-        low_batt_shutoff_mv: 2800,
+        low_batt_mv: 2800,
         low_batt_recover_mv: 3050,
         gps_pin5_permanent_hi_z: is_lc76g_pa,
     }

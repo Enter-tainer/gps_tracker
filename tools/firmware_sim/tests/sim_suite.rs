@@ -1,4 +1,3 @@
-use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -66,8 +65,7 @@ fn test_board_and_gnss_caps_invariants() {
     assert!(v2_lc.has_sw_rail_arbitration);
     assert_eq!(v2_lc.sw_rail_min_off_ms, 1000);
     assert!(v2_lc.gps_pin5_permanent_hi_z);
-    assert_eq!(v2_lc.flash_write_lock_mv, 2750);
-    assert_eq!(v2_lc.low_batt_shutoff_mv, 2800);
+    assert_eq!(v2_lc.low_batt_mv, 2800);
     assert_eq!(v2_lc.low_batt_recover_mv, 3050);
 
     let v2_l76 = v2_caps(false);
@@ -97,38 +95,17 @@ fn test_battery_adc_and_low_voltage_hysteresis() {
     assert!((mv_v2 - 4199.414).abs() < 0.1);
     assert!(estimate_battery_level(mv_v2) > 99.0);
 
-    let mut guard = LowBatteryGuard::new(
-        V2_CAPS.flash_write_lock_mv,
-        V2_CAPS.low_batt_shutoff_mv,
-        V2_CAPS.low_batt_recover_mv,
-    );
-    assert!(!guard.update(3700.0).flash_write_locked);
-    let st = guard.update(2790.0);
-    assert!(st.rail_shutoff_locked);
-    assert!(!st.flash_write_locked);
-    let st = guard.update(2740.0);
-    assert!(st.rail_shutoff_locked);
-    assert!(st.flash_write_locked);
-    let st = guard.update(2900.0);
-    assert!(st.rail_shutoff_locked);
-    assert!(st.flash_write_locked);
-    let st = guard.update(3050.0);
-    assert!(!st.rail_shutoff_locked);
-    assert!(!st.flash_write_locked);
+    let mut guard = LowBatteryGuard::new(V2_CAPS.low_batt_mv, V2_CAPS.low_batt_recover_mv);
+    assert!(!guard.update(3700.0));
+    assert!(guard.update(2790.0));
+    assert!(guard.update(2900.0));
+    assert!(!guard.update(3050.0));
 
     // Boot-seeded guard preserves hysteresis across 2800..3050 mV until >= 3050 mV
-    let mut boot_seeded = LowBatteryGuard::new(
-        V2_CAPS.flash_write_lock_mv,
-        V2_CAPS.low_batt_shutoff_mv,
-        V2_CAPS.low_batt_recover_mv,
-    );
-    boot_seeded.seed(true, true);
-    let st = boot_seeded.update(2850.0);
-    assert!(st.flash_write_locked);
-    assert!(st.rail_shutoff_locked);
-    let st = boot_seeded.update(3050.0);
-    assert!(!st.flash_write_locked);
-    assert!(!st.rail_shutoff_locked);
+    let mut boot_seeded = LowBatteryGuard::new(V2_CAPS.low_batt_mv, V2_CAPS.low_batt_recover_mv);
+    boot_seeded.seed(true);
+    assert!(boot_seeded.update(2850.0));
+    assert!(!boot_seeded.update(3050.0));
 }
 
 // =========================================================================
@@ -274,18 +251,9 @@ fn test_rail_core_arbitration_and_off_time() {
         rail.plan_acquire(RailLease::Gps, 2500),
         AcquirePlan::PowerOnAfterWait { wait_ms: 700 }
     );
-
-    rail.commit_acquire(RailLease::Gps);
-    rail.set_low_batt_gate(true);
     assert_eq!(
-        rail.plan_acquire(RailLease::Oled, 3000),
-        AcquirePlan::DeniedLowBattery
-    );
-    assert!(rail.set_low_batt_locked(true, 4000));
-    assert!(!rail.is_rail_on());
-    assert_eq!(
-        rail.plan_acquire(RailLease::Oled, 6000),
-        AcquirePlan::DeniedLowBattery
+        rail.plan_acquire(RailLease::Gps, 3200),
+        AcquirePlan::PowerOnAfterWait { wait_ms: 0 }
     );
 }
 
@@ -585,6 +553,7 @@ struct SimNorFlash {
     mem: Vec<u8>,
     in_dpd: bool,
     wel: bool,
+    write_locked: bool,
     fail_next_prog: bool,
     dpd_transitions: u32,
     wake_transitions: u32,
@@ -596,6 +565,7 @@ impl SimNorFlash {
             mem: vec![0xFFu8; FLASH_TOTAL_BYTES as usize],
             in_dpd: true,
             wel: false,
+            write_locked: false,
             fail_next_prog: false,
             dpd_transitions: 0,
             wake_transitions: 0,
@@ -604,6 +574,10 @@ impl SimNorFlash {
 }
 
 impl NorFlashBus for SimNorFlash {
+    fn is_write_locked(&self) -> bool {
+        self.write_locked
+    }
+
     fn wake_from_dpd(&mut self) -> Result<(), NorError> {
         self.in_dpd = false;
         self.wake_transitions += 1;
@@ -690,16 +664,11 @@ impl NorFlashBus for SimNorFlash {
 struct SimCompactEnv<'a> {
     lfs: Pin<&'a mut LfsWorkspace>,
     bus: &'a mut SimNorFlash,
-    write_locked: RefCell<bool>,
     lock_after_reads: Option<u32>,
     reads_seen: u32,
 }
 
 impl<'a> CompactFs for SimCompactEnv<'a> {
-    fn is_write_locked(&self) -> bool {
-        *self.write_locked.borrow()
-    }
-
     async fn read_chunk(
         &mut self,
         path_cstr: &[u8],
@@ -709,7 +678,7 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         self.reads_seen += 1;
         if let Some(limit) = self.lock_after_reads {
             if self.reads_seen >= limit {
-                *self.write_locked.borrow_mut() = true;
+                self.bus.write_locked = true;
             }
         }
         let res = self.lfs.as_mut().read_file_chunk(self.bus, path_cstr, offset, out);
@@ -722,14 +691,10 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         path_cstr: &[u8],
         f: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), NorError>) -> R,
     ) -> Result<R, NorError> {
-        let locked = *self.write_locked.borrow();
-        if locked {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
         let bus = &mut *self.bus;
         let mut lfs = self.lfs.as_mut();
         let mut flush = |bytes: &[u8]| -> Result<(), NorError> {
-            let res = lfs.as_mut().append_bytes(bus, locked, path_cstr, bytes);
+            let res = lfs.as_mut().append_bytes(bus, path_cstr, bytes);
             assert!(bus.in_dpd);
             res
         };
@@ -737,15 +702,13 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
     }
 
     async fn write_new_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
-        let locked = *self.write_locked.borrow();
-        let res = self.lfs.as_mut().write_new_file(self.bus, locked, path_cstr, data);
+        let res = self.lfs.as_mut().write_new_file(self.bus, path_cstr, data);
         assert!(self.bus.in_dpd);
         res
     }
 
     async fn remove(&mut self, path_cstr: &[u8]) -> Result<(), NorError> {
-        let locked = *self.write_locked.borrow();
-        let res = self.lfs.as_mut().remove_path(self.bus, locked, path_cstr);
+        let res = self.lfs.as_mut().remove_path(self.bus, path_cstr);
         assert!(self.bus.in_dpd);
         res
     }
@@ -766,17 +729,16 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         _month: u8,
         _day: u8,
     ) -> Result<(), NorError> {
-        let locked = *self.write_locked.borrow();
         if self.lfs.as_mut().exists(self.bus, dst_cstr) {
-            let _ = self.lfs.as_mut().remove_path(self.bus, locked, tmp_out_cstr);
-            let _ = self.lfs.as_mut().remove_path(self.bus, locked, tmp_pay_cstr);
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
             return Err(NorError::AlreadyExists);
         }
         self.lfs
             .as_mut()
-            .rename_path(self.bus, locked, tmp_out_cstr, dst_cstr)?;
-        let _ = self.lfs.as_mut().remove_path(self.bus, locked, tmp_pay_cstr);
-        match self.lfs.as_mut().remove_path(self.bus, locked, src_cstr) {
+            .rename_path(self.bus, tmp_out_cstr, dst_cstr)?;
+        let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+        match self.lfs.as_mut().remove_path(self.bus, src_cstr) {
             Ok(()) | Err(NorError::NotFound) => Ok(()),
             Err(e) => Err(e),
         }
@@ -789,8 +751,7 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         _month: u8,
         _day: u8,
     ) -> Result<(), NorError> {
-        let locked = *self.write_locked.borrow();
-        self.lfs.as_mut().remove_path(self.bus, locked, src_cstr)
+        self.lfs.as_mut().remove_path(self.bus, src_cstr)
     }
 
     async fn yield_now(&mut self) {
@@ -802,26 +763,26 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
 fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
     let mut bus = SimNorFlash::new();
     let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
-    lfs_box.as_mut().mount_or_format(&mut bus, false).unwrap();
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
     assert!(bus.in_dpd);
 
     // 1. Over 150 daily track files (>128 limit of old custom NOR store)
     lfs_box
         .as_mut()
-        .ensure_ym_dirs(&mut bus, false, 2026, 1)
+        .ensure_ym_dirs(&mut bus, 2026, 1)
         .unwrap();
     for idx in 1u16..=155 {
         let m = (((idx - 1) / 28) + 1) as u8;
         let d = (((idx - 1) % 28) + 1) as u8;
         lfs_box
             .as_mut()
-            .ensure_ym_dirs(&mut bus, false, 2026, m)
+            .ensure_ym_dirs(&mut bus, 2026, m)
             .unwrap();
         let mut cpath = [0u8; 32];
         let clen = format_track_cpath(2026, m, d, b"gpsl0", &mut cpath);
         lfs_box
             .as_mut()
-            .write_new_file(&mut bus, false, &cpath[..clen + 1], b"GPSL0\0\0\0test")
+            .write_new_file(&mut bus, &cpath[..clen + 1], b"GPSL0\0\0\0test")
             .unwrap();
     }
 
@@ -829,7 +790,7 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
     let mut lfs_reloaded = Box::pin(LfsWorkspace::new_zeroed());
     lfs_reloaded
         .as_mut()
-        .mount_or_format(&mut bus, false)
+        .mount_or_format(&mut bus)
         .unwrap();
     assert!(lfs_reloaded
         .as_mut()
@@ -841,7 +802,7 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
     keys[67] = 0x99;
     lfs_reloaded
         .as_mut()
-        .write_file_atomic(&mut bus, false, b"/FINDMY.KEY\0", b"/_fm.tmp\0", &keys)
+        .write_file_atomic(&mut bus, b"/FINDMY.KEY\0", b"/_fm.tmp\0", &keys)
         .unwrap();
     let mut rk = [0u8; 68];
     assert_eq!(
@@ -863,11 +824,12 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
         None
     );
 
-    // <2.75V write lock rejects writes/erases while reads still succeed!
+    // Low-battery write lock rejects writes/erases while reads still succeed!
+    bus.write_locked = true;
     assert_eq!(
         lfs_reloaded
             .as_mut()
-            .append_bytes(&mut bus, true, b"/2026/01/20260101.gpsl0\0", b"x"),
+            .append_bytes(&mut bus, b"/2026/01/20260101.gpsl0\0", b"x"),
         Err(NorError::LowBatteryWriteLocked)
     );
     let mut rbuf = [0u8; 8];
@@ -879,12 +841,13 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
         8
     );
     assert_eq!(&rbuf, b"GPSL0\0\0\0");
+    bus.write_locked = false;
 
     // Verify close_file_a() error recovery does NOT leave file_a leaked in lfs.mlist
     bus.fail_next_prog = true;
     let err = lfs_reloaded
         .as_mut()
-        .append_bytes(&mut bus, false, b"/2026/01/20260102.gpsl0\0", b"fail")
+        .append_bytes(&mut bus, b"/2026/01/20260102.gpsl0\0", b"fail")
         .unwrap_err();
     assert_eq!(err, NorError::BusError);
     assert_eq!(
@@ -896,7 +859,7 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
     );
     lfs_reloaded
         .as_mut()
-        .write_new_file(&mut bus, false, b"/2026/01/20260103.gpsl0\0", b"recovered")
+        .write_new_file(&mut bus, b"/2026/01/20260103.gpsl0\0", b"recovered")
         .unwrap();
     assert_eq!(bus.dpd_transitions, bus.wake_transitions);
 
@@ -905,7 +868,7 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
     bus.mem[1] = 0x55;
     bus.mem[FLASH_SECTOR_SIZE as usize] = 0xAA;
     let mut corrupt_ws = Box::pin(LfsWorkspace::new_zeroed());
-    let mount_err = corrupt_ws.as_mut().mount_or_format(&mut bus, false).unwrap_err();
+    let mount_err = corrupt_ws.as_mut().mount_or_format(&mut bus).unwrap_err();
     assert!(matches!(mount_err, NorError::FsCorrupt(_)));
     assert_eq!(bus.mem[0], 0xAA);
 }
@@ -914,7 +877,7 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
 fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
     let mut bus = SimNorFlash::new();
     let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
-    lfs_box.as_mut().mount_or_format(&mut bus, false).unwrap();
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
 
     // Write yesterday's 2026-11-28 GPZ (600 points -> spans multi-page read/write & triggers yields)
     let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
@@ -940,16 +903,16 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
 
     lfs_box
         .as_mut()
-        .ensure_ym_dirs(&mut bus, false, 2026, 11)
+        .ensure_ym_dirs(&mut bus, 2026, 11)
         .unwrap();
     lfs_box
         .as_mut()
-        .write_new_file(&mut bus, false, b"/2026/11/20261128.gpz\0", &gpz_bytes)
+        .write_new_file(&mut bus, b"/2026/11/20261128.gpz\0", &gpz_bytes)
         .unwrap();
     // Write today's 2026-11-29 GPZ -> MUST NOT be compacted when today == (2026, 11, 29)!
     lfs_box
         .as_mut()
-        .write_new_file(&mut bus, false, b"/2026/11/20261129.gpz\0", &gpz_bytes[..64])
+        .write_new_file(&mut bus, b"/2026/11/20261129.gpz\0", &gpz_bytes[..64])
         .unwrap();
 
     // Find oldest pending GPZ strictly before 2026-11-29 (and ascending skip semantics via after_ymd)
@@ -972,7 +935,6 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         let mut env = SimCompactEnv {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
-            write_locked: RefCell::new(false),
             lock_after_reads: None,
             reads_seen: 0,
         };
@@ -1039,17 +1001,16 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         None
     );
 
-    // Test low-battery abort mid-Pass 2 leaves source .gpz intact and cleans temp files!
+    // Test low-battery abort mid-Pass 2 leaves source .gpz intact!
     lfs_box
         .as_mut()
-        .write_new_file(&mut bus, false, b"/2026/11/20261127.gpz\0", &gpz_bytes)
+        .write_new_file(&mut bus, b"/2026/11/20261127.gpz\0", &gpz_bytes)
         .unwrap();
     let pass1_reads = (gpz_bytes.len() as u32).div_ceil(256) + 1;
     let res = {
         let mut env = SimCompactEnv {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
-            write_locked: RefCell::new(false),
             lock_after_reads: Some(pass1_reads + 2),
             reads_seen: 0,
         };

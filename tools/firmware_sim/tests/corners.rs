@@ -95,45 +95,29 @@ fn battery_ema_slow_and_fast_steps() {
 
 #[test]
 fn low_battery_guard_strict_thresholds() {
-    let mut guard = LowBatteryGuard::new(2750, 2800, 3050);
-    assert!(!guard.update(4200.0).flash_write_locked);
-    assert!(!guard.state().rail_shutoff_locked);
+    let mut guard = LowBatteryGuard::new(2800, 3050);
+    assert!(!guard.update(4200.0));
+    assert!(!guard.is_low());
 
-    // Thresholds are strict `<`: 2750 itself does not lock flash, 2800 itself
-    // does not cut the rail (an ADC reading of exactly the threshold is legal).
-    let mut at_flash = LowBatteryGuard::new(2750, 2800, 3050);
-    assert!(!at_flash.update(2750.0).flash_write_locked);
-    assert!(at_flash.state().rail_shutoff_locked);
-    let mut at_rail = LowBatteryGuard::new(2750, 2800, 3050);
-    assert!(!at_rail.update(2800.0).rail_shutoff_locked);
+    // Threshold is strict `<`: 2800 itself does not trip low-battery.
+    let mut at_edge = LowBatteryGuard::new(2800, 3050);
+    assert!(!at_edge.update(2800.0));
 
-    // Below both thresholds locks both, independently at their own edges.
-    let state = guard.update(2740.0);
-    assert!(state.flash_write_locked && state.rail_shutoff_locked);
-    // 2760..2800: rail locked, flash not (re-checked on a fresh guard).
-    let mut mid = LowBatteryGuard::new(2750, 2800, 3050);
-    let state = mid.update(2760.0);
-    assert!(!state.flash_write_locked);
-    assert!(state.rail_shutoff_locked);
-    // Hysteresis: between the shutoff and the recovery voltage nothing unlocks.
-    let mut recovering = LowBatteryGuard::new(2750, 2800, 3050);
-    assert!(recovering.update(2700.0).flash_write_locked);
-    assert!(recovering.update(3049.0).flash_write_locked);
-    assert!(!recovering.update(3050.0).flash_write_locked);
-    assert!(!recovering.state().rail_shutoff_locked);
+    // Below threshold enters low-battery and stays latched until >= recovery voltage.
+    assert!(guard.update(2790.0));
+    assert!(guard.update(3049.0));
+    assert!(!guard.update(3050.0));
+    assert!(!guard.is_low());
 }
 
 #[test]
 fn low_battery_guard_seeded_state_and_recovery() {
-    let mut guard = LowBatteryGuard::new(2750, 2800, 3050);
-    guard.seed(true, false);
-    // A seed survives readings that are neither below a threshold nor at recovery.
-    let state = guard.update(3000.0);
-    assert!(state.flash_write_locked);
-    assert!(!state.rail_shutoff_locked);
-    // Recovery releases both, whatever the seed said.
-    let state = guard.update(3050.0);
-    assert!(!state.flash_write_locked && !state.rail_shutoff_locked);
+    let mut guard = LowBatteryGuard::new(2800, 3050);
+    guard.seed(true);
+    // A seed survives readings between the trip and recovery thresholds.
+    assert!(guard.update(3000.0));
+    // Recovery releases it.
+    assert!(!guard.update(3050.0));
 }
 
 // --- power rail --------------------------------------------------------------
@@ -145,8 +129,6 @@ fn rail_core_disabled_revision_ignores_arbitration() {
     rail.commit_acquire(RailLease::Gps);
     assert!(rail.is_rail_on());
     assert_eq!(rail.release(RailLease::Gps, 10), ReleasePlan::KeepOn);
-    // v1 has no rail cut, so even a low-battery lock cannot tear it down.
-    assert!(!rail.set_low_batt_locked(true, 20));
     assert!(rail.is_rail_on());
     assert_eq!(rail.plan_acquire(RailLease::Oled, 30), AcquirePlan::AlreadyOn);
 }
@@ -165,7 +147,7 @@ fn rail_core_min_off_window_and_release_plans() {
     assert_eq!(rail.release(RailLease::Gps, 500), ReleasePlan::KeepOn);
     // Last lease: power off at 900 ms, which starts the off window.
     assert_eq!(rail.release(RailLease::Oled, 900), ReleasePlan::PowerOff);
-    assert!(!rail.is_rail_on());
+    assert!(!rail.is_rail_on() && !rail.any_lease_held());
     // 300 ms into a 1000 ms window -> 700 ms remain; after the window, no wait.
     assert_eq!(
         rail.plan_acquire(RailLease::Gps, 1200),
@@ -181,43 +163,6 @@ fn rail_core_min_off_window_and_release_plans() {
         rail.plan_acquire(RailLease::Gps, 2000),
         AcquirePlan::PowerOnAfterWait { wait_ms: 500 }
     );
-}
-
-#[test]
-fn rail_core_low_battery_teardown_and_gate() {
-    let mut rail = RailCore::new(true, 1000, true);
-    rail.commit_acquire(RailLease::Gps);
-    rail.commit_acquire(RailLease::Oled);
-    // Low battery tears the rail down immediately and drops every lease.
-    assert!(rail.set_low_batt_locked(true, 5000));
-    assert!(!rail.is_rail_on() && !rail.any_lease_held());
-    assert_eq!(
-        rail.plan_acquire(RailLease::Gps, 6000),
-        AcquirePlan::DeniedLowBattery
-    );
-    // Recovering clears the gate; the off window from the teardown has long
-    // expired by 7500 ms, so nothing waits.
-    assert!(!rail.set_low_batt_locked(false, 7000));
-    assert_eq!(
-        rail.plan_acquire(RailLease::Gps, 7500),
-        AcquirePlan::PowerOnAfterWait { wait_ms: 0 }
-    );
-    // The window still applies while it is running: off at 8000, probe at 8300.
-    rail.record_off_timestamp(8000);
-    assert_eq!(
-        rail.plan_acquire(RailLease::Gps, 8300),
-        AcquirePlan::PowerOnAfterWait { wait_ms: 700 }
-    );
-    // `set_low_batt_gate` blocks acquire without tearing down an active rail.
-    rail.commit_acquire(RailLease::Gps);
-    rail.set_low_batt_gate(true);
-    assert_eq!(
-        rail.plan_acquire(RailLease::Oled, 8000),
-        AcquirePlan::DeniedLowBattery
-    );
-    assert!(rail.is_rail_on() && rail.is_gps_held());
-    rail.set_low_batt_gate(false);
-    assert_eq!(rail.plan_acquire(RailLease::Oled, 8100), AcquirePlan::AlreadyOn);
 }
 
 // --- UTC date rollover (daily GPZ file naming) --------------------------------

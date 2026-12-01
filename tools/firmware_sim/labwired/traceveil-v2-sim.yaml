@@ -1,9 +1,9 @@
 # Traceveil v2 board in the simulator: same chip descriptor as the v1 sim board,
 # plus a driven battery-divider part on SAADC channel 7 (P0.31, AIN7).
 #
-# v2 is the revision with the low-voltage protection (caps: flash write lock
-# < 2750 mV, 3.3V_SW shutoff < 2800 mV, recover >= 3050 mV) and the boot-time
-# battery sample, so the battery scenarios run against this board.
+# v2 is the revision with the low-voltage protection (caps: low_batt < 2800 mV,
+# recover >= 3050 mV) and the boot-time battery sample, so the battery scenarios
+# run against this board.
 #
 # The part is a `labwired.part/v1` pack so the bench can drive the battery
 # terminal voltage by name:

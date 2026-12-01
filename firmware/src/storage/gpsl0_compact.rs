@@ -29,7 +29,6 @@ pub struct CompactStats {
 
 #[allow(async_fn_in_trait)]
 pub trait CompactFs {
-    fn is_write_locked(&self) -> bool;
     async fn read_chunk(&mut self, path_cstr: &[u8], offset: u32, out: &mut [u8]) -> Result<usize, NorError>;
     async fn with_append_session<R>(
         &mut self,
@@ -116,10 +115,6 @@ pub async fn compact_gpz_file<F: CompactFs>(
     month: u8,
     day: u8,
 ) -> Result<CompactStats, NorError> {
-    if fs.is_write_locked() {
-        return Err(NorError::LowBatteryWriteLocked);
-    }
-
     let mut src_buf = [0u8; 32];
     let src_len = format_track_cpath(year, month, day, b"gpz", &mut src_buf);
     let src = &src_buf[..src_len + 1];
@@ -179,10 +174,6 @@ pub async fn compact_gpz_file<F: CompactFs>(
     }
 
     // --- Pass 2: StreamingEncoderV3 -> /_comp.pay (4 KiB staged flushes) ---
-    if fs.is_write_locked() {
-        return Err(NorError::LowBatteryWriteLocked);
-    }
-
     let opts = StreamV3Options::from_scan(&scanner);
     if encoder.reset(opts).is_err() {
         return Err(NorError::FsCorrupt(-22));
@@ -207,11 +198,6 @@ pub async fn compact_gpz_file<F: CompactFs>(
     offset = 0;
 
     loop {
-        if fs.is_write_locked() {
-            let _ = fs.remove(COMP_PAY_TMP).await;
-            return Err(NorError::LowBatteryWriteLocked);
-        }
-
         let n = match fs.read_chunk(src, offset, &mut chunk).await {
             Ok(n) => n,
             Err(e) => {
@@ -226,11 +212,6 @@ pub async fn compact_gpz_file<F: CompactFs>(
 
         let mut pos = 0usize;
         while pos < n {
-            if fs.is_write_locked() {
-                let _ = fs.remove(COMP_PAY_TMP).await;
-                return Err(NorError::LowBatteryWriteLocked);
-            }
-
             let session_res = fs
                 .with_append_session(COMP_PAY_TMP, |flush| -> Result<(), NorError> {
                     let mut sink = StageSink {
@@ -323,11 +304,6 @@ pub async fn compact_gpz_file<F: CompactFs>(
     }
 
     // --- Pass 3: Assemble HeaderV2 + BlockIndexV2 + payload -> /_comp.out -> atomic finalize ---
-    if fs.is_write_locked() {
-        let _ = fs.remove(COMP_PAY_TMP).await;
-        return Err(NorError::LowBatteryWriteLocked);
-    }
-
     let mut hdr = encoder.make_header(&entries[..n_entries]);
     let mut hdr_buf = [0u8; 832];
     let mut hdr_sink = SliceSink::new(&mut hdr_buf);
@@ -344,12 +320,6 @@ pub async fn compact_gpz_file<F: CompactFs>(
 
     let mut pay_off: u32 = 0;
     loop {
-        if fs.is_write_locked() {
-            let _ = fs.remove(COMP_PAY_TMP).await;
-            let _ = fs.remove(COMP_OUT_TMP).await;
-            return Err(NorError::LowBatteryWriteLocked);
-        }
-
         let n = match fs.read_chunk(COMP_PAY_TMP, pay_off, stage_buf).await {
             Ok(n) => n,
             Err(e) => {

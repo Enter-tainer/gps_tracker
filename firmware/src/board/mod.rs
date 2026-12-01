@@ -253,18 +253,6 @@ pub fn i2c_bus_clear_imu(imu: &mut AonImuPeripherals) -> bool {
     i2c_bus_clear_pins(&mut imu.sda, &mut imu.scl, "TWISPI0")
 }
 
-/// Emergency fallback: force-disable `UARTE0` and `TWIM1` before cutting `3.3V_SW` so
-/// active peripheral PSEL overrides cannot back-power `GPS_TX` or hang.
-#[cfg(feature = "board-v2")]
-pub fn force_disable_sw_peripherals() {
-    nrf_pac::UARTE0
-        .enable()
-        .write(|w| w.set_enable(nrf_pac::uarte::vals::Enable::Disabled));
-    nrf_pac::TWIM1
-        .enable()
-        .write(|w| w.set_enable(nrf_pac::twim::vals::Enable::Disabled));
-}
-
 /// Log PIN_CNF audit of all v2 cross-rail pins and `3.3V_SW` peripherals derived from `Board`.
 #[cfg(feature = "board-v2")]
 pub fn audit_v2_sleep_pins(pins: &V2AuditPins) -> bool {

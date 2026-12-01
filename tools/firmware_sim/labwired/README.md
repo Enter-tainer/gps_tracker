@@ -341,9 +341,9 @@ fly, so they cannot drift from `gen_nmea_script.py`):
 | `jump_back` | NMEA time steps -2 h after sample 12 | the same rejection; no post-jump point is stored |
 | `battery` | emulator has no battery divider, so SAADC reads 0 | boot reports `bare/unpopulated divider -> VBAT=N/A` and tracking still starts |
 | `vbat_normal` | **v2 build** + `vbat_sim` analog part driving 3900 mV on AIN7 | boot reads ~3899 mV through the 1:1 divider, no locks, tracking starts |
-| `vbat_low` | same board, 2700 mV | boot locks flash writes and the rail gate; nothing is powered and no tracking |
-| `vbat_drop` | 3900 mV then 2700 mV after 5 s | debounce trips, flash writes locked, `3.3V_SW OFF` (graceful release; the 1 s `force-cutting` fallback is the other acceptable outcome) |
-| `vbat_recover` | healthy, sag at 5 s, back to 3200 mV at 180 s | locks around 120 s, then `flash_lock=false` and `3.3V_SW ON` once the filtered voltage clears 3050 mV |
+| `vbat_low` | same board, 2700 mV | boot enters low-battery mode (`low_batt=true`); nothing is powered and no tracking |
+| `vbat_drop` | 3900 mV then 2700 mV after 5 s | EMA drops below 2800 mV, `low_batt=true`, GNSS releases lease and `3.3V_SW OFF` |
+| `vbat_recover` | healthy, sag at 5 s, back to 3200 mV at 180 s | enters low-battery mode around 90 s, then `low_batt=false` and `3.3V_SW ON` once the filtered voltage clears 3050 mV |
 
 The battery voltage is injected through `traceveil-v2-sim.yaml`: an inline
 `labwired.part/v1` pack (`vbat_sim`, an `analog_source` with a `terminal_mv`

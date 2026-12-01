@@ -14,8 +14,6 @@ pub enum AcquirePlan {
     AlreadyOn,
     /// Rail is OFF and may be turned ON after `wait_ms` (for LC76G >= 1000 ms off-time rule).
     PowerOnAfterWait { wait_ms: u32 },
-    /// Denied because battery is in low-voltage shutoff lock (< 2.80 V, recovers >= 3.05 V).
-    DeniedLowBattery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +31,6 @@ pub struct RailCore {
     gps_held: bool,
     oled_held: bool,
     rail_on: bool,
-    low_batt_locked: bool,
     last_off_ms: Option<u64>,
 }
 
@@ -45,7 +42,6 @@ impl RailCore {
             gps_held: false,
             oled_held: false,
             rail_on: initially_on,
-            low_batt_locked: false,
             last_off_ms: None,
         }
     }
@@ -69,19 +65,11 @@ impl RailCore {
         self.gps_held || self.oled_held
     }
 
-    #[allow(dead_code)]
-    pub const fn is_low_batt_locked(&self) -> bool {
-        self.low_batt_locked
-    }
-
     /// Compute the plan for acquiring `lease` at `now_ms`.
     /// Call `commit_acquire(lease)` once waiting & pin power-on finish.
     pub fn plan_acquire(&self, lease: RailLease, now_ms: u64) -> AcquirePlan {
         if !self.arbitration_enabled {
             return AcquirePlan::AlreadyOn;
-        }
-        if self.low_batt_locked {
-            return AcquirePlan::DeniedLowBattery;
         }
         if self.rail_on {
             return AcquirePlan::AlreadyOn;
@@ -132,24 +120,5 @@ impl RailCore {
     /// Record final `last_off_ms` timestamp (called after discharge delay completes).
     pub fn record_off_timestamp(&mut self, now_ms: u64) {
         self.last_off_ms = Some(now_ms);
-    }
-
-    /// Gate future `plan_acquire` calls without tearing down active leases yet.
-    pub fn set_low_batt_gate(&mut self, locked: bool) {
-        self.low_batt_locked = locked;
-    }
-
-    /// Update low-battery lock state. Returns `true` if the rail must be shut off immediately.
-    pub fn set_low_batt_locked(&mut self, locked: bool, now_ms: u64) -> bool {
-        self.low_batt_locked = locked;
-        if locked && self.arbitration_enabled && self.rail_on {
-            self.gps_held = false;
-            self.oled_held = false;
-            self.rail_on = false;
-            self.last_off_ms = Some(now_ms);
-            true
-        } else {
-            false
-        }
     }
 }

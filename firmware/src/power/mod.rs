@@ -2,7 +2,6 @@ pub mod core;
 
 pub use self::core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
 
-use ::core::sync::atomic::{AtomicBool, Ordering};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::peripherals;
 use embassy_nrf::Peri;
@@ -43,67 +42,39 @@ static RAIL_MUTEX: Mutex<CriticalSectionRawMutex, RailState> = Mutex::new(RailSt
     ),
 });
 
-static RAIL_ON_FLAG: AtomicBool = AtomicBool::new(!BOARD_CAPS.has_sw_rail_arbitration);
-static LOW_BATT_LOCK_FLAG: AtomicBool = AtomicBool::new(false);
-
 /// Initialize `3.3V_SW` enable pin once at startup (`board-v1`: HIGH, `board-v2`: LOW).
 #[cfg(feature = "board-v1")]
 pub fn init(v3v3_en: Peri<'static, peripherals::P0_13>) {
     let pin = Output::new(v3v3_en, Level::High, OutputDrive::Standard);
     let mut st = defmt::unwrap!(RAIL_MUTEX.try_lock());
     st.pin = Some(pin);
-    RAIL_ON_FLAG.store(true, Ordering::Relaxed);
 }
 
 /// Initialize `3.3V_SW` enable pin and derived cross-rail audit pins once at startup (`board-v2`).
 #[cfg(feature = "board-v2")]
 pub fn init(v3v3_sw_en: Peri<'static, peripherals::P0_13>, audit_pins: V2AuditPins) {
     let pin = Output::new(v3v3_sw_en, Level::Low, OutputDrive::Standard);
-    {
-        let mut st = defmt::unwrap!(RAIL_MUTEX.try_lock());
-        st.pin = Some(pin);
-        st.audit_pins = Some(audit_pins);
-        if BOARD_CAPS.oled_discharge_ms > 0 {
-            if let Some(audit) = st.audit_pins {
-                audit.release_cross_rail_hi_z();
-                audit.drive_oled_low_for_discharge();
-                cortex_m::asm::delay(64_000 * 50); // ~50 ms discharge of warm-boot charge
-                audit.release_oled_hi_z();
-            }
+    let mut st = defmt::unwrap!(RAIL_MUTEX.try_lock());
+    st.pin = Some(pin);
+    st.audit_pins = Some(audit_pins);
+    if BOARD_CAPS.oled_discharge_ms > 0 {
+        if let Some(audit) = st.audit_pins {
+            audit.release_cross_rail_hi_z();
+            audit.drive_oled_low_for_discharge();
+            cortex_m::asm::delay(64_000 * 50); // ~50 ms discharge of warm-boot charge
+            audit.release_oled_hi_z();
         }
-        st.core.record_off_timestamp(Instant::now().as_millis());
     }
-    RAIL_ON_FLAG.store(false, Ordering::Relaxed);
-}
-
-#[allow(dead_code)]
-pub fn is_rail_on() -> bool {
-    RAIL_ON_FLAG.load(Ordering::Acquire)
-}
-
-#[allow(dead_code)]
-pub fn is_low_batt_locked() -> bool {
-    LOW_BATT_LOCK_FLAG.load(Ordering::Acquire)
-}
-
-/// Non-blocking low-battery gate: immediately blocks any future or in-flight `acquire()`,
-/// while letting active `Gps` / `Oled` tasks cleanly shut down UARTE/TWIM before `3.3V_SW` drops.
-#[allow(dead_code)]
-pub fn set_low_batt_lock_gate(locked: bool) {
-    LOW_BATT_LOCK_FLAG.store(locked, Ordering::Release);
-    if let Ok(mut st) = RAIL_MUTEX.try_lock() {
-        st.core.set_low_batt_gate(locked);
-    }
+    st.core.record_off_timestamp(Instant::now().as_millis());
 }
 
 /// Acquire `3.3V_SW` for `lease` (`Gps` or `Oled`).
 /// Serialized by `RAIL_MUTEX` so concurrent leases never race against off-time or discharge.
 pub async fn acquire(lease: RailLease) -> Result<RailAcquireOutcome, RailError> {
-    if is_low_batt_locked() {
+    if crate::battery::is_low_battery() {
         return Err(RailError::LowBattery);
     }
     let mut st = RAIL_MUTEX.lock().await;
-    st.core.set_low_batt_gate(is_low_batt_locked());
     if !st.core.arbitration_enabled {
         st.core.commit_acquire(lease);
         return Ok(RailAcquireOutcome::AlreadyOn);
@@ -111,7 +82,6 @@ pub async fn acquire(lease: RailLease) -> Result<RailAcquireOutcome, RailError> 
 
     let now_ms = Instant::now().as_millis();
     match st.core.plan_acquire(lease, now_ms) {
-        AcquirePlan::DeniedLowBattery => Err(RailError::LowBattery),
         AcquirePlan::AlreadyOn => {
             st.core.commit_acquire(lease);
             Ok(RailAcquireOutcome::AlreadyOn)
@@ -121,16 +91,14 @@ pub async fn acquire(lease: RailLease) -> Result<RailAcquireOutcome, RailError> 
                 defmt::debug!("3.3V_SW min off-time wait: {} ms", wait_ms);
                 Timer::after_millis(wait_ms as u64).await;
             }
-            if is_low_batt_locked() {
-                st.core.set_low_batt_gate(true);
-                defmt::warn!("3.3V_SW acquire aborted: low battery locked during min off-time wait");
+            if crate::battery::is_low_battery() {
+                defmt::warn!("3.3V_SW acquire aborted: low battery during min off-time wait");
                 return Err(RailError::LowBattery);
             }
             if let Some(pin) = st.pin.as_mut() {
                 pin.set_high();
             }
             st.core.commit_acquire(lease);
-            RAIL_ON_FLAG.store(true, Ordering::Release);
             Timer::after_millis(15).await;
             defmt::info!("3.3V_SW ON (lease={:?})", defmt::Debug2Format(&lease));
             Ok(RailAcquireOutcome::PoweredOn)
@@ -157,28 +125,6 @@ pub async fn release(lease: RailLease) {
     }
 }
 
-/// Update `RailCore` gate state and, if `locked == true` after the graceful shutdown window,
-/// force-disable active cross-rail peripherals and cut `3.3V_SW`.
-pub async fn sync_low_batt_lock(locked: bool, force_cut_if_on: bool) {
-    LOW_BATT_LOCK_FLAG.store(locked, Ordering::Release);
-    let mut st = RAIL_MUTEX.lock().await;
-    let now_ms = Instant::now().as_millis();
-    if !locked {
-        st.core.set_low_batt_gate(false);
-        return;
-    }
-    if force_cut_if_on {
-        if st.core.set_low_batt_locked(true, now_ms) {
-            #[cfg(feature = "board-v2")]
-            crate::board::force_disable_sw_peripherals();
-            defmt::warn!("Low battery lock timeout: force-cutting 3.3V_SW");
-            power_off_rail_locked(&mut st).await;
-        }
-    } else {
-        st.core.set_low_batt_gate(true);
-    }
-}
-
 async fn power_off_rail_locked(st: &mut RailState) {
     #[cfg(feature = "board-v2")]
     if let Some(audit) = st.audit_pins {
@@ -188,7 +134,6 @@ async fn power_off_rail_locked(st: &mut RailState) {
     if let Some(pin) = st.pin.as_mut() {
         pin.set_low();
     }
-    RAIL_ON_FLAG.store(false, Ordering::Release);
 
     #[cfg(feature = "board-v2")]
     if let Some(audit) = st.audit_pins {

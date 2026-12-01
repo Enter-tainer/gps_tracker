@@ -118,6 +118,10 @@ mod v2_nor {
     }
 
     impl<'d> NorFlashBus for W25q128Spim<'d> {
+        fn is_write_locked(&self) -> bool {
+            crate::battery::is_low_battery()
+        }
+
         fn wake_from_dpd(&mut self) -> Result<(), NorError> {
             let cmd = [CMD_RELEASE_POWER_DOWN];
             self.cs.set_low();
@@ -290,13 +294,12 @@ mod v2_nor {
 
     fn with_lfs<R>(
         rt: &mut NorRuntime,
-        f: impl FnOnce(Pin<&mut LfsWorkspace>, &mut W25q128Spim<'_>, bool) -> R,
+        f: impl FnOnce(Pin<&mut LfsWorkspace>, &mut W25q128Spim<'_>) -> R,
     ) -> Option<R> {
         let p = rt.periphs.as_mut()?;
-        let write_locked = crate::battery::is_flash_write_locked();
         let out = {
             let mut bus = W25q128Spim::new(p);
-            f(rt.lfs.as_mut(), &mut bus, write_locked)
+            f(rt.lfs.as_mut(), &mut bus)
         };
         board::release_v2_flash_pins_hi_z(p);
         Some(out)
@@ -325,7 +328,7 @@ mod v2_nor {
         if let Ok(mut guard) = NOR_RT.try_lock() {
             *guard = Some(rt);
             if let Some(pinned) = guard.as_mut() {
-                match with_lfs(pinned, |lfs, bus, locked| lfs.mount_or_format(bus, locked)) {
+                match with_lfs(pinned, |lfs, bus| lfs.mount_or_format(bus)) {
                     Some(Ok(())) => {
                         pinned.present = true;
                         defmt::info!("W25Q128 LittleFS mounted cleanly (16 MiB, 4 KiB blocks)");
@@ -385,9 +388,9 @@ mod v2_nor {
         let len = rt.pending_len;
         copy[..len].copy_from_slice(&rt.pending_buf[..len]);
 
-        let res = with_lfs(rt, |mut lfs, bus, locked| {
-            lfs.as_mut().ensure_ym_dirs(bus, locked, y, m)?;
-            lfs.append_bytes(bus, locked, &cpath[..clen + 1], &copy[..len])
+        let res = with_lfs(rt, |mut lfs, bus| {
+            lfs.as_mut().ensure_ym_dirs(bus, y, m)?;
+            lfs.append_bytes(bus, &cpath[..clen + 1], &copy[..len])
         });
         match res {
             Some(Ok(())) => {
@@ -545,7 +548,7 @@ mod v2_nor {
         }
 
         let target_idx = rt.dir_cursor;
-        match with_lfs(rt, |lfs, bus, _| {
+        match with_lfs(rt, |lfs, bus| {
             lfs.list_dir_at(bus, &cpath[..clen + 1], target_idx)
         }) {
             Some(Ok(Some((is_dir, name, name_len, size)))) => {
@@ -583,13 +586,13 @@ mod v2_nor {
         let _ = flush_pending_inner(rt);
 
         if matches!(
-            with_lfs(rt, |lfs, bus, _| lfs.is_dir(bus, &cpath[..clen + 1])),
+            with_lfs(rt, |lfs, bus| lfs.is_dir(bus, &cpath[..clen + 1])),
             Some(Ok(true))
         ) {
             return None;
         }
 
-        let size = with_lfs(rt, |lfs, bus, _| lfs.file_size(bus, &cpath[..clen + 1]))??;
+        let size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, &cpath[..clen + 1]))??;
         rt.open_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
         rt.open_cpath_len = clen;
         rt.open_ymd = parse_ymd_from_path(path).map(|(ymd, _)| ymd);
@@ -608,7 +611,7 @@ mod v2_nor {
         let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
         let clen = rt.open_cpath_len;
         cpath[..clen + 1].copy_from_slice(&rt.open_cpath[..clen + 1]);
-        match with_lfs(rt, |lfs, bus, _| {
+        match with_lfs(rt, |lfs, bus| {
             lfs.read_file_chunk(bus, &cpath[..clen + 1], offset, out)
         }) {
             Some(Ok(n)) => Ok(n),
@@ -642,7 +645,7 @@ mod v2_nor {
             return false;
         }
         if matches!(
-            with_lfs(rt, |lfs, bus, _| lfs.is_dir(bus, &cpath[..clen + 1])),
+            with_lfs(rt, |lfs, bus| lfs.is_dir(bus, &cpath[..clen + 1])),
             Some(Ok(true))
         ) {
             return false;
@@ -656,8 +659,8 @@ mod v2_nor {
         }
 
         let removed = matches!(
-            with_lfs(rt, |lfs, bus, locked| {
-                lfs.remove_path(bus, locked, &cpath[..clen + 1])
+            with_lfs(rt, |lfs, bus| {
+                lfs.remove_path(bus, &cpath[..clen + 1])
             }),
             Some(Ok(()))
         );
@@ -680,7 +683,7 @@ mod v2_nor {
             return None;
         }
         let mut buf = [0u8; FINDMY_KEY_SIZE];
-        match with_lfs(rt, |lfs, bus, _| lfs.read_file_chunk(bus, FINDMY_KEY_PATH, 0, &mut buf)) {
+        match with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, FINDMY_KEY_PATH, 0, &mut buf)) {
             Some(Ok(n)) if n == FINDMY_KEY_SIZE => Some(buf),
             _ => None,
         }
@@ -695,8 +698,8 @@ mod v2_nor {
             return false;
         }
         matches!(
-            with_lfs(rt, |lfs, bus, locked| {
-                lfs.write_file_atomic(bus, locked, FINDMY_KEY_PATH, FINDMY_TMP_PATH, data)
+            with_lfs(rt, |lfs, bus| {
+                lfs.write_file_atomic(bus, FINDMY_KEY_PATH, FINDMY_TMP_PATH, data)
             }),
             Some(Ok(()))
         )
@@ -711,8 +714,8 @@ mod v2_nor {
             return false;
         }
         matches!(
-            with_lfs(rt, |lfs, bus, locked| {
-                lfs.remove_path(bus, locked, FINDMY_SKC_PATH)
+            with_lfs(rt, |lfs, bus| {
+                lfs.remove_path(bus, FINDMY_SKC_PATH)
             }),
             Some(Ok(()))
         )
@@ -725,7 +728,7 @@ mod v2_nor {
             return None;
         }
         let mut buf = [0u8; FINDMY_SK_CACHE_SIZE];
-        match with_lfs(rt, |lfs, bus, _| lfs.read_file_chunk(bus, FINDMY_SKC_PATH, 0, &mut buf)) {
+        match with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, FINDMY_SKC_PATH, 0, &mut buf)) {
             Some(Ok(n)) if n == FINDMY_SK_CACHE_SIZE => Some(buf),
             _ => None,
         }
@@ -740,8 +743,8 @@ mod v2_nor {
             return false;
         }
         matches!(
-            with_lfs(rt, |lfs, bus, locked| {
-                lfs.write_file_atomic(bus, locked, FINDMY_SKC_PATH, FINDMY_TMP_PATH, data)
+            with_lfs(rt, |lfs, bus| {
+                lfs.write_file_atomic(bus, FINDMY_SKC_PATH, FINDMY_TMP_PATH, data)
             }),
             Some(Ok(()))
         )
@@ -750,10 +753,6 @@ mod v2_nor {
     struct McuCompactFs;
 
     impl CompactFs for McuCompactFs {
-        fn is_write_locked(&self) -> bool {
-            crate::battery::is_flash_write_locked()
-        }
-
         async fn read_chunk(
             &mut self,
             path_cstr: &[u8],
@@ -762,7 +761,7 @@ mod v2_nor {
         ) -> Result<usize, NorError> {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut().ok_or(NorError::BusError)?;
-            with_lfs(rt, |lfs, bus, _| lfs.read_file_chunk(bus, path_cstr, offset, out))
+            with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, path_cstr, offset, out))
                 .ok_or(NorError::BusError)?
         }
 
@@ -776,17 +775,12 @@ mod v2_nor {
             if !rt.present {
                 return Err(NorError::BusError);
             }
-            if crate::battery::is_flash_write_locked() {
-                return Err(NorError::LowBatteryWriteLocked);
-            }
             if rt.compacting_aborted {
                 return Err(NorError::Aborted);
             }
             let mut flush = |bytes: &[u8]| -> Result<(), NorError> {
-                with_lfs(rt, |lfs, bus, locked| {
-                    lfs.append_bytes(bus, locked, path_cstr, bytes)
-                })
-                .ok_or(NorError::BusError)?
+                with_lfs(rt, |lfs, bus| lfs.append_bytes(bus, path_cstr, bytes))
+                    .ok_or(NorError::BusError)?
             };
             Ok(f(&mut flush))
         }
@@ -798,25 +792,21 @@ mod v2_nor {
         ) -> Result<(), NorError> {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut().ok_or(NorError::BusError)?;
-            with_lfs(rt, |lfs, bus, locked| {
-                lfs.write_new_file(bus, locked, path_cstr, data)
-            })
-            .ok_or(NorError::BusError)?
+            with_lfs(rt, |lfs, bus| lfs.write_new_file(bus, path_cstr, data))
+                .ok_or(NorError::BusError)?
         }
 
         async fn remove(&mut self, path_cstr: &[u8]) -> Result<(), NorError> {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut().ok_or(NorError::BusError)?;
-            with_lfs(rt, |lfs, bus, locked| {
-                lfs.remove_path(bus, locked, path_cstr)
-            })
-            .ok_or(NorError::BusError)?
+            with_lfs(rt, |lfs, bus| lfs.remove_path(bus, path_cstr))
+                .ok_or(NorError::BusError)?
         }
 
         async fn file_size(&mut self, path_cstr: &[u8]) -> Option<u32> {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut()?;
-            with_lfs(rt, |lfs, bus, _| lfs.file_size(bus, path_cstr))?
+            with_lfs(rt, |lfs, bus| lfs.file_size(bus, path_cstr))?
         }
 
         async fn finalize_compaction(
@@ -835,27 +825,23 @@ mod v2_nor {
             if !rt.present {
                 return Err(NorError::BusError);
             }
-            if crate::battery::is_flash_write_locked() {
-                return Err(NorError::LowBatteryWriteLocked);
-            }
             let aborted = rt.compacting_aborted
                 || rt.open_ymd == Some(ymd)
                 || rt.pending_ymd == Some(ymd);
-            with_lfs(rt, |mut lfs, bus, locked| {
+            with_lfs(rt, |mut lfs, bus| {
                 if aborted {
-                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_out_cstr);
-                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_pay_cstr);
+                    let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
+                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
                     return Err(NorError::Aborted);
                 }
                 if lfs.as_mut().exists(bus, dst_cstr) {
-                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_out_cstr);
-                    let _ = lfs.as_mut().remove_path(bus, locked, tmp_pay_cstr);
+                    let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
+                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
                     return Err(NorError::AlreadyExists);
                 }
-                lfs.as_mut()
-                    .rename_path(bus, locked, tmp_out_cstr, dst_cstr)?;
-                let _ = lfs.as_mut().remove_path(bus, locked, tmp_pay_cstr);
-                match lfs.as_mut().remove_path(bus, locked, src_cstr) {
+                lfs.as_mut().rename_path(bus, tmp_out_cstr, dst_cstr)?;
+                let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                match lfs.as_mut().remove_path(bus, src_cstr) {
                     Ok(()) | Err(NorError::NotFound) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -879,11 +865,11 @@ mod v2_nor {
             let aborted = rt.compacting_aborted
                 || rt.open_ymd == Some(ymd)
                 || rt.pending_ymd == Some(ymd);
-            with_lfs(rt, |lfs, bus, locked| {
+            with_lfs(rt, |lfs, bus| {
                 if aborted {
                     return Err(NorError::Aborted);
                 }
-                match lfs.remove_path(bus, locked, src_cstr) {
+                match lfs.remove_path(bus, src_cstr) {
                     Ok(()) | Err(NorError::NotFound) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -918,8 +904,8 @@ mod v2_nor {
                     last_today_packed = today_packed;
                     failed_after_ymd = None;
                 }
-                if crate::battery::is_flash_write_locked() {
-                    defmt::debug!("GPSL0 compaction deferred: low battery flash write lock");
+                if crate::battery::is_low_battery() {
+                    defmt::debug!("GPSL0 compaction deferred: low battery");
                     break;
                 }
 
@@ -928,7 +914,7 @@ mod v2_nor {
                     match guard.as_mut() {
                         Some(rt) if rt.present => {
                             let skip_open = rt.open_ymd;
-                            let target = with_lfs(rt, |lfs, bus, _| {
+                            let target = with_lfs(rt, |lfs, bus| {
                                 lfs.find_oldest_pending_gpz(bus, today, skip_open, failed_after_ymd)
                             })
                             .flatten();

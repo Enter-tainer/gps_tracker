@@ -247,10 +247,8 @@ def check_vbat_normal(log: str, _files, _out) -> list[str]:
     mv = _boot_vbat(log)
     if mv is None or not (3800.0 <= mv <= 4000.0):
         errors.append(f"boot read {mv} mV, want the driven 3900 mV (divider + ADC quantisation)")
-    if "flash_lock=false, shutoff=false" not in log:
-        errors.append("a healthy pack must not lock flash writes or cut the rail")
-    if "force-cutting" in log:
-        errors.append("the healthy pack triggered a rail force-cut")
+    if "low_batt=false" not in log:
+        errors.append("a healthy pack must not enter low-battery mode")
     if "S3Tracking" not in log:
         errors.append("tracking did not start with a healthy pack")
     return errors
@@ -261,8 +259,8 @@ def check_vbat_low(log: str, _files, _out) -> list[str]:
     mv = _boot_vbat(log)
     if mv is None or not (2600.0 <= mv <= 2800.0):
         errors.append(f"boot read {mv} mV, want the driven 2700 mV")
-    if "flash_lock=true, shutoff=true" not in log:
-        errors.append("2700 mV must lock flash writes and cut 3.3V_SW")
+    if "low_batt=true" not in log:
+        errors.append("2700 mV must enter low-battery mode")
     if "3.3V_SW ON (lease" in log:
         errors.append("the rail was leased despite the boot-time low-voltage lock")
     if "S3Tracking" in log:
@@ -271,21 +269,16 @@ def check_vbat_low(log: str, _files, _out) -> list[str]:
 
 
 def check_vbat_drop(log: str, _files, _out) -> list[str]:
-    """Healthy pack, then a sag: the rail is live when the lock trips."""
+    """Healthy pack, then a sag: the rail is live when low-battery trips."""
     errors: list[str] = []
     mv = _boot_vbat(log)
     if mv is None or not (3800.0 <= mv <= 4000.0):
         errors.append(f"boot read {mv} mV, want the healthy 3900 mV")
     if "S3Tracking" not in log:
         errors.append("tracking did not start from the healthy pack")
-    # v2 samples every 30 s while active and needs two low samples, so the lock
-    # lands ~60 s after the drop - by then the GNSS lease has the rail on.
-    if "flash_lock=true" not in log:
-        errors.append("the drop to 2700 mV never locked flash writes")
-    # The GNSS task reacts to the notification within a millisecond, so the rail
-    # comes down gracefully ("3.3V_SW OFF") and the 1 s force-cut path is only a
-    # fallback; either outcome means the rail was cut.
-    if "3.3V_SW OFF" not in log and "force-cutting" not in log:
+    if "low_batt=true" not in log:
+        errors.append("the drop to 2700 mV never entered low-battery mode")
+    if "3.3V_SW OFF" not in log:
         errors.append("3.3V_SW was never turned off")
     return errors
 
@@ -296,13 +289,13 @@ def check_vbat_recover(log: str, _files, _out) -> list[str]:
     if mv is None or not (3800.0 <= mv <= 4000.0):
         errors.append(f"boot read {mv} mV, want the healthy 3900 mV")
     # Healthy -> sag locks the pack -> the pack recovers above 3.05 V.
-    if "flash_lock=true" not in log:
-        errors.append("the sag never locked flash writes")
+    if "low_batt=true" not in log:
+        errors.append("the sag never entered low-battery mode")
     if "3.3V_SW OFF" not in log:
         errors.append("the rail was never cut on the sag")
     after_cut = log.split("3.3V_SW OFF", 1)[-1]
-    if "flash_lock=false" not in after_cut:
-        errors.append("the pack never re-armed flash writes after recovering to 3200 mV")
+    if "low_batt=false" not in after_cut:
+        errors.append("the pack never exited low-battery mode after recovering to 3200 mV")
     if "3.3V_SW ON (lease" not in after_cut:
         errors.append("the rail never came back after recovery")
     return errors

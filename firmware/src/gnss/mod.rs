@@ -554,13 +554,11 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                     max_snr,
                                     strong_sats
                                 );
-                                if power::is_rail_on() {
-                                    let mut sleep_cmd = [0u8; 64];
-                                    if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
-                                        write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
-                                        wait_sleep_ack(&mut uart_rx, &mut line_buf, proto).await;
-                                        sent_backup_cmd_last_sleep = true;
-                                    }
+                                let mut sleep_cmd = [0u8; 64];
+                                if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
+                                    write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
+                                    wait_sleep_ack(&mut uart_rx, &mut line_buf, proto).await;
+                                    sent_backup_cmd_last_sleep = true;
                                 }
                                 break;
                             }
@@ -571,13 +569,11 @@ pub async fn gnss_task(mut hw: GnssHw) {
                     Either3::Third(cmd) => {
                         apply_cmd(&mut sm, cmd).await;
                         if !sm.is_awake() {
-                            if power::is_rail_on() {
-                                let mut sleep_cmd = [0u8; 64];
-                                if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
-                                    write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
-                                    wait_sleep_ack(&mut uart_rx, &mut line_buf, proto).await;
-                                    sent_backup_cmd_last_sleep = true;
-                                }
+                            let mut sleep_cmd = [0u8; 64];
+                            if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
+                                write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
+                                wait_sleep_ack(&mut uart_rx, &mut line_buf, proto).await;
+                                sent_backup_cmd_last_sleep = true;
                             }
                             break;
                         }

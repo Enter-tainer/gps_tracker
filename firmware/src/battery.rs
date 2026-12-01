@@ -91,62 +91,42 @@ pub mod calc {
         0.0
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct LowBatteryState {
-        pub flash_write_locked: bool,
-        pub rail_shutoff_locked: bool,
-    }
-
-    /// Low-battery hysteresis guard (`design-v2.1-final.md §9.4`):
-    /// - `< flash_write_lock_mv` (2750 mV): prohibit NOR flash writes (SPI Erase/Program)
-    /// - `< low_batt_shutoff_mv` (2800 mV): force 3.3V_SW rail shutoff & deep sleep
-    /// - `>= low_batt_recover_mv` (3050 mV): release both locks
+    /// Single-threshold low-battery hysteresis guard:
+    /// - `< low_mv` (2800 mV on v2): stop GPS/OLED and lock NOR flash writes
+    /// - `>= recover_mv` (3050 mV on v2): resume normal operation
     #[derive(Clone, Debug)]
     pub struct LowBatteryGuard {
-        flash_lock_mv: u16,
-        rail_shutoff_mv: u16,
+        low_mv: u16,
         recover_mv: u16,
-        state: LowBatteryState,
+        low: bool,
     }
 
     impl LowBatteryGuard {
-        pub const fn new(flash_lock_mv: u16, rail_shutoff_mv: u16, recover_mv: u16) -> Self {
+        pub const fn new(low_mv: u16, recover_mv: u16) -> Self {
             Self {
-                flash_lock_mv,
-                rail_shutoff_mv,
+                low_mv,
                 recover_mv,
-                state: LowBatteryState {
-                    flash_write_locked: false,
-                    rail_shutoff_locked: false,
-                },
+                low: false,
             }
         }
 
         #[allow(dead_code)]
-        pub fn seed(&mut self, flash_write_locked: bool, rail_shutoff_locked: bool) {
-            self.state.flash_write_locked = flash_write_locked;
-            self.state.rail_shutoff_locked = rail_shutoff_locked;
+        pub fn seed(&mut self, low: bool) {
+            self.low = low;
         }
 
         #[allow(dead_code)]
-        pub fn state(&self) -> &LowBatteryState {
-            &self.state
+        pub fn is_low(&self) -> bool {
+            self.low
         }
 
-        pub fn update(&mut self, voltage_mv: f32) -> &LowBatteryState {
-            if self.flash_lock_mv > 0 && voltage_mv < self.flash_lock_mv as f32 {
-                self.state.flash_write_locked = true;
+        pub fn update(&mut self, voltage_mv: f32) -> bool {
+            if self.low_mv > 0 && voltage_mv < self.low_mv as f32 {
+                self.low = true;
             } else if self.recover_mv == 0 || voltage_mv >= self.recover_mv as f32 {
-                self.state.flash_write_locked = false;
+                self.low = false;
             }
-
-            if self.rail_shutoff_mv > 0 && voltage_mv < self.rail_shutoff_mv as f32 {
-                self.state.rail_shutoff_locked = true;
-            } else if self.recover_mv == 0 || voltage_mv >= self.recover_mv as f32 {
-                self.state.rail_shutoff_locked = false;
-            }
-
-            &self.state
+            self.low
         }
     }
 }
@@ -157,7 +137,6 @@ pub use calc::estimate_battery_level;
 mod runtime {
     use super::calc::{adc_raw_to_mv, estimate_battery_level, BatteryEma, LowBatteryGuard};
     use crate::board::BOARD_CAPS;
-    use crate::power;
     use crate::system_info::{GpsState, SYSTEM_INFO};
     use crate::Irqs;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -169,21 +148,12 @@ mod runtime {
     /// Minimum plausible LiPo/system voltage (nRF52840 POR floor is ~1.7V). Readings below this
     /// indicate an unpopulated/disconnected divider (e.g. bare ProMicro) rather than a real battery.
     const MIN_VALID_VBAT_MV: f32 = 1500.0;
-    const LOW_BATT_CONSECUTIVE_SAMPLES: u8 = 2;
-    const SHUTOFF_RECOVERY_POLL_SECS: u32 = 30;
-    const GRACEFUL_SHUTOFF_WAIT_MS: u32 = 1000;
+    const LOW_BATT_POLL_SECS: u32 = 30;
 
-    static FLASH_WRITE_LOCKED: AtomicBool = AtomicBool::new(false);
-    static LOW_BATT_SHUTOFF: AtomicBool = AtomicBool::new(false);
+    static LOW_BATTERY: AtomicBool = AtomicBool::new(false);
 
-    #[allow(dead_code)]
-    pub fn is_flash_write_locked() -> bool {
-        FLASH_WRITE_LOCKED.load(Ordering::Acquire)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_low_batt_shutoff() -> bool {
-        LOW_BATT_SHUTOFF.load(Ordering::Acquire)
+    pub fn is_low_battery() -> bool {
+        LOW_BATTERY.load(Ordering::Acquire)
     }
 
     async fn sample_vbat_once(
@@ -212,7 +182,7 @@ mod runtime {
     }
 
     /// Take initial V_BAT measurement at boot before storage mount (`board-v2`).
-    /// Prevents `lfs_format`/Flash writes below 2.75V while ignoring bare-board floating ADC `< 1500 mV`.
+    /// Prevents `lfs_format`/Flash writes below `low_batt_mv` while ignoring floating ADC `< 1500 mV`.
     #[cfg(feature = "board-v2")]
     pub async fn sample_boot_battery(
         saadc_p: &mut Peri<'static, peripherals::SAADC>,
@@ -234,47 +204,25 @@ mod runtime {
             info.battery_percent = 0;
             return;
         }
-        let mut guard = LowBatteryGuard::new(
-            BOARD_CAPS.flash_write_lock_mv,
-            BOARD_CAPS.low_batt_shutoff_mv,
-            BOARD_CAPS.low_batt_recover_mv,
-        );
-        let prot = guard.update(avg_mv);
-        FLASH_WRITE_LOCKED.store(prot.flash_write_locked, Ordering::Release);
-        LOW_BATT_SHUTOFF.store(prot.rail_shutoff_locked, Ordering::Release);
-        power::set_low_batt_lock_gate(prot.rail_shutoff_locked);
+        let mut guard = LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
+        let low = guard.update(avg_mv);
+        LOW_BATTERY.store(low, Ordering::Release);
         let pct = estimate_battery_level(avg_mv).clamp(0.0, 100.0) as u8;
         {
             let mut info = SYSTEM_INFO.lock().await;
             info.battery_voltage = avg_mv / 1000.0;
             info.battery_percent = pct;
         }
-        defmt::info!(
-            "Boot VBAT={}mV ({}%), flash_lock={}, shutoff={}",
-            avg_mv,
-            pct,
-            prot.flash_write_locked,
-            prot.rail_shutoff_locked
-        );
+        defmt::info!("Boot VBAT={}mV ({}%), low_batt={}", avg_mv, pct, low);
     }
 
-    async fn apply_shutoff_transition(locked: bool) {
-        if locked {
-            // Block any new rail acquisitions immediately, notify tasks so UARTE0/TWIM1
-            // close cleanly while 3.3V_SW is still powered, then force-cut only after grace timeout.
-            power::set_low_batt_lock_gate(true);
+    fn notify_low_batt_change(low: bool) {
+        if low {
             crate::gnss::notify_low_batt_lock(true);
             crate::display::send_command(crate::display::DisplayCommand::TurnOff);
-
-            let mut elapsed_ms = 0u32;
-            while power::is_rail_on() && elapsed_ms < GRACEFUL_SHUTOFF_WAIT_MS {
-                Timer::after_millis(25).await;
-                elapsed_ms += 25;
-            }
-            power::sync_low_batt_lock(true, power::is_rail_on()).await;
         } else {
-            power::sync_low_batt_lock(false, false).await;
             crate::gnss::notify_low_batt_lock(false);
+            crate::storage::trigger_compaction();
         }
     }
 
@@ -284,20 +232,9 @@ mod runtime {
         mut bat_pin: Peri<'static, peripherals::P0_31>,
     ) {
         let mut ema = BatteryEma::new(0.2);
-        let mut guard = LowBatteryGuard::new(
-            BOARD_CAPS.flash_write_lock_mv,
-            BOARD_CAPS.low_batt_shutoff_mv,
-            BOARD_CAPS.low_batt_recover_mv,
-        );
-
-        let mut last_shutoff = is_low_batt_shutoff();
-        let mut last_flash_lock = is_flash_write_locked();
-        guard.seed(last_flash_lock, last_shutoff);
-        let mut low_streak: u8 = if last_shutoff || last_flash_lock {
-            LOW_BATT_CONSECUTIVE_SAMPLES
-        } else {
-            0
-        };
+        let mut guard = LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
+        let mut last_low = is_low_battery();
+        guard.seed(last_low);
         let mut bare_logged = false;
 
         loop {
@@ -313,14 +250,11 @@ mod runtime {
                         MIN_VALID_VBAT_MV
                     );
                 }
-                low_streak = 0;
-                FLASH_WRITE_LOCKED.store(false, Ordering::Release);
-                LOW_BATT_SHUTOFF.store(false, Ordering::Release);
-                if last_shutoff {
-                    last_shutoff = false;
-                    apply_shutoff_transition(false).await;
+                LOW_BATTERY.store(false, Ordering::Release);
+                if last_low {
+                    last_low = false;
+                    notify_low_batt_change(false);
                 }
-                last_flash_lock = false;
                 let is_sleeping = {
                     let mut info = SYSTEM_INFO.lock().await;
                     info.battery_voltage = -1.0;
@@ -339,42 +273,12 @@ mod runtime {
             bare_logged = false;
             let filtered_mv = ema.update(instant_mv);
             let pct = estimate_battery_level(filtered_mv);
+            let low = guard.update(filtered_mv);
+            LOW_BATTERY.store(low, Ordering::Release);
 
-            let above_shutoff = BOARD_CAPS.low_batt_shutoff_mv == 0
-                || filtered_mv >= BOARD_CAPS.low_batt_shutoff_mv as f32;
-            let above_flash_lock = BOARD_CAPS.flash_write_lock_mv == 0
-                || filtered_mv >= BOARD_CAPS.flash_write_lock_mv as f32;
-
-            if above_shutoff && above_flash_lock {
-                low_streak = 0;
-            } else {
-                low_streak = low_streak.saturating_add(1);
-            }
-
-            // Debounce brief load-sag transients with LOW_BATT_CONSECUTIVE_SAMPLES before tripping locks;
-            // recovery hysteresis >= low_batt_recover_mv is handled inside LowBatteryGuard.
-            let prev_flash = last_flash_lock;
-            let prev_shutoff = last_shutoff;
-            let (flash_locked, rail_locked) = if low_streak >= LOW_BATT_CONSECUTIVE_SAMPLES
-                || (above_shutoff && above_flash_lock)
-            {
-                let prot = guard.update(filtered_mv);
-                (prot.flash_write_locked, prot.rail_shutoff_locked)
-            } else {
-                (prev_flash, prev_shutoff)
-            };
-
-            FLASH_WRITE_LOCKED.store(flash_locked, Ordering::Release);
-            LOW_BATT_SHUTOFF.store(rail_locked, Ordering::Release);
-
-            if prev_flash && !flash_locked {
-                crate::storage::trigger_compaction();
-            }
-            last_flash_lock = flash_locked;
-
-            if rail_locked != last_shutoff {
-                last_shutoff = rail_locked;
-                apply_shutoff_transition(rail_locked).await;
+            if low != last_low {
+                last_low = low;
+                notify_low_batt_change(low);
             }
 
             let is_sleeping = {
@@ -385,16 +289,16 @@ mod runtime {
             };
 
             defmt::debug!(
-                "Battery: raw={}, inst={}mV, filt={}mV, level={}%, flash_lock={}",
+                "Battery: raw={}, inst={}mV, filt={}mV, level={}%, low_batt={}",
                 raw,
                 instant_mv,
                 filtered_mv,
                 pct,
-                flash_locked
+                low
             );
 
-            let period_s = if rail_locked {
-                BOARD_CAPS.bat_idle_sample_secs.min(SHUTOFF_RECOVERY_POLL_SECS)
+            let period_s = if low {
+                BOARD_CAPS.bat_idle_sample_secs.min(LOW_BATT_POLL_SECS)
             } else if is_sleeping {
                 BOARD_CAPS.bat_idle_sample_secs
             } else {
@@ -408,5 +312,4 @@ mod runtime {
 #[cfg(all(not(feature = "host-test"), feature = "board-v2"))]
 pub use runtime::sample_boot_battery;
 #[cfg(not(feature = "host-test"))]
-#[allow(unused_imports)]
-pub use runtime::{battery_task, is_flash_write_locked, is_low_batt_shutoff};
+pub use runtime::{battery_task, is_low_battery};

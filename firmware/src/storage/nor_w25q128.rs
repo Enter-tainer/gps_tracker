@@ -37,6 +37,10 @@ pub enum NorError {
 
 /// Hardware abstraction for a 1-1-1 SPI NOR flash chip (also mocked in `tools/firmware_sim`).
 pub trait NorFlashBus {
+    /// Return `true` when low-battery protection blocks flash Program/Erase operations.
+    fn is_write_locked(&self) -> bool {
+        false
+    }
     fn wake_from_dpd(&mut self) -> Result<(), NorError>;
     fn enter_dpd(&mut self) -> Result<(), NorError>;
     fn read_jedec_id(&mut self) -> Result<[u8; 3], NorError>;
@@ -54,9 +58,8 @@ pub fn program_bytes<B: NorFlashBus + ?Sized>(
     bus: &mut B,
     mut addr: u32,
     mut data: &[u8],
-    write_locked: bool,
 ) -> Result<(), NorError> {
-    if write_locked {
+    if bus.is_write_locked() {
         return Err(NorError::LowBatteryWriteLocked);
     }
     while !data.is_empty() {
