@@ -334,8 +334,11 @@ fly, so they cannot drift from `gen_nmea_script.py`):
 | scenario | injection | what must happen |
 |---|---|---|
 | `midnight` | track starts 23:59:50 UTC, 40 samples, date advances with the clock | two daily files `/2026/05/20260515.GPZ` and `/2026/05/20260516.GPZ`; the halves are contiguous (23:59:59 -> 00:00:00) and monotonic; no "timestamp jump" warning |
+| `month` | same start on 31 May | `/2026/05/20260531.GPZ` and `/2026/06/20260601.GPZ` (the month directory is created) |
+| `leap` | same start on 28 Feb 2028 | `/2028/02/20280228.GPZ` and `/2028/02/20280229.GPZ` |
 | `indoor` | GGA quality 0, RMC `V`, GSV SNRs 8..15 (below the 22 dB threshold) | `S2Sleep(IndoorNoSky)` with the 20 s then 40 s sniff backoff; nothing written to the card |
 | `jump` | NMEA time steps +2 h after sample 12 | `GPS log skipped: timestamp jump detected`; a single file holding only pre-jump points |
+| `jump_back` | NMEA time steps -2 h after sample 12 | the same rejection; no post-jump point is stored |
 | `battery` | emulator has no battery divider, so SAADC reads 0 | boot reports `bare/unpopulated divider -> VBAT=N/A` and tracking still starts |
 
     python tools/firmware_sim/labwired/scenarios.py --skip-build   # LABWIRED_BIN or PATH
@@ -347,3 +350,4 @@ hysteresis, rail teardown) is covered by host tests instead:
 `tools/firmware_sim/tests/corners.rs` (14 tests) plus the pre-existing
 `sim_suite.rs`. Those tests also pin the UTC date rollover (day / month / year /
 leap day / u32 max) that decides the daily GPZ file name.
+
