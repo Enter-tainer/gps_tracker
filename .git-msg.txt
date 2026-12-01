@@ -1,6 +1,0 @@
-fix(sim): the LabWired build line was swallowed as a comment
-
-The comment and the `cargo build` command ended up on one physical line (a
-literal \n from an earlier edit), so the whole line parsed as a comment: the
-script reported "build produced no binary" after 11 s without ever invoking
-cargo. Split the comment from the command.

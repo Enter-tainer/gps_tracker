@@ -282,9 +282,10 @@ def check_vbat_drop(log: str, _files, _out) -> list[str]:
     # lands ~60 s after the drop - by then the GNSS lease has the rail on.
     if "flash_lock=true" not in log:
         errors.append("the drop to 2700 mV never locked flash writes")
-    if "Low battery lock timeout: force-cutting 3.3V_SW" not in log:
-        errors.append("no forced rail cut after the low-voltage lock")
-    if "3.3V_SW OFF" not in log:
+    # The GNSS task reacts to the notification within a millisecond, so the rail
+    # comes down gracefully ("3.3V_SW OFF") and the 1 s force-cut path is only a
+    # fallback; either outcome means the rail was cut.
+    if "3.3V_SW OFF" not in log and "force-cutting" not in log:
         errors.append("3.3V_SW was never turned off")
     return errors
 
@@ -292,16 +293,17 @@ def check_vbat_drop(log: str, _files, _out) -> list[str]:
 def check_vbat_recover(log: str, _files, _out) -> list[str]:
     errors: list[str] = []
     mv = _boot_vbat(log)
-    if mv is None or not (2600.0 <= mv <= 2800.0):
-        errors.append(f"boot read {mv} mV, want the driven 2700 mV")
-    if "flash_lock=true, shutoff=true" not in log:
-        errors.append("the pack did not start below both thresholds")
-    # The boot lock happens before any lease, so recovery shows up as the unlock
-    # plus the first rail acquisition, not as a cut-and-restore pair.
-    after_boot = log.split("Boot VBAT=", 1)[-1]
-    if "flash_lock=false" not in after_boot:
+    if mv is None or not (3800.0 <= mv <= 4000.0):
+        errors.append(f"boot read {mv} mV, want the healthy 3900 mV")
+    # Healthy -> sag locks the pack -> the pack recovers above 3.05 V.
+    if "flash_lock=true" not in log:
+        errors.append("the sag never locked flash writes")
+    if "3.3V_SW OFF" not in log:
+        errors.append("the rail was never cut on the sag")
+    after_cut = log.split("3.3V_SW OFF", 1)[-1]
+    if "flash_lock=false" not in after_cut:
         errors.append("the pack never re-armed flash writes after recovering to 3200 mV")
-    if "3.3V_SW ON (lease" not in after_boot:
+    if "3.3V_SW ON (lease" not in after_cut:
         errors.append("the rail never came back after recovery")
     return errors
 
@@ -371,21 +373,19 @@ SCENARIOS: dict[str, dict] = {
             {"target": ("vbat", "terminal_mv"), "value": 2700, "cycles": 5 * 64_000_000},
         ],
         "check": check_vbat_drop,
-        # Known emulator defect: see UPSTREAM.md #6 (u8 saturating_add).
-        "known": "u8 saturating_add does not accumulate under the emulator, so the debounce never trips",
     },
     "vbat_recover": {
         "firmware": "v2",
         "system": V2_SIM_SYSTEM,
-        # 2700 mV at t=0, then 3200 mV just before the 30 s re-poll. The EMA
-        # needs ~6 recovered samples to clear the 3050 mV release threshold.
-        "gen": dict(seconds=8, tail_s=250),
+        # Healthy pack -> sag at 5 s (locks around 120 s) -> back to 3200 mV at
+        # 180 s, so the next filtered sample clears the 3050 mV release line.
+        "gen": dict(seconds=260, tail_s=100),
         "stimuli": [
-            {"target": ("vbat", "terminal_mv"), "value": 2700},
-            {"target": ("vbat", "terminal_mv"), "value": 3200, "cycles": 30 * 64_000_000},
+            {"target": ("vbat", "terminal_mv"), "value": 3900},
+            {"target": ("vbat", "terminal_mv"), "value": 2700, "cycles": 5 * 64_000_000},
+            {"target": ("vbat", "terminal_mv"), "value": 3200, "cycles": 180 * 64_000_000},
         ],
         "check": check_vbat_recover,
-        "known": "same u8 saturating_add defect; recovery is covered by the host battery tests",
     },
 }
 

@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/cpu/cortex_m.rs b/crates/core/src/cpu/cortex_m.rs
-index d6e82e5b..b6ff286d 100644
+index d6e82e5b..ce94192d 100644
 --- a/crates/core/src/cpu/cortex_m.rs
 +++ b/crates/core/src/cpu/cortex_m.rs
 @@ -142,12 +142,12 @@ pub struct CortexM {
@@ -504,7 +504,26 @@ index d6e82e5b..b6ff286d 100644
          //   INSN pc=0xPPPPPPPP op=0xOOOOOOOO
          if self.trace_insn {
              eprintln!("INSN pc=0x{:08X} op=0x{:08X}", self.pc, opcode);
-@@ -4838,6 +4838,9 @@ impl CortexM {
+@@ -4771,8 +4771,16 @@ impl CortexM {
+                 Instruction::Rbit { rd, rm } => {
+                     pc_increment = self.exec_rbit(rd, rm)?.apply(pc_increment);
+                 }
+-                Instruction::SimdAddSub8 { rd, rn, rm, op } => {
+-                    pc_increment = self.exec_simd_add_sub8(rd, rn, rm, op)?.apply(pc_increment);
++                Instruction::SimdAddSub8 {
++                    rd,
++                    rn,
++                    rm,
++                    op,
++                    sub,
++                } => {
++                    pc_increment = self
++                        .exec_simd_add_sub8(rd, rn, rm, op, sub)?
++                        .apply(pc_increment);
+                 }
+                 Instruction::SimdAddSub16 {
+                     rd,
+@@ -4838,6 +4846,9 @@ impl CortexM {
                  Instruction::LdrImm32 { rt, rn, imm12 } => {
                      pc_increment = self.exec_ldr_imm32(bus, rt, rn, imm12)?.apply(pc_increment);
                  }
@@ -514,11 +533,112 @@ index d6e82e5b..b6ff286d 100644
                  Instruction::StrImm32 { rt, rn, imm12 } => {
                      pc_increment = self.exec_str_imm32(bus, rt, rn, imm12)?.apply(pc_increment);
                  }
-@@ -5597,3 +5600,4 @@ mod t16_countdown_tests;
+@@ -5597,3 +5608,4 @@ mod t16_countdown_tests;
  #[cfg(all(test, feature = "jit"))]
  #[path = "cortex_m/jit_fp_context_tests.rs"]
  mod jit_fp_context_tests;
 +
+diff --git a/crates/core/src/cpu/cortex_m/exec/alu.rs b/crates/core/src/cpu/cortex_m/exec/alu.rs
+index 6ee2a296..7d344672 100644
+--- a/crates/core/src/cpu/cortex_m/exec/alu.rs
++++ b/crates/core/src/cpu/cortex_m/exec/alu.rs
+@@ -137,37 +137,67 @@ impl CortexM {
+         rn: u8,
+         rm: u8,
+         op: u8,
++        sub: bool,
+     ) -> SimResult<PcAdvance> {
+         let mut __pc = PcAdvance::Keep;
+-        // Per-byte parallel add/sub; each lane sets one APSR.GE bit.
+-        // op: 0=SADD8 1=UADD8 2=SSUB8 3=USUB8 (ARMv7-M A7.7).
++        // Per-byte parallel add/sub (ARMv7-M A7.7). Only the plain signed and
++        // unsigned forms set APSR.GE; the saturating and halving forms leave it
++        // alone (PS "Parallel addition and subtraction", A7.7.4).
+         let n = self.read_reg(rn);
+         let m = self.read_reg(rm);
+         let mut result = 0u32;
+         let mut ge = 0u32;
++        let sets_ge = op == 0x0 || op == 0x4;
+         for i in 0..4 {
+-            let nb = ((n >> (i * 8)) & 0xFF) as i32;
+-            let mb = ((m >> (i * 8)) & 0xFF) as i32;
++            let nb = (n >> (i * 8)) & 0xFF;
++            let mb = (m >> (i * 8)) & 0xFF;
++            let ns = nb as u8 as i8 as i32;
++            let ms = mb as u8 as i8 as i32;
+             let (byte, ge_bit) = match op {
+-                0 => {
+-                    // SADD8: signed add, GE = sum >= 0
+-                    let s = (nb as i8 as i32) + (mb as i8 as i32);
++                // SADD8 / SSUB8: signed, wrapping; GE = result >= 0.
++                0x0 => {
++                    let s = if sub { ns - ms } else { ns + ms };
+                     ((s as u32) & 0xFF, s >= 0)
+                 }
+-                1 => {
+-                    // UADD8: unsigned add, GE = carry out (sum >= 0x100)
+-                    let s = nb + mb;
+-                    ((s as u32) & 0xFF, s >= 0x100)
++                // QADD8 / QSUB8: signed saturating to i8.
++                0x1 => {
++                    let s = if sub { ns - ms } else { ns + ms };
++                    (((s.clamp(-128, 127)) as u32) & 0xFF, false)
++                }
++                // SHADD8 / SHSUB8: signed halving — arithmetic shift of the
++                // 9-bit intermediate.
++                0x2 => {
++                    let s = if sub { ns - ms } else { ns + ms };
++                    (((s >> 1) as u32) & 0xFF, false)
++                }
++                // UADD8 / USUB8: unsigned, wrapping; GE = carry / no borrow.
++                0x4 => {
++                    if sub {
++                        ((nb.wrapping_sub(mb)) & 0xFF, nb >= mb)
++                    } else {
++                        let s = nb + mb;
++                        (s & 0xFF, s >= 0x100)
++                    }
+                 }
+-                2 => {
+-                    // SSUB8: signed sub, GE = diff >= 0
+-                    let d = (nb as i8 as i32) - (mb as i8 as i32);
+-                    ((d as u32) & 0xFF, d >= 0)
++                // UQADD8 / UQSUB8: unsigned saturating to u8. This is what
++                // LLVM emits for `u8::saturating_add` on thumbv7em.
++                0x5 => {
++                    if sub {
++                        (nb.saturating_sub(mb), false)
++                    } else {
++                        ((nb + mb).min(0xFF), false)
++                    }
+                 }
++                // UHADD8 / UHSUB8: unsigned halving — bits [16:1] of the
++                // 9-bit intermediate, so the difference is masked to 9 bits
++                // rather than sign-extended across the whole word.
+                 _ => {
+-                    // USUB8: unsigned sub, GE = no borrow (nb >= mb)
+-                    let d = nb - mb;
+-                    ((d as u32) & 0xFF, nb >= mb)
++                    let s = if sub {
++                        ((nb as i32 - mb as i32) as u32) & 0x1FF
++                    } else {
++                        nb + mb
++                    };
++                    ((s >> 1) & 0xFF, false)
+                 }
+             };
+             result |= byte << (i * 8);
+@@ -176,7 +206,9 @@ impl CortexM {
+             }
+         }
+         self.write_reg(rd, result);
+-        self.set_ge(ge);
++        if sets_ge {
++            self.set_ge(ge);
++        }
+         __pc = PcAdvance::Add4;
+         Ok(__pc)
+     }
 diff --git a/crates/core/src/cpu/cortex_m/exec/load_store.rs b/crates/core/src/cpu/cortex_m/exec/load_store.rs
 index 3a046507..ce5f1135 100644
 --- a/crates/core/src/cpu/cortex_m/exec/load_store.rs
@@ -621,8 +741,50 @@ index 3a046507..ce5f1135 100644
      }
  }
 +
+diff --git a/crates/core/src/cpu/cortex_m_tests.rs b/crates/core/src/cpu/cortex_m_tests.rs
+index cbb480e7..d4a61529 100644
+--- a/crates/core/src/cpu/cortex_m_tests.rs
++++ b/crates/core/src/cpu/cortex_m_tests.rs
+@@ -1000,6 +1000,37 @@ fn test_uqadd16_is_a_real_saturating_add_not_a_skip() {
+     );
+ }
+ 
++// The exact instruction LLVM emits for `u8::saturating_add` on thumbv7em
++// (battery_task's low-voltage debounce counter). Undecoded, it was skipped and
++// the counter stayed at 0, so a sagging pack never tripped the protection.
++#[test]
++fn test_uqadd8_is_a_real_saturating_add_not_a_skip() {
++    let mut cpu = CortexM::new();
++    let mut bus = MockBus::new();
++    cpu.pc = 0x1000;
++
++    // UQADD8 r0, r0, r5  (0xFA80 F055) — the encoding from the firmware ELF.
++    cpu.r0 = 1;
++    cpu.r5 = 1;
++    run_test_instr(&mut cpu, &mut bus, 0xFA80_F055, true);
++    assert_eq!(cpu.r0, 2, "the debounce counter must actually increment");
++
++    // Saturation is per lane: 0xFF + 1 clamps at 0xFF in each byte and never
++    // carries into the next lane.
++    cpu.pc = 0x1004;
++    cpu.r0 = 0xFFFF_FFFF;
++    cpu.r5 = 0x0101_0101;
++    run_test_instr(&mut cpu, &mut bus, 0xFA80_F055, true);
++    assert_eq!(cpu.r0, 0xFFFF_FFFF, "each byte lane saturates at 0xFF");
++
++    // A carry-lane pair below the limit still adds normally.
++    cpu.pc = 0x1008;
++    cpu.r0 = 0x0000_00FE;
++    cpu.r5 = 0x0000_0001;
++    run_test_instr(&mut cpu, &mut bus, 0xFA80_F055, true);
++    assert_eq!(cpu.r0, 0x0000_00FF);
++}
++
+ #[test]
+ fn test_parallel_halfword_add_sub_variants() {
+     let mut cpu = CortexM::new();
 diff --git a/crates/core/src/decoder/arm.rs b/crates/core/src/decoder/arm.rs
-index ff553103..c74ef879 100644
+index ff553103..3911bd15 100644
 --- a/crates/core/src/decoder/arm.rs
 +++ b/crates/core/src/decoder/arm.rs
 @@ -189,14 +189,23 @@ pub enum Instruction {
@@ -699,7 +861,28 @@ index ff553103..c74ef879 100644
      AddwImm {
          rd: u8,
          rn: u8,
-@@ -493,7 +502,7 @@ pub enum Instruction {
+@@ -481,11 +490,19 @@ pub enum Instruction {
+     // newlib's optimised strlen/strcmp/memchr emit UADD8+SEL, so omitting
+     // these silently corrupts every C-string length computation (found via
+     // an IO-Link ISDU vendor-name read returning garbage).
++    /// Parallel BYTE add/subtract (ARMv7-M A5.3.9, Cortex-M4 DSP).
++    ///
++    /// `op` is the signed/saturating/halving selector shared with
++    /// [`Instruction::SimdAddSub16`] (0=S 1=Q 2=SH 4=U 5=UQ 6=UH); `sub`
++    /// picks SUB8 over ADD8. LLVM emits `UQADD8` for `u8::saturating_add` on
++    /// `thumbv7em`: before the saturating selectors were decoded, that
++    /// instruction was skipped and a debounce counter never advanced.
+     SimdAddSub8 {
+         rd: u8,
+         rn: u8,
+         rm: u8,
+-        op: u8, // 0=SADD8 1=UADD8 2=SSUB8 3=USUB8
++        op: u8,
++        sub: bool,
+     },
+     /// Parallel HALFWORD add/subtract (ARMv7-M A5.3.9, Cortex-M4/M7 DSP).
+     ///
+@@ -493,7 +510,7 @@ pub enum Instruction {
      /// reason it once was: nothing looked like it needed them. `UQADD16` is what
      /// LLVM emits for Rust's `u16::saturating_add` on `thumbv7em`, so a plain
      /// `x.saturating_add(w - 1)` in ordinary firmware decoded to nothing,
@@ -708,7 +891,7 @@ index ff553103..c74ef879 100644
      /// did not happen. It surfaced as an ILI9341 window whose end coordinate was
      /// the rectangle's WIDTH instead of its right edge, i.e. a display that
      /// painted one row of a fourteen-row band. No fault, no diagnostic: the
-@@ -554,21 +563,21 @@ pub enum Instruction {
+@@ -554,21 +571,21 @@ pub enum Instruction {
          mask: u8,
      }, // IT <cond> <mask...ish>
  
@@ -733,7 +916,7 @@ index ff553103..c74ef879 100644
      /// The wide form of the compiler's struct-copy / block-store idiom; the
      /// addressing mode is the U bit of the encoding, not implied by it being a
      /// store. reg_list: bit n = register n (0-14=LR).
-@@ -577,7 +586,7 @@ pub enum Instruction {
+@@ -577,7 +594,7 @@ pub enum Instruction {
          reg_list: u16,
          writeback: bool,
      },
@@ -742,7 +925,7 @@ index ff553103..c74ef879 100644
      /// reg_list: bit n = register n (0-14=LR, 15=PC).
      LdmdbW {
          rn: u8,
-@@ -621,13 +630,13 @@ pub enum Instruction {
+@@ -621,13 +638,13 @@ pub enum Instruction {
  
      // --- Thumb-2 additions (ARMv7-M data-processing bits that common
      //     firmware compilers emit, but which were missing from main).
@@ -758,7 +941,7 @@ index ff553103..c74ef879 100644
      /// Security Extension, SAU/IDAU) attributes of the address in Rn.
      /// `t`: ask for unprivileged; `a`: the alternate security state.
      Tt {
-@@ -636,7 +645,7 @@ pub enum Instruction {
+@@ -636,7 +653,7 @@ pub enum Instruction {
          t: bool,
          a: bool,
      },
@@ -767,7 +950,7 @@ index ff553103..c74ef879 100644
      /// Only PRIMASK (sysm = 0x10) is modelled; other sysm values are
      /// accepted and return 0 from the executor.
      Mrs {
-@@ -644,13 +653,13 @@ pub enum Instruction {
+@@ -644,13 +661,13 @@ pub enum Instruction {
          sysm: u8,
      },
  
@@ -783,7 +966,7 @@ index ff553103..c74ef879 100644
      /// the low/high halves of the 64-bit result.
      Smull {
          rd_lo: u8,
-@@ -658,7 +667,7 @@ pub enum Instruction {
+@@ -658,7 +675,7 @@ pub enum Instruction {
          rn: u8,
          rm: u8,
      },
@@ -792,7 +975,7 @@ index ff553103..c74ef879 100644
      Umull {
          rd_lo: u8,
          rd_hi: u8,
-@@ -703,7 +712,7 @@ pub enum Instruction {
+@@ -703,7 +720,7 @@ pub enum Instruction {
          rm: u8,
          ra: u8,
      },
@@ -801,7 +984,7 @@ index ff553103..c74ef879 100644
      ///
      /// A 16x16 signed multiply picking a HALF of each operand register, with an
      /// optional 32-bit accumulate. Part of the DSP extension, which the
-@@ -735,7 +744,7 @@ pub enum Instruction {
+@@ -735,7 +752,7 @@ pub enum Instruction {
          m_high: bool,
      },
  
@@ -810,7 +993,7 @@ index ff553103..c74ef879 100644
      /// SMLSD(X) (ARMv7-M A7.7.145-147, A7.7.154).
      DualMul {
          rd: u8,
-@@ -743,13 +752,13 @@ pub enum Instruction {
+@@ -743,13 +760,13 @@ pub enum Instruction {
          rm: u8,
          /// Accumulator, or `0xF` for SMUAD/SMUSD.
          ra: u8,
@@ -826,7 +1009,7 @@ index ff553103..c74ef879 100644
      /// (ARMv7-M A7.7.155-157). Result is bits [63:32] of the product.
      TopWordMul {
          rd: u8,
-@@ -757,13 +766,13 @@ pub enum Instruction {
+@@ -757,13 +774,13 @@ pub enum Instruction {
          rm: u8,
          /// Accumulator, or `0xF` for SMMUL.
          ra: u8,
@@ -842,7 +1025,7 @@ index ff553103..c74ef879 100644
      SmlalXy {
          rd_lo: u8,
          rd_hi: u8,
-@@ -773,14 +782,14 @@ pub enum Instruction {
+@@ -773,14 +790,14 @@ pub enum Instruction {
          m_high: bool,
      },
  
@@ -859,7 +1042,7 @@ index ff553103..c74ef879 100644
          swap: bool,
          /// SMLSLD: product1 minus product2.
          sub: bool,
-@@ -792,14 +801,14 @@ pub enum Instruction {
+@@ -792,14 +809,14 @@ pub enum Instruction {
      // Only single-precision (size = 1010) is modelled; double-precision
      // encodings fall through to Unknown32. firmware compiled for
      // `-mfpu=fpv4-sp-d16` (typical Cortex-M4F target) only emits single.
@@ -876,7 +1059,7 @@ index ff553103..c74ef879 100644
      Vstr {
          sd: u8,
          rn: u8,
-@@ -830,54 +839,54 @@ pub enum Instruction {
+@@ -830,54 +847,54 @@ pub enum Instruction {
          sn: u8,
          sm: u8,
      },
@@ -940,7 +1123,7 @@ index ff553103..c74ef879 100644
      /// `signed` selects S32 vs U32 source; `fbits` is the fixed-point
      /// fractional bit count (0 = pure integer, 1..=32 from the `#fbits` form).
      VcvtF32FromInt {
-@@ -886,7 +895,7 @@ pub enum Instruction {
+@@ -886,7 +903,7 @@ pub enum Instruction {
          signed: bool,
          fbits: u8,
      },
@@ -949,7 +1132,7 @@ index ff553103..c74ef879 100644
      /// (to-zero / truncate, matching the default FPSCR.RMode after reset).
      VcvtIntFromF32 {
          sd: u8,
-@@ -899,7 +908,7 @@ pub enum Instruction {
+@@ -899,7 +916,7 @@ pub enum Instruction {
      // The register file is `fpu_s: [u32; 32]` (S0..S31); a double Dn occupies the
      // consecutive pair (fpu_s[2n], fpu_s[2n+1]), so both single and double transfers
      // reduce to moving `count` consecutive 32-bit words starting at S-index `s_first`.
@@ -958,7 +1141,7 @@ index ff553103..c74ef879 100644
      /// decrement-before (DB); `wback` writes the updated base back to `rn`.
      VfpStoreMultiple {
          rn: u8,
-@@ -908,7 +917,7 @@ pub enum Instruction {
+@@ -908,7 +925,7 @@ pub enum Instruction {
          add: bool,
          wback: bool,
      },
@@ -967,7 +1150,7 @@ index ff553103..c74ef879 100644
      VfpLoadMultiple {
          rn: u8,
          s_first: u8,
-@@ -916,32 +925,32 @@ pub enum Instruction {
+@@ -916,32 +933,32 @@ pub enum Instruction {
          add: bool,
          wback: bool,
      },
@@ -1005,7 +1188,7 @@ index ff553103..c74ef879 100644
      VmovRtRt2D {
          rt: u8,
          rt2: u8,
-@@ -1036,7 +1045,7 @@ fn vfp_dp_regs(h1: u16, h2: u16) -> (u8, u8, u8) {
+@@ -1036,7 +1053,7 @@ fn vfp_dp_regs(h1: u16, h2: u16) -> (u8, u8, u8) {
  /// Expand a VFP modified-immediate 8-bit constant to IEEE-754 single bits.
  ///
  /// ARM ARM (VFP "modified immediate"): bits `abcdefgh` of the imm8 form
@@ -1014,7 +1197,7 @@ index ff553103..c74ef879 100644
  /// `bits[31]=a`, `bits[30]=!b`, `bits[29:25]=bbbbb`, `bits[24:19]=cdefgh`.
  fn vfp_expand_imm8(imm8: u8) -> u32 {
      let a = (imm8 >> 7) & 1;
-@@ -1307,7 +1316,7 @@ pub fn decode_thumb_16(opcode: u16) -> Instruction {
+@@ -1307,7 +1324,7 @@ pub fn decode_thumb_16(opcode: u16) -> Instruction {
                  imm8: (opcode & 0xFF) as u8,
              };
          }
@@ -1023,7 +1206,7 @@ index ff553103..c74ef879 100644
          // The B T1 encoding (A7.7.12) excludes both 1110 and 1111 from `cond`;
          // only 1111 was excluded here, so `UDF #imm8` decoded as a branch with
          // cond = "always" and offset = imm8 << 1. `UDF #0` therefore became a
-@@ -1411,9 +1420,9 @@ pub fn decode_thumb_16(opcode: u16) -> Instruction {
+@@ -1411,9 +1428,9 @@ pub fn decode_thumb_16(opcode: u16) -> Instruction {
          }
  
          // REV/REV16/REVSH (T1, 16-bit): 1011 1010 op Rm Rd
@@ -1036,7 +1219,7 @@ index ff553103..c74ef879 100644
          // Distinct from the 32-bit FA90 forms already handled in decode_32.
          if (opcode & 0xFF00) == 0xBA00 {
              let rm = ((opcode >> 3) & 0x7) as u8;
-@@ -1476,7 +1485,7 @@ pub fn decode_thumb_16(opcode: u16) -> Instruction {
+@@ -1476,7 +1493,7 @@ pub fn decode_thumb_16(opcode: u16) -> Instruction {
      // CPS (T1): 1011 0110 011 im 0 0 (A) I F (0xB660 mask 0xFFE8).
      // im (bit 4): 0 = CPSIE (enable/clear), 1 = CPSID (disable/set).
      // I (bit 1): affects PRIMASK. F (bit 0): affects FAULTMASK. Both may be set
@@ -1045,7 +1228,57 @@ index ff553103..c74ef879 100644
      if (opcode & 0xFFE8) == 0xB660 {
          let disable = (opcode & 0x0010) != 0;
          let primask = (opcode & 0x0002) != 0;
-@@ -1809,7 +1818,7 @@ mod tests {
+@@ -1766,7 +1783,8 @@ mod tests {
+                 rd: 2,
+                 rn: 2,
+                 rm: 12,
+-                op: 1
++                op: 4,
++                sub: false
+             }
+         );
+         assert_eq!(
+@@ -1784,7 +1802,8 @@ mod tests {
+                 rd: 1,
+                 rn: 2,
+                 rm: 3,
+-                op: 0
++                op: 0,
++                sub: false
+             }
+         );
+         assert_eq!(
+@@ -1793,7 +1812,8 @@ mod tests {
+                 rd: 1,
+                 rn: 2,
+                 rm: 3,
+-                op: 2
++                op: 0,
++                sub: true
+             }
+         );
+         assert_eq!(
+@@ -1802,14 +1822,26 @@ mod tests {
+                 rd: 1,
+                 rn: 2,
+                 rm: 3,
+-                op: 3
++                op: 4,
++                sub: true
++            }
++        );
++        // UQADD8 r0, r0, r5 = fa80 f055 — LLVM's `u8::saturating_add` form.
++        assert_eq!(
++            decode_thumb_32(0xFA80, 0xF055),
++            Instruction::SimdAddSub8 {
++                rd: 0,
++                rn: 0,
++                rm: 5,
++                op: 5,
++                sub: false
+             }
+         );
+     }
  
      #[test]
      fn test_decode_ldrd_negative_offset() {
@@ -1054,7 +1287,7 @@ index ff553103..c74ef879 100644
          assert_eq!(
              decode_thumb_32(0xE951, 0x0708),
              Instruction::Ldrd {
-@@ -1822,7 +1831,7 @@ mod tests {
+@@ -1822,7 +1854,7 @@ mod tests {
                  writeback: false
              }
          );
@@ -1063,7 +1296,7 @@ index ff553103..c74ef879 100644
          assert_eq!(
              decode_thumb_32(0xE9D1, 0x0708),
              Instruction::Ldrd {
-@@ -1839,7 +1848,7 @@ mod tests {
+@@ -1839,7 +1871,7 @@ mod tests {
  
      #[test]
      fn test_decode_strd_predec_writeback() {
@@ -1072,7 +1305,7 @@ index ff553103..c74ef879 100644
          // This is the libgcc __aeabi_uldivmod prologue used by mbedTLS bignum.
          assert_eq!(
              decode_thumb_32(0xE96D, 0xCE04),
-@@ -1857,7 +1866,7 @@ mod tests {
+@@ -1857,7 +1889,7 @@ mod tests {
  
      #[test]
      fn test_decode_ldrd_postindex_writeback() {
@@ -1081,7 +1314,7 @@ index ff553103..c74ef879 100644
          assert_eq!(
              decode_thumb_32(0xE8F1, 0x2304),
              Instruction::Ldrd {
-@@ -2203,7 +2212,7 @@ mod tests {
+@@ -2203,7 +2235,7 @@ mod tests {
          // plain-immediate data-processing group (MOVW/MOVT/ADDW/SUBW/SBFX), so the
          // decoder must only pick those when h2[15]==0. With h2[15]==1 these must
          // decode as conditional branches. Regression: BLS.W was mis-decoded as
@@ -1090,7 +1323,7 @@ index ff553103..c74ef879 100644
  
          // BLS.W +452: F240 80E2 (cond=LS=9). Real encoding from the invaders ELF.
          assert_eq!(
-@@ -2371,7 +2380,7 @@ mod tests {
+@@ -2371,7 +2403,7 @@ mod tests {
  
      #[test]
      fn test_decode_strh_reg_offset() {
@@ -1099,7 +1332,7 @@ index ff553103..c74ef879 100644
          // Rt=0, Rn=1, Rm=2: 0101 001 010 001 000 = 0x5288
          assert_eq!(
              decode_thumb_16(0x5288),
-@@ -2385,7 +2394,7 @@ mod tests {
+@@ -2385,7 +2417,7 @@ mod tests {
  
      #[test]
      fn test_decode_ldrsb_reg_offset() {
@@ -1108,7 +1341,7 @@ index ff553103..c74ef879 100644
          // Rt=0, Rn=1, Rm=2: 0101 011 010 001 000 = 0x5688
          assert_eq!(
              decode_thumb_16(0x5688),
-@@ -2399,7 +2408,7 @@ mod tests {
+@@ -2399,7 +2431,7 @@ mod tests {
  
      #[test]
      fn test_decode_ldrh_reg_offset() {
@@ -1117,7 +1350,7 @@ index ff553103..c74ef879 100644
          // Rt=0, Rn=1, Rm=2: 0101 101 010 001 000 = 0x5A88
          assert_eq!(
              decode_thumb_16(0x5A88),
-@@ -2413,7 +2422,7 @@ mod tests {
+@@ -2413,7 +2445,7 @@ mod tests {
  
      #[test]
      fn test_decode_ldrsh_reg_offset() {
@@ -1126,13 +1359,13 @@ index ff553103..c74ef879 100644
          // Rt=0, Rn=1, Rm=2: 0101 111 010 001 000 = 0x5E88
          assert_eq!(
              decode_thumb_16(0x5E88),
-@@ -2550,3 +2559,4 @@ mod tests {
+@@ -2550,3 +2582,4 @@ mod tests {
          );
      }
  }
 +
 diff --git a/crates/core/src/decoder/arm_thumb32.rs b/crates/core/src/decoder/arm_thumb32.rs
-index 15d97d26..67071e93 100644
+index 15d97d26..f28f66f3 100644
 --- a/crates/core/src/decoder/arm_thumb32.rs
 +++ b/crates/core/src/decoder/arm_thumb32.rs
 @@ -21,10 +21,10 @@ pub(super) fn decode_system(h1: u16, h2: u16) -> Option<Instruction> {
@@ -1367,7 +1600,41 @@ index 15d97d26..67071e93 100644
      if ((h1 & 0xFFF0) == 0xF340 || (h1 & 0xFFF0) == 0xF3C0) && (h2 & 0x8000) == 0 {
          let is_unsigned = (h1 & 0x0080) != 0; // F3C0 vs F340 (0x0080 bit)
          let rn = (h1 & 0xF) as u8;
-@@ -1138,9 +1150,9 @@ pub(super) fn decode_ldst_dual_exclusive(h1: u16, h2: u16) -> Option<Instruction
+@@ -1027,17 +1039,22 @@ pub(super) fn decode_simd(h1: u16, h2: u16) -> Option<Instruction> {
+         let rd = ((h2 >> 8) & 0xF) as u8;
+         let rm = (h2 & 0xF) as u8;
+         let h2op = (h2 >> 4) & 0xF;
+-        if (h1 & 0xFFF0) == 0xFA80 && h2op == 0x0 {
+-            return Some(Instruction::SimdAddSub8 { rd, rn, rm, op: 0 }); // SADD8
+-        }
+-        if (h1 & 0xFFF0) == 0xFA80 && h2op == 0x4 {
+-            return Some(Instruction::SimdAddSub8 { rd, rn, rm, op: 1 }); // UADD8
+-        }
+-        if (h1 & 0xFFF0) == 0xFAC0 && h2op == 0x0 {
+-            return Some(Instruction::SimdAddSub8 { rd, rn, rm, op: 2 }); // SSUB8
+-        }
+-        if (h1 & 0xFFF0) == 0xFAC0 && h2op == 0x4 {
+-            return Some(Instruction::SimdAddSub8 { rd, rn, rm, op: 3 }); // USUB8
++        // Parallel byte add/sub: h1 = FA8n (ADD8) / FACn (SUB8), with
++        // h2[7:4] selecting the signed/saturating/halving variant — the same
++        // selector the halfword block below uses. LLVM lowers
++        // `u8::saturating_add` to UQADD8 on thumbv7em, so the 5/6 selectors
++        // matter for ordinary firmware, not only for hand-written SIMD.
++        let group8 = h1 & 0xFFF0;
++        if (group8 == 0xFA80 || group8 == 0xFAC0)
++            && matches!(h2op, 0x0 | 0x1 | 0x2 | 0x4 | 0x5 | 0x6)
++        {
++            return Some(Instruction::SimdAddSub8 {
++                rd,
++                rn,
++                rm,
++                op: h2op as u8,
++                sub: group8 == 0xFAC0,
++            });
+         }
+         if (h1 & 0xFFF0) == 0xFAA0 && h2op == 0x8 {
+             return Some(Instruction::Sel { rd, rn, rm });
+@@ -1138,9 +1155,9 @@ pub(super) fn decode_ldst_dual_exclusive(h1: u16, h2: u16) -> Option<Instruction
          // bits 3:0 = Rm. The mask must exclude bit 4 (the H selector) OR
          // TBH gets rejected and falls through to Unknown32. This was a real
          // bug: pin_SetF1AFPin (and every stm32duino pin dispatcher) uses
@@ -1380,7 +1647,7 @@ index 15d97d26..67071e93 100644
          // from table entry 0x002B002B + thumb prefetch).
          if (h1 & 0x01F0) == 0x00D0 && (h2 & 0xFFE0) == 0xF000 {
              let rm = (h2 & 0xF) as u8;
-@@ -1214,7 +1226,7 @@ pub(super) fn decode_ldst_dual_exclusive(h1: u16, h2: u16) -> Option<Instruction
+@@ -1214,7 +1231,7 @@ pub(super) fn decode_ldst_dual_exclusive(h1: u16, h2: u16) -> Option<Instruction
                  writeback,
              });
          } else {
@@ -1389,7 +1656,7 @@ index 15d97d26..67071e93 100644
              // way. h2[15:12]=Rt (value), h2[11:8]=Rd (success flag);
              // for STRD h2[11:8]=Rt2 of the doubleword pair, which is
              // never 0xF in well-formed code.
-@@ -1227,7 +1239,7 @@ pub(super) fn decode_ldst_dual_exclusive(h1: u16, h2: u16) -> Option<Instruction
+@@ -1227,7 +1244,7 @@ pub(super) fn decode_ldst_dual_exclusive(h1: u16, h2: u16) -> Option<Instruction
              //
              // The simplest reliable check: STREX has h1 with bits
              // 27..22 = 1000_01 and bit 21 = 0, bit 20 = 0. LDRD/STRD
@@ -1398,7 +1665,7 @@ index 15d97d26..67071e93 100644
              // means we have to look at h2 too. h2[11:8] = 0xF reliably
              // marks REX variants.
              if (h2 & 0x0F00) == 0x0F00 {
-@@ -1462,3 +1474,4 @@ pub(super) fn decode_dsp_multiply(h1: u16, h2: u16) -> Option<Instruction> {
+@@ -1462,3 +1479,4 @@ pub(super) fn decode_dsp_multiply(h1: u16, h2: u16) -> Option<Instruction> {
      }
      None
  }

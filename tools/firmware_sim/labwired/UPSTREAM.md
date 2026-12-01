@@ -77,7 +77,16 @@ FAT32 image must have at least 65525 clusters. With 512-byte clusters that is
 ~35 MiB — `make_fat32.py` sizes the volume accordingly. A 16 MiB / 3828-cluster
 image is rejected as `FormatError("FAT12 is unsupported")`.
 
-## 6. Cortex-M: `u8::saturating_add` does not accumulate (flags / conditional add)
+## 6. Cortex-M: `UQADD8` (and the byte saturating/halving family) was not decoded
+
+**Fixed** in this patch: the decoder only knew SADD8/UADD8/SSUB8/USUB8, so every
+byte lane saturating/halving form fell through and the 4-byte instruction was
+**skipped** -- the arithmetic simply did not happen. LLVM lowers
+`u8::saturating_add` to `UQADD8` on `thumbv7em`, which made the v2 battery
+debounce counter stay at 0 and the low-voltage lock never trip on a sagging
+pack (no fault, no diagnostic).
+
+**Original report.**
 
 **Symptom.** The v2 battery debounce counter never rises: `low_streak` stays 0 no
 matter how many low samples pass, so the low-voltage lock never trips while the
@@ -100,3 +109,4 @@ the difference into a `probe-rtc`-style minimal binary, and fix the first
 instruction the emulator gets wrong. Until then the `vbat_drop` / `vbat_recover`
 scenarios are marked `known` in `scenarios.py` (XFAIL) and the recovery logic is
 covered by `tools/firmware_sim/tests/corners.rs`.
+
