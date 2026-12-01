@@ -6,10 +6,7 @@ pub mod v1;
 pub mod v2;
 
 #[allow(unused_imports)]
-pub use caps::{
-    BoardCaps, BoardRevision, ImuPolicy, LfclkMode, StorageKind, UsbMode, BOARD_CAPS, V1_CAPS,
-    V2_CAPS,
-};
+pub use caps::{BoardCaps, BoardRevision, LfclkMode, BOARD_CAPS, V1_CAPS, V2_CAPS};
 
 #[cfg(feature = "board-v1")]
 pub use v1::Board;

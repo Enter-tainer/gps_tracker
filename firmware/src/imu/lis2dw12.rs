@@ -7,7 +7,6 @@ use embedded_hal_async::i2c::I2c;
 pub const LIS2DW12_ADDR_HIGH: u8 = 0x19; // SA0 -> 3.3V_AON (v2.1 wiring)
 pub const LIS2DW12_ADDR_LOW: u8 = 0x18;
 pub const LIS2DW12_WHO_AM_I: u8 = 0x44;
-pub const LIS3DH_WHO_AM_I: u8 = 0x33;
 
 #[allow(dead_code)]
 pub mod reg {

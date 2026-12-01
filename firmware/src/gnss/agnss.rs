@@ -281,36 +281,14 @@ mod casic_agnss {
 
 #[cfg(not(feature = "gps-l76k"))]
 mod casic_agnss {
-    use crate::system_info::GpsState;
-
+    #[allow(dead_code)]
     pub const MAX_AGNSS_MESSAGE_SIZE: usize = 568;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[allow(dead_code)]
     pub enum AgnssQueueError {
-        #[allow(dead_code)]
         TooManyMessages,
-        #[allow(dead_code)]
         MessageTooLarge,
-    }
-
-    #[derive(Clone, Copy)]
-    #[allow(dead_code)]
-    pub struct AgnssMessage {
-        pub len: usize,
-    }
-
-    #[allow(dead_code)]
-    impl AgnssMessage {
-        pub fn as_slice(&self) -> &[u8] {
-            &[]
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    #[allow(dead_code)]
-    pub enum AgnssOutcome {
-        Send(AgnssMessage),
-        Complete,
     }
 
     pub async fn set_agnss_message_queue(_messages: &[&[u8]]) -> Result<(), AgnssQueueError> {
@@ -318,54 +296,18 @@ mod casic_agnss {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub async fn agnss_should_trigger(_now_ms: u64, _state: GpsState) -> bool {
-        false
-    }
-
-    #[allow(dead_code)]
-    pub async fn agnss_start_processing(_state: GpsState, _now_ms: u64) -> Option<AgnssMessage> {
-        None
-    }
-
-    #[allow(dead_code)]
-    pub async fn agnss_mark_message_sent(_now_ms: u64) {}
-
-    #[allow(dead_code)]
-    pub async fn agnss_ack_next() -> AgnssOutcome {
-        AgnssOutcome::Complete
-    }
-
-    #[allow(dead_code)]
-    pub async fn agnss_retry_or_fail() -> AgnssOutcome {
-        AgnssOutcome::Complete
-    }
-
-    #[allow(dead_code)]
-    pub async fn agnss_message_timeout(_now_ms: u64) -> bool {
-        false
-    }
-
-    #[allow(dead_code)]
-    pub async fn agnss_total_timeout(_now_ms: u64) -> bool {
-        false
-    }
-
-    #[allow(dead_code)]
-    pub async fn agnss_finish_processing() -> GpsState {
-        GpsState::S2IdleGpsOff
-    }
-
     pub async fn agnss_note_motion() {}
 }
 
+#[cfg(feature = "gps-l76k")]
 #[allow(unused_imports)]
 pub(super) use casic_agnss::{
     agnss_ack_next, agnss_finish_processing, agnss_mark_message_sent, agnss_message_timeout,
-    agnss_note_motion, agnss_retry_or_fail, agnss_should_trigger, agnss_start_processing,
-    agnss_total_timeout, AgnssOutcome,
+    agnss_retry_or_fail, agnss_should_trigger, agnss_start_processing, agnss_total_timeout,
+    AgnssOutcome,
 };
+pub(super) use casic_agnss::agnss_note_motion;
+#[cfg(feature = "gps-l76k")]
+pub use casic_agnss::AgnssMessage;
 #[allow(unused_imports)]
-pub use casic_agnss::{
-    set_agnss_message_queue, AgnssMessage, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE,
-};
+pub use casic_agnss::{set_agnss_message_queue, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE};

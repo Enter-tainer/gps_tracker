@@ -60,14 +60,53 @@ def utc_hms(seconds: int) -> str:
     return f"{h:02d}{m:02d}{s:02d}.00"
 
 
-def gga(lat: float, lon: float, alt_m: float, fix: int, sats: int, t: int = 43200) -> str:
+def gga(
+    lat: float,
+    lon: float,
+    alt_m: float,
+    fix: int,
+    sats: int,
+    t: int = 43200,
+    hdop: float = 1.0,
+) -> str:
     lat_s, ns = ddmm(lat, "N", "S")
     lon_s, ew = ddmm(lon, "E", "W")
     body = (
-        f"GPGGA,{utc_hms(t)},{lat_s},{ns},{lon_s},{ew},{fix},{sats:02d},1.0,"
+        f"GPGGA,{utc_hms(t)},{lat_s},{ns},{lon_s},{ew},{fix},{sats:02d},{hdop:.1f},"
         f"{alt_m:.1f},M,0.0,M,,"
     )
     return nmea(body)
+
+
+def pqtmepe(epe_2d: float | None) -> str:
+    if epe_2d is not None:
+        return nmea(
+            f"PQTMEPE,2,{epe_2d:.2f},{epe_2d:.2f},{epe_2d:.2f},{epe_2d:.2f},{epe_2d:.2f}"
+        )
+    return nmea("PQTMEPE,2,,,,,")
+
+
+def _parse_ranges(spec: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        start_s, end_s = part.split(":", 1)
+        ranges.append((int(start_s), int(end_s)))
+    return ranges
+
+
+def _parse_speed_steps(spec: str) -> list[tuple[int, float]]:
+    steps: list[tuple[int, float]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        idx_s, spd_s = part.split(":", 1)
+        steps.append((int(idx_s), float(spd_s)))
+    steps.sort(key=lambda item: item[0])
+    return steps
 
 
 def rmc(
@@ -107,17 +146,31 @@ def gsv(used: int, snr: int = 0) -> str:
     return nmea(body)
 
 
-def synthetic_track(seconds: int, lat0: float, lon0: float, speed_ms: float, course_deg: float):
+def synthetic_track(
+    seconds: int,
+    lat0: float,
+    lon0: float,
+    speed_ms: float,
+    course_deg: float,
+    speed_steps: list[tuple[int, float]] | None = None,
+):
     rad = math.radians(course_deg)
     dlat_per_m = 1.0 / 111_320.0
     dlon_per_m = 1.0 / (111_320.0 * math.cos(math.radians(lat0)))
+    dist = 0.0
+    cur_speed = speed_ms
+    steps = speed_steps or []
     for i in range(seconds):
-        dist = speed_ms * i
+        for step_idx, step_speed in steps:
+            if i >= step_idx:
+                cur_speed = step_speed
         yield (
             i,
             lat0 + dist * math.cos(rad) * dlat_per_m,
             lon0 + dist * math.sin(rad) * dlon_per_m,
+            cur_speed,
         )
+        dist += cur_speed
 
 
 _GPX_TRKPT = re.compile(r"<trkpt[^>]*lat=\"([-0-9.]+)\"[^>]*lon=\"([-0-9.]+)\"[^>]*>(?:(?!</trkpt>).)*?</trkpt>", re.S)
@@ -151,10 +204,16 @@ def build_script(
     alt_m: float,
     fix_from_s: int,
     sats: int,
+    hdop: float = 1.0,
     start_s: int = 43200,
     date: str = "150526",
     force_fix: int | None = None,
     snr: int = 0,
+    indoor_until: int = -1,
+    pqtmepe_good_until: int = -1,
+    pqtmepe_bad_from: int = -1,
+    dropout_ranges: str = "",
+    speed_after: str = "",
     jump_at: int = -1,
     jump_s: int = 0,
     tail_s: int = 0,
@@ -172,35 +231,69 @@ def build_script(
         "uart_injections:",
     ]
 
+    dropouts = _parse_ranges(dropout_ranges)
+    speed_steps = _parse_speed_steps(speed_after)
+
     samples = 0
     if gpx is not None:
-        points = list(gpx_track(gpx, every))
+        points = [
+            (idx, lat, lon, alt, speed_ms)
+            for idx, lat, lon, alt in gpx_track(gpx, every)
+        ]
     else:
-        points = [(i, lat, lon, alt_m) for i, lat, lon in synthetic_track(
-            seconds or 30, lat0, lon0, speed_ms, course_deg
-        )]
+        points = [
+            (i, lat, lon, alt_m, spd)
+            for i, lat, lon, spd in synthetic_track(
+                seconds or 30, lat0, lon0, speed_ms, course_deg, speed_steps
+            )
+        ]
     if not points:
         raise SystemExit("no track points")
 
     for i, entry in enumerate(points):
-        if gpx is not None:
-            _, lat, lon, alt = entry  # type: ignore[misc]
-        else:
-            _, lat, lon, alt = entry  # type: ignore[misc]
+        _, lat, lon, alt, sample_speed = entry
         cycle = (i + 2) * cpu_hz  # let the L76K baud upgrade finish first
         absolute_s = start_s + i + (jump_s if jump_at >= 0 and i >= jump_at else 0)
         day, tod = divmod(absolute_s, 86400)
-        fix_flag = force_fix if force_fix is not None else (1 if i >= fix_from_s else 0)
-        payload = gga(lat, lon, alt, fix_flag, sats, tod)
-        payload += rmc(lat, lon, speed_ms * 1.94384, course_deg, fix_flag, tod, date_for(date, day))
+
+        sample_snr = snr
+        sample_sats = sats
+        if indoor_until >= 0:
+            if i < indoor_until:
+                fix_flag = 0
+                sample_snr = snr
+            else:
+                fix_flag = 1
+                sample_snr = 0
+        else:
+            fix_flag = force_fix if force_fix is not None else (1 if i >= fix_from_s else 0)
+
+        if any(lo <= i < hi for lo, hi in dropouts):
+            fix_flag = 0
+            sample_sats = 0
+
+        payload = gga(lat, lon, alt, fix_flag, sample_sats, tod, hdop=hdop)
+        payload += rmc(
+            lat,
+            lon,
+            sample_speed * 1.94384,
+            course_deg,
+            fix_flag,
+            tod,
+            date_for(date, day),
+        )
+        if pqtmepe_good_until >= 0 and i < pqtmepe_good_until:
+            payload += pqtmepe(5.0)
+        elif pqtmepe_bad_from >= 0 and i >= pqtmepe_bad_from:
+            payload += pqtmepe(25.0 if i < pqtmepe_bad_from + 5 else None)
         if i % 5 == 0:
-            payload += gsv(sats, snr)
+            payload += gsv(sample_sats, sample_snr)
         # Fill the UARTE EasyDMA RX buffer exactly: a full buffer raises ENDRX on
         # real silicon, whereas a short burst relies on the RXTO timeout that the
         # driver produces through PPI + TIMER1. Padding with real (parseable)
         # GSV sentences keeps every byte valid NMEA.
         while len(payload) < 512:
-            payload += gsv(sats, snr)
+            payload += gsv(sample_sats, sample_snr)
         escaped = payload.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
         lines.append("  - uart: \"uart0\"")
         lines.append(f'    bytes: "{escaped}"')
@@ -242,6 +335,7 @@ def main() -> int:
     ap.add_argument("--alt-m", type=float, default=3600.0)
     ap.add_argument("--fix-from-s", type=int, default=2)
     ap.add_argument("--sats", type=int, default=8)
+    ap.add_argument("--hdop", type=float, default=1.0, help="GGA HDOP value")
     ap.add_argument("--only", choices=["all", "gga", "rmc", "gsv", "gga+rmc"], default="all",
                     help="which sentence families to inject (bisect aid)")
     ap.add_argument("--count", type=int, default=0, help="limit the number of samples (0 = all)")
@@ -251,6 +345,16 @@ def main() -> int:
                     help="force fix validity instead of --fix-from-s")
     ap.add_argument("--snr", type=int, default=0,
                     help="pin the GSV SNR base (0 = strong sky); weak values exercise the indoor path")
+    ap.add_argument("--indoor-until", type=int, default=-1,
+                    help="keep fix invalid with --snr until sample index N, then switch to strong sky + valid fix")
+    ap.add_argument("--pqtmepe-good-until", type=int, default=-1,
+                    help="append good $PQTMEPE (2D=5.0m) for sample indices < N")
+    ap.add_argument("--pqtmepe-bad-from", type=int, default=-1,
+                    help="append degraded/empty $PQTMEPE from sample index N onward")
+    ap.add_argument("--dropout-ranges", default="",
+                    help="comma-separated start:end sample intervals with fix=0, sats=0")
+    ap.add_argument("--speed-after", default="",
+                    help="comma-separated idx:speed_ms steps overriding speed from sample idx")
     ap.add_argument("--jump-at", type=int, default=-1,
                     help="from this sample on, shift the NMEA time-of-day (see --jump-s)")
     ap.add_argument("--jump-s", type=int, default=0, help="seconds to shift for --jump-at")
@@ -273,10 +377,16 @@ def main() -> int:
         alt_m=args.alt_m,
         fix_from_s=args.fix_from_s,
         sats=args.sats,
+        hdop=args.hdop,
         start_s=args.start_s,
         date=args.date,
         force_fix=None if args.fix == "auto" else (1 if args.fix == "valid" else 0),
         snr=args.snr,
+        indoor_until=args.indoor_until,
+        pqtmepe_good_until=args.pqtmepe_good_until,
+        pqtmepe_bad_from=args.pqtmepe_bad_from,
+        dropout_ranges=args.dropout_ranges,
+        speed_after=args.speed_after,
         jump_at=args.jump_at,
         jump_s=args.jump_s,
         tail_s=args.tail_s,

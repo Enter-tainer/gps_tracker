@@ -98,16 +98,9 @@ mod v2_imu {
     use embassy_nrf::gpio::{Input, Pull};
     use embassy_nrf::twim;
     use embassy_time::{Duration, Instant};
-    use lis2dw12::{
-        Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_ADDR_LOW, LIS2DW12_WHO_AM_I, LIS3DH_WHO_AM_I,
-    };
+    use lis2dw12::{Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_ADDR_LOW, LIS2DW12_WHO_AM_I};
 
-    enum DetectedImu {
-        Lis2dw12(u8),
-        Lis3dh(u8),
-    }
-
-    async fn probe_imu(twi: &mut twim::Twim<'_>) -> Option<DetectedImu> {
+    async fn probe_imu(twi: &mut twim::Twim<'_>) -> Option<u8> {
         for addr in [LIS2DW12_ADDR_HIGH, LIS2DW12_ADDR_LOW] {
             let mut who = [0u8; 1];
             if twi
@@ -117,11 +110,7 @@ mod v2_imu {
             {
                 if who[0] == LIS2DW12_WHO_AM_I {
                     defmt::info!("IMU detected: LIS2DW12 (WHO_AM_I=0x44) at 0x{:02X}", addr);
-                    return Some(DetectedImu::Lis2dw12(addr));
-                }
-                if who[0] == LIS3DH_WHO_AM_I {
-                    defmt::info!("IMU detected: LIS3DH fallback (WHO_AM_I=0x33) at 0x{:02X}", addr);
-                    return Some(DetectedImu::Lis3dh(addr));
+                    return Some(addr);
                 }
                 defmt::warn!("Unknown IMU WHO_AM_I=0x{:02X} at 0x{:02X}", who[0], addr);
             }
@@ -172,7 +161,7 @@ mod v2_imu {
             probe_imu(&mut twi).await
         };
 
-        let Some(kind) = detected else {
+        let Some(addr) = detected else {
             defmt::warn!("No IMU on TWISPI0 (bare board / unpopulated); parking IMU pins Hi-Z");
             park_imu_pins_hi_z(&mut imu_p);
             gnss::notify_motion_state(true);
@@ -198,161 +187,106 @@ mod v2_imu {
 
         let mut filter = MotionFilter::new();
 
-        match kind {
-            DetectedImu::Lis2dw12(addr) => {
-                let mut dev = Lis2dw12::new(twi, addr);
-                let _ = dev.soft_reset().await;
-                Timer::after_millis(5).await;
-                if let Err(e) = dev.configure_low_power_interrupts().await {
-                    defmt::warn!("LIS2DW12 init error: {:?}", defmt::Debug2Format(&e));
+        let mut dev = Lis2dw12::new(twi, addr);
+        let _ = dev.soft_reset().await;
+        Timer::after_millis(5).await;
+        if let Err(e) = dev.configure_low_power_interrupts().await {
+            defmt::warn!("LIS2DW12 init error: {:?}", defmt::Debug2Format(&e));
+        }
+        let _ = dev.read_interrupt_sources().await;
+        if let Ok(temp_c) = dev.read_temperature_c().await {
+            let mut info = SYSTEM_INFO.lock().await;
+            info.temperature_c = temp_c;
+        }
+
+        let mut temp_div: u16 = 0;
+        let mut was_sleeping = false;
+        let mut next_sample_at = Instant::now();
+
+        loop {
+            let sleeping = is_gps_sleeping();
+            if sleeping {
+                if !was_sleeping {
+                    // Clear any stale latch once before waiting on INT1.
+                    let _ = dev.read_interrupt_sources().await;
+                    was_sleeping = true;
                 }
-                let _ = dev.read_interrupt_sources().await;
-                if let Ok(temp_c) = dev.read_temperature_c().await {
-                    let mut info = SYSTEM_INFO.lock().await;
-                    info.temperature_c = temp_c;
-                }
-
-                let mut temp_div: u16 = 0;
-                let mut was_sleeping = false;
-                let mut next_sample_at = Instant::now();
-
-                loop {
-                    let sleeping = is_gps_sleeping();
-                    if sleeping {
-                        if !was_sleeping {
-                            // Clear any stale latch once before waiting on INT1.
-                            let _ = dev.read_interrupt_sources().await;
-                            was_sleeping = true;
-                        }
-                        match select(int1.wait_for_high(), Timer::after_secs(60)).await {
-                            Either::First(_) => {
-                                if let Ok(src) = dev.read_interrupt_sources().await {
-                                    if src.freefall {
-                                        defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
-                                        ble::request_fast_advertising();
-                                    }
-                                    if src.double_tap {
-                                        defmt::info!("LIS2DW12 double-tap -> wake display + GPS sniff");
-                                        display::wake_from_imu();
-                                        gnss::trigger_user_wake().await;
-                                    }
-                                    if src.wakeup {
-                                        filter.force_moving(true);
-                                        gnss::notify_motion_state(true);
-                                        let mut info = SYSTEM_INFO.lock().await;
-                                        info.is_stationary = false;
-                                    }
-                                }
-                                // Cooldown prevents tight busy-loop under continuous vibration or low-batt lock.
-                                Timer::after_millis(250).await;
-                            }
-                            Either::Second(_) => {}
-                        }
-                        continue;
-                    }
-
-                    if was_sleeping {
-                        was_sleeping = false;
-                        next_sample_at = Instant::now();
-                    }
-
-                    if int1.is_high() {
+                match select(int1.wait_for_high(), Timer::after_secs(60)).await {
+                    Either::First(_) => {
                         if let Ok(src) = dev.read_interrupt_sources().await {
+                            if src.freefall {
+                                defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
+                                ble::request_fast_advertising();
+                            }
                             if src.double_tap {
+                                defmt::info!("LIS2DW12 double-tap -> wake display + GPS sniff");
                                 display::wake_from_imu();
                                 gnss::trigger_user_wake().await;
                             }
-                            if src.freefall {
-                                ble::request_fast_advertising();
-                            }
-                        }
-                    }
-
-                    let now = Instant::now();
-                    if now >= next_sample_at {
-                        next_sample_at = now + Duration::from_millis(50);
-                        if let Ok(s) = dev.read_accel_g().await {
-                            match filter.update(s.x_g, s.y_g, s.z_g) {
-                                MotionEvent::StartedMoving => {
-                                    gnss::notify_motion_state(true);
-                                    let mut info = SYSTEM_INFO.lock().await;
-                                    info.is_stationary = false;
-                                }
-                                MotionEvent::StoppedMoving => {
-                                    gnss::notify_motion_state(false);
-                                    let mut info = SYSTEM_INFO.lock().await;
-                                    info.is_stationary = true;
-                                }
-                                MotionEvent::FreefallDetected => {
-                                    ble::request_fast_advertising();
-                                }
-                                MotionEvent::None => {}
-                            }
-                        }
-
-                        temp_div = temp_div.wrapping_add(1);
-                        if temp_div % 200 == 0 {
-                            if let Ok(temp_c) = dev.read_temperature_c().await {
+                            if src.wakeup {
+                                filter.force_moving(true);
+                                gnss::notify_motion_state(true);
                                 let mut info = SYSTEM_INFO.lock().await;
-                                info.temperature_c = temp_c;
+                                info.is_stationary = false;
                             }
                         }
+                        // Cooldown prevents tight busy-loop under continuous vibration or low-batt lock.
+                        Timer::after_millis(250).await;
                     }
+                    Either::Second(_) => {}
+                }
+                continue;
+            }
 
-                    let _ = select(int1.wait_for_high(), Timer::at(next_sample_at)).await;
+            if was_sleeping {
+                was_sleeping = false;
+                next_sample_at = Instant::now();
+            }
+
+            if int1.is_high() {
+                if let Ok(src) = dev.read_interrupt_sources().await {
+                    if src.double_tap {
+                        display::wake_from_imu();
+                        gnss::trigger_user_wake().await;
+                    }
+                    if src.freefall {
+                        ble::request_fast_advertising();
+                    }
                 }
             }
 
-            DetectedImu::Lis3dh(addr) => {
-                use lis3dh::accelerometer::Accelerometer;
-                use lis3dh::{Lis3dh, Range, SlaveAddr};
-                let slave = if addr == 0x19 {
-                    SlaveAddr::Alternate
-                } else {
-                    SlaveAddr::Default
-                };
-                match Lis3dh::new_i2c_with_config(
-                    twi,
-                    slave,
-                    lis3dh::Configuration {
-                        mode: lis3dh::Mode::HighResolution,
-                        datarate: lis3dh::DataRate::Hz_50,
-                        ..lis3dh::Configuration::default()
-                    },
-                ) {
-                    Ok(mut lis) => {
-                        let _ = lis.set_range(Range::G2);
-                        loop {
-                            if let Ok(s) = lis.accel_norm() {
-                                match filter.update(s.x, s.y, s.z) {
-                                    MotionEvent::StartedMoving => {
-                                        gnss::notify_motion_state(true);
-                                        let mut info = SYSTEM_INFO.lock().await;
-                                        info.is_stationary = false;
-                                    }
-                                    MotionEvent::StoppedMoving => {
-                                        gnss::notify_motion_state(false);
-                                        let mut info = SYSTEM_INFO.lock().await;
-                                        info.is_stationary = true;
-                                    }
-                                    MotionEvent::FreefallDetected => {
-                                        ble::request_fast_advertising();
-                                    }
-                                    MotionEvent::None => {}
-                                }
-                            }
-                            let period_ms = if is_gps_sleeping() { 250 } else { 50 };
-                            Timer::after_millis(period_ms).await;
+            let now = Instant::now();
+            if now >= next_sample_at {
+                next_sample_at = now + Duration::from_millis(50);
+                if let Ok(s) = dev.read_accel_g().await {
+                    match filter.update(s.x_g, s.y_g, s.z_g) {
+                        MotionEvent::StartedMoving => {
+                            gnss::notify_motion_state(true);
+                            let mut info = SYSTEM_INFO.lock().await;
+                            info.is_stationary = false;
                         }
+                        MotionEvent::StoppedMoving => {
+                            gnss::notify_motion_state(false);
+                            let mut info = SYSTEM_INFO.lock().await;
+                            info.is_stationary = true;
+                        }
+                        MotionEvent::FreefallDetected => {
+                            ble::request_fast_advertising();
+                        }
+                        MotionEvent::None => {}
                     }
-                    Err(_) => {
-                        gnss::notify_motion_state(true);
-                        loop {
-                            Timer::after_secs(60).await;
-                        }
+                }
+
+                temp_div = temp_div.wrapping_add(1);
+                if temp_div % 200 == 0 {
+                    if let Ok(temp_c) = dev.read_temperature_c().await {
+                        let mut info = SYSTEM_INFO.lock().await;
+                        info.temperature_c = temp_c;
                     }
                 }
             }
+
+            let _ = select(int1.wait_for_high(), Timer::at(next_sample_at)).await;
         }
     }
 }

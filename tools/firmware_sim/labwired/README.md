@@ -344,6 +344,10 @@ fly, so they cannot drift from `gen_nmea_script.py`):
 | `vbat_low` | same board, 2700 mV | boot enters low-battery mode (`low_batt=true`); nothing is powered and no tracking |
 | `vbat_drop` | 3900 mV then 2700 mV after 5 s | EMA drops below 2800 mV, `low_batt=true`, GNSS releases lease and `3.3V_SW OFF` |
 | `vbat_recover` | healthy, sag at 5 s, back to 3200 mV at 180 s | enters low-battery mode around 90 s, then `low_batt=false` and `3.3V_SW ON` once the filtered voltage clears 3050 mV |
+| `indoor_exit` | 25 s indoor weak sky (SNR 10) -> 30 s outdoor strong sky + valid fix | sleeps with `IndoorNoSky` (20 s backoff), wakes outdoors into `S3Tracking` and logs monotonic GPZ points |
+| `v2_pqtmepe` | **v2 build**, HDOP 2.8 + good `$PQTMEPE` (5 m) -> bad/empty `$PQTMEPE` | admits `S3Tracking` under `$PQTMEPE` then drops to `S4Reacquire` when accuracy degrades |
+| `reacquire` | valid fix with 8 s tunnel dropout (`12..20`) then 35 s long loss (`30..65`) | enters `S4Reacquire` and recovers to `S3Tracking` without logging dropout points, then hits `ReacquireTimeout` |
+| `high_speed` | 3 m/s -> 10 m/s (at 15 s) -> 2 m/s (at 30 s) | promotes `S3Tracking` -> `S5HighSpeed` above 20 km/h and returns to `S3Tracking` below 15 km/h |
 
 The battery voltage is injected through `traceveil-v2-sim.yaml`: an inline
 `labwired.part/v1` pack (`vbat_sim`, an `analog_source` with a `terminal_mv`

@@ -301,6 +301,86 @@ def check_vbat_recover(log: str, _files, _out) -> list[str]:
     return errors
 
 
+def _assert_ordered_markers(log: str, markers: list[str]) -> list[str]:
+    errors: list[str] = []
+    pos = 0
+    for marker in markers:
+        idx = log.find(marker, pos)
+        if idx < 0:
+            errors.append(f"missing ordered marker {marker!r} (after offset {pos})")
+            break
+        pos = idx + len(marker)
+    return errors
+
+
+def check_indoor_exit(log: str, files: list[tuple[str, bytes]], _out: Path) -> list[str]:
+    errors: list[str] = []
+    if 'reason="IndoorNoSky"' not in log:
+        errors.append("no IndoorNoSky sleep before going outdoors")
+        return errors
+    if "next_sniff=Some(20)" not in log:
+        errors.append("first indoor backoff is not 20 s")
+    after_sleep = log.split('reason="IndoorNoSky"', 1)[1]
+    if 'state="S3Tracking" fix=true' not in after_sleep:
+        errors.append("did not acquire S3Tracking after waking outdoors")
+    names = sorted(name for name, _ in files)
+    if names != ["/2026/05/20260515.GPZ"]:
+        return errors + [f"expected ['/2026/05/20260515.GPZ'], card holds {names}"]
+    series = points(files[0][1])
+    if len(series) < 10:
+        errors.append(f"expected >= 10 outdoor points, got {len(series)}")
+    stamps = [p["timestamp"] for p in series]
+    if stamps != sorted(stamps):
+        errors.append("outdoor GPZ timestamps are not monotonic")
+    outdoor_start = utc(2026, 5, 15, 12, 0, 25)
+    if any(ts < outdoor_start for ts in stamps):
+        errors.append("unexpected indoor point logged before sample 25")
+    return errors
+
+
+def check_v2_pqtmepe(log: str, _files, _out) -> list[str]:
+    return _assert_ordered_markers(
+        log,
+        ['state="S3Tracking" fix=true', 'state="S4Reacquire" fix=false'],
+    )
+
+
+def check_reacquire(log: str, files: list[tuple[str, bytes]], _out: Path) -> list[str]:
+    errors = _assert_ordered_markers(
+        log,
+        [
+            'state="S3Tracking" fix=true',
+            'state="S4Reacquire" fix=false',
+            'state="S3Tracking" fix=true',
+            'reason="ReacquireTimeout"',
+        ],
+    )
+    names = sorted(name for name, _ in files)
+    if names != ["/2026/05/20260515.GPZ"]:
+        return errors + [f"expected ['/2026/05/20260515.GPZ'], card holds {names}"]
+    stamps = [p["timestamp"] for p in points(files[0][1])]
+    if not any(ts <= utc(2026, 5, 15, 12, 0, 11) for ts in stamps):
+        errors.append("missing pre-dropout points (<= 12:00:11Z)")
+    if not any(ts >= utc(2026, 5, 15, 12, 0, 20) for ts in stamps):
+        errors.append("missing post-recovery points (>= 12:00:20Z)")
+    gap_lo = utc(2026, 5, 15, 12, 0, 12)
+    gap_hi = utc(2026, 5, 15, 12, 0, 19)
+    if any(gap_lo <= ts <= gap_hi for ts in stamps):
+        errors.append("dropout window points were logged despite invalid fix")
+    return errors
+
+
+def check_high_speed(log: str, _files, _out) -> list[str]:
+    return _assert_ordered_markers(
+        log,
+        [
+            'state="S3Tracking" fix=true',
+            'state="S5HighSpeed" fix=true',
+            'state="S3Tracking" fix=true',
+        ],
+    )
+
+
 SCENARIOS: dict[str, dict] = {
     "midnight": {
         "gen": dict(seconds=40, start_s=86390, date="150526", tail_s=150),
@@ -370,7 +450,7 @@ SCENARIOS: dict[str, dict] = {
     "vbat_recover": {
         "firmware": "v2",
         "system": V2_SIM_SYSTEM,
-        # Healthy pack -> sag at 5 s (locks around 120 s) -> back to 3200 mV at
+        # Healthy pack -> sag at 5 s (locks around 90 s) -> back to 3200 mV at
         # 180 s, so the next filtered sample clears the 3050 mV release line.
         "gen": dict(seconds=260, tail_s=100),
         "stimuli": [
@@ -379,6 +459,25 @@ SCENARIOS: dict[str, dict] = {
             {"target": ("vbat", "terminal_mv"), "value": 3200, "cycles": 180 * 64_000_000},
         ],
         "check": check_vbat_recover,
+    },
+    "indoor_exit": {
+        "gen": dict(seconds=55, snr=10, indoor_until=25, tail_s=45),
+        "check": check_indoor_exit,
+    },
+    "v2_pqtmepe": {
+        "firmware": "v2",
+        "system": V2_SIM_SYSTEM,
+        "gen": dict(seconds=28, hdop=2.8, pqtmepe_good_until=15, pqtmepe_bad_from=15, tail_s=10),
+        "stimuli": [{"target": ("vbat", "terminal_mv"), "value": 3900}],
+        "check": check_v2_pqtmepe,
+    },
+    "reacquire": {
+        "gen": dict(seconds=65, dropout_ranges="12:20,30:65", tail_s=10),
+        "check": check_reacquire,
+    },
+    "high_speed": {
+        "gen": dict(seconds=45, speed_ms=3.0, speed_after="15:10.0,30:2.0", tail_s=10),
+        "check": check_high_speed,
     },
 }
 

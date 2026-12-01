@@ -8,10 +8,11 @@ pub mod sim_uart;
 pub mod nmea_stream;
 pub mod state_machine;
 
+#[cfg(feature = "gps-l76k")]
 #[allow(unused_imports)]
-pub use agnss::{
-    set_agnss_message_queue, AgnssMessage, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE,
-};
+pub use agnss::AgnssMessage;
+#[allow(unused_imports)]
+pub use agnss::{set_agnss_message_queue, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE};
 #[allow(unused_imports)]
 pub use caps::{AgnssProtocol, GnssCaps, GnssChip, GNSS_CAPS};
 
@@ -37,7 +38,7 @@ use crate::Irqs;
 
 #[cfg(feature = "gps-l76k")]
 use agnss::AgnssOutcome;
-use driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
+use driver::{ActiveProtocol, GnssProtocol};
 use nmea_stream::{
     FixTracker, GsvSnrTracker, NmeaLineBuffer, PqtmEpe, PqtmepeParse, SpeedAverage,
 };
@@ -107,15 +108,6 @@ pub(super) fn notify_agnss_pending() {
 }
 
 #[inline]
-fn active_protocol() -> &'static dyn GnssProtocol {
-    if GNSS_CAPS.uses_pair_cmds {
-        &Lc76gPaProtocol
-    } else {
-        &L76kProtocol
-    }
-}
-
-#[inline]
 fn sm_to_wire_state(s: SmState) -> GpsState {
     match s {
         SmState::S0Boot => GpsState::S0Initializing,
@@ -161,7 +153,7 @@ pub type GnssHw = crate::board::SwGpsPeripherals;
 
 #[embassy_executor::task]
 pub async fn gnss_task(mut hw: GnssHw) {
-    let proto = active_protocol();
+    let proto = ActiveProtocol::default();
     let mut sm = SmCore::new(proto.caps());
     let mut speed_avg = SpeedAverage::new();
     #[cfg(feature = "gps-l76k")]
@@ -557,7 +549,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 let mut sleep_cmd = [0u8; 64];
                                 if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
                                     write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
-                                    wait_sleep_ack(&mut uart_rx, &mut line_buf, proto).await;
+                                    wait_sleep_ack(&mut uart_rx, &mut line_buf, &proto).await;
                                     sent_backup_cmd_last_sleep = true;
                                 }
                                 break;
@@ -572,7 +564,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             let mut sleep_cmd = [0u8; 64];
                             if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
                                 write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
-                                wait_sleep_ack(&mut uart_rx, &mut line_buf, proto).await;
+                                wait_sleep_ack(&mut uart_rx, &mut line_buf, &proto).await;
                                 sent_backup_cmd_last_sleep = true;
                             }
                             break;
@@ -604,7 +596,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
 async fn wait_sleep_ack(
     rx: &mut sim_uart::SimRx,
     line_buf: &mut NmeaLineBuffer,
-    _proto: &'static dyn GnssProtocol,
+    _proto: &impl GnssProtocol,
 ) {
     let mut buf = [0u8; 64];
     let n = rx.try_read(&mut buf);
@@ -617,7 +609,7 @@ async fn wait_sleep_ack(
 async fn wait_sleep_ack(
     rx: &mut BufferedUarteRx<'_>,
     line_buf: &mut NmeaLineBuffer,
-    proto: &'static dyn GnssProtocol,
+    proto: &impl GnssProtocol,
 ) {
     let deadline = Instant::now() + Duration::from_millis(SLEEP_ACK_TIMEOUT_MS);
     let mut buf = [0u8; 64];

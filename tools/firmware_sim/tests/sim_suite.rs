@@ -8,9 +8,9 @@ use gpsl0_core::stream::StreamingEncoderV3;
 use gpsl0_core::MODEL_ID_V3;
 
 use firmware_sim::battery::calc::{adc_raw_to_mv, estimate_battery_level, LowBatteryGuard};
-use firmware_sim::board_caps::{v2_caps, BoardRevision, LfclkMode, StorageKind, V1_CAPS, V2_CAPS};
+use firmware_sim::board_caps::{BoardRevision, LfclkMode, V1_CAPS, V2_CAPS};
 use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, L76K_CAPS, LC76G_PA_CAPS};
-use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol, SleepProtocolCmd};
+use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
 use firmware_sim::gnss::nmea_stream::{
     format_nmea_command, is_fix_quality_good, parse_pair_ack, parse_pqtmepe,
     parse_pqtmepe_status, verify_nmea_sentence, FixTracker, GsvSnrTracker, PqtmepeParse,
@@ -54,29 +54,19 @@ fn test_board_and_gnss_caps_invariants() {
     assert_eq!(V1_CAPS.revision, BoardRevision::V1);
     assert_eq!(V1_CAPS.lfclk, LfclkMode::InternalRc);
     assert!(V1_CAPS.reg0_dcdc && !V1_CAPS.reg1_dcdc);
-    assert_eq!(V1_CAPS.storage, StorageKind::SdFat32);
     assert!(!V1_CAPS.has_sw_rail_arbitration);
 
-    let v2_lc = v2_caps(true);
-    assert_eq!(v2_lc.revision, BoardRevision::V2);
-    assert_eq!(v2_lc.lfclk, LfclkMode::ExternalXtal);
-    assert!(v2_lc.reg0_dcdc && !v2_lc.reg1_dcdc);
-    assert_eq!(v2_lc.storage, StorageKind::W25q128Nor);
-    assert!(v2_lc.has_sw_rail_arbitration);
-    assert_eq!(v2_lc.sw_rail_min_off_ms, 1000);
-    assert!(v2_lc.gps_pin5_permanent_hi_z);
-    assert_eq!(v2_lc.low_batt_mv, 2800);
-    assert_eq!(v2_lc.low_batt_recover_mv, 3050);
-
-    let v2_l76 = v2_caps(false);
-    assert!(!v2_l76.gps_pin5_permanent_hi_z);
     assert_eq!(V2_CAPS.revision, BoardRevision::V2);
+    assert_eq!(V2_CAPS.lfclk, LfclkMode::ExternalXtal);
+    assert!(V2_CAPS.reg0_dcdc && !V2_CAPS.reg1_dcdc);
+    assert!(V2_CAPS.has_sw_rail_arbitration);
+    assert_eq!(V2_CAPS.sw_rail_min_off_ms, 1000);
+    assert_eq!(V2_CAPS.low_batt_mv, 2800);
+    assert_eq!(V2_CAPS.low_batt_recover_mv, 3050);
 
     assert_eq!(LC76G_PA_CAPS.chip, GnssChip::Lc76gPa);
     assert_eq!(LC76G_PA_CAPS.default_baud, 115200);
     assert_eq!(LC76G_PA_CAPS.max_fix_rate_hz, 1);
-    assert!(LC76G_PA_CAPS.backup_requires_vcc_cut);
-    assert!(LC76G_PA_CAPS.pin5_must_stay_hi_z);
     assert!(LC76G_PA_CAPS.reset_pulse_low_ms >= 110);
     assert_eq!(LC76G_PA_CAPS.backoff_schedule_s, [20, 40, 60]);
 
@@ -270,16 +260,10 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let mut ack_buf = [0u8; 32];
     let ack_len = format_nmea_command(b"PAIR001,650,0", &mut ack_buf).unwrap();
     assert!(lc.is_sleep_ack(&ack_buf[..ack_len]));
-    assert_eq!(
-        lc.sleep_protocol(),
-        SleepProtocolCmd::Pair650BackupThenCutVcc {
-            expected_ack_cmd: 650
-        }
-    );
     assert!(lc.build_fix_rate_cmd(5, &mut buf).is_none());
 
     let l76 = L76kProtocol;
-    assert_eq!(l76.sleep_protocol(), SleepProtocolCmd::PinBackupOrCutVcc);
+    assert!(l76.build_sleep_cmd(&mut buf).is_none());
     let r_len = l76.build_fix_rate_cmd(5, &mut buf).unwrap();
     assert!(verify_nmea_sentence(&buf[..r_len]));
 
@@ -665,6 +649,8 @@ struct SimCompactEnv<'a> {
     lfs: Pin<&'a mut LfsWorkspace>,
     bus: &'a mut SimNorFlash,
     lock_after_reads: Option<u32>,
+    abort_after_reads: Option<u32>,
+    aborted: bool,
     reads_seen: u32,
 }
 
@@ -681,6 +667,11 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
                 self.bus.write_locked = true;
             }
         }
+        if let Some(limit) = self.abort_after_reads {
+            if self.reads_seen >= limit {
+                self.aborted = true;
+            }
+        }
         let res = self.lfs.as_mut().read_file_chunk(self.bus, path_cstr, offset, out);
         assert!(self.bus.in_dpd);
         res
@@ -691,6 +682,9 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         path_cstr: &[u8],
         f: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), NorError>) -> R,
     ) -> Result<R, NorError> {
+        if self.aborted {
+            return Err(NorError::Aborted);
+        }
         let bus = &mut *self.bus;
         let mut lfs = self.lfs.as_mut();
         let mut flush = |bytes: &[u8]| -> Result<(), NorError> {
@@ -729,6 +723,11 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         _month: u8,
         _day: u8,
     ) -> Result<(), NorError> {
+        if self.aborted {
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            return Err(NorError::Aborted);
+        }
         if self.lfs.as_mut().exists(self.bus, dst_cstr) {
             let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
             let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
@@ -936,6 +935,8 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
             lock_after_reads: None,
+            abort_after_reads: None,
+            aborted: false,
             reads_seen: 0,
         };
         pollster::block_on(compact_gpz_file(
@@ -1012,6 +1013,8 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
             lock_after_reads: Some(pass1_reads + 2),
+            abort_after_reads: None,
+            aborted: false,
             reads_seen: 0,
         };
         pollster::block_on(compact_gpz_file(
@@ -1030,5 +1033,70 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
     assert!(!lfs_box
         .as_mut()
         .exists(&mut bus, b"/2026/11/20261127.gpsl0\0"));
+    assert_eq!(bus.dpd_transitions, bus.wake_transitions);
+}
+
+#[test]
+fn test_compaction_preempted_aborts_and_cleans_temp_files() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
+    let mut gpz_bytes = Vec::new();
+    for i in 0..200u32 {
+        let pt = GpxPointInternal::from_raw(
+            1_795_651_200u32 + i,
+            31.23 + (i as f64) * 0.00004,
+            121.47 - (i as f64) * 0.00002,
+            12.0,
+        );
+        let n = enc.encode(pt);
+        gpz_bytes.extend_from_slice(&enc.buffer()[..n]);
+    }
+
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 11).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, b"/2026/11/20261126.gpz\0", &gpz_bytes)
+        .unwrap();
+
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut stage_buf = [0u8; 4096];
+    let pass1_reads = (gpz_bytes.len() as u32).div_ceil(256) + 1;
+    let res = {
+        let mut env = SimCompactEnv {
+            lfs: lfs_box.as_mut(),
+            bus: &mut bus,
+            lock_after_reads: None,
+            abort_after_reads: Some(pass1_reads + 2),
+            aborted: false,
+            reads_seen: 0,
+        };
+        pollster::block_on(compact_gpz_file(
+            &mut env,
+            &mut encoder,
+            &mut stage_buf,
+            2026,
+            11,
+            26,
+        ))
+    };
+
+    assert_eq!(res, Err(NorError::Aborted));
+    assert!(lfs_box
+        .as_mut()
+        .exists(&mut bus, b"/2026/11/20261126.gpz\0"));
+    assert_eq!(
+        lfs_box
+            .as_mut()
+            .file_size(&mut bus, b"/2026/11/20261126.gpz\0"),
+        Some(gpz_bytes.len() as u32)
+    );
+    assert!(!lfs_box
+        .as_mut()
+        .exists(&mut bus, b"/2026/11/20261126.gpsl0\0"));
+    assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.pay\0"));
+    assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.out\0"));
     assert_eq!(bus.dpd_transitions, bus.wake_transitions);
 }
