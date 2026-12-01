@@ -239,6 +239,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             let mut protocol = PROTOCOL.lock().await;
             protocol.reset();
         }
+        crate::storage::reset_transfer_state().await;
 
         let gatt_fut = async {
             loop {
@@ -310,6 +311,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         let _ = select3(gatt_fut, rx_fut, link_opt_fut).await;
+        crate::storage::reset_transfer_state().await;
         fast_deadline = Some(Instant::now() + Duration::from_secs(FAST_ADV_TRIGGER_SECS));
     }
 }

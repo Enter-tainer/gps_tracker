@@ -1,103 +1,315 @@
-use embassy_executor::task;
-use embassy_nrf::saadc::Saadc;
-use embassy_time::Timer;
+//! Battery ADC monitoring, LiPo SoC estimation, and v2.1 low-voltage protection.
 
-use crate::system_info::SYSTEM_INFO;
+/// Pure-Rust calculation and hysteresis module (shared with `tools/firmware_sim`).
+pub mod calc {
+    /// SAADC 12-bit (0..4096), gain 1/6, 0.6V internal ref => 3600 mV / 4096 = 0.87890625 mV/LSB
+    pub const VBAT_MV_PER_LSB: f32 = 0.87890625;
 
-const BATTERY_UPDATE_INTERVAL_MS: u64 = 1_000;
-const BATTERY_EMA_ALPHA_FAST: f32 = 0.70;
-const BATTERY_EMA_ALPHA_SLOW: f32 = 0.12;
-const BATTERY_FAST_DELTA_MV: f32 = 80.0;
+    #[inline]
+    pub fn adc_raw_to_mv(raw: i16, divider_num: u32, divider_den: u32) -> f32 {
+        let clamped = if raw < 0 { 0.0 } else { raw as f32 };
+        clamped * VBAT_MV_PER_LSB * (divider_num as f32) / (divider_den as f32)
+    }
 
-// ADC 电压转换常量
-// embassy-nrf SAADC 默认配置:
-//   - 参考电压: 0.6V (INTERNAL)
-//   - 增益: 1/6 (GAIN1_6)
-//   - 满量程输入电压: 0.6V * 6 = 3.6V
-//   - 分辨率: 12 位 (4096 级)
-// 因此: mV/LSB = 3600mV / 4096 = 0.87890625
-const VBAT_MV_PER_LSB: f32 = 0.87890625;
+    #[derive(Clone, Debug)]
+    pub struct BatteryEma {
+        alpha: f32,
+        value_mv: Option<f32>,
+    }
 
-// 电池分压网络:
-// BAT -> 200kΩ -> ADC -> 300kΩ -> GND
-//
-// 命名上不再使用 top/bottom，直接写 BAT 侧与 GND 侧，避免接线方向歧义。
-// Vadc = Vbat * R_gnd / (R_bat + R_gnd)
-// Vbat = Vadc / ADC_RATIO = Vadc * DIVIDER_COMP
-const VBAT_R_BAT_SIDE_OHM: f32 = 200_000.0;
-const VBAT_R_GND_SIDE_OHM: f32 = 300_000.0;
-const VBAT_ADC_RATIO: f32 =
-    VBAT_R_GND_SIDE_OHM / (VBAT_R_BAT_SIDE_OHM + VBAT_R_GND_SIDE_OHM); // 0.6
-const VBAT_DIVIDER_COMP: f32 = 1.0 / VBAT_ADC_RATIO; // 1.666...
-
-const REAL_VBAT_MV_PER_LSB: f32 = VBAT_MV_PER_LSB * VBAT_DIVIDER_COMP;
-
-#[task]
-pub async fn battery_task(mut saadc: Saadc<'static, 1>) {
-    saadc.calibrate().await;
-
-    let mut ema_initialized = false;
-    let mut last_filtered_mv = 0.0f32;
-    let mut sample = [0i16; 1];
-
-    loop {
-        saadc.sample(&mut sample).await;
-        let raw = sample[0].max(0) as u16;
-        let voltage_mv = raw as f32 * REAL_VBAT_MV_PER_LSB;
-
-        if voltage_mv > 0.0 {
-            if !ema_initialized {
-                last_filtered_mv = voltage_mv;
-                ema_initialized = true;
-            } else {
-                let delta_mv = (voltage_mv - last_filtered_mv).abs();
-                let alpha = if delta_mv >= BATTERY_FAST_DELTA_MV {
-                    BATTERY_EMA_ALPHA_FAST
-                } else {
-                    BATTERY_EMA_ALPHA_SLOW
-                };
-                last_filtered_mv = alpha * voltage_mv + (1.0 - alpha) * last_filtered_mv;
+    impl BatteryEma {
+        pub const fn new(alpha: f32) -> Self {
+            Self {
+                alpha,
+                value_mv: None,
             }
+        }
 
-            let mut info = SYSTEM_INFO.lock().await;
-            info.battery_voltage = last_filtered_mv / 1000.0;
-        } else {
-            ema_initialized = false;
+        pub fn update(&mut self, sample_mv: f32) -> f32 {
+            let v = match self.value_mv {
+                None => sample_mv,
+                Some(prev) => {
+                    // Use fast-step alpha when voltage jumps >= 80 mV (e.g. charger plugged/unplugged)
+                    let alpha = if (sample_mv - prev).abs() >= 80.0 {
+                        0.70
+                    } else {
+                        self.alpha
+                    };
+                    prev * (1.0 - alpha) + sample_mv * alpha
+                }
+            };
+            self.value_mv = Some(v);
+            v
+        }
+
+        #[allow(dead_code)]
+        pub fn current(&self) -> Option<f32> {
+            self.value_mv
+        }
+    }
+
+    /// Estimate Li-ion / LiPo percentage (0..100%) from terminal voltage in mV.
+    pub fn estimate_battery_level(voltage_mv: f32) -> f32 {
+        const TABLE: &[(f32, f32)] = &[
+            (4200.0, 100.0),
+            (4150.0, 95.0),
+            (4110.0, 90.0),
+            (4080.0, 85.0),
+            (4020.0, 80.0),
+            (3980.0, 75.0),
+            (3950.0, 70.0),
+            (3910.0, 65.0),
+            (3870.0, 60.0),
+            (3850.0, 55.0),
+            (3840.0, 50.0),
+            (3820.0, 45.0),
+            (3800.0, 40.0),
+            (3790.0, 35.0),
+            (3770.0, 30.0),
+            (3750.0, 25.0),
+            (3730.0, 20.0),
+            (3710.0, 15.0),
+            (3690.0, 10.0),
+            (3610.0, 5.0),
+            (3270.0, 0.0),
+        ];
+
+        if voltage_mv >= TABLE[0].0 {
+            return 100.0;
+        }
+        if voltage_mv <= TABLE[TABLE.len() - 1].0 {
+            return 0.0;
+        }
+        for i in 0..TABLE.len() - 1 {
+            let (v_high, p_high) = TABLE[i];
+            let (v_low, p_low) = TABLE[i + 1];
+            if voltage_mv >= v_low && voltage_mv <= v_high {
+                let ratio = (voltage_mv - v_low) / (v_high - v_low);
+                return p_low + ratio * (p_high - p_low);
+            }
+        }
+        0.0
+    }
+
+    /// Single-threshold low-battery hysteresis guard:
+    /// - `< low_mv` (2800 mV on v2): stop GPS/OLED and lock NOR flash writes
+    /// - `>= recover_mv` (3050 mV on v2): resume normal operation
+    #[derive(Clone, Debug)]
+    pub struct LowBatteryGuard {
+        low_mv: u16,
+        recover_mv: u16,
+        low: bool,
+    }
+
+    impl LowBatteryGuard {
+        pub const fn new(low_mv: u16, recover_mv: u16) -> Self {
+            Self {
+                low_mv,
+                recover_mv,
+                low: false,
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn seed(&mut self, low: bool) {
+            self.low = low;
+        }
+
+        #[allow(dead_code)]
+        pub fn is_low(&self) -> bool {
+            self.low
+        }
+
+        pub fn update(&mut self, voltage_mv: f32) -> bool {
+            if self.low_mv > 0 && voltage_mv < self.low_mv as f32 {
+                self.low = true;
+            } else if self.recover_mv == 0 || voltage_mv >= self.recover_mv as f32 {
+                self.low = false;
+            }
+            self.low
+        }
+    }
+}
+
+pub use calc::estimate_battery_level;
+
+#[cfg(not(feature = "host-test"))]
+mod runtime {
+    use super::calc::{adc_raw_to_mv, estimate_battery_level, BatteryEma, LowBatteryGuard};
+    use crate::board::BOARD_CAPS;
+    use crate::system_info::{GpsState, SYSTEM_INFO};
+    use crate::Irqs;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use embassy_nrf::peripherals;
+    use embassy_nrf::saadc::{ChannelConfig, Config, Oversample, Resolution, Saadc, Time};
+    use embassy_nrf::Peri;
+    use embassy_time::{Duration, Timer};
+
+    /// Minimum plausible LiPo/system voltage (nRF52840 POR floor is ~1.7V). Readings below this
+    /// indicate an unpopulated/disconnected divider (e.g. bare ProMicro) rather than a real battery.
+    const MIN_VALID_VBAT_MV: f32 = 1500.0;
+    const LOW_BATT_POLL_SECS: u32 = 30;
+
+    static LOW_BATTERY: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_low_battery() -> bool {
+        LOW_BATTERY.load(Ordering::Acquire)
+    }
+
+    async fn sample_vbat_once(
+        saadc_p: &mut Peri<'static, peripherals::SAADC>,
+        bat_pin: &mut Peri<'static, peripherals::P0_31>,
+    ) -> (i16, f32) {
+        let mut config = Config::default();
+        config.resolution = Resolution::_12bit;
+        config.oversample = Oversample::Over8x;
+
+        let mut channel_config = ChannelConfig::single_ended(bat_pin.reborrow());
+        channel_config.time = Time::_40US;
+
+        let mut saadc = Saadc::new(saadc_p.reborrow(), Irqs, config, [channel_config]);
+        let mut buf = [0i16; 1];
+        saadc.calibrate().await;
+        saadc.sample(&mut buf).await;
+        drop(saadc);
+
+        let mv = adc_raw_to_mv(
+            buf[0],
+            BOARD_CAPS.bat_divider_num,
+            BOARD_CAPS.bat_divider_den,
+        );
+        (buf[0], mv)
+    }
+
+    /// Take initial V_BAT measurement at boot before storage mount (`board-v2`).
+    /// Prevents `lfs_format`/Flash writes below `low_batt_mv` while ignoring floating ADC `< 1500 mV`.
+    #[cfg(feature = "board-v2")]
+    pub async fn sample_boot_battery(
+        saadc_p: &mut Peri<'static, peripherals::SAADC>,
+        bat_pin: &mut Peri<'static, peripherals::P0_31>,
+    ) {
+        let (_, mv1) = sample_vbat_once(saadc_p, bat_pin).await;
+        Timer::after_millis(5).await;
+        let (raw2, mv2) = sample_vbat_once(saadc_p, bat_pin).await;
+        let avg_mv = 0.5 * (mv1 + mv2);
+        if avg_mv < MIN_VALID_VBAT_MV {
+            defmt::warn!(
+                "Boot VBAT={}mV (raw={}) < {}mV -> bare/unpopulated divider, skipping low-batt lock",
+                avg_mv,
+                raw2,
+                MIN_VALID_VBAT_MV
+            );
             let mut info = SYSTEM_INFO.lock().await;
             info.battery_voltage = -1.0;
+            info.battery_percent = 0;
+            return;
         }
-
-        Timer::after_millis(BATTERY_UPDATE_INTERVAL_MS).await;
-    }
-}
-
-pub fn estimate_battery_level(voltage_mv: f32) -> f32 {
-    const VOLTAGE_POINTS: [f32; 11] = [
-        3000.0, 3300.0, 3500.0, 3600.0, 3700.0, 3800.0, 3850.0, 3900.0, 3950.0, 4100.0, 4200.0,
-    ];
-    const SOC_POINTS: [f32; 11] = [
-        0.0, 5.0, 10.0, 20.0, 35.0, 50.0, 60.0, 70.0, 80.0, 95.0, 100.0,
-    ];
-
-    if voltage_mv <= VOLTAGE_POINTS[0] {
-        return SOC_POINTS[0];
-    }
-    if voltage_mv >= VOLTAGE_POINTS[VOLTAGE_POINTS.len() - 1] {
-        return SOC_POINTS[SOC_POINTS.len() - 1];
+        let mut guard = LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
+        let low = guard.update(avg_mv);
+        LOW_BATTERY.store(low, Ordering::Release);
+        let pct = estimate_battery_level(avg_mv).clamp(0.0, 100.0) as u8;
+        {
+            let mut info = SYSTEM_INFO.lock().await;
+            info.battery_voltage = avg_mv / 1000.0;
+            info.battery_percent = pct;
+        }
+        defmt::info!("Boot VBAT={}mV ({}%), low_batt={}", avg_mv, pct, low);
     }
 
-    for idx in 1..VOLTAGE_POINTS.len() {
-        if voltage_mv <= VOLTAGE_POINTS[idx] {
-            let v1 = VOLTAGE_POINTS[idx - 1];
-            let v2 = VOLTAGE_POINTS[idx];
-            let soc1 = SOC_POINTS[idx - 1];
-            let soc2 = SOC_POINTS[idx];
-            if (v2 - v1).abs() < f32::EPSILON {
-                return soc1;
+    fn notify_low_batt_change(low: bool) {
+        if low {
+            crate::gnss::notify_low_batt_lock(true);
+            crate::display::send_command(crate::display::DisplayCommand::TurnOff);
+        } else {
+            crate::gnss::notify_low_batt_lock(false);
+            crate::storage::trigger_compaction();
+        }
+    }
+
+    #[embassy_executor::task]
+    pub async fn battery_task(
+        mut saadc_p: Peri<'static, peripherals::SAADC>,
+        mut bat_pin: Peri<'static, peripherals::P0_31>,
+    ) {
+        let mut ema = BatteryEma::new(0.2);
+        let mut guard = LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
+        let mut last_low = is_low_battery();
+        guard.seed(last_low);
+        let mut bare_logged = false;
+
+        loop {
+            let (raw, instant_mv) = sample_vbat_once(&mut saadc_p, &mut bat_pin).await;
+
+            if instant_mv < MIN_VALID_VBAT_MV {
+                if !bare_logged {
+                    bare_logged = true;
+                    defmt::warn!(
+                        "Battery ADC raw={} ({}mV < {}mV): bare/unpopulated divider -> VBAT=N/A",
+                        raw,
+                        instant_mv,
+                        MIN_VALID_VBAT_MV
+                    );
+                }
+                LOW_BATTERY.store(false, Ordering::Release);
+                if last_low {
+                    last_low = false;
+                    notify_low_batt_change(false);
+                }
+                let is_sleeping = {
+                    let mut info = SYSTEM_INFO.lock().await;
+                    info.battery_voltage = -1.0;
+                    info.battery_percent = 0;
+                    info.gps_state == GpsState::S2IdleGpsOff
+                };
+                let period_s = if is_sleeping {
+                    BOARD_CAPS.bat_idle_sample_secs
+                } else {
+                    BOARD_CAPS.bat_active_sample_secs
+                };
+                Timer::after(Duration::from_secs(period_s as u64)).await;
+                continue;
             }
-            return soc1 + (voltage_mv - v1) * (soc2 - soc1) / (v2 - v1);
+
+            bare_logged = false;
+            let filtered_mv = ema.update(instant_mv);
+            let pct = estimate_battery_level(filtered_mv);
+            let low = guard.update(filtered_mv);
+            LOW_BATTERY.store(low, Ordering::Release);
+
+            if low != last_low {
+                last_low = low;
+                notify_low_batt_change(low);
+            }
+
+            let is_sleeping = {
+                let mut info = SYSTEM_INFO.lock().await;
+                info.battery_voltage = filtered_mv / 1000.0;
+                info.battery_percent = pct.clamp(0.0, 100.0) as u8;
+                info.gps_state == GpsState::S2IdleGpsOff
+            };
+
+            defmt::debug!(
+                "Battery: raw={}, inst={}mV, filt={}mV, level={}%, low_batt={}",
+                raw,
+                instant_mv,
+                filtered_mv,
+                pct,
+                low
+            );
+
+            let period_s = if low {
+                BOARD_CAPS.bat_idle_sample_secs.min(LOW_BATT_POLL_SECS)
+            } else if is_sleeping {
+                BOARD_CAPS.bat_idle_sample_secs
+            } else {
+                BOARD_CAPS.bat_active_sample_secs
+            };
+            Timer::after(Duration::from_secs(period_s as u64)).await;
         }
     }
-
-    0.0
 }
+
+#[cfg(all(not(feature = "host-test"), feature = "board-v2"))]
+pub use runtime::sample_boot_battery;
+#[cfg(not(feature = "host-test"))]
+pub use runtime::{battery_task, is_low_battery};

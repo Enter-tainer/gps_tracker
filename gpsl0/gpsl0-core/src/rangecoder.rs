@@ -310,6 +310,31 @@ impl RangeEncoderV2Core {
     }
 
     #[inline]
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            low: 0,
+            range: 0,
+            cache: 0,
+            cache_size: 0,
+            params: RcV2Params {
+                prob_bits: 0,
+                exact_bound: false,
+                min_prob: 0,
+                dual_speed: false,
+                slow_zero_shift: 0,
+                fast_zero_shift: 0,
+                mag_shift: 0,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset_with_params(&mut self, params: RcV2Params) {
+        self.params = params;
+        self.reset();
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.low = 0;
         self.range = 0xFFFF_FFFF;

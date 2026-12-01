@@ -1,11 +1,13 @@
 use core::fmt::Write;
 
 use chrono::{Datelike, Timelike};
+#[cfg(feature = "board-v1")]
 use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
 use embassy_nrf::twim;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+#[cfg(feature = "board-v1")]
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
@@ -18,7 +20,9 @@ use embedded_graphics::text::renderer::TextRenderer;
 use embedded_graphics::text::{Baseline, Text, TextStyleBuilder};
 use heapless::String;
 use ssd1306::mode::BufferedGraphicsMode;
-use ssd1306::prelude::{DisplayConfig, DisplayRotation, DisplaySize128x64, I2CInterface};
+use ssd1306::prelude::{
+    DisplayConfig, DisplayRotation, DisplaySize128x64, I2CInterface, WriteOnlyDataCommand,
+};
 use ssd1306::{I2CDisplayInterface, Ssd1306};
 
 // Ferris logo bitmap: 64x42 pixels, 1-bit per pixel (MSB first)
@@ -114,7 +118,7 @@ const USB_ICON: [u8; 128] = [
 ];
 
 use crate::battery::estimate_battery_level;
-use crate::gps;
+use crate::gnss as gps;
 use crate::system_info::{GpsState, SYSTEM_INFO, SystemInfo};
 use crate::timezone::TzCache;
 
@@ -123,9 +127,15 @@ const DISPLAY_TIMEOUT_MS: u64 = 30_000;
 const SCREEN_WIDTH: i32 = 128;
 const LINE_HEIGHT: i32 = 9;
 
+#[cfg(feature = "board-v1")]
 type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
-type Display =
-    Ssd1306<I2CInterface<SharedI2c>, DisplaySize128x64, BufferedGraphicsMode<DisplaySize128x64>>;
+#[cfg(feature = "board-v1")]
+type DefaultDi = I2CInterface<SharedI2c>;
+#[cfg(feature = "board-v2")]
+type DefaultDi = I2CInterface<twim::Twim<'static>>;
+
+type Display<DI = DefaultDi> =
+    Ssd1306<DI, DisplaySize128x64, BufferedGraphicsMode<DisplaySize128x64>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DisplayPage {
@@ -163,6 +173,14 @@ pub fn send_command(cmd: DisplayCommand) {
     let _ = DISPLAY_COMMANDS.try_send(cmd);
 }
 
+/// Wake display from IMU double-tap (board-v2)
+#[cfg(feature = "board-v2")]
+pub fn wake_from_imu() {
+    send_command(DisplayCommand::ResetTimeout);
+    send_command(DisplayCommand::TurnOn);
+}
+
+#[cfg(feature = "board-v1")]
 #[task]
 pub async fn display_task(i2c: SharedI2c) {
     let interface = I2CDisplayInterface::new(i2c);
@@ -304,9 +322,216 @@ pub async fn display_task(i2c: SharedI2c) {
     }
 }
 
-async fn handle_command(
+#[cfg(feature = "board-v2")]
+#[task]
+pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
+    use crate::board;
+    use crate::power::{self, RailLease};
+    use crate::Irqs;
+
+    let text_style = MonoTextStyle::new(&FONT_6X9, BinaryColor::On);
+    let text_settings = TextStyleBuilder::new().baseline(Baseline::Top).build();
+
+    let mut findmy_addr: Option<[u8; 6]> = None;
+    let mut current_page = DisplayPage::Main;
+    let mut findmy_time_anchor: Option<DisplayTimeAnchor> = None;
+    let mut tz_cache = TzCache::new();
+    let mut show_logo_on_wake = true;
+    let mut want_on = true; // Attempt brief boot logo once at startup (graceful if no OLED connected)
+
+    loop {
+        if !want_on {
+            // 3.3V_SW OLED lease is released; wait for TurnOn/Toggle or metadata updates
+            loop {
+                match DISPLAY_COMMANDS.receive().await {
+                    DisplayCommand::TurnOn | DisplayCommand::Toggle => {
+                        break;
+                    }
+                    DisplayCommand::SetFindMyAddress(addr) => {
+                        findmy_addr = Some(addr);
+                    }
+                    DisplayCommand::ClearFindMyAddress => {
+                        findmy_addr = None;
+                        current_page = DisplayPage::Main;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let acquire_outcome = match power::acquire(RailLease::Oled).await {
+            Ok(o) => o,
+            Err(_) => {
+                want_on = false;
+                continue;
+            }
+        };
+
+        if matches!(acquire_outcome, power::RailAcquireOutcome::PoweredOn) {
+            // Allow SSD1306 module RC reset circuit (~50 ms) to finish releasing before I2C init.
+            Timer::after_millis(50).await;
+        }
+
+        if crate::battery::is_low_battery() {
+            want_on = false;
+            board::release_v2_oled_pins_hi_z(&mut oled_p);
+            power::release(RailLease::Oled).await;
+            continue;
+        }
+
+        if !board::i2c_bus_clear_oled(&mut oled_p) {
+            want_on = false;
+            show_logo_on_wake = false;
+            board::release_v2_oled_pins_hi_z(&mut oled_p);
+            power::release(RailLease::Oled).await;
+            continue;
+        }
+
+        let mut cfg = twim::Config::default();
+        // External R8/R9 4.7k pull-ups on 3.3V_SW -> internal pull-ups disabled
+        cfg.sda_pullup = false;
+        cfg.scl_pullup = false;
+        let mut tx_buf = [0u8; 256];
+
+        {
+            let twi = twim::Twim::new(
+                oled_p.twi.reborrow(),
+                Irqs,
+                oled_p.sda.reborrow(),
+                oled_p.scl.reborrow(),
+                cfg,
+                &mut tx_buf,
+            );
+            let interface = I2CDisplayInterface::new(twi);
+            let mut display: Display<I2CInterface<twim::Twim<'_>>> =
+                Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
+                    .into_buffered_graphics_mode();
+
+            let mut init_ok = display.init().is_ok();
+            if !init_ok {
+                Timer::after_millis(50).await;
+                init_ok = display.init().is_ok();
+            }
+
+            if !init_ok {
+                defmt::warn!("OLED init failed on TWISPI1 (unpopulated?); releasing RailLease::Oled");
+                want_on = false;
+                show_logo_on_wake = false;
+            } else {
+                let mut display_on = true;
+                let mut last_activity = Instant::now();
+                let _ = display.set_display_on(true);
+
+                if show_logo_on_wake {
+                    show_logo_on_wake = false;
+                    render_logo(&mut display);
+                    let logo_deadline = Instant::now() + embassy_time::Duration::from_millis(LOGO_DISPLAY_MS);
+                    while display_on {
+                        let now = Instant::now();
+                        if now >= logo_deadline {
+                            break;
+                        }
+                        match select(DISPLAY_COMMANDS.receive(), Timer::at(logo_deadline)).await {
+                            Either::First(cmd) => {
+                                match cmd {
+                                    DisplayCommand::TurnOff => {
+                                        turn_display_off(&mut display, &mut display_on);
+                                        current_page = DisplayPage::Main;
+                                    }
+                                    DisplayCommand::SetFindMyAddress(addr) => {
+                                        findmy_addr = Some(addr);
+                                    }
+                                    DisplayCommand::ClearFindMyAddress => {
+                                        findmy_addr = None;
+                                        current_page = DisplayPage::Main;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Either::Second(_) => break,
+                        }
+                    }
+                    last_activity = Instant::now();
+                }
+
+                let mut usb_mode = false;
+
+                while display_on {
+                    let elapsed = Instant::now().duration_since(last_activity).as_millis();
+                    if elapsed >= DISPLAY_TIMEOUT_MS {
+                        turn_display_off(&mut display, &mut display_on);
+                        current_page = DisplayPage::Main;
+                        break;
+                    }
+
+                    {
+                        let mut info_snapshot = { SYSTEM_INFO.lock().await.clone() };
+                        info_snapshot.keep_alive_remaining_s =
+                            crate::gnss::get_keep_alive_remaining_s().await;
+                        render_current_page(
+                            &mut display,
+                            &text_style,
+                            text_settings,
+                            &info_snapshot,
+                            &mut tz_cache,
+                            current_page,
+                            findmy_addr,
+                            &mut findmy_time_anchor,
+                        )
+                        .await;
+                    }
+
+                    let rem_timeout = DISPLAY_TIMEOUT_MS.saturating_sub(elapsed);
+                    let wait_ms = rem_timeout.min(DISPLAY_UPDATE_INTERVAL_MS);
+                    match select(DISPLAY_COMMANDS.receive(), Timer::after_millis(wait_ms)).await {
+                        Either::First(cmd) => {
+                            handle_command(
+                                cmd,
+                                &mut display,
+                                &mut display_on,
+                                &mut last_activity,
+                                &mut usb_mode,
+                                &mut findmy_addr,
+                                &mut current_page,
+                                &mut findmy_time_anchor,
+                                &mut tz_cache,
+                                &text_style,
+                                text_settings,
+                            )
+                            .await;
+                        }
+                        Either::Second(_) => {}
+                    }
+
+                    while let Ok(cmd) = DISPLAY_COMMANDS.try_receive() {
+                        handle_command(
+                            cmd,
+                            &mut display,
+                            &mut display_on,
+                            &mut last_activity,
+                            &mut usb_mode,
+                            &mut findmy_addr,
+                            &mut current_page,
+                            &mut findmy_time_anchor,
+                            &mut tz_cache,
+                            &text_style,
+                            text_settings,
+                        )
+                        .await;
+                    }
+                }
+                want_on = false;
+            }
+        }
+
+        board::release_v2_oled_pins_hi_z(&mut oled_p);
+        power::release(RailLease::Oled).await;
+    }
+}
+
+async fn handle_command<DI: WriteOnlyDataCommand>(
     cmd: DisplayCommand,
-    display: &mut Display,
+    display: &mut Display<DI>,
     display_on: &mut bool,
     last_activity: &mut Instant,
     usb_mode: &mut bool,
@@ -444,7 +669,11 @@ async fn handle_command(
     }
 }
 
-fn turn_display_on(display: &mut Display, display_on: &mut bool, last_activity: &mut Instant) {
+fn turn_display_on<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    display_on: &mut bool,
+    last_activity: &mut Instant,
+) {
     if *display_on {
         *last_activity = Instant::now();
         return;
@@ -454,7 +683,7 @@ fn turn_display_on(display: &mut Display, display_on: &mut bool, last_activity: 
     *last_activity = Instant::now();
 }
 
-fn turn_display_off(display: &mut Display, display_on: &mut bool) {
+fn turn_display_off<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, display_on: &mut bool) {
     if !*display_on {
         return;
     }
@@ -464,7 +693,7 @@ fn turn_display_off(display: &mut Display, display_on: &mut bool) {
     *display_on = false;
 }
 
-fn render_logo(display: &mut Display) {
+fn render_logo<DI: WriteOnlyDataCommand>(display: &mut Display<DI>) {
     let _ = display.clear(BinaryColor::Off);
 
     let text_style = MonoTextStyle::new(&FONT_6X9, BinaryColor::On);
@@ -499,8 +728,8 @@ fn render_logo(display: &mut Display) {
     let _ = display.flush();
 }
 
-async fn render_current_page(
-    display: &mut Display,
+async fn render_current_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
     text_style: &MonoTextStyle<'_, BinaryColor>,
     text_settings: embedded_graphics::text::TextStyle,
     info: &SystemInfo,
@@ -525,8 +754,8 @@ async fn render_current_page(
     }
 }
 
-fn render_main_page(
-    display: &mut Display,
+fn render_main_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
     text_style: &MonoTextStyle<'_, BinaryColor>,
     text_settings: embedded_graphics::text::TextStyle,
     info: &SystemInfo,
@@ -639,8 +868,8 @@ fn render_main_page(
     let _ = display.flush();
 }
 
-fn render_findmy_page(
-    display: &mut Display,
+fn render_findmy_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
     text_style: &MonoTextStyle<'_, BinaryColor>,
     text_settings: embedded_graphics::text::TextStyle,
     info: &SystemInfo,
@@ -703,8 +932,8 @@ fn render_findmy_page(
     let _ = display.flush();
 }
 
-fn render_usb_mode(
-    display: &mut Display,
+fn render_usb_mode<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
     _text_style: &MonoTextStyle<'_, BinaryColor>,
     _text_settings: embedded_graphics::text::TextStyle,
 ) {

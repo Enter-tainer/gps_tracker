@@ -1,0 +1,35 @@
+# Traceveil v1 board (nRF52840 + L76K + LIS3DH + BMP280 + SSD1306 + microSD).
+#
+# The application image is linked at 0x27000 because the low flash belongs to the
+# MBR / Adafruit UF2 bootloader (firmware/memory.x). The stock `nrf52840` descriptor
+# has flash base 0x0, whose erased 0xFF vector table fast-boots the core to
+# 0xFFFFFFFE, so this board points at a copy whose flash base is the app link
+# address.
+#
+# Board wiring: GPS on UARTE0 (RX P0.22 / TX P0.20, L76K talks NMEA at 9600 and is
+# moved to 115200 by `$PCAS01,5` at session start), microSD on SPI3 (CS P1.13).
+name: "traceveil-v1"
+chip: "chips/nrf52840-traceveil.yaml"
+
+external_devices:
+  # GPS receiver: GGA/RMC pair once a second. The model's position/fix inputs are
+  # stimulus channels; for CI they default to a fixed San Francisco fix, which is
+  # enough to drive the state machine out of sniffing into tracking.
+  - id: "gnss"
+    type: "neo6m-gps"
+    connection: "uart0"
+    route: { tx: "P0.20", rx: "P0.22" }
+    config:
+      lat_deg: 30.9074
+      lon_deg: 101.0
+    # The L76K is moved to 115200 at session start; the part is paced by the
+    # baud it is placed with, so match the post-upgrade rate. Sentences are 1 Hz,
+    # far below line rate, so the brief 9600 prologue loses nothing.
+  # microSD: SPI-mode SDHC card. `image:` would give it a FAT32 volume to mount;
+  # without one the firmware's mount fails, which is what the current boot
+  # receipts show.
+  - id: "sd"
+    type: "microsd"
+    connection: "spi3"
+    config:
+      cs_pin: "P1.13"

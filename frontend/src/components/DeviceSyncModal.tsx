@@ -39,6 +39,7 @@ import {
 } from "../services/findmyKeyGen.ts";
 import type { FindMyKeyBundle } from "../services/findmyKeyGen.ts";
 import { createGpsDecoder } from "../services/gpsDecoder.ts";
+import { decodeGpsl0ToPoints, initGpsl0Wasm } from "../services/gpsl0/index.ts";
 import { createGpxConverter } from "../services/gpxConverter.ts";
 import type { FileEntry, SysInfo } from "../types/ble.ts";
 import type {
@@ -273,10 +274,10 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const handleUploadFiles = useCallback(
     async (files: FileList | File[]) => {
       const list = Array.from(files).filter((f) =>
-        /\.(gpx|gpz)$/i.test(f.name)
+        /\.(gpx|gpz|gpsl0)$/i.test(f.name)
       );
       if (list.length === 0) {
-        logger.error("请选择 .gpx 或 .gpz 文件");
+        logger.error("请选择 .gpx、.gpz 或 .gpsl0 文件");
         return;
       }
 
@@ -541,9 +542,11 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.name,
           entry.size
         );
-        const fileName = entry.name.toLowerCase().endsWith(".gpz")
-          ? entry.name
-          : `${entry.name}.gpz`;
+        const lowerName = entry.name.toLowerCase();
+        const fileName =
+          lowerName.endsWith(".gpz") || lowerName.endsWith(".gpsl0")
+            ? entry.name
+            : `${entry.name}.gpz`;
         const basePack = fogPack ? cloneFogPack(fogPack) : await ensureFogPack();
         const etl = await runBrowserTrackEtl({
           file: { name: fileName, buffer: rawBuf },
@@ -594,7 +597,13 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.name,
           entry.size
         );
-        const pts = createGpsDecoder().decode(rawBuf);
+        let pts;
+        if (entry.name.toLowerCase().endsWith(".gpsl0")) {
+          await initGpsl0Wasm();
+          pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
+        } else {
+          pts = createGpsDecoder().decode(rawBuf);
+        }
         if (pts.length > 0) {
           onPreviewLocalTrack(entry.name, pts);
           onClose?.();
@@ -622,10 +631,25 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.name,
           entry.size
         );
-        const pts = createGpsDecoder().decode(rawBuf);
+        let pts;
+        if (entry.name.toLowerCase().endsWith(".gpsl0")) {
+          await initGpsl0Wasm();
+          pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
+        } else {
+          pts = createGpsDecoder().decode(rawBuf);
+        }
+        if (pts.length === 0) {
+          logger.error(`No points found in ${entry.name}`);
+          setStatusMessage(`No points found in ${entry.name}`);
+          return;
+        }
         const converter = createGpxConverter(logger);
         const gpx = converter.pointsToGpxString(pts, entry.name);
         if (gpx) converter.saveGpxFile(gpx, entry.name);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.error(`GPX export failed: ${msg}`);
+        setStatusMessage(`GPX export failed: ${msg}`);
       } finally {
         setActiveFileAction(null);
         resetStatus(1200);
@@ -795,7 +819,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           <div className="inline-flex items-center rounded-md bg-muted p-1">
             {(
               [
-                ["ble", "蓝牙设备 & SD 卡", Bluetooth],
+                ["ble", "蓝牙设备 & 存储", Bluetooth],
                 ...(staticMode
                   ? []
                   : ([["upload", "轨迹上传入库", Upload]] as const)),
@@ -849,17 +873,18 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                 <CloudUpload className="mb-3 h-9 w-9 text-muted-foreground" />
                 <p className="text-sm font-medium text-foreground">
                   拖拽一个或多个 <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpx</code> /{" "}
-                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpz</code> 文件到此处
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpz</code> /{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpsl0</code> 文件到此处
                 </p>
                 <p className="mt-1.5 text-xs text-muted-foreground">
-                  浏览器端闭环 ETL：解析 XML → GPZ V2 压缩 → 光栅化 Z15/Z21 迷雾位图，Worker 零计算纯 I/O 落盘 R2 & D1
+                  浏览器端闭环 ETL：解析 XML / GPZ / GPSL0 → GPSL0 压缩 → 光栅化 Z15/Z21 迷雾位图，Worker 零计算纯 I/O 落盘 R2 & D1
                 </p>
                 <label className="mt-4 inline-flex h-8 cursor-pointer items-center rounded-md bg-primary px-4 text-xs font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90">
                   {isUploading ? "正在处理..." : "选择本地文件"}
                   <input
                     type="file"
                     multiple
-                    accept=".gpx,.gpz"
+                    accept=".gpx,.gpz,.gpsl0"
                     disabled={isUploading}
                     onChange={(e) => {
                       if (e.target.files && e.target.files.length > 0) {
@@ -1062,17 +1087,20 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                 ))}
               </div>
 
-              {/* SD Card File Browser */}
+              {/* Device File Browser */}
+              {(() => {
+                const anyFileBusy = activeFileAction !== null || isListing;
+                return (
               <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                     <FolderOpen className="h-4 w-4 text-sky-600" />
-                    <span>SD 卡文件系统 ({currentPath})</span>
+                    <span>设备文件系统 ({currentPath})</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => listDirectory(currentPath)}
-                    disabled={!isConnected || isListing}
+                    disabled={!isConnected || anyFileBusy}
                     className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent disabled:opacity-40"
                   >
                     <RefreshCw className="h-3 w-3" />
@@ -1083,12 +1111,11 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                 <div className="max-h-60 space-y-1.5 overflow-y-auto scrollbar-thin">
                   {displayEntries.length === 0 ? (
                     <div className="py-6 text-center text-xs text-muted-foreground">
-                      {isConnected ? "当前目录为空" : "连接蓝牙设备后可浏览 SD 卡轨迹"}
+                      {isConnected ? "当前目录为空" : "连接蓝牙设备后可浏览设备轨迹"}
                     </div>
                   ) : (
                     displayEntries.map((entry) => {
                       const isDir = entry.type === ENTRY_TYPE.DIRECTORY;
-                      const isBusy = activeFileAction === entry.path;
                       return (
                         <div
                           key={entry.path}
@@ -1102,9 +1129,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                             )}
                             <button
                               type="button"
-                              disabled={!isDir}
+                              disabled={!isDir || anyFileBusy}
                               onClick={() => isDir && listDirectory(entry.path)}
-                              className={`text-xs font-medium ${
+                              className={`text-xs font-medium disabled:opacity-40 ${
                                 isDir
                                   ? "text-amber-700 hover:underline"
                                   : "text-foreground"
@@ -1124,7 +1151,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                               {!staticMode && (
                                 <button
                                   type="button"
-                                  disabled={isBusy}
+                                  disabled={anyFileBusy}
                                   onClick={() => handleBleSyncToCloud(entry)}
                                   className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-40"
                                 >
@@ -1134,7 +1161,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                               )}
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={anyFileBusy}
                                 onClick={() => handleBlePreview(entry)}
                                 className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary px-2 py-1 text-[11px] font-medium text-secondary-foreground hover:bg-accent disabled:opacity-40"
                               >
@@ -1143,7 +1170,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                               </button>
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={anyFileBusy}
                                 onClick={() => handleBleDownloadGpx(entry)}
                                 className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary px-2 py-1 text-[11px] font-medium text-secondary-foreground hover:bg-accent disabled:opacity-40"
                               >
@@ -1153,16 +1180,16 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                               {confirmDeletePath === entry.path ? (
                                 <button
                                   type="button"
-                                  disabled={isBusy}
+                                  disabled={anyFileBusy}
                                   onClick={() => handleBleDelete(entry)}
-                                  className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] text-white"
+                                  className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] text-white disabled:opacity-40"
                                 >
                                   确认删除
                                 </button>
                               ) : (
                                 <button
                                   type="button"
-                                  disabled={isBusy}
+                                  disabled={anyFileBusy}
                                   onClick={() => setConfirmDeletePath(entry.path)}
                                   className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-500/10 disabled:opacity-40"
                                 >
@@ -1177,6 +1204,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   )}
                 </div>
               </div>
+                );
+              })()}
             </div>
           )}
 

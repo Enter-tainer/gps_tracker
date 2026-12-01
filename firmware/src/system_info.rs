@@ -67,8 +67,8 @@ impl SystemInfo {
             is_stationary: false,
             keep_alive_remaining_s: 0,
             battery_percent: 0,
-            temperature_c: 0.0,
-            pressure_pa: 0.0,
+            temperature_c: f32::NAN,
+            pressure_pa: f32::NAN,
         }
     }
 }

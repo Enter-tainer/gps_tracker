@@ -1,9 +1,11 @@
 use crate::battery;
+#[cfg(feature = "board-v1")]
 use crate::bmp280;
 #[cfg(feature = "findmy")]
 use crate::findmy;
-use crate::gps;
-use crate::gps::AgnssMessage;
+use crate::gnss as gps;
+#[cfg(feature = "gps-l76k")]
+use crate::gnss::AgnssMessage;
 use crate::storage;
 use crate::system_info::{SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN, serialize_system_info};
 
@@ -28,8 +30,10 @@ const CMD_GET_FINDMY_STATUS: u8 = 0x0E;
 const MAX_CMD_PAYLOAD: usize = 570;
 const MAX_RESPONSE_PAYLOAD: usize = 256;
 const MAX_RESPONSE_LEN: usize = 2 + MAX_RESPONSE_PAYLOAD;
-const READ_CHUNK_MAX_DATA: usize = 254;
+/// Fit `2B header + 2B actual_len + data` within a single 244 B GATT notification (`ATT_MTU = 247`).
+const READ_CHUNK_MAX_DATA: usize = 240;
 const LIST_DIR_RESPONSE_MAX: usize = 128;
+#[cfg(feature = "gps-l76k")]
 const MAX_AGNSS_MESSAGES: usize = 70;
 
 #[derive(Clone, Copy)]
@@ -38,6 +42,7 @@ enum CommandState {
     WaitPayloadLenLsb,
     WaitPayloadLenMsb,
     WaitPayload,
+    DrainOversize { remaining: u16 },
     ProcessCommand,
 }
 
@@ -48,6 +53,7 @@ pub struct FileTransferProtocol {
     bytes_read: u16,
     buffer: [u8; MAX_CMD_PAYLOAD],
     response: [u8; MAX_RESPONSE_LEN],
+    #[cfg(feature = "gps-l76k")]
     agnss_messages: [AgnssMessage; MAX_AGNSS_MESSAGES],
     agnss_len: usize,
     agnss_write_in_progress: bool,
@@ -62,6 +68,7 @@ impl FileTransferProtocol {
             bytes_read: 0,
             buffer: [0; MAX_CMD_PAYLOAD],
             response: [0; MAX_RESPONSE_LEN],
+            #[cfg(feature = "gps-l76k")]
             agnss_messages: [AgnssMessage::empty(); MAX_AGNSS_MESSAGES],
             agnss_len: 0,
             agnss_write_in_progress: false,
@@ -91,7 +98,10 @@ impl FileTransferProtocol {
             CommandState::WaitPayloadLenMsb => {
                 self.payload_len |= (byte as u16) << 8;
                 if self.payload_len as usize > MAX_CMD_PAYLOAD {
-                    self.reset_state();
+                    defmt::warn!("BLE cmd 0x{:02X} oversize len={}, draining", self.cmd_id, self.payload_len);
+                    self.cmd_state = CommandState::DrainOversize {
+                        remaining: self.payload_len,
+                    };
                     return None;
                 }
                 if self.payload_len == 0 {
@@ -109,6 +119,14 @@ impl FileTransferProtocol {
                 if self.bytes_read == self.payload_len {
                     self.cmd_state = CommandState::ProcessCommand;
                     return self.handle_command().await;
+                }
+            }
+            CommandState::DrainOversize { remaining } => {
+                let next = remaining.saturating_sub(1);
+                if next == 0 {
+                    self.reset_state();
+                } else {
+                    self.cmd_state = CommandState::DrainOversize { remaining: next };
                 }
             }
             CommandState::ProcessCommand => {
@@ -233,17 +251,14 @@ impl FileTransferProtocol {
         let mut bytes_to_read = u16::from_le_bytes(size_bytes) as usize;
         bytes_to_read = core::cmp::min(bytes_to_read, READ_CHUNK_MAX_DATA);
 
-        let mut data_buf = [0u8; READ_CHUNK_MAX_DATA];
-        let actual = match storage::read_file(offset, &mut data_buf[..bytes_to_read]).await {
+        let actual = match storage::read_file(offset, &mut self.response[4..4 + bytes_to_read]).await
+        {
             Ok(n) => n,
             Err(_) => 0,
         };
 
         let actual_u16 = actual as u16;
         self.response[2..4].copy_from_slice(&actual_u16.to_le_bytes());
-        if actual > 0 {
-            self.response[4..4 + actual].copy_from_slice(&data_buf[..actual]);
-        }
         Some(self.encode_response(2 + actual))
     }
 
@@ -251,15 +266,22 @@ impl FileTransferProtocol {
         let mut info = { *SYSTEM_INFO.lock().await };
         info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
         info.battery_percent = battery::estimate_battery_level(info.battery_voltage * 1000.0) as u8;
-        let bmp = bmp280::BMP280_DATA.lock().await;
-        if bmp.ok {
-            info.temperature_c = bmp.temperature_c;
-            info.pressure_pa = bmp.pressure_pa;
-        } else {
-            info.temperature_c = f32::NAN;
+        #[cfg(feature = "board-v1")]
+        {
+            let bmp = bmp280::BMP280_DATA.lock().await;
+            if bmp.ok {
+                info.temperature_c = bmp.temperature_c;
+                info.pressure_pa = bmp.pressure_pa;
+            } else {
+                info.temperature_c = f32::NAN;
+                info.pressure_pa = f32::NAN;
+            }
+        }
+        #[cfg(not(feature = "board-v1"))]
+        {
+            // v2.1 has no barometer (temperature_c comes from LIS2DW12 internal sensor in SYSTEM_INFO)
             info.pressure_pa = f32::NAN;
         }
-        drop(bmp);
         let mut payload = [0u8; SYSTEM_INFO_SERIALIZED_LEN];
         let payload_len = serialize_system_info(&info, &mut payload);
         self.response[2..2 + payload_len].copy_from_slice(&payload[..payload_len]);
@@ -273,6 +295,7 @@ impl FileTransferProtocol {
         Some(self.encode_empty_response())
     }
 
+    #[cfg(feature = "gps-l76k")]
     fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
         if !self.agnss_write_in_progress {
             defmt::warn!("AGNSS write chunk ignored: not in progress");
@@ -301,10 +324,9 @@ impl FileTransferProtocol {
             return Some(self.encode_empty_response());
         }
 
-        let mut msg = AgnssMessage::empty();
-        msg.len = chunk_size;
-        msg.data[..chunk_size].copy_from_slice(&payload[2..2 + chunk_size]);
-        self.agnss_messages[self.agnss_len] = msg;
+        let slot = &mut self.agnss_messages[self.agnss_len];
+        slot.len = chunk_size;
+        slot.data[..chunk_size].copy_from_slice(&payload[2..2 + chunk_size]);
         self.agnss_len += 1;
         defmt::debug!(
             "AGNSS chunk stored: {} bytes (count {}/{})",
@@ -316,6 +338,12 @@ impl FileTransferProtocol {
         Some(self.encode_empty_response())
     }
 
+    #[cfg(not(feature = "gps-l76k"))]
+    fn handle_write_agnss_chunk(&mut self, _payload: &[u8]) -> Option<usize> {
+        Some(self.encode_empty_response())
+    }
+
+    #[cfg(feature = "gps-l76k")]
     async fn handle_end_agnss_write(&mut self) -> Option<usize> {
         if !self.agnss_write_in_progress {
             defmt::warn!("AGNSS write end ignored: not in progress");
@@ -323,15 +351,10 @@ impl FileTransferProtocol {
         }
         self.agnss_write_in_progress = false;
 
-        let mut slices: [Option<&[u8]>; MAX_AGNSS_MESSAGES] = [None; MAX_AGNSS_MESSAGES];
-        for (idx, msg) in self.agnss_messages.iter().take(self.agnss_len).enumerate() {
-            slices[idx] = Some(&msg.data[..msg.len]);
-        }
         let mut ready: [&[u8]; MAX_AGNSS_MESSAGES] = [&[]; MAX_AGNSS_MESSAGES];
-        let mut count = 0usize;
-        for slice in slices.iter().flatten() {
-            ready[count] = *slice;
-            count += 1;
+        let count = self.agnss_len.min(MAX_AGNSS_MESSAGES);
+        for (i, msg) in self.agnss_messages.iter().take(count).enumerate() {
+            ready[i] = &msg.data[..msg.len];
         }
 
         defmt::info!("AGNSS write end: {} messages", count);
@@ -347,6 +370,13 @@ impl FileTransferProtocol {
                 defmt::warn!("AGNSS queue set failed: {}", err_tag);
             }
         }
+        Some(self.encode_empty_response())
+    }
+
+    #[cfg(not(feature = "gps-l76k"))]
+    async fn handle_end_agnss_write(&mut self) -> Option<usize> {
+        self.agnss_write_in_progress = false;
+        let _ = gps::set_agnss_message_queue(&[]).await;
         Some(self.encode_empty_response())
     }
 
@@ -391,8 +421,8 @@ impl FileTransferProtocol {
             b.copy_from_slice(&keys[60..68]);
             b
         });
-        findmy::init(&pk, &sk, epoch);
         findmy::invalidate_sk_cache().await;
+        findmy::init(&pk, &sk, epoch);
         findmy::set_enabled(true);
         defmt::info!("WRITE_FINDMY_KEYS: OK, epoch={}", epoch);
         self.response[2] = 0x01; // success flag

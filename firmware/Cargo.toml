@@ -10,6 +10,7 @@ path = "src/main.rs"
 [[bin]]
 name = "ble-dual-adv-test"
 path = "src/bin/ble_dual_adv_test.rs"
+required-features = ["ble"]
 
 [dependencies]
 # --- Embassy 核心 ---
@@ -22,8 +23,10 @@ embassy-futures = "0.1.2"
 embassy-embedded-hal = "0.6.0"
 
 # --- 蓝牙 (Nordic SDC + TrouBLE Host) ---
-nrf-mpsl = { version = "0.4.0", features = ["defmt", "nrf52840", "critical-section-impl"] }
-nrf-sdc = { version = "0.4.0", features = ["defmt", "nrf52840", "multirole"] }
+# Optional so the emulator/host build can leave the closed radio stack out; see
+# the `ble` feature. Everything BLE-adjacent (MPSL, SDC, TrouBLE, HCI) hangs off it.
+nrf-mpsl = { version = "0.4.0", features = ["defmt", "nrf52840", "critical-section-impl"], optional = true }
+nrf-sdc = { version = "0.4.0", features = ["defmt", "nrf52840", "multirole"], optional = true }
 trouble-host = { version = "0.8.0", default-features = false, features = [
     "defmt",
     "peripheral",
@@ -33,8 +36,8 @@ trouble-host = { version = "0.8.0", default-features = false, features = [
     "default-packet-pool-mtu-251",
     "default-packet-pool-size-8",
     "connection-params-update",
-] }
-bt-hci = { version = "0.10", features = ["uuid", "defmt"] }
+], optional = true }
+bt-hci = { version = "0.10", features = ["uuid", "defmt"], optional = true }
 rand_core = "0.9"
 critical-section = "1.2"
 
@@ -53,17 +56,21 @@ embedded-hal = "1.0"
 heapless = "0.9"
 libm = "0.2"
 # 注意：以下驱动版本可能随时间更新，建议去 crates.io 确认
-bmp280-rs = "0.1"
+bmp280-rs = { version = "0.1", optional = true }
 lis3dh = "0.4.4"
-embedded-sdmmc = "0.9"
-usb-device = "0.3.2"
-nrf-usbd = "0.3.0"
+embedded-sdmmc = { version = "0.9", optional = true }
+usb-device = { version = "0.3.2", optional = true }
+nrf-usbd = { version = "0.3.0", optional = true }
 nrf-pac = { version = "0.4.0", features = ["nrf52840"] }
 nmea = { version = "0.7", default-features = false, features = ["GNSS", "defmt-03"] }
 chrono = { version = "0.4", default-features = false }
 static_cell = "2.1"
-usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb", "scsi"] }
+usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb", "scsi"], optional = true }
 tzdb = { version = "0.7", default-features = false, features = ["alloc"] }
+
+# --- Storage & GPSL0 Compression (board-v2) ---
+gpsl0-core = { path = "../gpsl0/gpsl0-core", default-features = false, optional = true }
+littlefs-rust-core = { version = "0.1.0", default-features = false, features = ["no_malloc"], optional = true }
 
 # --- Find My (Apple Offline Finding) ---
 p224 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }
@@ -71,11 +78,35 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 
 # 优化配置：发布模式下尽可能优化体积和速度
 [features]
-default = ["i2c-spi", "findmy"]
+default = ["board-v1", "gps-l76k", "i2c-spi", "findmy"]
+board-v1 = ["dep:bmp280-rs", "dep:embedded-sdmmc", "dep:usb-device", "dep:nrf-usbd", "dep:usbd-storage"]
+board-v2 = ["embassy-nrf/nfc-pins-as-gpio", "dep:gpsl0-core", "dep:littlefs-rust-core"]
+gps-lc76g-pa = []
+gps-l76k = []
 i2c-spi = []
-findmy = ["dep:p224", "dep:sha2"]
+# The BLE stack: MPSL + SDC + TrouBLE host. An emulator cannot host SDC (it needs the
+# radio's 625 us timing), so simulator builds drop this feature and cover the GATT/NUS
+# and file-protocol logic on the host instead (tools/ble_sim).
+ble = ["dep:nrf-mpsl", "dep:nrf-sdc", "dep:trouble-host", "dep:bt-hci"]
+findmy = ["ble", "dep:p224", "dep:sha2"]
 host-test = []
-extended_addressing = ["usbd-storage/extended_addressing"]
+# Emulator/host build knobs.
+#
+# `embassy_nrf::init()` programs UICR (PSELRESET, NFCPINS, ...) and calls
+# `SCB::sys_reset()` when a write actually took effect. On real hardware UICR is
+# already programmed in production, so those writes are no-ops; a simulator resets
+# its peripheral models on SYSRESETREQ, so the same write succeeds on every boot and
+# the firmware reboots forever before reaching `main`. Asking for the reset pin as
+# GPIO makes the PSELRESET value all-ones, which an erased UICR already holds, so
+# the write is skipped. Naming the behaviour is honest: the simulated board's reset
+# pin is not the chip reset.
+#
+# The critical-section symbols normally come from `nrf-mpsl`'s
+# `critical-section-impl`; without BLE there is no MPSL, so the plain Cortex-M
+# single-core implementation takes over. Pair `sim` with `--no-default-features`
+# (i.e. without `ble`): two implementations of the same symbols would collide.
+sim = ["embassy-nrf/reset-pin-as-gpio", "cortex-m/critical-section-single-core"]
+extended_addressing = ["usbd-storage?/extended_addressing"]
 
 [profile.release]
 codegen-units = 1
@@ -90,3 +121,8 @@ overflow-checks = false
 debug = 2
 lto = "fat"
 opt-level = "z" # 即使是 dev 模式也建议优化，否则 async 状态机可能会栈溢出
+
+# littlefs-rust-core translates C unsigned wrap-around (e.g. `lfs_alignup(0xFFFF_FFFF, modulus)`
+# on an erased 0xFF NOR flash sector) directly into `+`, which panics under dev overflow-checks.
+[profile.dev.package."littlefs-rust-core"]
+overflow-checks = false

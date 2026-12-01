@@ -16,7 +16,7 @@
 //! - BLE address = first 6 bytes of Pᵢ.x, payload = remaining 22 bytes
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
@@ -39,6 +39,7 @@ const KEY_ROTATION_SECS: u64 = 900;
 /// Enable/disable Find My advertising at runtime.
 static FINDMY_ENABLED: AtomicBool = AtomicBool::new(false);
 static FINDMY_DIAG_STATE: AtomicU8 = AtomicU8::new(FindMyDiagState::Disabled as u8);
+static KEY_GENERATION: AtomicU32 = AtomicU32::new(0);
 static FINDMY_WAKE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Master key material. Set once during initialization.
@@ -437,6 +438,7 @@ pub fn init(private_key: &[u8; 28], symmetric_key: &[u8; 32], epoch: u64) {
     SK_CACHE.lock(|cell| {
         cell.borrow_mut().valid = false;
     });
+    KEY_GENERATION.fetch_add(1, Ordering::AcqRel);
     FINDMY_WAKE_SIGNAL.signal(());
 }
 
@@ -548,10 +550,11 @@ pub async fn findmy_task() {
         save_sk_cache_to_sd().await;
 
         let mut current_counter = counter;
-        let mut last_published_counter: Option<u32> = None;
+        let mut last_published_counter: Option<(u32, u32)> = None;
 
         // Main advertising loop
         while is_enabled() {
+            let key_gen = KEY_GENERATION.load(Ordering::Acquire);
             let unix_ts = match unix_ts_with_fallback(&mut time_anchor).await {
                 Some(ts) => ts,
                 None => {
@@ -582,12 +585,12 @@ pub async fn findmy_task() {
                 save_sk_cache_to_sd().await;
             }
 
-            if last_published_counter != Some(new_counter) {
+            if last_published_counter != Some((key_gen, new_counter)) {
                 ble::set_findmy_adv(Some(FindMyAdvData {
                     payload: adv_payload,
                     addr: ble_addr,
                 }));
-                last_published_counter = Some(new_counter);
+                last_published_counter = Some((key_gen, new_counter));
                 defmt::info!("FindMy: advertising concurrently (counter={})", current_counter);
             }
             set_diag_state(FindMyDiagState::Advertising);
