@@ -151,8 +151,10 @@ jobs:
       - name: Build patched LabWired CLI
         run: echo "LABWIRED_BIN=$(bash tools/firmware_sim/labwired/ci_build_labwired.sh | tail -n 1)" >> "$GITHUB_ENV"
 
-      - name: Install defmt-print
-        run: cargo install defmt-print --locked
+      - name: Install firmware tools
+        run: |
+          cargo install flip-link --locked
+          cargo install defmt-print --locked
 
       - name: Build simulator firmware (v1 and v2)
         run: |
@@ -180,4 +182,5 @@ jobs:
           name: emulator-gate-out
           path: tools/firmware_sim/labwired/gate-out
           if-no-files-found: ignore
+
 
