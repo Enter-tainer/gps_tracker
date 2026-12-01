@@ -86,3 +86,4 @@ tools/firmware_sim/labwired/out*/
 tools/firmware_sim/labwired/images/
 
 firmware/target-sim-v2/
+.labwired-src/
