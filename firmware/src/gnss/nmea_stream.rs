@@ -346,20 +346,22 @@ impl FixTracker {
         }
     }
 
-    pub fn is_fresh_fix_ok(&self, now_ms: u64, epe_2d_m: Option<f32>) -> bool {
-        let gga_fresh = self
-            .last_gga_ms
-            .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
-            .unwrap_or(false);
+    pub fn has_fresh_datetime(&self, now_ms: u64) -> bool {
         let rmc_fresh = self
             .last_rmc_ms
             .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
             .unwrap_or(false);
         let has_valid_year = self.fix_date.map(|d| d.year() >= 2025).unwrap_or(false);
-        let has_time = self.fix_time.is_some() && has_valid_year;
+        rmc_fresh && self.fix_time.is_some() && has_valid_year
+    }
+
+    pub fn is_fresh_fix_ok(&self, now_ms: u64, epe_2d_m: Option<f32>) -> bool {
+        let gga_fresh = self
+            .last_gga_ms
+            .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
+            .unwrap_or(false);
         gga_fresh
-            && rmc_fresh
-            && has_time
+            && self.has_fresh_datetime(now_ms)
             && self.gga_fix_valid
             && self.rmc_active
             && is_fix_quality_good(true, self.hdop, self.satellites, epe_2d_m)

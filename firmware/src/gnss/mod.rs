@@ -683,17 +683,17 @@ fn compute_fix_metrics(
     }
 
     let mut unix_ts: u32 = 0;
-    if fix.rmc_active {
+    if fix.has_fresh_datetime(now_ms) {
         if let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time) {
             use chrono::{Datelike, Timelike};
-            if date.year() >= 2025 {
-                let y = date.year() as u16;
-                let m = date.month() as u8;
-                let d = date.day() as u8;
-                let h = time.hour() as u8;
-                let min = time.minute() as u8;
-                let s = time.second() as u8;
-                storage::set_gps_time(y, m, d, h, min, s);
+            let y = date.year() as u16;
+            let m = date.month() as u8;
+            let d = date.day() as u8;
+            let h = time.hour() as u8;
+            let min = time.minute() as u8;
+            let s = time.second() as u8;
+            storage::set_gps_time(y, m, d, h, min, s);
+            if fix_valid {
                 if let Some(dt) = date.and_hms_opt(h as u32, min as u32, s as u32) {
                     unix_ts = dt.and_utc().timestamp().max(0) as u32;
                 }
@@ -736,24 +736,26 @@ async fn sync_system_info(
         info.speed = fix.speed_knots.map(|k| k * 1.852).unwrap_or(0.0);
         info.course = fix.course_deg;
     }
-    let rmc_fresh = fix
-        .last_rmc_ms
-        .map(|t| now_ms.saturating_sub(t) <= nmea_stream::FIX_STALE_TIMEOUT_MS)
-        .unwrap_or(false);
     let mut valid_time = false;
-    if fix.rmc_active && rmc_fresh {
+    if fix.has_fresh_datetime(now_ms) {
         if let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time) {
             use chrono::{Datelike, Timelike};
-            if date.year() >= 2025 {
-                info.year = date.year() as u16;
-                info.month = date.month() as u8;
-                info.day = date.day() as u8;
-                info.hour = time.hour() as u8;
-                info.minute = time.minute() as u8;
-                info.second = time.second() as u8;
-                valid_time = true;
-            }
+            info.year = date.year() as u16;
+            info.month = date.month() as u8;
+            info.day = date.day() as u8;
+            info.hour = time.hour() as u8;
+            info.minute = time.minute() as u8;
+            info.second = time.second() as u8;
+            valid_time = true;
         }
+    }
+    if !valid_time {
+        info.year = 0;
+        info.month = 0;
+        info.day = 0;
+        info.hour = 0;
+        info.minute = 0;
+        info.second = 0;
     }
     info.date_time_valid = valid_time;
 }

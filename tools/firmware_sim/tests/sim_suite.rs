@@ -207,6 +207,27 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     assert!((spd.average_kmh() - 26.0).abs() < 0.01);
 }
 
+#[test]
+fn test_fix_tracker_datetime_valid_without_fix() {
+    let mut fx = FixTracker::new();
+    let mut line = [0u8; 128];
+
+    // Unfixed RMC (`V`) carrying valid date (>= 2025) & time makes datetime valid, while fix stays invalid
+    let rmc_v = format_nmea_command(b"GNRMC,123519.00,V,,,,,,,291126,,,N", &mut line).unwrap();
+    fx.feed_line(&line[..rmc_v], 1_000);
+    assert!(!fx.rmc_active);
+    assert!(fx.has_fresh_datetime(1_500));
+    assert!(!fx.is_fresh_fix_ok(1_500, None));
+
+    // Stale (> 3000 ms) clears datetime validity
+    assert!(!fx.has_fresh_datetime(4_500));
+
+    // Pre-2025 default/cold-boot date stays invalid
+    let rmc_old = format_nmea_command(b"GNRMC,123519.00,V,,,,,,,010122,,,N", &mut line).unwrap();
+    fx.feed_line(&line[..rmc_old], 5_000);
+    assert!(!fx.has_fresh_datetime(5_500));
+}
+
 // =========================================================================
 // 3. RailCore Dynamic 3.3V_SW Arbitration
 // =========================================================================
