@@ -73,17 +73,23 @@ def decode_rtt(defmt_print: str, elf: Path, log: Path) -> str:
     return done.stdout.decode("utf-8", "replace")
 
 
-ELF = FIRMWARE / "target-sim" / "thumbv7em-none-eabihf" / "release" / "gps-tracker-firmware"
+ELV = {
+    "v1": FIRMWARE / "target-sim" / "thumbv7em-none-eabihf" / "release" / "gps-tracker-firmware",
+    "v2": FIRMWARE / "target-sim-v2" / "thumbv7em-none-eabihf" / "release" / "gps-tracker-firmware",
+}
+ELF = ELV["v1"]
+SIM_SYSTEM = HERE / "traceveil-sim.yaml"
+V2_SIM_SYSTEM = HERE / "traceveil-v2-sim.yaml"
 
 
-def generate(script: Path, **kw) -> None:
+def generate(script: Path, *, firmware: Path, system: Path, stimuli: list | None = None, **kw) -> None:
     # The manifest's `inputs:` paths resolve relative to the script file, and the
     # scripts live in scenario-out/<name>/, so hand it absolute paths.
     cmd = [
         sys.executable, GENERATOR,
         "--out", script,
-        "--system", (HERE / "traceveil-sim.yaml").as_posix(),
-        "--firmware", ELF.as_posix(),
+        "--system", system.as_posix(),
+        "--firmware", firmware.as_posix(),
     ]
     for key, value in kw.items():
         flag = "--" + key.replace("_", "-")
@@ -96,9 +102,22 @@ def generate(script: Path, **kw) -> None:
             cmd += [flag, str(value)]
     if run(cmd, capture_output=True).returncode != 0:
         raise SystemExit(f"failed to generate {script.name}")
+
+    text = script.read_text(encoding="utf-8")
     # Drop the fidelity assertion: a model that is still being completed by us
     # should fail on the scenario's own assertion, not on gap accounting.
-    text = script.read_text(encoding="utf-8").replace("  - fidelity_clean: true\n", "")
+    text = text.replace("  - fidelity_clean: true\n", "")
+    if stimuli:
+        block = ["stimuli:"]
+        for entry in stimuli:
+            target = entry["target"]
+            block.append(
+                f'  - target: {{ component: "{target[0]}", channel: "{target[1]}" }}'
+            )
+            if entry.get("cycles"):
+                block.append(f"    trigger: !after_cycles {{ cycles: {entry['cycles']} }}")
+            block.append(f"    value: {entry['value']}")
+        text = text.replace("assertions:", "\n".join(block) + "\nassertions:", 1)
     script.write_text(text, encoding="utf-8", newline="\n")
 
 
@@ -213,6 +232,80 @@ def check_battery(log: str, _files: list[tuple[str, bytes]], _out: Path) -> list
     return errors
 
 
+def _boot_vbat(log: str) -> float | None:
+    for line in log.splitlines():
+        if "Boot VBAT=" in line:
+            try:
+                return float(line.split("Boot VBAT=")[1].split("mV")[0])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def check_vbat_normal(log: str, _files, _out) -> list[str]:
+    errors: list[str] = []
+    mv = _boot_vbat(log)
+    if mv is None or not (3800.0 <= mv <= 4000.0):
+        errors.append(f"boot read {mv} mV, want the driven 3900 mV (divider + ADC quantisation)")
+    if "flash_lock=false, shutoff=false" not in log:
+        errors.append("a healthy pack must not lock flash writes or cut the rail")
+    if "force-cutting" in log:
+        errors.append("the healthy pack triggered a rail force-cut")
+    if "S3Tracking" not in log:
+        errors.append("tracking did not start with a healthy pack")
+    return errors
+
+
+def check_vbat_low(log: str, _files, _out) -> list[str]:
+    errors: list[str] = []
+    mv = _boot_vbat(log)
+    if mv is None or not (2600.0 <= mv <= 2800.0):
+        errors.append(f"boot read {mv} mV, want the driven 2700 mV")
+    if "flash_lock=true, shutoff=true" not in log:
+        errors.append("2700 mV must lock flash writes and cut 3.3V_SW")
+    if "3.3V_SW ON (lease" in log:
+        errors.append("the rail was leased despite the boot-time low-voltage lock")
+    if "S3Tracking" in log:
+        errors.append("tracking started while the battery was locked out")
+    return errors
+
+
+def check_vbat_drop(log: str, _files, _out) -> list[str]:
+    """Healthy pack, then a sag: the rail is live when the lock trips."""
+    errors: list[str] = []
+    mv = _boot_vbat(log)
+    if mv is None or not (3800.0 <= mv <= 4000.0):
+        errors.append(f"boot read {mv} mV, want the healthy 3900 mV")
+    if "S3Tracking" not in log:
+        errors.append("tracking did not start from the healthy pack")
+    # v2 samples every 30 s while active and needs two low samples, so the lock
+    # lands ~60 s after the drop - by then the GNSS lease has the rail on.
+    if "flash_lock=true" not in log:
+        errors.append("the drop to 2700 mV never locked flash writes")
+    if "Low battery lock timeout: force-cutting 3.3V_SW" not in log:
+        errors.append("no forced rail cut after the low-voltage lock")
+    if "3.3V_SW OFF" not in log:
+        errors.append("3.3V_SW was never turned off")
+    return errors
+
+
+def check_vbat_recover(log: str, _files, _out) -> list[str]:
+    errors: list[str] = []
+    mv = _boot_vbat(log)
+    if mv is None or not (2600.0 <= mv <= 2800.0):
+        errors.append(f"boot read {mv} mV, want the driven 2700 mV")
+    if "flash_lock=true, shutoff=true" not in log:
+        errors.append("the pack did not start below both thresholds")
+    # The boot lock happens before any lease, so recovery shows up as the unlock
+    # plus the first rail acquisition, not as a cut-and-restore pair.
+    after_boot = log.split("Boot VBAT=", 1)[-1]
+    if "flash_lock=false" not in after_boot:
+        errors.append("the pack never re-armed flash writes after recovering to 3200 mV")
+    if "3.3V_SW ON (lease" not in after_boot:
+        errors.append("the rail never came back after recovery")
+    return errors
+
+
 SCENARIOS: dict[str, dict] = {
     "midnight": {
         "gen": dict(seconds=40, start_s=86390, date="150526", tail_s=150),
@@ -251,6 +344,49 @@ SCENARIOS: dict[str, dict] = {
         "gen": dict(seconds=30, tail_s=120),
         "check": check_battery,
     },
+    # v2 is the revision with low-voltage protection and the boot battery sample.
+    "vbat_normal": {
+        "firmware": "v2",
+        "system": V2_SIM_SYSTEM,
+        "gen": dict(seconds=20, tail_s=40),
+        "stimuli": [{"target": ("vbat", "terminal_mv"), "value": 3900}],
+        "check": check_vbat_normal,
+    },
+    "vbat_low": {
+        "firmware": "v2",
+        "system": V2_SIM_SYSTEM,
+        "gen": dict(seconds=20, tail_s=60),
+        "stimuli": [{"target": ("vbat", "terminal_mv"), "value": 2700}],
+        "check": check_vbat_low,
+    },
+    "vbat_drop": {
+        "firmware": "v2",
+        "system": V2_SIM_SYSTEM,
+        # Healthy start (tracking, rail leased), then the pack sags to 2700 mV.
+        # The EMA filter (alpha 0.2, one sample every 30 s while active) needs
+        # ~6 low samples to fall below the 2800 mV shutoff, hence the long track.
+        "gen": dict(seconds=240, tail_s=20),
+        "stimuli": [
+            {"target": ("vbat", "terminal_mv"), "value": 3900},
+            {"target": ("vbat", "terminal_mv"), "value": 2700, "cycles": 5 * 64_000_000},
+        ],
+        "check": check_vbat_drop,
+        # Known emulator defect: see UPSTREAM.md #6 (u8 saturating_add).
+        "known": "u8 saturating_add does not accumulate under the emulator, so the debounce never trips",
+    },
+    "vbat_recover": {
+        "firmware": "v2",
+        "system": V2_SIM_SYSTEM,
+        # 2700 mV at t=0, then 3200 mV just before the 30 s re-poll. The EMA
+        # needs ~6 recovered samples to clear the 3050 mV release threshold.
+        "gen": dict(seconds=8, tail_s=250),
+        "stimuli": [
+            {"target": ("vbat", "terminal_mv"), "value": 2700},
+            {"target": ("vbat", "terminal_mv"), "value": 3200, "cycles": 30 * 64_000_000},
+        ],
+        "check": check_vbat_recover,
+        "known": "same u8 saturating_add defect; recovery is covered by the host battery tests",
+    },
 }
 
 
@@ -272,18 +408,24 @@ def main() -> int:
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
 
+    wanted = {s.get("firmware", "v1") for s in SCENARIOS.values()}
     if not args.skip_build:
-        env = dict(os.environ, CARGO_TARGET_DIR="target-sim")
-        built = run(
-            ["cargo", "build", "--release", "--no-default-features",
-             "--features", "board-v1,gps-l76k,i2c-spi,sim"],
-            cwd=FIRMWARE, env=env, capture_output=True, text=True,
-        )
-        if built.returncode != 0:
-            print(built.stderr[-3000:], file=sys.stderr)
-            return 1
+        builds = {
+            "v1": ("target-sim", "board-v1,gps-l76k,i2c-spi,sim"),
+            "v2": ("target-sim-v2", "board-v2,gps-lc76g-pa,i2c-spi,sim"),
+        }
+        for board in sorted(wanted):
+            target_dir, features = builds[board]
+            env = dict(os.environ, CARGO_TARGET_DIR=target_dir)
+            built = run(
+                ["cargo", "build", "--release", "--no-default-features",
+                 "--features", features],
+                cwd=FIRMWARE, env=env, capture_output=True, text=True,
+            )
+            if built.returncode != 0:
+                print(built.stderr[-3000:], file=sys.stderr)
+                return 1
 
-    elf = ELF
     image = HERE / "images" / "traceveil-fat32.img"
     if run([sys.executable, HERE / "make_fat32.py", "--out", image],
            capture_output=True).returncode != 0:
@@ -302,7 +444,14 @@ def main() -> int:
         out = OUT / name
         out.mkdir(parents=True)
         script = out / f"scenario-{name}.yaml"
-        generate(script, **scenario["gen"])
+        elf = ELV[scenario.get("firmware", "v1")]
+        generate(
+            script,
+            firmware=elf,
+            system=scenario.get("system", SIM_SYSTEM),
+            stimuli=scenario.get("stimuli"),
+            **scenario["gen"],
+        )
         print(f"\n=== {name} ===")
         ran = run(
             [labwired, "test", "--script", script, "--rtt", "--no-uart-stdout",
@@ -316,10 +465,18 @@ def main() -> int:
         log = decode_rtt(args.defmt_print, elf, out / "rtt.log")
         files = card_files(out, image)
         errors = scenario["check"](log, files, out)
-        if errors:
+        known = scenario.get("known")
+        if errors and known:
+            print(f"XFAIL {name}: {known}")
+            for error in errors:
+                print(f"      ({error})")
+        elif errors:
             failures += 1
             for error in errors:
                 print(f"FAIL {name}: {error}")
+        elif known:
+            failures += 1
+            print(f"XPASS {name}: the known failure is gone ({known}) - remove the marker")
         else:
             print(f"PASS {name}")
 
@@ -334,5 +491,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
 

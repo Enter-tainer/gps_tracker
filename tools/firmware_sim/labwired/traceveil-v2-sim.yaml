@@ -1,0 +1,45 @@
+# Traceveil v2 board in the simulator: same chip descriptor as the v1 sim board,
+# plus a driven battery-divider part on SAADC channel 7 (P0.31, AIN7).
+#
+# v2 is the revision with the low-voltage protection (caps: flash write lock
+# < 2750 mV, 3.3V_SW shutoff < 2800 mV, recover >= 3050 mV) and the boot-time
+# battery sample, so the battery scenarios run against this board.
+#
+# The part is a `labwired.part/v1` pack so the bench can drive the battery
+# terminal voltage by name:
+#
+#   stimuli:
+#     - target: { component: "vbat", channel: "terminal_mv" }
+#       trigger: !after_cycles { cycles: 0 }
+#       value: 2700
+#
+# The board divider is 1 M / 1 M (Vbat = Vadc * 2), so the part outputs
+# terminal_mv / 2 on the ADC pin.
+name: "traceveil-v2-sim"
+chip: "chips/nrf52840-traceveil.yaml"
+
+parts:
+  - schema: labwired.part/v1
+    type: vbat_sim
+    source: traceveil-sim
+    behavior:
+      primitive: analog_source
+      analog:
+        formula: "terminal_mv / 2"
+        encode: trunc
+    metadata:
+      label: Simulated LiPo pack on the v2 divider
+      summary: Battery terminal voltage driven by the test bench, through the 1:1 divider.
+      config_keys:
+        - name: channel
+          ty: int
+          doc: "SAADC channel index (AIN index 0..7) the divided battery voltage is wired to."
+      inputs:
+        - { key: terminal_mv, label: Battery terminal voltage, unit: mV, min: 0, max: 4200, default: 3900 }
+
+external_devices:
+  - id: "vbat"
+    type: "vbat_sim"
+    connection: "saadc"
+    config:
+      channel: 7

@@ -1,0 +1,16 @@
+# Short probe: does the board-v2 simulator firmware boot in LabWired?
+# No GNSS input, just enough virtual time for the boot logs and the first battery
+# sample (v2 samples the pack before storage mounts).
+schema_version: "1.2"
+inputs:
+  firmware: "../../../firmware/target-sim-v2/thumbv7em-none-eabihf/release/gps-tracker-firmware"
+  system: "traceveil-v2-sim.yaml"
+limits:
+  max_steps: 500000000
+  max_cycles: 640000000
+  wall_time_ms: 120000
+stimuli:
+  - target: { component: "vbat", channel: "terminal_mv" }
+    value: 3900
+assertions:
+  - expected_stop_reason: max_cycles

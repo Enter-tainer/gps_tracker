@@ -76,3 +76,27 @@ derives FAT12/16/32 from the cluster count (thresholds 4085 / 65525), so a
 FAT32 image must have at least 65525 clusters. With 512-byte clusters that is
 ~35 MiB — `make_fat32.py` sizes the volume accordingly. A 16 MiB / 3828-cluster
 image is rejected as `FormatError("FAT12 is unsupported")`.
+
+## 6. Cortex-M: `u8::saturating_add` does not accumulate (flags / conditional add)
+
+**Symptom.** The v2 battery debounce counter never rises: `low_streak` stays 0 no
+matter how many low samples pass, so the low-voltage lock never trips while the
+pack sags (the boot-time lock does work, because it does not use the counter).
+
+**Reproduction.** `python tools/firmware_sim/labwired/scenarios.py --only
+vbat_drop` (declared XFAIL for this reason). The same run with `low_streak`
+widened to `u32` locks at 120 s and cuts `3.3V_SW`; with `u8` it stays at
+`flash_lock=false` forever. Replacing `saturating_add(1)` with `wrapping_add(1)`
+also makes the `u8` counter work.
+
+**Cause (suspected).** LLVM lowers `u8::saturating_add` to a compare followed by
+a conditional add (an IT block or a carry-flag sequence). The emulator executes
+it as if the condition never holds, so the store of `value + 1` is skipped. The
+byte load/store paths themselves look correct
+(`exec_strb_imm`/`exec_ldrb_imm`), so the flags/IT-block path is the suspect.
+
+**Next step.** Disassemble the `u8` and `u32` variants of `battery_task`, turn
+the difference into a `probe-rtc`-style minimal binary, and fix the first
+instruction the emulator gets wrong. Until then the `vbat_drop` / `vbat_recover`
+scenarios are marked `known` in `scenarios.py` (XFAIL) and the recovery logic is
+covered by `tools/firmware_sim/tests/corners.rs`.

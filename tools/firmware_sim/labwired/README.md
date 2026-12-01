@@ -340,6 +340,21 @@ fly, so they cannot drift from `gen_nmea_script.py`):
 | `jump` | NMEA time steps +2 h after sample 12 | `GPS log skipped: timestamp jump detected`; a single file holding only pre-jump points |
 | `jump_back` | NMEA time steps -2 h after sample 12 | the same rejection; no post-jump point is stored |
 | `battery` | emulator has no battery divider, so SAADC reads 0 | boot reports `bare/unpopulated divider -> VBAT=N/A` and tracking still starts |
+| `vbat_normal` | **v2 build** + `vbat_sim` analog part driving 3900 mV on AIN7 | boot reads ~3899 mV through the 1:1 divider, no locks, tracking starts |
+| `vbat_low` | same board, 2700 mV | boot locks flash writes and the rail gate; nothing is powered and no tracking |
+| `vbat_drop` | 3900 mV then 2700 mV after 5 s | expected: debounce trips, `force-cutting 3.3V_SW`; **XFAIL** - the emulator does not execute `u8::saturating_add` (UPSTREAM.md #6) |
+| `vbat_recover` | 2700 mV then 3200 mV at 30 s | expected: unlock, rail comes back; **XFAIL** for the same reason, recovery is covered by `tests/corners.rs` |
+
+The battery voltage is injected through `traceveil-v2-sim.yaml`: an inline
+`labwired.part/v1` pack (`vbat_sim`, an `analog_source` with a `terminal_mv`
+input) attached as `external_devices: {connection: saadc, channel: 7}` (P0.31 =
+AIN7). The test script drives it with
+
+    stimuli:
+      - target: { component: "vbat", channel: "terminal_mv" }
+        value: 2700
+
+    trigger: !after_cycles { cycles: N }   # default at_start
 
     python tools/firmware_sim/labwired/scenarios.py --skip-build   # LABWIRED_BIN or PATH
 
@@ -350,4 +365,5 @@ hysteresis, rail teardown) is covered by host tests instead:
 `tools/firmware_sim/tests/corners.rs` (14 tests) plus the pre-existing
 `sim_suite.rs`. Those tests also pin the UTC date rollover (day / month / year /
 leap day / u32 max) that decides the daily GPZ file name.
+
 
