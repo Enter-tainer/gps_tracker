@@ -136,17 +136,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            .labwired-src -> .labwired-src/target
             firmware -> firmware/target-sim
+            firmware -> firmware/target-sim-v2
+
+      # The LabWired checkout only exists after ci_build_labwired.sh runs, so
+      # rust-cache (which runs `cargo metadata` in every listed workspace) cannot
+      # manage it; cache its target directory separately, keyed by the patch.
+      - name: Cache patched LabWired build
+        uses: actions/cache@v4
+        with:
+          path: .labwired-src/target
+          key: labwired-${{ runner.os }}-${{ hashFiles('tools/firmware_sim/labwired/patches/labwired-nrf52840-cpu-rtc-uart.patch') }}
 
       - name: Build patched LabWired CLI
-        run: echo "LABWIRED_BIN=$(bash tools/firmware_sim/labwired/ci_build_labwired.sh)" >> "$GITHUB_ENV"
+        run: echo "LABWIRED_BIN=$(bash tools/firmware_sim/labwired/ci_build_labwired.sh | tail -n 1)" >> "$GITHUB_ENV"
 
       - name: Install defmt-print
         run: cargo install defmt-print --locked
 
-      - name: Build simulator firmware
-        run: cargo build --release --no-default-features --features board-v1,gps-l76k,i2c-spi,sim
+      - name: Build simulator firmware (v1 and v2)
+        run: |
+          cargo build --release --no-default-features --features board-v1,gps-l76k,i2c-spi,sim
+          CARGO_TARGET_DIR=target-sim-v2 cargo build --release --no-default-features \
+            --features board-v2,gps-lc76g-pa,i2c-spi,sim
         working-directory: firmware
         env:
           CARGO_TARGET_DIR: target-sim
