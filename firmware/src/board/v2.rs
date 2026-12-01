@@ -57,9 +57,13 @@ pub struct Board {
     pub bat_adc: Peri<'static, peripherals::P0_31>,
     pub saadc: Peri<'static, peripherals::SAADC>,
 
-    // BLE / MPSL resources
+    // BLE / MPSL resources. Absent when the `ble` feature is off (simulator build),
+    // because MPSL and SDC are not linked in at all.
+    #[cfg(feature = "ble")]
     pub rng: Peri<'static, peripherals::RNG>,
+    #[cfg(feature = "ble")]
     pub mpsl: nrf_mpsl::Peripherals<'static>,
+    #[cfg(feature = "ble")]
     pub sdc: nrf_sdc::Peripherals<'static>,
 }
 
@@ -103,7 +107,9 @@ impl Board {
             unused_p0_09: p.P0_09,
             bat_adc: p.P0_31,
             saadc: p.SAADC,
+            #[cfg(feature = "ble")]
             rng: p.RNG,
+            #[cfg(feature = "ble")]
             mpsl: nrf_mpsl::Peripherals::new(
                 p.RTC0,
                 p.TIMER0,
@@ -112,6 +118,7 @@ impl Board {
                 p.PPI_CH30,
                 p.PPI_CH31,
             ),
+            #[cfg(feature = "ble")]
             sdc: nrf_sdc::Peripherals::new(
                 p.PPI_CH17,
                 p.PPI_CH18,

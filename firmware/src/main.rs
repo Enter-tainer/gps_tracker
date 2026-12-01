@@ -2,7 +2,15 @@
 #![no_main]
 
 mod battery;
+#[cfg(feature = "ble")]
 mod ble;
+/// Simulator build: the BLE stack is not linked (`ble` feature off). The only
+/// surface the rest of the firmware uses when BLE is absent is the advertising
+/// hint from button/GNSS state changes, which is a no-op without a radio.
+#[cfg(not(feature = "ble"))]
+mod ble {
+    pub fn request_fast_advertising() {}
+}
 #[cfg(feature = "board-v1")]
 mod bmp280;
 mod board;
@@ -33,6 +41,7 @@ use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
+#[cfg(feature = "ble")]
 use embassy_nrf::rng::Rng;
 #[cfg(feature = "board-v1")]
 use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
@@ -49,9 +58,12 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 #[cfg(feature = "board-v1")]
 use embassy_time::Timer;
+#[cfg(feature = "ble")]
 use nrf_mpsl::{raw as mpsl_raw, MultiprotocolServiceLayer};
+#[cfg(feature = "ble")]
 use nrf_sdc as sdc;
 use static_cell::StaticCell;
+#[cfg(feature = "ble")]
 use trouble_host::prelude::{Address, HostResources};
 use {defmt_rtt as _, panic_probe as _};
 
@@ -73,7 +85,7 @@ unsafe fn relocate_vtor() {
     }
 }
 
-#[cfg(feature = "board-v1")]
+#[cfg(all(feature = "board-v1", feature = "ble"))]
 bind_interrupts!(struct Irqs {
     EGU0_SWI0 => nrf_mpsl::LowPrioInterruptHandler;
     CLOCK_POWER => nrf_mpsl::ClockInterruptHandler;
@@ -87,7 +99,18 @@ bind_interrupts!(struct Irqs {
     SAADC => embassy_nrf::saadc::InterruptHandler;
 });
 
-#[cfg(feature = "board-v2")]
+/// Simulator build (no BLE): the radio-owned interrupts (MPSL's RTC0/TIMER0/RADIO/
+/// EGU0/CLOCK_POWER) are not routed anywhere, because nothing claims them.
+#[cfg(all(feature = "board-v1", not(feature = "ble")))]
+bind_interrupts!(struct Irqs {
+    RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
+    UARTE0 => buffered_uarte::InterruptHandler<peripherals::UARTE0>;
+    TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
+    SPIM3 => embassy_nrf::spim::InterruptHandler<peripherals::SPI3>;
+    SAADC => embassy_nrf::saadc::InterruptHandler;
+});
+
+#[cfg(all(feature = "board-v2", feature = "ble"))]
 bind_interrupts!(struct Irqs {
     EGU0_SWI0 => nrf_mpsl::LowPrioInterruptHandler;
     CLOCK_POWER => nrf_mpsl::ClockInterruptHandler;
@@ -102,6 +125,17 @@ bind_interrupts!(struct Irqs {
     SAADC => embassy_nrf::saadc::InterruptHandler;
 });
 
+#[cfg(all(feature = "board-v2", not(feature = "ble")))]
+bind_interrupts!(struct Irqs {
+    RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
+    UARTE0 => buffered_uarte::InterruptHandler<peripherals::UARTE0>;
+    TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
+    TWISPI1 => twim::InterruptHandler<peripherals::TWISPI1>;
+    SPI2 => embassy_nrf::spim::InterruptHandler<peripherals::SPI2>;
+    SAADC => embassy_nrf::saadc::InterruptHandler;
+});
+
+#[cfg(feature = "ble")]
 const SDC_MEM_SIZE: usize = 6256;
 
 #[cfg(feature = "board-v1")]
@@ -117,11 +151,17 @@ static I2C_TX_BUF: StaticCell<[u8; 32]> = StaticCell::new();
 static I2C_BUS: StaticCell<BlockingMutex<NoopRawMutex, RefCell<twim::Twim<'static>>>> =
     StaticCell::new();
 
+#[cfg(feature = "ble")]
 static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
+#[cfg(feature = "ble")]
 static RNG_CELL: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
+#[cfg(feature = "ble")]
 static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
+#[cfg(feature = "ble")]
 static BLE_RESOURCES: StaticCell<ble::BleResources> = StaticCell::new();
+#[cfg(feature = "ble")]
 static BLE_STACK: StaticCell<ble::BleStack> = StaticCell::new();
+#[cfg(feature = "ble")]
 static BLE_SERVER: StaticCell<ble::Server<'static>> = StaticCell::new();
 
 #[cfg(feature = "board-v1")]
@@ -171,12 +211,13 @@ fn read_usb_power_status() -> (bool, bool) {
     (status.vbusdetect(), status.outputrdy())
 }
 
+#[cfg(feature = "ble")]
 #[embassy_executor::task]
 async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
     mpsl.run().await
 }
 
-#[cfg(feature = "board-v1")]
+#[cfg(all(feature = "board-v1", feature = "ble"))]
 #[embassy_executor::task]
 async fn usb_power_monitor_task(
     mpsl: &'static MultiprotocolServiceLayer<'static>,
@@ -222,6 +263,40 @@ async fn usb_power_monitor_task(
     }
 }
 
+/// Simulator build (no MPSL): VBUS still drives the USB-MSC state machine, but
+/// there is no HFCLK request to make because there is no radio.
+#[cfg(all(feature = "board-v1", not(feature = "ble")))]
+#[embassy_executor::task]
+async fn usb_power_monitor_task(
+    vbus: &'static SoftwareVbusDetect,
+    usb_only: bool,
+) -> ! {
+    let (mut prev_detected, mut prev_ready) = read_usb_power_status();
+    USB_CONNECTED.store(prev_detected, Ordering::Release);
+    vbus.detected(prev_detected);
+    if prev_detected && prev_ready {
+        vbus.ready();
+    }
+
+    let poll_ms = if usb_only { 50 } else { 200 };
+    loop {
+        Timer::after_millis(poll_ms).await;
+        let (detected, ready) = read_usb_power_status();
+        if detected != prev_detected {
+            USB_CONNECTED.store(detected, Ordering::Release);
+            vbus.detected(detected);
+            if !detected && usb_only {
+                SCB::sys_reset();
+            }
+            prev_detected = detected;
+        }
+        if detected && ready && !prev_ready {
+            vbus.ready();
+        }
+        prev_ready = ready;
+    }
+}
+
 #[cfg(feature = "board-v1")]
 #[embassy_executor::task]
 async fn usb_mode_task() {
@@ -248,6 +323,7 @@ async fn usb_mode_task() {
     }
 }
 
+#[cfg(feature = "ble")]
 #[inline]
 fn build_mpsl_lfclk_cfg() -> mpsl_raw::mpsl_clock_lfclk_cfg_t {
     match BOARD_CAPS.lfclk {
@@ -269,6 +345,7 @@ fn build_mpsl_lfclk_cfg() -> mpsl_raw::mpsl_clock_lfclk_cfg_t {
     }
 }
 
+#[cfg(feature = "ble")]
 async fn init_ble_and_findmy(
     spawner: &Spawner,
     mpsl: &'static MultiprotocolServiceLayer<'static>,
@@ -389,23 +466,30 @@ async fn main(spawner: Spawner) {
 #[cfg(feature = "board-v1")]
 async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
     let board = board::Board::new(p);
+    #[cfg(feature = "ble")]
     let lfclk_cfg = build_mpsl_lfclk_cfg();
+    #[cfg(feature = "ble")]
     let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::new(
         board.mpsl, Irqs, lfclk_cfg
     )));
+    #[cfg(feature = "ble")]
     spawner.spawn(unwrap!(mpsl_task(mpsl)));
 
     let vbus = usb_msc::init_vbus();
     let (usb_present, _) = read_usb_power_status();
     USB_CONNECTED.store(usb_present, Ordering::Release);
     let usb_only = take_usb_boot_flag();
+    #[cfg(feature = "ble")]
     spawner.spawn(unwrap!(usb_power_monitor_task(mpsl, vbus, usb_only)));
+    #[cfg(not(feature = "ble"))]
+    spawner.spawn(unwrap!(usb_power_monitor_task(vbus, usb_only)));
     spawner.spawn(unwrap!(usb_mode_task()));
 
     let _led = Output::new(board.led, Level::Low, OutputDrive::Standard);
     power::init(board.v3v3_en);
 
     if usb_only {
+        #[cfg(feature = "ble")]
         drop((board.sdc, board.rng));
         #[cfg(feature = "i2c-spi")]
         {
@@ -484,7 +568,12 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             board.spi_cs,
         ));
 
+        #[cfg(feature = "ble")]
         init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
+        // No BLE stack in this build: the RNG peripheral and the SDC/MPSL resource
+        // bundles do not exist, so there is nothing to hand over.
+        #[cfg(not(feature = "ble"))]
+        let _ = &spawner;
 
         let gps_hw = gnss::GnssHw {
             uarte: board.uarte0,
@@ -555,12 +644,16 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
     storage::init_nor_flash(board.flash);
     board::audit_v2_sleep_pins(&audit_pins);
 
+    #[cfg(feature = "ble")]
     let lfclk_cfg = build_mpsl_lfclk_cfg();
+    #[cfg(feature = "ble")]
     let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::new(
         board.mpsl, Irqs, lfclk_cfg
     )));
+    #[cfg(feature = "ble")]
     spawner.spawn(unwrap!(mpsl_task(mpsl)));
 
+    #[cfg(feature = "ble")]
     init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
 
     let button = Input::new(board.button, Pull::Up);

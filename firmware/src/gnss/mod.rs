@@ -3,6 +3,8 @@ pub mod caps;
 pub mod driver;
 pub mod l76k;
 pub mod lc76g_pa;
+#[cfg(feature = "sim")]
+pub mod sim_uart;
 pub mod nmea_stream;
 pub mod state_machine;
 
@@ -125,6 +127,7 @@ fn sm_to_wire_state(s: SmState) -> GpsState {
     }
 }
 
+#[cfg(not(feature = "sim"))]
 async fn write_all_uart(tx: &mut BufferedUarteTx<'_>, mut buf: &[u8]) {
     while !buf.is_empty() {
         match tx.write(buf).await {
@@ -133,6 +136,11 @@ async fn write_all_uart(tx: &mut BufferedUarteTx<'_>, mut buf: &[u8]) {
         }
     }
     let _ = tx.flush().await;
+}
+
+#[cfg(feature = "sim")]
+async fn write_all_uart(tx: &mut sim_uart::SimTx, buf: &[u8]) {
+    let _ = tx.write(buf).await;
 }
 
 /// Hardware bundle passed to `gnss_task`.
@@ -270,7 +278,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
         let mut config = uarte::Config::default();
         config.baudrate = baud_to_nrf(proto.caps().default_baud);
 
-        // Upgrade L76K baud from 9600 -> 115200 before opening session UARTE
+        // Upgrade L76K baud from 9600 -> 115200 before opening session UARTE.
+        // The simulator build talks to the polled legacy UART at the target rate
+        // directly (the emulated model ignores BAUDRATE for RX), so skip it.
+        #[cfg(not(feature = "sim"))]
         if proto.caps().default_baud != proto.caps().target_baud {
             {
                 let u = BufferedUarte::new(
@@ -303,20 +314,29 @@ pub async fn gnss_task(mut hw: GnssHw) {
         }
 
         {
-            let uarte = BufferedUarte::new(
-                hw.uarte.reborrow(),
-                hw.timer1.reborrow(),
-                hw.ppi_ch8.reborrow(),
-                hw.ppi_ch9.reborrow(),
-                hw.ppi_group1.reborrow(),
-                hw.rx.reborrow(),
-                hw.tx.reborrow(),
-                Irqs,
-                config,
-                &mut rx_dma,
-                &mut tx_dma,
-            );
-            let (mut uart_rx, mut uart_tx) = uarte.split();
+            #[cfg(not(feature = "sim"))]
+            let (mut uart_rx, mut uart_tx) = {
+                let uarte = BufferedUarte::new(
+                    hw.uarte.reborrow(),
+                    hw.timer1.reborrow(),
+                    hw.ppi_ch8.reborrow(),
+                    hw.ppi_ch9.reborrow(),
+                    hw.ppi_group1.reborrow(),
+                    hw.rx.reborrow(),
+                    hw.tx.reborrow(),
+                    Irqs,
+                    config,
+                    &mut rx_dma,
+                    &mut tx_dma,
+                );
+                uarte.split()
+            };
+            #[cfg(feature = "sim")]
+            let (mut uart_rx, mut uart_tx) = {
+                sim_uart::log_selected();
+                let _ = config;
+                sim_uart::SimUart::new().split()
+            };
             let mut read_buf = [0u8; 128];
 
             // Wait for LC76G(PA) UART boot readiness (first NMEA/$PAIR010 byte or 450 ms)
@@ -363,6 +383,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         Ok(n) if n > 0 => {
                             let now = Instant::now();
                             let now_ms = now.as_millis();
+                            #[cfg(feature = "sim")]
+                            defmt::info!("sim rx: {} byte(s) at {}ms", n, now_ms);
                             for &b in &read_buf[..n] {
                                 #[cfg(feature = "gps-l76k")]
                                 if proto.caps().agnss_protocol == AgnssProtocol::Casic {
@@ -402,6 +424,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 }
 
                                 if let Some(line) = line_buf.push_byte(b) {
+                                    #[cfg(feature = "sim")]
+                                    defmt::info!(
+                                        "sim line: len={} first={:02x}",
+                                        line.len(),
+                                        line.first().copied().unwrap_or(0)
+                                    );
                                     if proto.caps().supports_pqtmepe {
                                         match nmea_stream::parse_pqtmepe_status(line) {
                                             PqtmepeParse::Valid(epe) => {
@@ -491,6 +519,20 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         let action = sm.tick_1s_ex(fix_ok, avg_spd, saw_sky, agnss_active);
                         sync_system_info(&fix_tracker, &sm, agnss_active, fix_ok, avg_spd, now_ms)
                             .await;
+
+                        // Simulator builds have no RTT decoder at run time and no BLE
+                        // console, so the state machine's progress is otherwise invisible
+                        // to an emulator run. One line per tick is cheap and makes the
+                        // emulator gate assertable after `defmt-print`.
+                        #[cfg(feature = "sim")]
+                        defmt::info!(
+                            "sim tick: state={:?} fix={} sats={} max_snr={} spd={}",
+                            defmt::Debug2Format(&sm.state),
+                            fix_ok,
+                            strong_sats,
+                            max_snr,
+                            avg_spd
+                        );
                         KEEP_ALIVE_REMAINING_S
                             .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
 
@@ -560,6 +602,22 @@ pub async fn gnss_task(mut hw: GnssHw) {
     }
 }
 
+/// Simulator build: no peer answers the L76K sleep ACK, so drain whatever NMEA
+/// is already on the wire and continue instead of waiting out the timeout.
+#[cfg(feature = "sim")]
+async fn wait_sleep_ack(
+    rx: &mut sim_uart::SimRx,
+    line_buf: &mut NmeaLineBuffer,
+    _proto: &'static dyn GnssProtocol,
+) {
+    let mut buf = [0u8; 64];
+    let n = rx.try_read(&mut buf);
+    for &b in &buf[..n] {
+        let _ = line_buf.push_byte(b);
+    }
+}
+
+#[cfg(not(feature = "sim"))]
 async fn wait_sleep_ack(
     rx: &mut BufferedUarteRx<'_>,
     line_buf: &mut NmeaLineBuffer,
@@ -725,3 +783,6 @@ fn baud_to_nrf(baud: u32) -> uarte::Baudrate {
         _ => uarte::Baudrate::Baud9600,
     }
 }
+
+
+

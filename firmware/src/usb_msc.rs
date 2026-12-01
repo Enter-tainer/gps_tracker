@@ -94,6 +94,10 @@ pub async fn usb_msc_task(usbd: Peri<'static, peripherals::USBD>, vbus: &'static
         }
 
         defmt::info!("USB power ready");
+        // USB needs the 48 MHz HFXO; with the BLE stack linked, MPSL owns HFCLK and
+        // hands out a reference. Simulator builds (no `ble`) never enter USB-MSC mode,
+        // so there is no HFCLK client to wait on.
+        #[cfg(feature = "ble")]
         if let Err(err) = nrf_mpsl::Hfclk::wait().await {
             warn!("USB HFCLK wait failed: {:?}", err);
         }

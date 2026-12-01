@@ -288,7 +288,12 @@ impl FixTracker {
 
     pub fn feed_line(&mut self, line: &[u8], now_ms: u64) {
         let trimmed = trim_crlf(line);
-        let Ok(parsed) = nmea::parse_bytes(trimmed) else {
+        #[cfg(feature = "sim")]
+        defmt::info!("sim feed: line={} trimmed={}", line.len(), trimmed.len());
+        let parsed = nmea::parse_bytes(trimmed);
+        #[cfg(feature = "sim")]
+        defmt::info!("sim feed: parsed_ok={}", parsed.is_ok());
+        let Ok(parsed) = parsed else {
             return;
         };
         match parsed {

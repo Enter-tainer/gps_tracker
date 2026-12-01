@@ -298,15 +298,34 @@ fn create_logger(
 ) -> Option<SdLogger> {
     cs.set_high();
     let idle = [0xFFu8; 10];
+    #[cfg(feature = "sim")]
+    defmt::info!("sim sd: preamble write start");
     SpiBus::write(&mut spi, &idle).ok()?;
     let _ = SpiBus::flush(&mut spi);
+    #[cfg(feature = "sim")]
+    defmt::info!("sim sd: preamble done");
 
     let sd_spi = SdSpiDevice::new(spi, cs, config);
     let delay = Delay;
     let sd_card = SdCard::new(sd_spi, delay);
+    #[cfg(feature = "sim")]
+    defmt::info!("sim sd: card init done");
     let volume_mgr = SdVolumeManager::new_with_limits(sd_card, GpsTimeSource, 0);
+    #[cfg(feature = "sim")]
+    let volume = match volume_mgr.open_raw_volume(VolumeIdx(0)) {
+        Ok(volume) => volume,
+        Err(e) => {
+            defmt::warn!("sim sd: open_raw_volume failed: {:?}", defmt::Debug2Format(&e));
+            return None;
+        }
+    };
+    #[cfg(not(feature = "sim"))]
     let volume = volume_mgr.open_raw_volume(VolumeIdx(0)).ok()?;
+    #[cfg(feature = "sim")]
+    defmt::info!("sim sd: volume opened");
     let root_dir = volume_mgr.open_root_dir(volume).ok()?;
+    #[cfg(feature = "sim")]
+    defmt::info!("sim sd: root dir opened");
 
     let _ = volume_mgr.device(|sd| {
         sd.spi(|spi| {
@@ -1398,3 +1417,5 @@ fn round_f64(value: f64) -> f64 {
 fn round_f32(value: f32) -> f32 {
     roundf(value)
 }
+
+

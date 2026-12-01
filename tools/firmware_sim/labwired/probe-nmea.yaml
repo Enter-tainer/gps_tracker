@@ -1,0 +1,12 @@
+schema_version: "1.0"
+# Minimal `nmea::parse_bytes` repro. The probe firmware (probe-rtc/src/bin/nmea.rs)
+# builds one sentence and parses it; the RTT log stops after "line len=15" and the
+# fault verdict points at a wild-pointer memcmp.
+inputs:
+  firmware: "probe-rtc/target/thumbv7em-none-eabihf/release/nmea"
+  chip: "nrf52840"
+limits:
+  max_steps: 20000000
+  max_cycles: 640000000
+  wall_time_ms: 60000
+assertions: []

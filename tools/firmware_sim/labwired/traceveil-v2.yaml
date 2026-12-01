@@ -1,0 +1,12 @@
+# Traceveil v2 board (nRF52840 + LC76G-PA + LIS2DW12 + BMP280 + SSD1306 + W25Q128).
+#
+# The application image is linked at 0x27000 because the low flash belongs to the
+# MBR / Adafruit UF2 bootloader (firmware/memory.x). The stock `nrf52840` descriptor
+# has flash base 0x0, whose erased 0xFF vector table fast-boots the core to
+# 0xFFFFFFFE, so this board points at a copy whose flash base is the app link
+# address. Everything else is the stock descriptor; grow the board wiring as the
+# run reaches further peripherals.
+name: "traceveil-v2"
+chip: "chips/nrf52840-traceveil.yaml"
+
+external_devices: []

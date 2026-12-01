@@ -1,0 +1,32 @@
+[package]
+name = "rtc-probe"
+version = "0.1.0"
+edition = "2021"
+
+# Minimal bare-metal nRF52840 firmware used to tell a LabWired RTC1 regression
+# apart from a traceveil board-descriptor problem: it only starts embassy-time and
+# logs a defmt line every 100 ms. If these lines appear on the simulator, RTC
+# compare interrupts work and the blocker lives in our board configuration.
+[dependencies]
+cortex-m = { version = "0.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m-rt = "0.7"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+nmea = { version = "0.7", default-features = false, features = ["GNSS"] }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-nrf = { version = "0.11", default-features = false, features = [
+    "rt",
+    "defmt",
+    "nrf52840",
+    "time",
+    "time-driver-rtc1",
+    "gpiote",
+] }
+
+[profile.release]
+debug = 2
+lto = "fat"
+opt-level = "z"
+
