@@ -47,7 +47,7 @@ use embassy_nrf::rng::Rng;
 use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
 #[cfg(feature = "board-v1")]
 use embassy_nrf::spim;
-use embassy_nrf::{bind_interrupts, buffered_uarte, peripherals, twim};
+use embassy_nrf::{bind_interrupts, peripherals, twim};
 #[cfg(feature = "board-v1")]
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 #[cfg(feature = "board-v1")]
@@ -93,7 +93,7 @@ bind_interrupts!(struct Irqs {
     TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
     RTC0 => nrf_mpsl::HighPrioInterruptHandler;
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
-    UARTE0 => buffered_uarte::InterruptHandler<peripherals::UARTE0>;
+    UARTE0 => gnss::UartInterruptHandler;
     TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
     SPIM3 => embassy_nrf::spim::InterruptHandler<peripherals::SPI3>;
     SAADC => embassy_nrf::saadc::InterruptHandler;
@@ -104,7 +104,7 @@ bind_interrupts!(struct Irqs {
 #[cfg(all(feature = "board-v1", not(feature = "ble")))]
 bind_interrupts!(struct Irqs {
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
-    UARTE0 => buffered_uarte::InterruptHandler<peripherals::UARTE0>;
+    UARTE0 => gnss::UartInterruptHandler;
     TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
     SPIM3 => embassy_nrf::spim::InterruptHandler<peripherals::SPI3>;
     SAADC => embassy_nrf::saadc::InterruptHandler;
@@ -118,7 +118,7 @@ bind_interrupts!(struct Irqs {
     TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
     RTC0 => nrf_mpsl::HighPrioInterruptHandler;
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
-    UARTE0 => buffered_uarte::InterruptHandler<peripherals::UARTE0>;
+    UARTE0 => gnss::UartInterruptHandler;
     TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
     TWISPI1 => twim::InterruptHandler<peripherals::TWISPI1>;
     SPI2 => embassy_nrf::spim::InterruptHandler<peripherals::SPI2>;
@@ -128,7 +128,7 @@ bind_interrupts!(struct Irqs {
 #[cfg(all(feature = "board-v2", not(feature = "ble")))]
 bind_interrupts!(struct Irqs {
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
-    UARTE0 => buffered_uarte::InterruptHandler<peripherals::UARTE0>;
+    UARTE0 => gnss::UartInterruptHandler;
     TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
     TWISPI1 => twim::InterruptHandler<peripherals::TWISPI1>;
     SPI2 => embassy_nrf::spim::InterruptHandler<peripherals::SPI2>;
@@ -523,10 +523,6 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         drop((
             board.gps_en,
             board.uarte0,
-            board.timer1,
-            board.ppi_ch8,
-            board.ppi_ch9,
-            board.ppi_group1,
             board.gps_uart_rx,
             board.gps_uart_tx,
             board.saadc,
@@ -580,10 +576,6 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             rx: board.gps_uart_rx,
             tx: board.gps_uart_tx,
             en: board.gps_en,
-            timer1: board.timer1,
-            ppi_ch8: board.ppi_ch8,
-            ppi_ch9: board.ppi_ch9,
-            ppi_group1: board.ppi_group1,
         };
         spawner.spawn(unwrap!(gnss::gnss_task(gps_hw)));
         spawner.spawn(unwrap!(battery::battery_task(
@@ -614,6 +606,7 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             spawner.spawn(unwrap!(imu::imu_task(I2cDevice::new(i2c_bus))));
             spawner.spawn(unwrap!(bmp280::bmp280_task(I2cDevice::new(i2c_bus))));
             spawner.spawn(unwrap!(display::display_task(I2cDevice::new(i2c_bus))));
+            spawner.spawn(unwrap!(storage::compaction_task()));
         }
         #[cfg(not(feature = "i2c-spi"))]
         drop((board.twispi0, board.i2c_sda, board.i2c_scl));

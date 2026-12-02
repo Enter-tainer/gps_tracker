@@ -274,10 +274,10 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const handleUploadFiles = useCallback(
     async (files: FileList | File[]) => {
       const list = Array.from(files).filter((f) =>
-        /\.(gpx|gpz|gpsl0)$/i.test(f.name)
+        /\.(gpx|gpz|gpsl0|gl0)$/i.test(f.name)
       );
       if (list.length === 0) {
-        logger.error("请选择 .gpx、.gpz 或 .gpsl0 文件");
+        logger.error("请选择 .gpx、.gpz、.gpsl0 或 .gl0 文件");
         return;
       }
 
@@ -544,7 +544,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         );
         const lowerName = entry.name.toLowerCase();
         const fileName =
-          lowerName.endsWith(".gpz") || lowerName.endsWith(".gpsl0")
+          lowerName.endsWith(".gpz") || lowerName.endsWith(".gpsl0") || lowerName.endsWith(".gl0")
             ? entry.name
             : `${entry.name}.gpz`;
         const basePack = fogPack ? cloneFogPack(fogPack) : await ensureFogPack();
@@ -598,7 +598,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.size
         );
         let pts;
-        if (entry.name.toLowerCase().endsWith(".gpsl0")) {
+        if (/\.(gpsl0|gl0)$/i.test(entry.name)) {
           await initGpsl0Wasm();
           pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
         } else {
@@ -632,7 +632,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.size
         );
         let pts;
-        if (entry.name.toLowerCase().endsWith(".gpsl0")) {
+        if (/\.(gpsl0|gl0)$/i.test(entry.name)) {
           await initGpsl0Wasm();
           pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
         } else {
@@ -874,7 +874,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                 <p className="text-sm font-medium text-foreground">
                   拖拽一个或多个 <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpx</code> /{" "}
                   <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpz</code> /{" "}
-                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpsl0</code> 文件到此处
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gpsl0</code> /{" "}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">.gl0</code> 文件到此处
                 </p>
                 <p className="mt-1.5 text-xs text-muted-foreground">
                   浏览器端闭环 ETL：解析 XML / GPZ / GPSL0 → GPSL0 压缩 → 光栅化 Z15/Z21 迷雾位图，Worker 零计算纯 I/O 落盘 R2 & D1
@@ -884,7 +885,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   <input
                     type="file"
                     multiple
-                    accept=".gpx,.gpz,.gpsl0"
+                    accept=".gpx,.gpz,.gpsl0,.gl0"
                     disabled={isUploading}
                     onChange={(e) => {
                       if (e.target.files && e.target.files.length > 0) {

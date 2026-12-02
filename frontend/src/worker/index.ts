@@ -50,7 +50,7 @@ function jsonResponse(data: unknown, status = 200): Response {
 
 function sanitizeTrackId(raw: string): string {
   const cleaned = raw
-    .replace(/\.(gpx|gpz|gpsl0)$/i, "")
+    .replace(/\.(gpx|gpz|gpsl0|gl0)$/i, "")
     .toLowerCase()
     .replace(/[^a-z0-9_.-]+/g, "-")
     .replace(/^-+|-+$/g, "");

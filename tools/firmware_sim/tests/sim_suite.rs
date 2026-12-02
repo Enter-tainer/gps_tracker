@@ -20,7 +20,7 @@ use firmware_sim::gnss::state_machine::{SleepReason, SmAction, SmCore, SmState};
 use firmware_sim::imu::filter::{MotionEvent, MotionFilter};
 use firmware_sim::imu::lis2dw12::{bits, reg, Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_WHO_AM_I};
 use firmware_sim::power_core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
-use firmware_sim::storage::gpsl0_compact::{compact_gpz_file, CompactFs};
+use firmware_sim::storage::gpsl0_compact::{compact_gpz_file, compact_gpz_file_with_ext, CompactFs};
 use firmware_sim::storage::gpz::{
     format_track_cpath, unix_to_date, GpsDataEncoder, GpxPointInternal, GpzStreamDecoder,
     FULL_BLOCK_INTERVAL,
@@ -1164,4 +1164,61 @@ fn test_compaction_preempted_aborts_and_cleans_temp_files() {
     assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.pay\0"));
     assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.out\0"));
     assert_eq!(bus.dpd_transitions, bus.wake_transitions);
+}
+
+#[test]
+fn test_rollover_gpz_to_gl0_fat32_extension() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
+    let mut gpz_bytes = Vec::new();
+    for i in 0..80u32 {
+        let pt = GpxPointInternal::from_raw(
+            1_795_564_800u32 + i,
+            31.23 + (i as f64) * 0.00004,
+            121.47 - (i as f64) * 0.00002,
+            12.0,
+        );
+        let n = enc.encode(pt);
+        gpz_bytes.extend_from_slice(&enc.buffer()[..n]);
+    }
+
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 11).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, b"/2026/11/20261125.gpz\0", &gpz_bytes)
+        .unwrap();
+
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut stage_buf = [0u8; 4096];
+    let mut env = SimCompactEnv {
+        lfs: lfs_box.as_mut(),
+        bus: &mut bus,
+        lock_after_reads: None,
+        abort_after_reads: None,
+        aborted: false,
+        reads_seen: 0,
+    };
+    let stats = pollster::block_on(compact_gpz_file_with_ext(
+        &mut env,
+        &mut encoder,
+        &mut stage_buf,
+        2026,
+        11,
+        25,
+        b"gl0",
+    ))
+    .unwrap();
+    assert_eq!(stats.n_points, 80);
+    assert!(lfs_box
+        .as_mut()
+        .exists(&mut bus, b"/2026/11/20261125.gl0\0"));
+    assert!(!lfs_box
+        .as_mut()
+        .exists(&mut bus, b"/2026/11/20261125.gpz\0"));
+    assert!(!lfs_box
+        .as_mut()
+        .exists(&mut bus, b"/2026/11/20261125.gpsl0\0"));
 }

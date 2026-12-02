@@ -68,8 +68,8 @@ static_cell = "2.1"
 usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb", "scsi"], optional = true }
 tzdb = { version = "0.7", default-features = false, features = ["alloc"] }
 
-# --- Storage & GPSL0 Compression (board-v2) ---
-gpsl0-core = { path = "../gpsl0/gpsl0-core", default-features = false, optional = true }
+# --- Storage & GPSL0 Compression ---
+gpsl0-core = { path = "../gpsl0/gpsl0-core", default-features = false }
 littlefs-rust-core = { version = "0.1.0", default-features = false, features = ["no_malloc"], optional = true }
 
 # --- Find My (Apple Offline Finding) ---
@@ -80,7 +80,7 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 [features]
 default = ["board-v1", "gps-l76k", "i2c-spi", "findmy"]
 board-v1 = ["dep:bmp280-rs", "dep:embedded-sdmmc", "dep:usb-device", "dep:nrf-usbd", "dep:usbd-storage"]
-board-v2 = ["embassy-nrf/nfc-pins-as-gpio", "dep:gpsl0-core", "dep:littlefs-rust-core"]
+board-v2 = ["embassy-nrf/nfc-pins-as-gpio", "dep:littlefs-rust-core"]
 gps-lc76g-pa = []
 gps-l76k = []
 i2c-spi = []

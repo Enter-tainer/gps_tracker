@@ -1,4 +1,3 @@
-#[cfg(feature = "board-v2")]
 pub mod gpsl0_compact;
 pub mod gpz;
 #[cfg(feature = "board-v2")]
@@ -11,9 +10,9 @@ pub mod sd_fat;
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
 pub use sd_fat::{
-    append_gpx_point, close_file, delete_file, delete_findmy_sk_cache, enter_usb_mode,
-    exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file, read_file,
-    read_findmy_keys, read_findmy_sk_cache, reset_transfer_state, set_gps_time,
+    append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
+    enter_usb_mode, exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file,
+    read_file, read_findmy_keys, read_findmy_sk_cache, reset_transfer_state, set_gps_time,
     trigger_compaction, with_usb_card, write_findmy_keys, write_findmy_sk_cache, ListDirOutcome,
     FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
 };

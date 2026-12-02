@@ -26,9 +26,11 @@ import datetime as dt
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -141,36 +143,125 @@ def points(data: bytes) -> list[dict]:
     return [r["data"] for r in gps_format.GpsFormatDecoder().decode_file(data)]
 
 
+def _read_uvarint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    raise ValueError("truncated uvarint in GPSL0 block index")
+
+
+def _zigzag_decode(u: int) -> int:
+    return (u >> 1) ^ -(u & 1)
+
+
+def verify_gpsl0_v2(data: bytes, want_end_ts: int) -> list[str]:
+    """Validate a GPSL0 v2 container (version=2, model_id=22) + block index/payload CRCs."""
+    errors: list[str] = []
+    if len(data) < 36:
+        return [f"GPSL0 file truncated ({len(data)} < 36 bytes)"]
+    if data[:8] != b"GPSL0\x00\x00\x00":
+        return [f"bad GPSL0 magic {data[:8]!r}"]
+    version = struct.unpack_from("<H", data, 8)[0]
+    if version != 2:
+        return [f"unexpected GPSL0 version {version}, want 2"]
+    want_hcrc = struct.unpack_from("<I", data, 28)[0]
+    got_hcrc = zlib.crc32(data[:28]) & 0xFFFFFFFF
+    if got_hcrc != want_hcrc:
+        errors.append(f"GPSL0 header crc mismatch (got 0x{got_hcrc:08x}, want 0x{want_hcrc:08x})")
+
+    n_points, block_points = struct.unpack_from("<II", data, 16)
+    model_id = data[27]
+    want_icrc = struct.unpack_from("<I", data, 32)[0]
+    if model_id != 22:
+        errors.append(f"unexpected GPSL0 model_id {model_id}, want 22")
+    if n_points == 0 or block_points < 2:
+        return errors + [f"invalid GPSL0 counts n_points={n_points}, block_points={block_points}"]
+
+    n_blocks = (n_points + block_points - 1) // block_points
+    pos = 36
+    entries: list[tuple[int, int, int, int]] = []
+    prev_end_ts = 0
+    try:
+        for b in range(n_blocks):
+            if b == 0:
+                if pos + 4 > len(data):
+                    raise ValueError("truncated block 0 start_ts")
+                start_ts = struct.unpack_from("<I", data, pos)[0]
+                pos += 4
+            else:
+                u, pos = _read_uvarint(data, pos)
+                start_ts = prev_end_ts + _zigzag_decode(u)
+            dur, pos = _read_uvarint(data, pos)
+            byte_len, pos = _read_uvarint(data, pos)
+            if pos + 4 > len(data):
+                raise ValueError("truncated block crc32")
+            blk_crc = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            end_ts = start_ts + dur
+            prev_end_ts = end_ts
+            entries.append((start_ts, end_ts, byte_len, blk_crc))
+    except ValueError as exc:
+        return errors + [str(exc)]
+
+    got_icrc = zlib.crc32(data[36:pos]) & 0xFFFFFFFF
+    if got_icrc != want_icrc:
+        errors.append(f"GPSL0 index crc mismatch (got 0x{got_icrc:08x}, want 0x{want_icrc:08x})")
+
+    pay_pos = pos
+    for idx, (_start_ts, _end_ts, byte_len, blk_crc) in enumerate(entries):
+        if pay_pos + byte_len > len(data):
+            errors.append(f"GPSL0 block {idx} payload truncated")
+            return errors
+        got_bcrc = zlib.crc32(data[pay_pos : pay_pos + byte_len]) & 0xFFFFFFFF
+        if got_bcrc != blk_crc:
+            errors.append(
+                f"GPSL0 block {idx} crc mismatch (got 0x{got_bcrc:08x}, want 0x{blk_crc:08x})"
+            )
+        pay_pos += byte_len
+
+    if pay_pos != len(data):
+        errors.append(f"GPSL0 trailing bytes ({len(data) - pay_pos} bytes)")
+    if entries[-1][1] != want_end_ts:
+        errors.append(
+            f"GPSL0 compacted end_ts={entries[-1][1]} does not match boundary {want_end_ts}"
+        )
+    return errors
+
+
 # Each scenario generates its script, runs it, decodes RTT, pulls the card files
 # and returns a list of failure strings (empty = pass).
 def rollover_check(want: list[str], boundary: int):
-    """Check a track that crosses a UTC date boundary into `want[1]`.
+    """Check a track that crosses a UTC date boundary into `want[1]`,
+    and verifies the completed prior-day `.GPZ` compacted to `.GL0` (`want[0]`).
 
-    `boundary` is the epoch of the last second before the new date; the first
-    file must end there and the second must start one second later.
+    `boundary` is the epoch of the last second before the new date; the compacted
+    prior-day `.GL0` file must end there and the new day's `.GPZ` must start one
+    second later.
     """
 
     def check(log: str, files: list[tuple[str, bytes]], _out: Path) -> list[str]:
         errors: list[str] = []
-        names = sorted(name for name, _ in files)
-        if names != want:
+        by_name = {name: data for name, data in files}
+        names = sorted(by_name)
+        if names != sorted(want):
             return [f"expected {want}, card holds {names}"]
-        first = points(files[0][1])
-        second = points(files[1][1])
-        if not first or not second:
-            return ["a daily file decoded to zero points"]
-        if first[-1]["timestamp"] != boundary:
-            errors.append(
-                f"last point before the boundary is {first[-1]['timestamp_iso']}, want 23:59:59Z"
-            )
+        errors.extend(verify_gpsl0_v2(by_name[want[0]], boundary))
+        second = points(by_name[want[1]])
+        if not second:
+            return errors + ["new day GPZ file decoded to zero points"]
         if second[0]["timestamp"] != boundary + 1:
             errors.append(
                 f"first point after the boundary is {second[0]['timestamp_iso']}, want 00:00:00Z"
             )
-        for series, label in ((first, "older"), (second, "newer")):
-            stamps = [p["timestamp"] for p in series]
-            if stamps != sorted(stamps):
-                errors.append(f"{label} file has non-monotonic timestamps")
+        stamps = [p["timestamp"] for p in second]
+        if stamps != sorted(stamps):
+            errors.append("newer file has non-monotonic timestamps")
         if "timestamp jump detected" in log:
             errors.append("a date rollover must not look like a timestamp jump")
         return errors
@@ -374,21 +465,21 @@ SCENARIOS: dict[str, dict] = {
     "midnight": {
         "gen": dict(seconds=40, start_s=86390, date="150526", tail_s=150),
         "check": rollover_check(
-            ["/2026/05/20260515.GPZ", "/2026/05/20260516.GPZ"],
+            ["/2026/05/20260515.GL0", "/2026/05/20260516.GPZ"],
             utc(2026, 5, 15, 23, 59, 59),
         ),
     },
     "month": {
         "gen": dict(seconds=40, start_s=86390, date="310526", tail_s=150),
         "check": rollover_check(
-            ["/2026/05/20260531.GPZ", "/2026/06/20260601.GPZ"],
+            ["/2026/05/20260531.GL0", "/2026/06/20260601.GPZ"],
             utc(2026, 5, 31, 23, 59, 59),
         ),
     },
     "leap": {
         "gen": dict(seconds=40, start_s=86390, date="280228", tail_s=150),
         "check": rollover_check(
-            ["/2028/02/20280228.GPZ", "/2028/02/20280229.GPZ"],
+            ["/2028/02/20280228.GL0", "/2028/02/20280229.GPZ"],
             utc(2028, 2, 28, 23, 59, 59),
         ),
     },

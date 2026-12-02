@@ -1,12 +1,19 @@
 pub mod agnss;
 pub mod caps;
 pub mod driver;
+#[cfg(not(feature = "sim"))]
+pub mod hw_uart;
 pub mod l76k;
 pub mod lc76g_pa;
 #[cfg(feature = "sim")]
 pub mod sim_uart;
 pub mod nmea_stream;
 pub mod state_machine;
+
+#[cfg(not(feature = "sim"))]
+pub type UartInterruptHandler = hw_uart::InterruptHandler;
+#[cfg(feature = "sim")]
+pub type UartInterruptHandler = sim_uart::InterruptHandler;
 
 #[cfg(feature = "gps-l76k")]
 #[allow(unused_imports)]
@@ -18,8 +25,6 @@ pub use caps::{AgnssProtocol, GnssCaps, GnssChip, GNSS_CAPS};
 
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use embassy_futures::select::{select, select3, Either, Either3};
-use embassy_nrf::buffered_uarte::{BufferedUarte, BufferedUarteRx, BufferedUarteTx};
-use embassy_nrf::uarte;
 #[cfg(feature = "board-v1")]
 use embassy_nrf::{peripherals, Peri};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -34,6 +39,7 @@ use crate::power::{self, RailLease};
 use crate::power::RailAcquireOutcome;
 use crate::storage;
 use crate::system_info::{GpsState, SYSTEM_INFO};
+#[cfg(not(feature = "sim"))]
 use crate::Irqs;
 
 #[cfg(feature = "gps-l76k")]
@@ -119,22 +125,6 @@ fn sm_to_wire_state(s: SmState) -> GpsState {
     }
 }
 
-#[cfg(not(feature = "sim"))]
-async fn write_all_uart(tx: &mut BufferedUarteTx<'_>, mut buf: &[u8]) {
-    while !buf.is_empty() {
-        match tx.write(buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf = &buf[n..],
-        }
-    }
-    let _ = tx.flush().await;
-}
-
-#[cfg(feature = "sim")]
-async fn write_all_uart(tx: &mut sim_uart::SimTx, buf: &[u8]) {
-    let _ = tx.write(buf).await;
-}
-
 /// Hardware bundle passed to `gnss_task`.
 #[cfg(feature = "board-v1")]
 pub struct GnssHw {
@@ -142,10 +132,6 @@ pub struct GnssHw {
     pub rx: Peri<'static, peripherals::P0_22>,
     pub tx: Peri<'static, peripherals::P0_20>,
     pub en: Peri<'static, peripherals::P0_24>,
-    pub timer1: Peri<'static, peripherals::TIMER1>,
-    pub ppi_ch8: Peri<'static, peripherals::PPI_CH8>,
-    pub ppi_ch9: Peri<'static, peripherals::PPI_CH9>,
-    pub ppi_group1: Peri<'static, peripherals::PPI_GROUP1>,
 }
 
 #[cfg(feature = "board-v2")]
@@ -264,78 +250,48 @@ pub async fn gnss_task(mut hw: GnssHw) {
         let mut gsv_tracker = GsvSnrTracker::new();
         let mut line_buf = NmeaLineBuffer::new();
         let mut last_epe: Option<(PqtmEpe, Instant)> = None;
-        let mut rx_dma = [0u8; 1024];
-        let mut tx_dma = [0u8; 128];
-
-        let mut config = uarte::Config::default();
-        config.baudrate = baud_to_nrf(proto.caps().default_baud);
-
-        // Upgrade L76K baud from 9600 -> 115200 before opening session UARTE.
-        // The simulator build talks to the polled legacy UART at the target rate
-        // directly (the emulated model ignores BAUDRATE for RX), so skip it.
-        #[cfg(not(feature = "sim"))]
-        if proto.caps().default_baud != proto.caps().target_baud {
-            {
-                let u = BufferedUarte::new(
-                    hw.uarte.reborrow(),
-                    hw.timer1.reborrow(),
-                    hw.ppi_ch8.reborrow(),
-                    hw.ppi_ch9.reborrow(),
-                    hw.ppi_group1.reborrow(),
-                    hw.rx.reborrow(),
-                    hw.tx.reborrow(),
-                    Irqs,
-                    config.clone(),
-                    &mut rx_dma,
-                    &mut tx_dma,
-                );
-                let (mut rx, mut tx) = u.split();
-                // Wait for L76K AT6558R cold/backup boot UART readiness (first byte or 1200 ms)
-                // so $PCAS01,5 is never dropped before the receiver starts listening at 9600 baud.
-                let mut boot_buf = [0u8; 32];
-                let _ = select(rx.read(&mut boot_buf), Timer::after_millis(1200)).await;
-                let mut cmd_buf = [0u8; 64];
-                if let Some(len) = nmea_stream::format_nmea_command(b"PCAS01,5", &mut cmd_buf) {
-                    write_all_uart(&mut tx, &cmd_buf[..len]).await;
-                    Timer::after_millis(150).await;
-                    write_all_uart(&mut tx, &cmd_buf[..len]).await;
-                }
-                Timer::after_millis(300).await;
-            }
-            config.baudrate = baud_to_nrf(proto.caps().target_baud);
-        }
 
         {
             #[cfg(not(feature = "sim"))]
-            let (mut uart_rx, mut uart_tx) = {
-                let uarte = BufferedUarte::new(
-                    hw.uarte.reborrow(),
-                    hw.timer1.reborrow(),
-                    hw.ppi_ch8.reborrow(),
-                    hw.ppi_ch9.reborrow(),
-                    hw.ppi_group1.reborrow(),
-                    hw.rx.reborrow(),
-                    hw.tx.reborrow(),
-                    Irqs,
-                    config,
-                    &mut rx_dma,
-                    &mut tx_dma,
-                );
-                uarte.split()
-            };
+            let mut uart = hw_uart::GnssUart::new(
+                hw.uarte.reborrow(),
+                hw.rx.reborrow(),
+                hw.tx.reborrow(),
+                Irqs,
+                proto.caps().default_baud,
+            );
             #[cfg(feature = "sim")]
-            let (mut uart_rx, mut uart_tx) = {
+            let mut uart = {
                 sim_uart::log_selected();
-                let _ = config;
-                sim_uart::SimUart::new().split()
+                sim_uart::SimUart::new()
             };
+
+            // Upgrade L76K baud from 9600 -> 115200 in-place before running the session.
+            // The simulator build talks to the polled legacy UART at the target rate
+            // directly (the emulated model ignores BAUDRATE for RX), so skip it.
+            #[cfg(not(feature = "sim"))]
+            if proto.caps().default_baud != proto.caps().target_baud {
+                // Wait for L76K AT6558R cold/backup boot UART readiness (first byte or 1200 ms)
+                // so $PCAS01,5 is never dropped before the receiver starts listening at 9600 baud.
+                let mut boot_buf = [0u8; 32];
+                let _ = select(uart.read(&mut boot_buf), Timer::after_millis(1200)).await;
+                let mut cmd_buf = [0u8; 64];
+                if let Some(len) = nmea_stream::format_nmea_command(b"PCAS01,5", &mut cmd_buf) {
+                    uart.write_all(&cmd_buf[..len]).await;
+                    Timer::after_millis(150).await;
+                    uart.write_all(&cmd_buf[..len]).await;
+                }
+                Timer::after_millis(300).await;
+                uart.set_baudrate(proto.caps().target_baud);
+            }
+
             let mut read_buf = [0u8; 128];
 
             // Wait for LC76G(PA) UART boot readiness (first NMEA/$PAIR010 byte or 450 ms)
             // so $PQTMCFGMSGRATE and $PAIR732,1 are never dropped during module power-up.
             if proto.caps().uses_pair_cmds {
                 if let Either::First(Ok(n)) =
-                    select(uart_rx.read(&mut read_buf), Timer::after_millis(450)).await
+                    select(uart.read(&mut read_buf), Timer::after_millis(450)).await
                 {
                     let now_ms = Instant::now().as_millis();
                     for &b in &read_buf[..n] {
@@ -353,7 +309,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
             let count = proto.build_init_commands(&mut init_cmds, &mut init_lens);
             for i in 0..count {
                 if init_lens[i] > 0 {
-                    write_all_uart(&mut uart_tx, &init_cmds[i][..init_lens[i]]).await;
+                    uart.write_all(&init_cmds[i][..init_lens[i]]).await;
                     Timer::after_millis(40).await;
                 }
             }
@@ -365,7 +321,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
             loop {
                 match select3(
-                    uart_rx.read(&mut read_buf),
+                    uart.read(&mut read_buf),
                     tick.next(),
                     GNSS_CMD_CHANNEL.receive(),
                 )
@@ -391,8 +347,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                             casic.clear_casic_data();
                                             match agnss::agnss_ack_next().await {
                                                 AgnssOutcome::Send(msg) => {
-                                                    write_all_uart(&mut uart_tx, msg.as_slice())
-                                                        .await;
+                                                    uart.write_all(msg.as_slice()).await;
                                                     agnss::agnss_mark_message_sent(
                                                         Instant::now().as_millis(),
                                                     )
@@ -459,7 +414,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                     {
                                         agnss_active = true;
                                         defmt::info!("Starting CASIC AGNSS injection");
-                                        write_all_uart(&mut uart_tx, first_msg.as_slice()).await;
+                                        uart.write_all(first_msg.as_slice()).await;
                                         agnss::agnss_mark_message_sent(Instant::now().as_millis())
                                             .await;
                                     }
@@ -471,7 +426,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             } else if agnss::agnss_message_timeout(now_ms).await {
                                 match agnss::agnss_retry_or_fail().await {
                                     AgnssOutcome::Send(msg) => {
-                                        write_all_uart(&mut uart_tx, msg.as_slice()).await;
+                                        uart.write_all(msg.as_slice()).await;
                                         agnss::agnss_mark_message_sent(Instant::now().as_millis())
                                             .await;
                                     }
@@ -542,8 +497,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 );
                                 let mut sleep_cmd = [0u8; 64];
                                 if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
-                                    write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
-                                    wait_sleep_ack(&mut uart_rx, &mut line_buf, &proto).await;
+                                    uart.write_all(&sleep_cmd[..len]).await;
+                                    wait_sleep_ack(&mut uart, &mut line_buf, &proto).await;
                                     sent_backup_cmd_last_sleep = true;
                                 }
                                 break;
@@ -557,8 +512,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         if !sm.is_awake() {
                             let mut sleep_cmd = [0u8; 64];
                             if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
-                                write_all_uart(&mut uart_tx, &sleep_cmd[..len]).await;
-                                wait_sleep_ack(&mut uart_rx, &mut line_buf, &proto).await;
+                                uart.write_all(&sleep_cmd[..len]).await;
+                                wait_sleep_ack(&mut uart, &mut line_buf, &proto).await;
                                 sent_backup_cmd_last_sleep = true;
                             }
                             break;
@@ -588,12 +543,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
 /// is already on the wire and continue instead of waiting out the timeout.
 #[cfg(feature = "sim")]
 async fn wait_sleep_ack(
-    rx: &mut sim_uart::SimRx,
+    uart: &mut sim_uart::SimUart,
     line_buf: &mut NmeaLineBuffer,
     _proto: &impl GnssProtocol,
 ) {
     let mut buf = [0u8; 64];
-    let n = rx.try_read(&mut buf);
+    let n = uart.try_read(&mut buf);
     for &b in &buf[..n] {
         let _ = line_buf.push_byte(b);
     }
@@ -601,7 +556,7 @@ async fn wait_sleep_ack(
 
 #[cfg(not(feature = "sim"))]
 async fn wait_sleep_ack(
-    rx: &mut BufferedUarteRx<'_>,
+    uart: &mut hw_uart::GnssUart<'_>,
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
 ) {
@@ -617,7 +572,7 @@ async fn wait_sleep_ack(
             break;
         }
         let rem = deadline - now;
-        match select(rx.read(&mut buf), Timer::after(rem)).await {
+        match select(uart.read(&mut buf), Timer::after(rem)).await {
             Either::First(Ok(n)) if n > 0 => {
                 for &b in &buf[..n] {
                     if let Some(line) = line_buf.push_byte(b) {
@@ -758,14 +713,6 @@ async fn sync_system_info(
         info.second = 0;
     }
     info.date_time_valid = valid_time;
-}
-
-#[inline]
-fn baud_to_nrf(baud: u32) -> uarte::Baudrate {
-    match baud {
-        115200 => uarte::Baudrate::Baud115200,
-        _ => uarte::Baudrate::Baud9600,
-    }
 }
 
 

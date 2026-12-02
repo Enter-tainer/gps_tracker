@@ -177,7 +177,7 @@ export function createFileService(
       }
 
       let points;
-      if (fileName.toLowerCase().endsWith(".gpsl0")) {
+      if (/\.(gpsl0|gl0)$/i.test(fileName)) {
         await initGpsl0Wasm();
         points = decodeGpsl0ToPoints(new Uint8Array(rawFileBuffer));
       } else {

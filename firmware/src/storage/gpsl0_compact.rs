@@ -107,6 +107,7 @@ impl ByteSink for StageSink<'_, '_> {
 
 /// Compact `/YYYY/MM/YYYYMMDD.gpz` into `/YYYY/MM/YYYYMMDD.gpsl0` using caller's `.bss`
 /// `StreamingEncoderV3` and 4 KiB staging buffer.
+#[allow(dead_code)]
 pub async fn compact_gpz_file<F: CompactFs>(
     fs: &mut F,
     encoder: &mut StreamingEncoderV3,
@@ -115,12 +116,26 @@ pub async fn compact_gpz_file<F: CompactFs>(
     month: u8,
     day: u8,
 ) -> Result<CompactStats, NorError> {
+    compact_gpz_file_with_ext(fs, encoder, stage_buf, year, month, day, b"gpsl0").await
+}
+
+/// Compact `/YYYY/MM/YYYYMMDD.gpz` into `/YYYY/MM/YYYYMMDD.<dst_ext>` using caller's `.bss`
+/// `StreamingEncoderV3` and 4 KiB staging buffer (`gpsl0` on LittleFS v2, 8.3 `gl0` on FAT32 v1).
+pub async fn compact_gpz_file_with_ext<F: CompactFs>(
+    fs: &mut F,
+    encoder: &mut StreamingEncoderV3,
+    stage_buf: &mut [u8; 4096],
+    year: u16,
+    month: u8,
+    day: u8,
+    dst_ext: &[u8],
+) -> Result<CompactStats, NorError> {
     let mut src_buf = [0u8; 32];
     let src_len = format_track_cpath(year, month, day, b"gpz", &mut src_buf);
     let src = &src_buf[..src_len + 1];
 
     let mut dst_buf = [0u8; 36];
-    let dst_len = format_track_cpath(year, month, day, b"gpsl0", &mut dst_buf);
+    let dst_len = format_track_cpath(year, month, day, dst_ext, &mut dst_buf);
     let dst = &dst_buf[..dst_len + 1];
 
     if fs.file_size(dst).await.is_some() {

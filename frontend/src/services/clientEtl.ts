@@ -63,7 +63,7 @@ export type BrowserTrackEtlResult = {
 
 export function sanitizeTrackId(raw: string): string {
   const cleaned = raw
-    .replace(/\.(gpx|gpz|gpsl0)$/i, "")
+    .replace(/\.(gpx|gpz|gpsl0|gl0)$/i, "")
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "");
@@ -76,7 +76,7 @@ function inferTrackIdentity(
   customTitle?: string,
   customDate?: string
 ): { id: string; date: string; title: string } {
-  const base = fileName.replace(/\.(gpx|gpz|gpsl0)$/i, "");
+  const base = fileName.replace(/\.(gpx|gpz|gpsl0|gl0)$/i, "");
   const ymd = fileName.match(/(\d{4})[-_]?(\d{2})[-_]?(\d{2})/);
 
   let date = customDate?.trim() || "";
@@ -146,7 +146,7 @@ export async function runBrowserTrackEtl(
   onStage?.("浏览器解析轨迹...");
   let points: GpsPoint[];
   let preencodedGpsl0: Uint8Array | undefined;
-  if (lowerName.endsWith(".gpsl0")) {
+  if (lowerName.endsWith(".gpsl0") || lowerName.endsWith(".gl0")) {
     await initGpsl0Wasm();
     const buf = file instanceof File ? await file.arrayBuffer() : file.buffer;
     const rawBytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -162,7 +162,7 @@ export async function runBrowserTrackEtl(
         : new TextDecoder().decode(file.buffer);
     points = parseGpxXmlToPoints(xml, customDate);
   } else {
-    throw new Error("仅支持 .gpx、.gpz 或 .gpsl0 文件");
+    throw new Error("仅支持 .gpx、.gpz、.gpsl0 或 .gl0 文件");
   }
 
   if (points.length === 0) {

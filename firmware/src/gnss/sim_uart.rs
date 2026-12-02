@@ -17,6 +17,15 @@ use core::future::poll_fn;
 use core::ptr::{read_volatile, write_volatile};
 use core::task::Poll;
 
+/// No-op interrupt handler for `UARTE0` in simulator builds (UART is polled on 1 Hz ticks).
+pub struct InterruptHandler;
+
+impl embassy_nrf::interrupt::typelevel::Handler<embassy_nrf::interrupt::typelevel::UARTE0>
+    for InterruptHandler
+{
+    unsafe fn on_interrupt() {}
+}
+
 const BASE: usize = 0x4000_2000;
 const TASKS_STARTRX: usize = 0x000;
 const EVENTS_RXDRDY: usize = 0x108;
@@ -86,20 +95,13 @@ impl SimUart {
     }
 }
 
-/// Receive half, shaped like the `BufferedUarteRx` calls the session makes.
-pub struct SimRx {
-    uart: SimUart,
-}
+/// Receive / transmit helpers matching `hw_uart::GnssUart`.
+impl SimUart {
+    pub fn set_baudrate(&mut self, _baud: u32) {}
 
-/// Transmit half, shaped like the `BufferedUarteTx` calls the session makes.
-pub struct SimTx {
-    uart: SimUart,
-}
-
-impl SimRx {
     /// Non-blocking drain of whatever the host has already put on the wire.
     pub fn try_read(&self, buf: &mut [u8]) -> usize {
-        self.uart.poll_read(buf)
+        self.poll_read(buf)
     }
 
     /// Resolves once at least one byte is on the wire. Returns `Pending`
@@ -107,7 +109,7 @@ impl SimRx {
     /// poll, which is all the emulator test needs.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
         poll_fn(|_| {
-            let n = self.uart.poll_read(buf);
+            let n = self.poll_read(buf);
             if n == 0 {
                 Poll::Pending
             } else {
@@ -116,22 +118,9 @@ impl SimRx {
         })
         .await
     }
-}
 
-impl SimTx {
-    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
-        self.uart.write_blocking(buf);
-        Ok(buf.len())
-    }
-
-    pub async fn flush(&mut self) -> Result<(), ()> {
-        Ok(())
-    }
-}
-
-impl SimUart {
-    pub fn split(self) -> (SimRx, SimTx) {
-        (SimRx { uart: self }, SimTx { uart: self })
+    pub async fn write_all(&mut self, buf: &[u8]) {
+        self.write_blocking(buf);
     }
 }
 
