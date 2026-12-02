@@ -9,6 +9,11 @@ use gpsl0_core::MODEL_ID_V3;
 
 use firmware_sim::battery::calc::{adc_raw_to_mv, estimate_battery_level, LowBatteryGuard};
 use firmware_sim::board_caps::{BoardRevision, LfclkMode, V1_CAPS, V2_CAPS};
+use firmware_sim::casic::{CasicParser, CasicParserState};
+use firmware_sim::gnss::agnss_core::{
+    AgnssCore, AgnssOutcome, AGNSS_TRIGGER_DELAY_MS, T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
+    T_AGNSS_TOTAL_TIMEOUT_MS,
+};
 use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, L76K_CAPS, LC76G_PA_CAPS};
 use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
 use firmware_sim::gnss::nmea_stream::{
@@ -1221,4 +1226,140 @@ fn test_rollover_gpz_to_gl0_fat32_extension() {
     assert!(!lfs_box
         .as_mut()
         .exists(&mut bus, b"/2026/11/20261125.gpsl0\0"));
+}
+
+#[test]
+fn test_casic_parser_ack_nack_and_checksum() {
+    let mut parser = CasicParser::new();
+
+    // Valid ACK for AID-INI (0x0B, 0x01) from L76K AGNSS spec
+    let ack: [u8; 14] = [
+        0xBA, 0xCE, 0x04, 0x00, 0x05, 0x01, 0x0B, 0x01, 0x00, 0x00, 0x0F, 0x01, 0x05, 0x01,
+    ];
+    let mut completed = false;
+    for &b in &ack {
+        completed = parser.encode(b, 1_000);
+    }
+    assert!(completed);
+    assert!(parser.has_new_ack());
+    assert!(!parser.has_new_nack());
+    assert_eq!(parser.parser_state(), CasicParserState::Idle);
+    parser.clear_casic_data();
+
+    // Valid NACK for (0x0B, 0x01)
+    let nack: [u8; 14] = [
+        0xBA, 0xCE, 0x04, 0x00, 0x05, 0x00, 0x0B, 0x01, 0x00, 0x00, 0x0F, 0x01, 0x05, 0x00,
+    ];
+    for &b in &nack {
+        parser.encode(b, 1_010);
+    }
+    assert!(parser.has_new_nack());
+    assert!(!parser.has_new_ack());
+    parser.clear_casic_data();
+
+    // Corrupt checksum must not produce a valid ACK/NACK
+    let mut bad_ack = ack;
+    bad_ack[10] ^= 0xFF;
+    for &b in &bad_ack {
+        parser.encode(b, 1_020);
+    }
+    assert!(!parser.is_new_casic_data());
+    assert!(!parser.has_new_ack());
+    assert_eq!(parser.parser_state(), CasicParserState::Idle);
+}
+
+#[test]
+fn test_agnss_core_60_packets_ack_flow() {
+    let mut pkts: Vec<[u8; 82]> = Vec::new();
+    for i in 0..60u8 {
+        let mut p = [0u8; 82];
+        p[0] = 0xBA;
+        p[1] = 0xCE;
+        p[2] = 72;
+        p[4] = 0x08;
+        p[5] = 0x07;
+        p[6] = i;
+        pkts.push(p);
+    }
+    let refs: Vec<&[u8]> = pkts.iter().map(|p| &p[..]).collect();
+
+    let mut core = AgnssCore::new();
+    core.set_queue(&refs).unwrap();
+    assert_eq!(core.len(), 60);
+    assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS - 1, false));
+    assert!(core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    let first = core.start_processing(AGNSS_TRIGGER_DELAY_MS).unwrap();
+    assert_eq!(first.as_slice().len(), 82);
+    assert_eq!(first.as_slice()[6], 0);
+    core.mark_message_sent(AGNSS_TRIGGER_DELAY_MS);
+
+    let mut sent = 1usize;
+    loop {
+        match core.ack_next() {
+            AgnssOutcome::Send(msg) => {
+                assert_eq!(msg.as_slice().len(), 82);
+                assert_eq!(msg.as_slice()[6], sent as u8);
+                core.mark_message_sent(AGNSS_TRIGGER_DELAY_MS + sent as u64 * 20);
+                sent += 1;
+            }
+            AgnssOutcome::Complete => break,
+        }
+    }
+    assert_eq!(sent, 60);
+    core.clear_all();
+    assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS + 5_000, false));
+}
+
+#[test]
+fn test_agnss_core_no_ack_completes_quickly_within_budget() {
+    let pkt = [0xAAu8; 82];
+    let refs = [&pkt[..]; 60];
+    let mut core = AgnssCore::new();
+    core.set_queue(&refs).unwrap();
+
+    let mut now_ms = AGNSS_TRIGGER_DELAY_MS;
+    let first = core.start_processing(now_ms).unwrap();
+    assert_eq!(first.as_slice().len(), 82);
+    core.mark_message_sent(now_ms);
+
+    let mut sent = 1usize;
+    loop {
+        assert!(!core.message_timeout(now_ms + T_AGNSS_MESSAGE_SEND_TIMEOUT_MS - 1));
+        now_ms += T_AGNSS_MESSAGE_SEND_TIMEOUT_MS;
+        assert!(core.message_timeout(now_ms));
+        if core.total_timeout(now_ms) {
+            break;
+        }
+        match core.timeout_advance() {
+            AgnssOutcome::Send(_) => {
+                sent += 1;
+                core.mark_message_sent(now_ms);
+            }
+            AgnssOutcome::Complete => break,
+        }
+    }
+
+    assert_eq!(sent, 60);
+    assert_eq!(core.current_index(), 60);
+    let elapsed_ms = now_ms - AGNSS_TRIGGER_DELAY_MS;
+    assert!(
+        elapsed_ms <= T_AGNSS_TOTAL_TIMEOUT_MS,
+        "expected no-ACK AGNSS to finish within {} ms, took {} ms",
+        T_AGNSS_TOTAL_TIMEOUT_MS,
+        elapsed_ms
+    );
+    core.clear_all();
+}
+
+#[test]
+fn test_agnss_core_total_timeout_hard_cap() {
+    let pkt = [0x55u8; 66];
+    let refs = [&pkt[..]; 70];
+    let mut core = AgnssCore::new();
+    core.set_queue(&refs).unwrap();
+    let start_ms = AGNSS_TRIGGER_DELAY_MS;
+    let _ = core.start_processing(start_ms).unwrap();
+    assert!(!core.total_timeout(start_ms + T_AGNSS_TOTAL_TIMEOUT_MS - 1));
+    assert!(core.total_timeout(start_ms + T_AGNSS_TOTAL_TIMEOUT_MS));
 }

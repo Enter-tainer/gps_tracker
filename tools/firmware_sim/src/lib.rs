@@ -13,6 +13,9 @@ pub mod power_core;
 #[path = "../../../firmware/src/battery.rs"]
 pub mod battery;
 
+#[path = "../../../firmware/src/casic.rs"]
+pub mod casic;
+
 pub mod gnss;
 pub mod imu;
 pub mod storage;

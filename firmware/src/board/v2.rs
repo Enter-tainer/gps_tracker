@@ -1,12 +1,16 @@
 use embassy_nrf::{peripherals, Peri};
 
-/// Pins and peripheral for `3.3V_SW` GNSS (`UART0`).
+/// Pins and peripheral for `3.3V_SW` GNSS (`UARTE0` + Timer/PPI for `BufferedUarte`).
 pub struct SwGpsPeripherals {
     pub uarte: Peri<'static, peripherals::UARTE0>,
     pub rx: Peri<'static, peripherals::P0_08>,
     pub tx: Peri<'static, peripherals::P0_06>,
     pub rst_n: Peri<'static, peripherals::P0_02>,
     pub en_pin5: Peri<'static, peripherals::P1_13>,
+    pub timer1: Peri<'static, peripherals::TIMER1>,
+    pub ppi_ch8: Peri<'static, peripherals::PPI_CH8>,
+    pub ppi_ch9: Peri<'static, peripherals::PPI_CH9>,
+    pub ppi_group1: Peri<'static, peripherals::PPI_GROUP1>,
 }
 
 /// Pins and peripheral for `3.3V_SW` OLED (`TWISPI1`).
@@ -75,6 +79,10 @@ impl Board {
                 tx: p.P0_06,
                 rst_n: p.P0_02,
                 en_pin5: p.P1_13,
+                timer1: p.TIMER1,
+                ppi_ch8: p.PPI_CH8,
+                ppi_ch9: p.PPI_CH9,
+                ppi_group1: p.PPI_GROUP1,
             },
             oled: SwOledPeripherals {
                 twi: p.TWISPI1,

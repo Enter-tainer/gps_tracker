@@ -6,6 +6,9 @@
 //! spelling that older toolchains accepted). In a non-`mod.rs` module file the
 //! base is the directory named after the file (`src/gnss/`) in every version.
 
+#[path = "../../../firmware/src/gnss/agnss_core.rs"]
+pub mod agnss_core;
+
 #[path = "../../../firmware/src/gnss/caps.rs"]
 pub mod caps;
 

@@ -37,6 +37,12 @@ pub struct Board {
     // USBD
     pub usbd: Peri<'static, peripherals::USBD>,
 
+    // Timer/PPI for BufferedUarte
+    pub timer1: Peri<'static, peripherals::TIMER1>,
+    pub ppi_ch8: Peri<'static, peripherals::PPI_CH8>,
+    pub ppi_ch9: Peri<'static, peripherals::PPI_CH9>,
+    pub ppi_group1: Peri<'static, peripherals::PPI_GROUP1>,
+
     // BLE / MPSL resources. Absent when the `ble` feature is off (simulator build),
     // because MPSL and SDC are not linked in at all.
     #[cfg(feature = "ble")]
@@ -70,6 +76,10 @@ impl Board {
             saadc: p.SAADC,
             v3v3_en: p.P0_13,
             usbd: p.USBD,
+            timer1: p.TIMER1,
+            ppi_ch8: p.PPI_CH8,
+            ppi_ch9: p.PPI_CH9,
+            ppi_group1: p.PPI_GROUP1,
             #[cfg(feature = "ble")]
             rng: p.RNG,
             #[cfg(feature = "ble")]

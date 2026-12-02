@@ -1,17 +1,18 @@
 pub mod agnss;
+pub mod agnss_core;
 pub mod caps;
 pub mod driver;
-#[cfg(not(feature = "sim"))]
-pub mod hw_uart;
 pub mod l76k;
 pub mod lc76g_pa;
+#[cfg(not(feature = "sim"))]
+pub mod safe_uarte;
 #[cfg(feature = "sim")]
 pub mod sim_uart;
 pub mod nmea_stream;
 pub mod state_machine;
 
 #[cfg(not(feature = "sim"))]
-pub type UartInterruptHandler = hw_uart::InterruptHandler;
+pub type UartInterruptHandler = safe_uarte::InterruptHandler;
 #[cfg(feature = "sim")]
 pub type UartInterruptHandler = sim_uart::InterruptHandler;
 
@@ -132,6 +133,10 @@ pub struct GnssHw {
     pub rx: Peri<'static, peripherals::P0_22>,
     pub tx: Peri<'static, peripherals::P0_20>,
     pub en: Peri<'static, peripherals::P0_24>,
+    pub timer1: Peri<'static, peripherals::TIMER1>,
+    pub ppi_ch8: Peri<'static, peripherals::PPI_CH8>,
+    pub ppi_ch9: Peri<'static, peripherals::PPI_CH9>,
+    pub ppi_group1: Peri<'static, peripherals::PPI_GROUP1>,
 }
 
 #[cfg(feature = "board-v2")]
@@ -253,8 +258,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
         {
             #[cfg(not(feature = "sim"))]
-            let mut uart = hw_uart::GnssUart::new(
+            let mut uart = safe_uarte::GnssUart::new(
                 hw.uarte.reborrow(),
+                hw.timer1.reborrow(),
+                hw.ppi_ch8.reborrow(),
+                hw.ppi_ch9.reborrow(),
+                hw.ppi_group1.reborrow(),
                 hw.rx.reborrow(),
                 hw.tx.reborrow(),
                 Irqs,
@@ -316,13 +325,20 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
             let mut tick = Ticker::every(Duration::from_secs(1));
             let mut agnss_active = false;
+            let mut agnss_msg_deadline: Option<Instant> = None;
             #[cfg(not(feature = "gps-l76k"))]
-            let _ = &mut agnss_active;
+            let _ = (&mut agnss_active, &mut agnss_msg_deadline);
 
             loop {
+                let agnss_timer = async {
+                    match agnss_msg_deadline {
+                        Some(d) => Timer::at(d).await,
+                        None => core::future::pending::<()>().await,
+                    }
+                };
                 match select3(
                     uart.read(&mut read_buf),
-                    tick.next(),
+                    select(tick.next(), agnss_timer),
                     GNSS_CMD_CHANNEL.receive(),
                 )
                 .await
@@ -348,14 +364,22 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                             match agnss::agnss_ack_next().await {
                                                 AgnssOutcome::Send(msg) => {
                                                     uart.write_all(msg.as_slice()).await;
+                                                    let sent_at = Instant::now();
                                                     agnss::agnss_mark_message_sent(
-                                                        Instant::now().as_millis(),
+                                                        sent_at.as_millis(),
                                                     )
                                                     .await;
+                                                    agnss_msg_deadline = Some(
+                                                        sent_at
+                                                            + Duration::from_millis(
+                                                                agnss::T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
+                                                            ),
+                                                    );
                                                 }
                                                 AgnssOutcome::Complete => {
                                                     let _ = agnss::agnss_finish_processing().await;
                                                     agnss_active = false;
+                                                    agnss_msg_deadline = None;
                                                     defmt::info!("CASIC AGNSS complete");
                                                 }
                                             }
@@ -400,7 +424,39 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         }
                     },
 
-                    Either3::Second(_) => {
+                    Either3::Second(Either::Second(())) => {
+                        agnss_msg_deadline = None;
+                        #[cfg(feature = "gps-l76k")]
+                        if agnss_active && proto.caps().agnss_protocol == AgnssProtocol::Casic {
+                            let now_ms = Instant::now().as_millis();
+                            if agnss::agnss_total_timeout(now_ms).await {
+                                let _ = agnss::agnss_finish_processing().await;
+                                agnss_active = false;
+                                defmt::warn!("CASIC AGNSS total timeout");
+                            } else {
+                                match agnss::agnss_timeout_advance().await {
+                                    AgnssOutcome::Send(msg) => {
+                                        uart.write_all(msg.as_slice()).await;
+                                        let sent_at = Instant::now();
+                                        agnss::agnss_mark_message_sent(sent_at.as_millis()).await;
+                                        agnss_msg_deadline = Some(
+                                            sent_at
+                                                + Duration::from_millis(
+                                                    agnss::T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
+                                                ),
+                                        );
+                                    }
+                                    AgnssOutcome::Complete => {
+                                        let _ = agnss::agnss_finish_processing().await;
+                                        agnss_active = false;
+                                        defmt::info!("CASIC AGNSS complete (timeout stream)");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Either3::Second(Either::First(_)) => {
                         let now = Instant::now();
                         let now_ms = now.as_millis();
 
@@ -415,26 +471,21 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                         agnss_active = true;
                                         defmt::info!("Starting CASIC AGNSS injection");
                                         uart.write_all(first_msg.as_slice()).await;
-                                        agnss::agnss_mark_message_sent(Instant::now().as_millis())
-                                            .await;
+                                        let sent_at = Instant::now();
+                                        agnss::agnss_mark_message_sent(sent_at.as_millis()).await;
+                                        agnss_msg_deadline = Some(
+                                            sent_at
+                                                + Duration::from_millis(
+                                                    agnss::T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
+                                                ),
+                                        );
                                     }
                                 }
                             } else if agnss::agnss_total_timeout(now_ms).await {
                                 let _ = agnss::agnss_finish_processing().await;
                                 agnss_active = false;
+                                agnss_msg_deadline = None;
                                 defmt::warn!("CASIC AGNSS total timeout");
-                            } else if agnss::agnss_message_timeout(now_ms).await {
-                                match agnss::agnss_retry_or_fail().await {
-                                    AgnssOutcome::Send(msg) => {
-                                        uart.write_all(msg.as_slice()).await;
-                                        agnss::agnss_mark_message_sent(Instant::now().as_millis())
-                                            .await;
-                                    }
-                                    AgnssOutcome::Complete => {
-                                        let _ = agnss::agnss_finish_processing().await;
-                                        agnss_active = false;
-                                    }
-                                }
                             }
                         }
 
@@ -521,6 +572,11 @@ pub async fn gnss_task(mut hw: GnssHw) {
                     }
                 }
             }
+
+            #[cfg(feature = "gps-l76k")]
+            if agnss_active {
+                let _ = agnss::agnss_finish_processing().await;
+            }
         }
 
         #[cfg(feature = "board-v2")]
@@ -556,7 +612,7 @@ async fn wait_sleep_ack(
 
 #[cfg(not(feature = "sim"))]
 async fn wait_sleep_ack(
-    uart: &mut hw_uart::GnssUart<'_>,
+    uart: &mut safe_uarte::GnssUart<'_>,
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
 ) {

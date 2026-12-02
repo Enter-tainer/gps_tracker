@@ -523,6 +523,10 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         drop((
             board.gps_en,
             board.uarte0,
+            board.timer1,
+            board.ppi_ch8,
+            board.ppi_ch9,
+            board.ppi_group1,
             board.gps_uart_rx,
             board.gps_uart_tx,
             board.saadc,
@@ -576,6 +580,10 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             rx: board.gps_uart_rx,
             tx: board.gps_uart_tx,
             en: board.gps_en,
+            timer1: board.timer1,
+            ppi_ch8: board.ppi_ch8,
+            ppi_ch9: board.ppi_ch9,
+            ppi_group1: board.ppi_group1,
         };
         spawner.spawn(unwrap!(gnss::gnss_task(gps_hw)));
         spawner.spawn(unwrap!(battery::battery_task(
