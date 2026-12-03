@@ -736,10 +736,13 @@ async fn sync_system_info(
     } else {
         sm_to_wire_state(sm.state)
     };
+    info.keep_alive_remaining_s = sm.keep_alive_s.min(u16::MAX as u32) as u16;
+    if !fix_valid && sm.state == SmState::S3Tracking && info.location_valid {
+        return;
+    }
     info.location_valid = fix_valid;
     info.satellites = fix.satellites as u32;
     info.hdop = fix.hdop;
-    info.keep_alive_remaining_s = sm.keep_alive_s.min(u16::MAX as u32) as u16;
     if fix_valid {
         info.latitude = fix.lat;
         info.longitude = fix.lon;

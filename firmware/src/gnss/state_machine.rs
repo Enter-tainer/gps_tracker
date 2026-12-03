@@ -59,6 +59,7 @@ pub struct SmCore {
 }
 
 pub const STILLNESS_SLEEP_SECS: u32 = 60;
+pub const TRACKING_FIX_LOSS_DEBOUNCE_SECS: u32 = 2;
 pub const REACQUIRE_TIMEOUT_SECS: u32 = 30;
 pub const STILLNESS_VEHICLE_SPEED_KMH: f32 = 5.0;
 
@@ -372,11 +373,14 @@ impl SmCore {
                     return self.enter_sleep(SleepReason::Stillness, false);
                 }
                 if !has_valid_fix {
-                    self.fix_lost_elapsed_s = 1;
-                    self.state = SmState::S4Reacquire;
-                    self.phase_elapsed_s = 0;
+                    self.fix_lost_elapsed_s = self.fix_lost_elapsed_s.saturating_add(1);
+                    if self.fix_lost_elapsed_s >= TRACKING_FIX_LOSS_DEBOUNCE_SECS {
+                        self.state = SmState::S4Reacquire;
+                        self.phase_elapsed_s = 0;
+                    }
                     return SmAction::None;
                 }
+                self.fix_lost_elapsed_s = 0;
                 self.phase_elapsed_s += 1;
                 SmAction::None
             }

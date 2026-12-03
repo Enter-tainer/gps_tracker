@@ -12,7 +12,7 @@ pub const MIN_HDOP_FOR_VALID_FIX: f32 = 2.0;
 pub const MAX_HDOP_WITH_EPE_M: f32 = 3.5;
 pub const MAX_EPE_2D_FOR_VALID_FIX_M: f32 = 15.0;
 pub const GSV_STALE_TIMEOUT_MS: u64 = 3_500;
-pub const FIX_STALE_TIMEOUT_MS: u64 = 3_000;
+pub const FIX_STALE_TIMEOUT_MS: u64 = 5_000;
 
 #[inline]
 pub fn nmea_xor_checksum(payload: &[u8]) -> u8 {

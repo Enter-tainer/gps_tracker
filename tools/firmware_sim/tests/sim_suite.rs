@@ -181,7 +181,7 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     // Staleness expiry (>3.5 s)
     assert_eq!(gsv.count_strong(22, 6_000), (0, 0));
 
-    // FixTracker: parses GGA + RMC cleanly, ignores GSA HDOP clobber, enforces 3s freshness
+    // FixTracker: parses GGA + RMC cleanly, ignores GSA HDOP clobber, enforces 5s freshness
     let mut fx = FixTracker::new();
     let gga_l = format_nmea_command(
         b"GNGGA,123519.00,3113.8240,N,12128.4220,E,1,08,1.10,15.2,M,8.0,M,,",
@@ -204,7 +204,8 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     fx.feed_line(&line[..gsa_l], 2_100);
     assert!((fx.hdop - 1.10).abs() < 0.01);
     assert!(fx.is_fresh_fix_ok(2_200, Some(3.0)));
-    assert!(!fx.is_fresh_fix_ok(6_000, Some(3.0)));
+    assert!(fx.is_fresh_fix_ok(6_000, Some(3.0)));
+    assert!(!fx.is_fresh_fix_ok(7_500, Some(3.0)));
 
     let mut spd = SpeedAverage::new();
     spd.push(24.0);
@@ -223,14 +224,15 @@ fn test_fix_tracker_datetime_valid_without_fix() {
     assert!(!fx.rmc_active);
     assert!(fx.has_fresh_datetime(1_500));
     assert!(!fx.is_fresh_fix_ok(1_500, None));
+    assert!(fx.has_fresh_datetime(5_500));
 
-    // Stale (> 3000 ms) clears datetime validity
-    assert!(!fx.has_fresh_datetime(4_500));
+    // Stale (> 5000 ms) clears datetime validity
+    assert!(!fx.has_fresh_datetime(6_500));
 
     // Pre-2025 default/cold-boot date stays invalid
     let rmc_old = format_nmea_command(b"GNRMC,123519.00,V,,,,,,,010122,,,N", &mut line).unwrap();
-    fx.feed_line(&line[..rmc_old], 5_000);
-    assert!(!fx.has_fresh_datetime(5_500));
+    fx.feed_line(&line[..rmc_old], 7_000);
+    assert!(!fx.has_fresh_datetime(7_500));
 }
 
 // =========================================================================
@@ -426,6 +428,40 @@ fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
         }
     );
     assert_eq!(sm.state, SmState::S2Sleep);
+}
+
+#[test]
+fn test_gnss_tracking_debounces_single_second_fix_blip() {
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(true, 10.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+
+    // Single-second blip is absorbed in S3Tracking and reset on recovery
+    assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+    assert_eq!(sm.fix_lost_elapsed_s, 1);
+
+    assert_eq!(sm.tick_1s(true, 10.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+    assert_eq!(sm.fix_lost_elapsed_s, 0);
+
+    // Two consecutive invalid seconds enter S4Reacquire, then 28 more hit ReacquireTimeout at 30 s total
+    assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+    assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S4Reacquire);
+    assert_eq!(sm.fix_lost_elapsed_s, 2);
+
+    for _ in 0..27 {
+        assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 10.0, true),
+        SmAction::PowerOffGps {
+            reason: SleepReason::ReacquireTimeout,
+            next_sniff_in_s: Some(20),
+        }
+    );
 }
 
 // =========================================================================

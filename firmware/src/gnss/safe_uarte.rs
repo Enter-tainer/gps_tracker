@@ -28,7 +28,7 @@ use nrf_pac::gpio::vals::{Dir, Drive, Input as GpioInput, Pull as GpioPull, Sens
 use nrf_pac::shared::vals::Connect;
 use nrf_pac::uarte::vals::Enable;
 
-const RX_DMA_BUF_LEN: usize = 512;
+const RX_DMA_BUF_LEN: usize = 2048;
 const TX_DMA_BUF_LEN: usize = 640;
 const UARTE0_POWER_REG: usize = 0x4000_2FFC;
 const DMA_STOP_BOUNDED_NOPS: u32 = 100_000;
