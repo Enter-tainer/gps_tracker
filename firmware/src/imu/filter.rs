@@ -21,6 +21,7 @@ pub struct MotionFilter {
     planar_move_cnt: u16,
     moving: bool,
     freefall_cnt: u8,
+    freefall_cooldown: u8,
 }
 
 impl MotionFilter {
@@ -28,7 +29,8 @@ impl MotionFilter {
     pub const MOVE_COUNT_THRESHOLD: u16 = 8;
     pub const PLANAR_MOVE_COUNT_THRESHOLD: u16 = 20;
     pub const FREEFALL_THRESHOLD_G: f32 = 0.45;
-    pub const FREEFALL_MIN_SAMPLES: u8 = 3;
+    pub const FREEFALL_MIN_SAMPLES: u8 = 2;
+    pub const FREEFALL_COOLDOWN_SAMPLES: u8 = 40; // ~2 s at 50 ms
 
     pub const fn new() -> Self {
         Self {
@@ -42,6 +44,7 @@ impl MotionFilter {
             // Match initial SmCore::moving = true so sitting still from boot emits StoppedMoving.
             moving: true,
             freefall_cnt: 0,
+            freefall_cooldown: 0,
         }
     }
 
@@ -66,6 +69,8 @@ impl MotionFilter {
             return MotionEvent::None;
         }
 
+        self.freefall_cooldown = self.freefall_cooldown.saturating_sub(1);
+
         // Gravity low-pass (alpha = 0.05 at 20 Hz)
         const LP_ALPHA: f32 = 0.05;
         self.lp[0] += LP_ALPHA * (ax - self.lp[0]);
@@ -79,7 +84,9 @@ impl MotionFilter {
         let mag = libm::sqrtf(ax * ax + ay * ay + az * az);
         if mag < Self::FREEFALL_THRESHOLD_G {
             self.freefall_cnt = self.freefall_cnt.saturating_add(1);
-            if self.freefall_cnt == Self::FREEFALL_MIN_SAMPLES {
+            if self.freefall_cnt >= Self::FREEFALL_MIN_SAMPLES && self.freefall_cooldown == 0 {
+                self.freefall_cnt = 0;
+                self.freefall_cooldown = Self::FREEFALL_COOLDOWN_SAMPLES;
                 return MotionEvent::FreefallDetected;
             }
         } else {

@@ -567,6 +567,16 @@ fn test_lis2dw12_mock_and_motion_filter() {
     // First sample initializes gravity LP filter cleanly
     assert_eq!(filter.update(0.0, 0.0, 1.0), MotionEvent::None);
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
+    assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::FreefallDetected);
+    // Cooldown suppresses repeated freefall triggers during the same toss
+    assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
+    assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
+    for _ in 0..MotionFilter::FREEFALL_COOLDOWN_SAMPLES {
+        assert_ne!(
+            filter.update(0.0, 0.0, 1.0),
+            MotionEvent::FreefallDetected
+        );
+    }
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::FreefallDetected);
 

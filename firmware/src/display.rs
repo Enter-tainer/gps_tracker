@@ -122,7 +122,7 @@ use crate::gnss as gps;
 use crate::system_info::{GpsState, SYSTEM_INFO, SystemInfo};
 use crate::timezone::TzCache;
 
-const DISPLAY_UPDATE_INTERVAL_MS: u64 = 100;
+const DISPLAY_UPDATE_INTERVAL_MS: u64 = 500;
 const DISPLAY_TIMEOUT_MS: u64 = 30_000;
 const SCREEN_WIDTH: i32 = 128;
 const LINE_HEIGHT: i32 = 9;
