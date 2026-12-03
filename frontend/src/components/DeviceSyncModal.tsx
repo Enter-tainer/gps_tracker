@@ -658,6 +658,25 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     [logger, resetStatus]
   );
 
+  const handleBleDownloadRaw = useCallback(
+    async (entry: FileEntry) => {
+      const fileService = fileServiceRef.current;
+      if (!fileService) return;
+      setActiveFileAction(entry.path);
+      try {
+        await fileService.downloadFile(entry.path, entry.name, entry.size);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.error(`Raw download failed: ${msg}`);
+        setStatusMessage(`Download failed: ${msg}`);
+      } finally {
+        setActiveFileAction(null);
+        resetStatus(1200);
+      }
+    },
+    [logger, resetStatus]
+  );
+
   const handleBleDelete = useCallback(
     async (entry: FileEntry) => {
       const fileService = fileServiceRef.current;
@@ -1177,6 +1196,16 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                               >
                                 <MapIcon className="h-3 w-3" />
                                 GPX
+                              </button>
+                              <button
+                                type="button"
+                                disabled={anyFileBusy}
+                                title="下载原始文件"
+                                onClick={() => handleBleDownloadRaw(entry)}
+                                className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary px-2 py-1 text-[11px] font-medium text-secondary-foreground hover:bg-accent disabled:opacity-40"
+                              >
+                                <Download className="h-3 w-3" />
+                                原文件
                               </button>
                               {confirmDeletePath === entry.path ? (
                                 <button
