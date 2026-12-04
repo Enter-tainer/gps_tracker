@@ -187,7 +187,15 @@ impl GsvSnrTracker {
 
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.used && slot.talker == talker && slot.prn == prn {
-                slot.snr = snr;
+                // Keep strongest SNR within the same epoch so NMEA 4.10 BDS B1I+B1C
+                // multi-signal reports do not overwrite a tracked signal with 0.
+                if now_ms.saturating_sub(slot.updated_ms) <= 500 {
+                    if snr > slot.snr {
+                        slot.snr = snr;
+                    }
+                } else {
+                    slot.snr = snr;
+                }
                 slot.updated_ms = now_ms;
                 return;
             }

@@ -281,12 +281,50 @@ fn test_rail_core_arbitration_and_off_time() {
 #[test]
 fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let lc = Lc76gPaProtocol;
+    let mut cmds = [[0u8; 64]; 6];
+    let mut cmd_lens = [0usize; 6];
+    let cmd_count = lc.build_init_commands(&mut cmds, &mut cmd_lens);
+    assert_eq!(cmd_count, 5);
+    assert_eq!(&cmds[0][..cmd_lens[0]], b"$PQTMCFGMSGRATE,W,PQTMEPE,1,2*1D\r\n");
+    assert_eq!(&cmds[1][..cmd_lens[1]], b"$PAIR062,1,0*3F\r\n");
+    assert_eq!(&cmds[2][..cmd_lens[2]], b"$PAIR062,2,0*3C\r\n");
+    assert_eq!(&cmds[3][..cmd_lens[3]], b"$PAIR062,5,0*3B\r\n");
+    assert_eq!(&cmds[4][..cmd_lens[4]], b"$PAIR732,1*21\r\n");
+
     let mut buf = [0u8; 64];
     let sleep_len = lc.build_sleep_cmd(&mut buf).unwrap();
     assert_eq!(&buf[..sleep_len], b"$PAIR650,0*25\r\n");
     let mut ack_buf = [0u8; 32];
     let ack_len = format_nmea_command(b"PAIR001,650,0", &mut ack_buf).unwrap();
     assert!(lc.is_sleep_ack(&ack_buf[..ack_len]));
+    assert_eq!(lc.sleep_ack_result(&ack_buf[..ack_len]), Some(0));
+
+    let busy_len = format_nmea_command(b"PAIR001,650,5", &mut ack_buf).unwrap();
+    assert!(!lc.is_sleep_ack(&ack_buf[..busy_len]));
+    assert_eq!(lc.sleep_ack_result(&ack_buf[..busy_len]), Some(5));
+
+    let other_len = format_nmea_command(b"PAIR001,732,0", &mut ack_buf).unwrap();
+    assert_eq!(lc.sleep_ack_result(&ack_buf[..other_len]), None);
+
+    // LC76G NMEA 0183 V4.10 sentence compatibility + BDS B1I/B1C GSV SNR retention
+    let mut lc_fix = FixTracker::new();
+    let mut lc_gsv = GsvSnrTracker::new();
+    let rmc = b"$GNRMC,040143.000,A,3149.334166,N,11706.941670,E,0.01,0.00,010526,,,D,V*0A\r\n";
+    let gga = b"$GNGGA,040143.000,3149.334166,N,11706.941670,E,2,36,0.48,61.496,M,-0.335,M,,*58\r\n";
+    let epe = parse_pqtmepe(b"$PQTMEPE,2,1.000,1.000,1.000,1.414,1.732*52\r\n").unwrap();
+    lc_fix.feed_line(rmc, 1_000);
+    lc_fix.feed_line(gga, 1_000);
+    assert!(lc_fix.is_fresh_fix_ok(1_500, Some(epe.epe_2d_m)));
+    assert_eq!(lc_fix.satellites, 36);
+
+    let mut gsv_line = [0u8; 96];
+    let n_b1i = format_nmea_command(b"GBGSV,1,1,01,30,60,259,43,1", &mut gsv_line).unwrap();
+    assert!(lc_gsv.feed_sentence(&gsv_line[..n_b1i], 1_000));
+    let n_b1c = format_nmea_command(b"GBGSV,1,1,01,30,60,259,,3", &mut gsv_line).unwrap();
+    assert!(lc_gsv.feed_sentence(&gsv_line[..n_b1c], 1_050));
+    assert_eq!(lc_gsv.count_strong(22, 1_050), (1, 43));
+    assert!(lc_gsv.feed_sentence(&gsv_line[..n_b1c], 2_050));
+    assert_eq!(lc_gsv.count_strong(22, 2_050), (0, 0));
 
     let l76 = L76kProtocol;
     assert!(l76.build_sleep_cmd(&mut buf).is_none());

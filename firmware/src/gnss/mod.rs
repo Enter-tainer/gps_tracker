@@ -36,8 +36,6 @@ use crate::board::BOARD_CAPS;
 #[cfg(feature = "gps-l76k")]
 use crate::casic::{CasicParser, CasicParserState};
 use crate::power::{self, RailLease};
-#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-use crate::power::RailAcquireOutcome;
 use crate::storage;
 use crate::system_info::{GpsState, SYSTEM_INFO};
 #[cfg(not(feature = "sim"))]
@@ -52,7 +50,15 @@ use nmea_stream::{
 use state_machine::{SmAction, SmCore, SmState};
 
 const EPE_STALE_TIMEOUT_MS: u64 = 2_500;
+#[cfg(not(feature = "sim"))]
 const SLEEP_ACK_TIMEOUT_MS: u64 = 350;
+#[cfg(not(feature = "sim"))]
+const SLEEP_POST_ACK_SETTLE_MS: u64 = 50;
+#[cfg(not(feature = "sim"))]
+const SLEEP_RETRY_DELAY_MS: u64 = 100;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const LC76G_POST_RESET_QUIET_MS: u64 = 50;
+const LC76G_BOOT_WAIT_TIMEOUT_MS: u64 = 1_200;
 
 #[derive(Clone, Copy, Debug)]
 enum GnssCmd {
@@ -154,7 +160,6 @@ pub async fn gnss_task(mut hw: GnssHw) {
     lc76g_pa::ensure_safe_idle_pins(&mut hw);
 
     let mut last_logged_ts: u32 = 0;
-    let mut sent_backup_cmd_last_sleep = false;
 
     loop {
         if !sm.is_awake() {
@@ -216,13 +221,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
         }
 
         // Acquire 3.3V_SW (enforces LC76G >= 1s off-time on board-v2)
-        let acquire_outcome = match power::acquire(RailLease::Gps).await {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                let _ = sm.on_low_battery_lock(true);
-                continue;
-            }
-        };
+        if power::acquire(RailLease::Gps).await.is_err() {
+            let _ = sm.on_low_battery_lock(true);
+            continue;
+        }
         crate::imu::set_gps_sleeping(false);
 
         #[cfg(feature = "gps-l76k")]
@@ -233,21 +235,14 @@ pub async fn gnss_task(mut hw: GnssHw) {
         #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
         {
             lc76g_pa::ensure_safe_idle_pins(&mut hw);
-            if matches!(acquire_outcome, RailAcquireOutcome::AlreadyOn)
-                && sent_backup_cmd_last_sleep
-            {
-                // OLED kept 3.3V_SW ON across GNSS sleep: UART RX cannot exit $PAIR650,0 Backup,
-                // so pulse RESET_N (P0.02) LOW >= 100 ms -> Hi-Z per LC76G HW design §3.5.
-                defmt::debug!("3.3V_SW stayed ON during GNSS sleep: pulsing GPS_RST to exit Backup");
-                lc76g_pa::pulse_reset_n(&mut hw).await;
-            }
+            // HW Design V1.2 §3.3.4 / Low Power App Note V1.0 §2.1.2:
+            // Exiting Backup mode requires restoring VCC followed by pulling RESET_N LOW >= 100 ms.
+            // Unconditional pulse handles both 3.3V_SW stayed-ON (OLED active) and MCU warm resets
+            // where V_BCKP kept LC76G in Backup mode.
+            lc76g_pa::pulse_reset_n(&mut hw).await;
+            Timer::after_millis(LC76G_POST_RESET_QUIET_MS).await;
         }
-        #[cfg(all(feature = "board-v2", feature = "gps-l76k"))]
-        let _ = (acquire_outcome, sent_backup_cmd_last_sleep);
-        #[cfg(feature = "board-v1")]
-        let _ = (acquire_outcome, sent_backup_cmd_last_sleep);
 
-        sent_backup_cmd_last_sleep = false;
         speed_avg.clear();
         #[cfg(feature = "gps-l76k")]
         casic.reset(Instant::now().as_millis());
@@ -296,11 +291,14 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
             let mut read_buf = [0u8; 128];
 
-            // Wait for LC76G(PA) UART boot readiness (first NMEA/$PAIR010 byte or 450 ms)
-            // so $PQTMCFGMSGRATE and $PAIR732,1 are never dropped during module power-up.
+            // Wait for LC76G(PA) UART boot readiness (first NMEA/$PAIR010 byte or 1200 ms)
+            // so $PQTMCFGMSGRATE, $PAIR062, and $PAIR732,1 are never dropped during module power-up.
             if proto.caps().uses_pair_cmds {
-                if let Either::First(Ok(n)) =
-                    select(uart.read(&mut read_buf), Timer::after_millis(450)).await
+                if let Either::First(Ok(n)) = select(
+                    uart.read(&mut read_buf),
+                    Timer::after_millis(LC76G_BOOT_WAIT_TIMEOUT_MS),
+                )
+                .await
                 {
                     let now_ms = Instant::now().as_millis();
                     for &b in &read_buf[..n] {
@@ -309,17 +307,18 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             fix_tracker.feed_line(line, now_ms);
                         }
                     }
+                    Timer::after_millis(50).await;
                 }
             }
 
-            // Send chip-specific wake init commands ($PQTMCFGMSGRATE + $PAIR732 or $PCAS03/04)
-            let mut init_cmds = [[0u8; 64]; 4];
-            let mut init_lens = [0usize; 4];
+            // Send chip-specific wake init commands ($PQTMCFGMSGRATE/$PAIR062/$PAIR732 or $PCAS03/04/02)
+            let mut init_cmds = [[0u8; 64]; 6];
+            let mut init_lens = [0usize; 6];
             let count = proto.build_init_commands(&mut init_cmds, &mut init_lens);
             for i in 0..count {
                 if init_lens[i] > 0 {
                     uart.write_all(&init_cmds[i][..init_lens[i]]).await;
-                    Timer::after_millis(40).await;
+                    Timer::after_millis(50).await;
                 }
             }
 
@@ -546,12 +545,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                     max_snr,
                                     strong_sats
                                 );
-                                let mut sleep_cmd = [0u8; 64];
-                                if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
-                                    uart.write_all(&sleep_cmd[..len]).await;
-                                    wait_sleep_ack(&mut uart, &mut line_buf, &proto).await;
-                                    sent_backup_cmd_last_sleep = true;
-                                }
+                                send_sleep_and_wait_ack(&mut uart, &mut line_buf, &proto).await;
                                 break;
                             }
                             SmAction::PowerOnGps { .. } | SmAction::None => {}
@@ -561,12 +555,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                     Either3::Third(cmd) => {
                         apply_cmd(&mut sm, cmd).await;
                         if !sm.is_awake() {
-                            let mut sleep_cmd = [0u8; 64];
-                            if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
-                                uart.write_all(&sleep_cmd[..len]).await;
-                                wait_sleep_ack(&mut uart, &mut line_buf, &proto).await;
-                                sent_backup_cmd_last_sleep = true;
-                            }
+                            send_sleep_and_wait_ack(&mut uart, &mut line_buf, &proto).await;
                             break;
                         }
                     }
@@ -595,18 +584,70 @@ pub async fn gnss_task(mut hw: GnssHw) {
     }
 }
 
-/// Simulator build: no peer answers the L76K sleep ACK, so drain whatever NMEA
+/// Simulator build: no peer answers the sleep ACK, so drain whatever NMEA
 /// is already on the wire and continue instead of waiting out the timeout.
 #[cfg(feature = "sim")]
-async fn wait_sleep_ack(
+async fn send_sleep_and_wait_ack(
     uart: &mut sim_uart::SimUart,
     line_buf: &mut NmeaLineBuffer,
-    _proto: &impl GnssProtocol,
+    proto: &impl GnssProtocol,
 ) {
-    let mut buf = [0u8; 64];
-    let n = uart.try_read(&mut buf);
-    for &b in &buf[..n] {
-        let _ = line_buf.push_byte(b);
+    let mut sleep_cmd = [0u8; 64];
+    if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
+        uart.write_all(&sleep_cmd[..len]).await;
+        let mut buf = [0u8; 64];
+        let n = uart.try_read(&mut buf);
+        for &b in &buf[..n] {
+            let _ = line_buf.push_byte(b);
+        }
+    }
+}
+
+#[cfg(not(feature = "sim"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepAckOutcome {
+    Ok,
+    Rejected(u8),
+    Timeout,
+}
+
+#[cfg(not(feature = "sim"))]
+async fn send_sleep_and_wait_ack(
+    uart: &mut safe_uarte::GnssUart<'_>,
+    line_buf: &mut NmeaLineBuffer,
+    proto: &impl GnssProtocol,
+) {
+    let mut sleep_cmd = [0u8; 64];
+    let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) else {
+        return;
+    };
+
+    for attempt in 0..2 {
+        uart.write_all(&sleep_cmd[..len]).await;
+        match wait_sleep_ack(uart, line_buf, proto).await {
+            SleepAckOutcome::Ok => {
+                defmt::debug!("GPS sleep ACK ($PAIR001,650,0) received");
+                Timer::after_millis(SLEEP_POST_ACK_SETTLE_MS).await;
+                break;
+            }
+            SleepAckOutcome::Rejected(code) => {
+                defmt::warn!(
+                    "GPS sleep cmd rejected (code={}), attempt={}",
+                    code,
+                    attempt + 1
+                );
+                if attempt == 0 {
+                    Timer::after_millis(SLEEP_RETRY_DELAY_MS).await;
+                }
+            }
+            SleepAckOutcome::Timeout => {
+                defmt::debug!(
+                    "GPS sleep ACK silent after {}ms (normal per LC76G Protocol V1.2 §2.4.47)",
+                    SLEEP_ACK_TIMEOUT_MS
+                );
+                break;
+            }
+        }
     }
 }
 
@@ -615,26 +656,25 @@ async fn wait_sleep_ack(
     uart: &mut safe_uarte::GnssUart<'_>,
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
-) {
+) -> SleepAckOutcome {
     let deadline = Instant::now() + Duration::from_millis(SLEEP_ACK_TIMEOUT_MS);
     let mut buf = [0u8; 64];
     loop {
         let now = Instant::now();
         if now >= deadline {
-            defmt::warn!(
-                "GPS sleep ACK timed out after {}ms, proceeding",
-                SLEEP_ACK_TIMEOUT_MS
-            );
-            break;
+            return SleepAckOutcome::Timeout;
         }
         let rem = deadline - now;
         match select(uart.read(&mut buf), Timer::after(rem)).await {
             Either::First(Ok(n)) if n > 0 => {
                 for &b in &buf[..n] {
                     if let Some(line) = line_buf.push_byte(b) {
-                        if proto.is_sleep_ack(line) {
-                            defmt::debug!("GPS sleep ACK ($PAIR001,650,0) received");
-                            return;
+                        if let Some(code) = proto.sleep_ack_result(line) {
+                            return if code == 0 {
+                                SleepAckOutcome::Ok
+                            } else {
+                                SleepAckOutcome::Rejected(code)
+                            };
                         }
                     }
                 }
@@ -645,11 +685,7 @@ async fn wait_sleep_ack(
                 continue;
             }
             Either::Second(_) => {
-                defmt::warn!(
-                    "GPS sleep ACK timed out after {}ms, proceeding",
-                    SLEEP_ACK_TIMEOUT_MS
-                );
-                break;
+                return SleepAckOutcome::Timeout;
             }
         }
     }
