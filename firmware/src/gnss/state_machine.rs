@@ -87,6 +87,12 @@ impl SmCore {
         self.state != SmState::S2Sleep
     }
 
+    /// Current motion classification (`true` = moving). Motion is a level owned
+    /// by the IMU; the caller re-samples it every tick.
+    pub fn is_moving(&self) -> bool {
+        self.moving
+    }
+
     /// Update motion flag from IMU. Rising edge while in `S2Sleep` wakes immediately (unless low-battery locked).
     pub fn on_motion_change(&mut self, moving: bool) -> SmAction {
         let was_moving = self.moving;

@@ -54,7 +54,7 @@ mod v1_imu {
         };
 
         let mut filter = MotionFilter::new();
-        gnss::notify_motion_state(true);
+        gnss::set_motion(true);
 
         let Some(mut dev) = lis.take() else {
             loop {
@@ -64,14 +64,16 @@ mod v1_imu {
 
         loop {
             if let Ok(sample) = dev.accel_norm() {
-                match filter.update(sample.x, sample.y, sample.z) {
+                let event = filter.update(sample.x, sample.y, sample.z);
+                // Publish the level on every sample. The GNSS task re-reads it each
+                // tick, so a single lost edge cannot latch `moving` at true forever.
+                gnss::set_motion(filter.is_moving());
+                match event {
                     MotionEvent::StartedMoving => {
-                        gnss::notify_motion_state(true);
                         let mut info = SYSTEM_INFO.lock().await;
                         info.is_stationary = false;
                     }
                     MotionEvent::StoppedMoving => {
-                        gnss::notify_motion_state(false);
                         let mut info = SYSTEM_INFO.lock().await;
                         info.is_stationary = true;
                     }
@@ -130,7 +132,7 @@ mod v2_imu {
         if !board::i2c_bus_clear_imu(&mut imu_p) {
             defmt::warn!("TWISPI0 stuck/unpopulated (bare board); parking IMU pins Hi-Z");
             park_imu_pins_hi_z(&mut imu_p);
-            gnss::notify_motion_state(true);
+            gnss::set_motion(true);
             {
                 let mut info = SYSTEM_INFO.lock().await;
                 info.is_stationary = false;
@@ -164,7 +166,7 @@ mod v2_imu {
         let Some(addr) = detected else {
             defmt::warn!("No IMU on TWISPI0 (bare board / unpopulated); parking IMU pins Hi-Z");
             park_imu_pins_hi_z(&mut imu_p);
-            gnss::notify_motion_state(true);
+            gnss::set_motion(true);
             {
                 let mut info = SYSTEM_INFO.lock().await;
                 info.is_stationary = false;
@@ -225,7 +227,7 @@ mod v2_imu {
                             }
                             if src.wakeup {
                                 filter.force_moving(true);
-                                gnss::notify_motion_state(true);
+                                gnss::set_motion(true);
                                 let mut info = SYSTEM_INFO.lock().await;
                                 info.is_stationary = false;
                             }
@@ -259,14 +261,14 @@ mod v2_imu {
             if now >= next_sample_at {
                 next_sample_at = now + Duration::from_millis(50);
                 if let Ok(s) = dev.read_accel_g().await {
-                    match filter.update(s.x_g, s.y_g, s.z_g) {
+                    let event = filter.update(s.x_g, s.y_g, s.z_g);
+                    gnss::set_motion(filter.is_moving());
+                    match event {
                         MotionEvent::StartedMoving => {
-                            gnss::notify_motion_state(true);
                             let mut info = SYSTEM_INFO.lock().await;
                             info.is_stationary = false;
                         }
                         MotionEvent::StoppedMoving => {
-                            gnss::notify_motion_state(false);
                             let mut info = SYSTEM_INFO.lock().await;
                             info.is_stationary = true;
                         }
