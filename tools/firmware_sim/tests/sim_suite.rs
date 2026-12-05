@@ -506,6 +506,43 @@ fn test_motion_level_is_resampled_every_tick() {
 }
 
 #[test]
+fn test_stillness_during_indoor_backoff_cancels_wakeup() {
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Sniffing);
+
+    for _ in 0..7 {
+        assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 0.0, false),
+        SmAction::PowerOffGps {
+            reason: SleepReason::IndoorNoSky,
+            next_sniff_in_s: Some(20),
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
+    assert_eq!(sm.sleep_sniff_countdown_s, Some(20));
+    assert!(sm.is_moving());
+
+    // Simulate `apply_motion_level` running before `advance_sleep_elapsed_s` when the
+    // 20 s backoff expires after the device became still in a bag.
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    assert_eq!(sm.advance_sleep_elapsed_s(20), SmAction::None);
+    assert!(!sm.is_awake());
+    assert_eq!(sm.state, SmState::S2Sleep);
+    assert_eq!(sm.sleep_sniff_countdown_s, None);
+
+    assert_eq!(
+        sm.on_motion_change(true),
+        SmAction::PowerOnGps {
+            warm_restart: false
+        }
+    );
+    assert!(sm.is_awake());
+}
+
+#[test]
 fn test_gnss_tracking_debounces_single_second_fix_blip() {
     let mut sm = SmCore::new(&L76K_CAPS);
     assert_eq!(sm.tick_1s(true, 10.0, true), SmAction::None);

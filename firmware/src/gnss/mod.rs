@@ -185,13 +185,15 @@ pub async fn gnss_task(mut hw: GnssHw) {
                 info.keep_alive_remaining_s = 0;
             }
             crate::imu::set_gps_sleeping(true);
+            MOTION_WAKE.reset();
+            apply_motion_level(&mut sm).await;
 
             let mut sleep_deadline = sm
                 .sleep_sniff_countdown_s
                 .map(|s| Instant::now() + Duration::from_secs(s as u64));
             let mut last_tick = Instant::now();
 
-            loop {
+            while !sm.is_awake() {
                 let mut backoff_expired = false;
                 let cmd = match sleep_deadline {
                     Some(deadline) => {
@@ -224,13 +226,14 @@ pub async fn gnss_task(mut hw: GnssHw) {
                 } else {
                     elapsed_s
                 };
+                // Sample the latest motion level BEFORE advancing the sleep backoff timer so a
+                // device that became still during indoor backoff cancels the sniff instead of
+                // spuriously powering on GPS for 8 s.
+                apply_motion_level(&mut sm).await;
                 let _ = sm.advance_sleep_elapsed_s(elapsed_s);
                 if let Some(cmd) = cmd {
                     apply_cmd(&mut sm, cmd).await;
                 }
-                // Re-sample the level (not just the edge): if the IMU went still
-                // while we were asleep, the next wake must see it.
-                apply_motion_level(&mut sm).await;
                 KEEP_ALIVE_REMAINING_S
                     .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
                 if sm.is_awake() {
