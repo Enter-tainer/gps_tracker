@@ -38,6 +38,14 @@ const READ_CHUNK_MAX_DATA: usize = 240;
 const LIST_DIR_RESPONSE_MAX: usize = 128;
 #[cfg(feature = "gps-l76k")]
 const MAX_AGNSS_MESSAGES: usize = 70;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const AGNSS_FLAG_PIPELINED: u8 = 0x04;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const AGNSS_CHUNK_FLAG_NO_ACK: u16 = 0x8000;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const AGNSS_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 18;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const AGNSS_PIPELINE_MAX_CHUNK_BYTES: u16 = 232;
 
 #[derive(Clone, Copy)]
 enum CommandState {
@@ -60,6 +68,10 @@ pub struct FileTransferProtocol {
     agnss_messages: [AgnssMessage; MAX_AGNSS_MESSAGES],
     agnss_len: usize,
     agnss_write_in_progress: bool,
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    agnss_pipelined: bool,
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    agnss_pipelined_err: Option<u8>,
 }
 
 impl FileTransferProtocol {
@@ -75,6 +87,10 @@ impl FileTransferProtocol {
             agnss_messages: [AgnssMessage::empty(); MAX_AGNSS_MESSAGES],
             agnss_len: 0,
             agnss_write_in_progress: false,
+            #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+            agnss_pipelined: false,
+            #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+            agnss_pipelined_err: None,
         }
     }
 
@@ -87,7 +103,11 @@ impl FileTransferProtocol {
         self.agnss_len = 0;
         self.agnss_write_in_progress = false;
         #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-        gps::agnss_lc76g::request_abort_upload();
+        {
+            self.agnss_pipelined = false;
+            self.agnss_pipelined_err = None;
+            gps::agnss_lc76g::request_abort_upload();
+        }
     }
 
     pub async fn push_byte(&mut self, byte: u8) -> Option<usize> {
@@ -309,12 +329,26 @@ impl FileTransferProtocol {
     }
 
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    fn finish_agnss_chunk_error(&mut self, no_ack: bool, err_code: u8) -> Option<usize> {
+        self.agnss_write_in_progress = false;
+        if no_ack {
+            self.agnss_pipelined_err = Some(err_code);
+            None
+        } else {
+            self.encode_agnss_error(err_code)
+        }
+    }
+
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
     async fn handle_start_agnss_write(&mut self, payload: &[u8]) -> Option<usize> {
-        let (profile, total_bytes, ref_utc, ref_pos) = if payload.is_empty() {
-            (0u8, 0u32, None, None)
+        self.agnss_pipelined = false;
+        self.agnss_pipelined_err = None;
+        let (profile, want_pipelined, total_bytes, ref_utc, ref_pos) = if payload.is_empty() {
+            (0u8, false, 0u32, None, None)
         } else if payload.len() >= 26 {
             let profile = payload[0];
             let flags = payload[1];
+            let want_pipelined = (flags & AGNSS_FLAG_PIPELINED) != 0;
             let total_bytes = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
             let ref_utc = if (flags & 0x01) != 0 {
                 let mut b = [0u8; 8];
@@ -331,7 +365,7 @@ impl FileTransferProtocol {
             } else {
                 None
             };
-            (profile, total_bytes, ref_utc, ref_pos)
+            (profile, want_pipelined, total_bytes, ref_utc, ref_pos)
         } else {
             return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
         };
@@ -340,7 +374,17 @@ impl FileTransferProtocol {
         match gps::agnss_lc76g::begin_upload(profile, total_bytes, ref_utc, ref_pos).await {
             Ok(()) => {
                 self.agnss_write_in_progress = true;
-                Some(self.encode_empty_response())
+                if want_pipelined {
+                    self.agnss_pipelined = true;
+                    let max_chunk = AGNSS_PIPELINE_MAX_CHUNK_BYTES.to_le_bytes();
+                    self.response[2] = 0x00;
+                    self.response[3] = AGNSS_PIPELINE_MAX_WINDOW_CHUNKS;
+                    self.response[4] = max_chunk[0];
+                    self.response[5] = max_chunk[1];
+                    Some(self.encode_response(4))
+                } else {
+                    Some(self.encode_empty_response())
+                }
             }
             Err(err_code) => {
                 self.agnss_write_in_progress = false;
@@ -359,22 +403,49 @@ impl FileTransferProtocol {
 
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
     async fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
-        if !self.agnss_write_in_progress {
-            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_BUSY);
-        }
         if payload.len() < 2 {
-            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
+            let err_code = self
+                .agnss_pipelined_err
+                .take()
+                .unwrap_or(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
+            self.agnss_write_in_progress = false;
+            return self.encode_agnss_error(err_code);
         }
-        let chunk_size = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-        if chunk_size == 0 || chunk_size > payload.len().saturating_sub(2) {
-            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-        }
-        match gps::agnss_lc76g::write_upload_chunk(&payload[2..2 + chunk_size]).await {
-            Ok(()) => Some(self.encode_empty_response()),
-            Err(err_code) => {
-                self.agnss_write_in_progress = false;
-                self.encode_agnss_error(err_code)
+        let raw_size = u16::from_le_bytes([payload[0], payload[1]]);
+        let no_ack = self.agnss_pipelined && (raw_size & AGNSS_CHUNK_FLAG_NO_ACK) != 0;
+        let chunk_size = if self.agnss_pipelined {
+            (raw_size & !AGNSS_CHUNK_FLAG_NO_ACK) as usize
+        } else {
+            raw_size as usize
+        };
+
+        if let Some(err_code) = self.agnss_pipelined_err {
+            if no_ack {
+                return None;
             }
+            self.agnss_pipelined_err = None;
+            return self.encode_agnss_error(err_code);
+        }
+        if !self.agnss_write_in_progress {
+            return self.finish_agnss_chunk_error(no_ack, gps::agnss::AGNSS_ERR_BUSY);
+        }
+        if chunk_size == 0 || chunk_size > payload.len().saturating_sub(2) {
+            return self.finish_agnss_chunk_error(no_ack, gps::agnss::AGNSS_ERR_INVALID_FORMAT);
+        }
+
+        match gps::agnss_lc76g::write_upload_chunk(&payload[2..2 + chunk_size]).await {
+            Ok(received_bytes) => {
+                if no_ack {
+                    None
+                } else if self.agnss_pipelined {
+                    self.response[2] = 0x00;
+                    self.response[3..7].copy_from_slice(&received_bytes.to_le_bytes());
+                    Some(self.encode_response(5))
+                } else {
+                    Some(self.encode_empty_response())
+                }
+            }
+            Err(err_code) => self.finish_agnss_chunk_error(no_ack, err_code),
         }
     }
 
@@ -428,10 +499,17 @@ impl FileTransferProtocol {
 
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
     async fn handle_end_agnss_write(&mut self) -> Option<usize> {
+        if let Some(err_code) = self.agnss_pipelined_err.take() {
+            self.agnss_write_in_progress = false;
+            self.agnss_pipelined = false;
+            return self.encode_agnss_error(err_code);
+        }
         if !self.agnss_write_in_progress {
+            self.agnss_pipelined = false;
             return self.encode_agnss_error(gps::agnss::AGNSS_ERR_BUSY);
         }
         self.agnss_write_in_progress = false;
+        self.agnss_pipelined = false;
         match gps::agnss_lc76g::finish_upload().await {
             Ok(()) => Some(self.encode_empty_response()),
             Err(err_code) => self.encode_agnss_error(err_code),

@@ -54,10 +54,21 @@ export type AgnssInfo = {
 export type StartAgnssWriteOptions = {
   profileCode: number;
   totalBytes: number;
+  pipelined?: boolean;
   refUtcSec?: number;
   refLat?: number;
   refLon?: number;
   refAltM?: number;
+};
+
+export type StartAgnssWriteResult = {
+  pipelined: boolean;
+  maxWindowChunks: number;
+  maxChunkBytes: number;
+};
+
+export type WriteAgnssChunkResult = {
+  receivedBytes?: number;
 };
 
 

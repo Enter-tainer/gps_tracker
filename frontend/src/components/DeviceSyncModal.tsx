@@ -539,25 +539,67 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         setAgnssStatus(
           `准备写入 ${(totalBytes / 1024).toFixed(1)} KB (${prepared.recordCount} 条)...`
         );
-        await bleService.startAgnssWrite({
+        const startRes = await bleService.startAgnssWrite({
           profileCode: prepared.profileCode,
           totalBytes,
+          pipelined: true,
           refUtcSec: Math.floor(Date.now() / 1000),
           refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
           refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
           refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined
         });
 
-        const maxChunkSize = Math.min(216, Math.max(16, bleService.getMtuSize() - 8));
+        const mtuMaxChunk = Math.max(16, bleService.getMtuSize() - 8);
+        const maxChunkSize = Math.min(startRes.pipelined ? startRes.maxChunkBytes : 216, mtuMaxChunk);
+        const maxWindowChunks = startRes.pipelined ? Math.max(1, startRes.maxWindowChunks) : 1;
+        const windowTargetBytes = 4096;
         const startedAt = performance.now();
         let offset = 0;
-        let chunkIdx = 0;
-        while (offset < totalBytes) {
-          const end = Math.min(offset + maxChunkSize, totalBytes);
-          await bleService.writeAgnssChunk(prepared.payload.subarray(offset, end), true);
-          offset = end;
-          chunkIdx += 1;
-          if (chunkIdx % 20 === 0 || offset === totalBytes) {
+
+        if (!startRes.pipelined || maxWindowChunks <= 1) {
+          let chunkIdx = 0;
+          while (offset < totalBytes) {
+            const end = Math.min(offset + maxChunkSize, totalBytes);
+            await bleService.writeAgnssChunk(prepared.payload.subarray(offset, end), true);
+            offset = end;
+            chunkIdx += 1;
+            if (chunkIdx % 20 === 0 || offset === totalBytes) {
+              const pct = Math.round((offset / totalBytes) * 100);
+              const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
+              const kbps = (offset / 1024 / elapsedS).toFixed(1);
+              setAgnssStatus(
+                `BLE 上传 ${(offset / 1024).toFixed(1)}/${(totalBytes / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
+              );
+            }
+          }
+        } else {
+          while (offset < totalBytes) {
+            const slices: Uint8Array[] = [];
+            let windowBytes = 0;
+            while (
+              slices.length < maxWindowChunks &&
+              offset + windowBytes < totalBytes &&
+              windowBytes < windowTargetBytes
+            ) {
+              const remainingInWindow = windowTargetBytes - windowBytes;
+              const remainingTotal = totalBytes - (offset + windowBytes);
+              const sliceLen = Math.min(maxChunkSize, remainingInWindow, remainingTotal);
+              const sliceStart = offset + windowBytes;
+              slices.push(prepared.payload.subarray(sliceStart, sliceStart + sliceLen));
+              windowBytes += sliceLen;
+            }
+
+            for (let i = 0; i < slices.length - 1; i++) {
+              await bleService.writeAgnssChunkNoAck(slices[i], true);
+            }
+            const ack = await bleService.writeAgnssChunk(slices[slices.length - 1], true);
+            offset += windowBytes;
+            if (ack.receivedBytes !== undefined && ack.receivedBytes !== offset) {
+              throw new Error(
+                `BLE 流水线校验失败: 设备已收 ${ack.receivedBytes} B，预期 ${offset} B`
+              );
+            }
+
             const pct = Math.round((offset / totalBytes) * 100);
             const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
             const kbps = (offset / 1024 / elapsedS).toFixed(1);
@@ -566,6 +608,10 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             );
           }
         }
+        const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
+        logger.log(
+          `LC76G EPO BLE upload complete (${startRes.pipelined ? `pipelined ${maxWindowChunks}x${maxChunkSize}B` : `stop-and-wait ${maxChunkSize}B`}): ${(totalBytes / 1024).toFixed(1)} KB in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
+        );
 
         setAgnssStatus("提交暂存并唤醒 LC76G 写入 Flash...");
         await bleService.endAgnssWrite();

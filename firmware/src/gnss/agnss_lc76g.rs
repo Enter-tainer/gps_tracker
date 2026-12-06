@@ -264,9 +264,14 @@ pub async fn begin_upload(
     Ok(())
 }
 
-pub async fn write_upload_chunk(data: &[u8]) -> Result<(), u8> {
+pub async fn write_upload_chunk(data: &[u8]) -> Result<u32, u8> {
     if data.is_empty() {
-        return Ok(());
+        let mut st = LC76G_AGNSS.lock().await;
+        apply_pending_abort(&mut st);
+        if st.state != AGNSS_STATE_UPLOADING {
+            return Err(AGNSS_ERR_BUSY);
+        }
+        return Ok(st.received_bytes);
     }
     if crate::battery::is_low_battery() {
         return Err(AGNSS_ERR_LOW_BATTERY);
@@ -314,7 +319,7 @@ pub async fn write_upload_chunk(data: &[u8]) -> Result<(), u8> {
 
     let mut st = LC76G_AGNSS.lock().await;
     st.received_bytes = st.received_bytes.saturating_add(data.len() as u32);
-    Ok(())
+    Ok(st.received_bytes)
 }
 
 pub async fn finish_upload() -> Result<(), u8> {

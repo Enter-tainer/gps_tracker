@@ -4,7 +4,9 @@ import type {
   AgnssInfo,
   FileEntry,
   StartAgnssWriteOptions,
-  SysInfo
+  StartAgnssWriteResult,
+  SysInfo,
+  WriteAgnssChunkResult
 } from "../types/ble";
 import type { Logger } from "../hooks/useLogger";
 
@@ -51,8 +53,8 @@ type PromiseMap = {
   closeFile: VoidPromise | null;
   deleteFile: VoidPromise | null;
   getSysInfo: { resolve: (info: SysInfo) => void; reject: (error: Error) => void } | null;
-  startAgnssWrite: VoidPromise | null;
-  writeAgnssChunk: VoidPromise | null;
+  startAgnssWrite: { resolve: (result: StartAgnssWriteResult) => void; reject: (error: Error) => void } | null;
+  writeAgnssChunk: { resolve: (result: WriteAgnssChunkResult) => void; reject: (error: Error) => void } | null;
   endAgnssWrite: VoidPromise | null;
   gpsWakeup: VoidPromise | null;
   gpsKeepAlive: VoidPromise | null;
@@ -338,9 +340,19 @@ export function createBleService(logger: Logger) {
       const promise = currentPromises.startAgnssWrite;
       currentPromises.startAgnssWrite = null;
 
-      if (payloadLen === 0 || (payloadLen >= 1 && payload.getUint8(0) === 0)) {
+      if (payloadLen === 0) {
+        logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data (legacy ACK).");
+        promise.resolve({ pipelined: false, maxWindowChunks: 1, maxChunkBytes: 216 });
+      } else if (payloadLen >= 4 && payload.getUint8(0) === 0) {
+        const maxWindowChunks = Math.max(1, payload.getUint8(1));
+        const maxChunkBytes = Math.max(16, payload.getUint16(2, true));
+        logger.log(
+          `START_AGNSS_WRITE_RSP: pipelined mode negotiated (window=${maxWindowChunks} chunks, maxChunk=${maxChunkBytes} B).`
+        );
+        promise.resolve({ pipelined: true, maxWindowChunks, maxChunkBytes });
+      } else if (payloadLen >= 1 && payload.getUint8(0) === 0) {
         logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data.");
-        promise.resolve();
+        promise.resolve({ pipelined: false, maxWindowChunks: 1, maxChunkBytes: 216 });
       } else {
         const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
         logger.error(`START_AGNSS_WRITE_RSP: error code ${errCode} (len=${payloadLen}).`);
@@ -355,11 +367,22 @@ export function createBleService(logger: Logger) {
       const wasQuiet = suppressNextChunkLogs;
       suppressNextChunkLogs = false;
 
-      if (payloadLen === 0 || (payloadLen >= 1 && payload.getUint8(0) === 0)) {
+      if (payloadLen === 0) {
         if (!wasQuiet) {
           logger.log("WRITE_AGNSS_CHUNK_RSP: chunk written successfully.");
         }
-        promise.resolve();
+        promise.resolve({});
+      } else if (payloadLen >= 5 && payload.getUint8(0) === 0) {
+        const receivedBytes = payload.getUint32(1, true);
+        if (!wasQuiet) {
+          logger.log(`WRITE_AGNSS_CHUNK_RSP: window ACK receivedBytes=${receivedBytes}.`);
+        }
+        promise.resolve({ receivedBytes });
+      } else if (payloadLen >= 1 && payload.getUint8(0) === 0) {
+        if (!wasQuiet) {
+          logger.log("WRITE_AGNSS_CHUNK_RSP: chunk written successfully.");
+        }
+        promise.resolve({});
       } else {
         const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
         logger.error(`WRITE_AGNSS_CHUNK_RSP: error code ${errCode} (len=${payloadLen}).`);
@@ -1000,14 +1023,14 @@ export function createBleService(logger: Logger) {
     });
   }
 
-  async function startAgnssWrite(options?: StartAgnssWriteOptions) {
+  async function startAgnssWrite(options?: StartAgnssWriteOptions): Promise<StartAgnssWriteResult> {
     if (!isConnected) {
       return Promise.reject(new Error("Not connected"));
     }
 
     logger.log("Starting AGNSS write...");
 
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<StartAgnssWriteResult>((resolve, reject) => {
       const timeoutId = setTimeout(() => {
         if (currentPromises.startAgnssWrite) {
           currentPromises.startAgnssWrite = null;
@@ -1046,6 +1069,7 @@ export function createBleService(logger: Logger) {
           Number.isFinite(options.refLon);
         if (hasUtc) flags |= 0x01;
         if (hasPos) flags |= 0x02;
+        if (options.pipelined) flags |= 0x04;
 
         view.setUint8(3, options.profileCode & 0xff);
         view.setUint8(4, flags);
@@ -1070,7 +1094,7 @@ export function createBleService(logger: Logger) {
     });
   }
 
-  async function writeAgnssChunk(chunkData: Uint8Array, quietLog = false) {
+  async function writeAgnssChunk(chunkData: Uint8Array, quietLog = false): Promise<WriteAgnssChunkResult> {
     if (!isConnected) {
       return Promise.reject(new Error("Not connected"));
     }
@@ -1080,7 +1104,7 @@ export function createBleService(logger: Logger) {
       logger.log(`Writing AGNSS chunk of ${chunkSize} bytes...`);
     }
 
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<WriteAgnssChunkResult>((resolve, reject) => {
       const timeoutId = setTimeout(() => {
         if (currentPromises.writeAgnssChunk) {
           currentPromises.writeAgnssChunk = null;
@@ -1120,6 +1144,31 @@ export function createBleService(logger: Logger) {
         reject(error as Error);
       });
     });
+  }
+
+  async function writeAgnssChunkNoAck(chunkData: Uint8Array, quietLog = true): Promise<void> {
+    if (!isConnected) {
+      return Promise.reject(new Error("Not connected"));
+    }
+
+    const chunkSize = chunkData.byteLength;
+    if (chunkSize === 0 || chunkSize > 0x7fff) {
+      return Promise.reject(new Error(`Invalid pipelined AGNSS chunk size: ${chunkSize}`));
+    }
+
+    const payloadLength = 2 + chunkSize;
+    const buffer = new ArrayBuffer(1 + 2 + payloadLength);
+    const view = new DataView(buffer);
+    let offset = 0;
+
+    view.setUint8(offset++, CONSTANTS.CMD_ID.WRITE_AGNSS_CHUNK);
+    view.setUint16(offset, payloadLength, true);
+    offset += 2;
+    view.setUint16(offset, (chunkSize | 0x8000) & 0xffff, true);
+    offset += 2;
+    new Uint8Array(buffer, offset).set(chunkData);
+
+    await sendBleData(buffer, quietLog);
   }
 
   async function endAgnssWrite() {
@@ -1358,6 +1407,7 @@ export function createBleService(logger: Logger) {
     deleteFile,
     startAgnssWrite,
     writeAgnssChunk,
+    writeAgnssChunkNoAck,
     endAgnssWrite,
     triggerGpsWakeup,
     setGpsKeepAlive,

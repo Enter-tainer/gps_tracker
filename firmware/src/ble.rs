@@ -37,7 +37,7 @@ pub struct FindMyAdvData {
     pub addr: [u8; 6],
 }
 
-static RX_CHANNEL: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 8> = Channel::new();
+static RX_CHANNEL: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 24> = Channel::new();
 static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyAdvData>>> =
     BlockingMutex::new(RefCell::new(None));
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -259,7 +259,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                                 reply.send().await;
                             }
                             if handle == rx_handle && !payload.is_empty() {
-                                let _ = RX_CHANNEL.try_send(payload);
+                                RX_CHANNEL.send(payload).await;
                             }
                         }
                         other => {
