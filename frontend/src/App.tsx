@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 
 import { DeviceSyncModal } from "./components/DeviceSyncModal.tsx";
@@ -9,6 +9,7 @@ import {
   setTrackPointsInCache
 } from "./services/trackCache.ts";
 import type {
+  BootstrapResponse,
   BootstrapStats,
   FogPackData,
   GpsPoint,
@@ -60,6 +61,7 @@ export default function App() {
   >({});
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
   const [hasBootstrapped, setHasBootstrapped] = useState(false);
+  const visitedRegionsLoadedRef = useRef(false);
 
   const navigate = useCallback((nextRoute: AppRoute) => {
     if (!IS_STATIC_MODE) {
@@ -87,21 +89,45 @@ export default function App() {
 
   const ensureFogPack = useCallback(async (): Promise<FogPackData> => {
     if (fogPack) return fogPack;
-    try {
-      const loaded = await fetchAndDecodeFog();
-      setFogPack(loaded);
-      return loaded;
-    } catch {
+    if (IS_STATIC_MODE) {
       const empty = createEmptyFogPack();
       setFogPack(empty);
       return empty;
     }
+    const loaded = await fetchAndDecodeFog();
+    setFogPack(loaded);
+    return loaded;
   }, [fogPack]);
+
+  const ensureVisitedRegions = useCallback(async (): Promise<
+    VisitedRegion[] | null
+  > => {
+    if (IS_STATIC_MODE) return [];
+    if (hasBootstrapped || visitedRegionsLoadedRef.current) {
+      return visitedRegions;
+    }
+    try {
+      const resp = await fetch("/api/bootstrap", { redirect: "manual" });
+      if (resp.type === "opaqueredirect" || !resp.ok) {
+        return null;
+      }
+      const boot = (await resp.json()) as BootstrapResponse;
+      if (Array.isArray(boot.regions)) {
+        visitedRegionsLoadedRef.current = true;
+        setVisitedRegions(boot.regions);
+        return boot.regions;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [hasBootstrapped, visitedRegions]);
 
   const handleFogRebuilt = useCallback(
     (rebuiltPack: FogPackData, rebuiltRegions?: VisitedRegion[]) => {
       setFogPack(rebuiltPack);
       if (rebuiltRegions) {
+        visitedRegionsLoadedRef.current = true;
         setVisitedRegions(rebuiltRegions);
       }
       setStats((prev) => ({
@@ -214,6 +240,7 @@ export default function App() {
           fogPack={fogPack}
           existingVisitedRegions={visitedRegions}
           ensureFogPack={ensureFogPack}
+          ensureVisitedRegions={ensureVisitedRegions}
           onTrackUploaded={handleTrackUploaded}
           onPreviewLocalTrack={handlePreviewLocalTrack}
           onFogRebuilt={handleFogRebuilt}

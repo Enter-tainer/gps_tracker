@@ -3,6 +3,7 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use embassy_embedded_hal::SetConfig;
+use embassy_futures::select::{select, Either};
 use embassy_futures::yield_now;
 use embassy_nrf::gpio::Output;
 use embassy_nrf::spim::{self, Spim};
@@ -20,7 +21,10 @@ use gpsl0_core::stream::StreamingEncoderV3;
 use libm::{round, roundf};
 use static_cell::ConstStaticCell;
 
-use super::gpsl0_compact::{compact_gpz_file_with_ext, CompactFs};
+use super::gpsl0_compact::{
+    compact_gpz_file_with_ext, compact_gpz_snapshot_to_tmp, should_compact_on_demand, CompactFs,
+    COMP_DL_TMP,
+};
 use super::gpz::format_track_cpath;
 use super::nor_w25q128::NorError;
 
@@ -32,6 +36,33 @@ static GPSL0_ENCODER: ConstStaticCell<StreamingEncoderV3> =
 static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
 static TODAY_YMD_PACKED: AtomicU32 = AtomicU32::new(0);
 static COMPACT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+#[derive(Clone)]
+struct DlCacheEntry {
+    src_cpath: [u8; MAX_PATH_LENGTH + 4],
+    src_cpath_len: usize,
+    ymd: Option<(u16, u8, u8)>,
+    src_size: u32,
+    out_size: u32,
+}
+
+struct OnDemandReq {
+    req_id: u32,
+    src_cpath: [u8; MAX_PATH_LENGTH + 4],
+    src_cpath_len: usize,
+    snapshot_len: u32,
+    ymd: (u16, u8, u8),
+}
+
+struct OnDemandResp {
+    req_id: u32,
+    result: Result<u32, NorError>,
+}
+
+static ON_DEMAND_REQ_ID: AtomicU32 = AtomicU32::new(1);
+static ON_DEMAND_REQ: Signal<CriticalSectionRawMutex, OnDemandReq> = Signal::new();
+static ON_DEMAND_RESP: Signal<CriticalSectionRawMutex, OnDemandResp> = Signal::new();
+const SD_DL_TMP_FAT: &str = "_DL.GL0";
 
 #[inline]
 fn pack_ymd(y: u16, m: u8, d: u8) -> u32 {
@@ -251,6 +282,176 @@ pub async fn open_file(path: &[u8]) -> Option<u32> {
     logger.open_transfer_file(path)
 }
 
+pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
+    if path.is_empty() || path.len() >= MAX_PATH_LENGTH {
+        return None;
+    }
+    let path_str = core::str::from_utf8(path).ok()?;
+    let trimmed = path_str.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = match trimmed.rfind('/') {
+        Some(idx) => &trimmed[idx + 1..],
+        None => trimmed,
+    };
+    if base.is_empty()
+        || base.starts_with('_')
+        || base.eq_ignore_ascii_case("FINDMY.KEY")
+        || base.eq_ignore_ascii_case("FINDMY.SKC")
+    {
+        return None;
+    }
+    let is_gpz = base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".gpz");
+    let ymd_opt = parse_ymd_from_path(trimmed.as_bytes());
+
+    let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
+    let clen = trimmed.len() + 1;
+    if clen + 1 >= cpath.len() {
+        return None;
+    }
+    cpath[0] = b'/';
+    cpath[1..clen].copy_from_slice(trimmed.as_bytes());
+    cpath[clen] = 0;
+
+    let src_size = {
+        let mut guard = SD_LOGGER.lock().await;
+        let logger = guard.as_mut()?;
+        let _ = logger.flush_cache();
+        logger.close_current_file();
+        if let Some(file) = logger.transfer.open_file.take() {
+            let _ = logger.volume_mgr.close_file(file);
+        }
+
+        // Check sibling .gl0 if .gpz was requested.
+        if is_gpz {
+            if let Some((y, m, d)) = ymd_opt {
+                let mut sib_cpath = [0u8; 32];
+                let _ = format_track_cpath(y, m, d, b"gl0", &mut sib_cpath);
+                if let Ok((dir_path, sib_name)) = split_cstr_dir_and_name(&sib_cpath) {
+                    if let Ok((dir, is_root)) = logger.open_dir_from_path(dir_path.as_bytes()) {
+                        let exists = logger
+                            .volume_mgr
+                            .find_directory_entry(dir, sib_name)
+                            .ok()
+                            .filter(|e| !e.attributes.is_directory())
+                            .is_some();
+                        logger.close_dir_if_needed(dir, is_root);
+                        if exists {
+                            let len = sib_cpath
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(sib_cpath.len());
+                            return logger.open_transfer_file(&sib_cpath[..len]);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (dir_path, file_name) = split_cstr_dir_and_name(&cpath[..clen + 1]).ok()?;
+        let (dir, is_root) = logger.open_dir_from_path(dir_path.as_bytes()).ok()?;
+        let src_entry = logger
+            .volume_mgr
+            .find_directory_entry(dir, file_name)
+            .ok()
+            .filter(|e| !e.attributes.is_directory());
+        logger.close_dir_if_needed(dir, is_root);
+        let src_size = src_entry?.size;
+
+        // Single-slot cache hit: open _DL.GL0 directly from root directory.
+        if let Some(cache) = logger.dl_cache.as_ref() {
+            if cache.src_cpath_len == clen
+                && cache.src_cpath[..clen] == cpath[..clen]
+                && cache.src_size == src_size
+            {
+                let expected_out = cache.out_size;
+                if let Ok(file) =
+                    logger
+                        .volume_mgr
+                        .open_file_in_dir(logger.root_dir, SD_DL_TMP_FAT, Mode::ReadOnly)
+                {
+                    let actual_sz = logger.volume_mgr.file_length(file).ok();
+                    if actual_sz == Some(expected_out) {
+                        logger.transfer.open_file = Some(file);
+                        logger.transfer.open_ymd = ymd_opt;
+                        defmt::debug!(
+                            "SD on-demand GPSL0 cache hit: {}B -> {}B",
+                            src_size,
+                            expected_out
+                        );
+                        return Some(expected_out);
+                    }
+                    let _ = logger.volume_mgr.close_file(file);
+                }
+            }
+        }
+
+        if !should_compact_on_demand(is_gpz, crate::battery::is_low_battery(), src_size, None) {
+            return logger.open_transfer_file(path);
+        }
+
+        if logger.compacting_ymd.is_some() {
+            logger.compacting_aborted = true;
+        }
+        logger.on_demand_active = true;
+        logger.on_demand_ymd = ymd_opt;
+        logger.on_demand_aborted = false;
+        src_size
+    };
+
+    let req_id = ON_DEMAND_REQ_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    ON_DEMAND_RESP.reset();
+    ON_DEMAND_REQ.signal(OnDemandReq {
+        req_id,
+        src_cpath: cpath,
+        src_cpath_len: clen,
+        snapshot_len: src_size,
+        ymd: ymd_opt.unwrap_or((0, 0, 0)),
+    });
+
+    let comp_res = loop {
+        let resp = ON_DEMAND_RESP.wait().await;
+        if resp.req_id == req_id {
+            break resp.result;
+        }
+    };
+
+    match comp_res {
+        Ok(out_size) => {
+            let mut guard = SD_LOGGER.lock().await;
+            let logger = guard.as_mut()?;
+            if let Ok(file) =
+                logger
+                    .volume_mgr
+                    .open_file_in_dir(logger.root_dir, SD_DL_TMP_FAT, Mode::ReadOnly)
+            {
+                if logger.volume_mgr.file_length(file).ok() == Some(out_size) {
+                    logger.dl_cache = Some(DlCacheEntry {
+                        src_cpath: cpath,
+                        src_cpath_len: clen,
+                        ymd: ymd_opt,
+                        src_size,
+                        out_size,
+                    });
+                    logger.transfer.open_file = Some(file);
+                    logger.transfer.open_ymd = ymd_opt;
+                    return Some(out_size);
+                }
+                let _ = logger.volume_mgr.close_file(file);
+            }
+            logger.open_transfer_file(path)
+        }
+        Err(e) => {
+            defmt::warn!(
+                "SD on-demand GPSL0 failed ({:?}), falling back to raw GPZ",
+                defmt::Debug2Format(&e)
+            );
+            open_file(path).await
+        }
+    }
+}
+
 pub async fn read_file(offset: u32, out: &mut [u8]) -> Result<usize, ()> {
     let mut logger = SD_LOGGER.lock().await;
     let Some(logger) = logger.as_mut() else {
@@ -273,6 +474,9 @@ pub async fn reset_transfer_state() {
         let _ = logger.close_transfer_file();
         logger.finish_listing();
         logger.transfer.open_ymd = None;
+        if logger.on_demand_active {
+            logger.on_demand_aborted = true;
+        }
     }
 }
 
@@ -382,6 +586,7 @@ fn create_logger(
 
     let _ = volume_mgr.delete_file_in_dir(root_dir, "_COMP.PAY");
     let _ = volume_mgr.delete_file_in_dir(root_dir, "_COMP.OUT");
+    let _ = volume_mgr.delete_file_in_dir(root_dir, SD_DL_TMP_FAT);
 
     let _ = volume_mgr.device(|sd| {
         sd.spi(|spi| {
@@ -412,6 +617,7 @@ fn rebuild_logger(usb_card: UsbSdCard) -> Option<SdLogger> {
 
     let _ = volume_mgr.delete_file_in_dir(root_dir, "_COMP.PAY");
     let _ = volume_mgr.delete_file_in_dir(root_dir, "_COMP.OUT");
+    let _ = volume_mgr.delete_file_in_dir(root_dir, SD_DL_TMP_FAT);
 
     let _ = volume_mgr.device(|sd| {
         sd.spi(|spi| {
@@ -470,6 +676,10 @@ struct SdLogger {
     last_nrf_timestamp: u32,
     compacting_ymd: Option<(u16, u8, u8)>,
     compacting_aborted: bool,
+    dl_cache: Option<DlCacheEntry>,
+    on_demand_active: bool,
+    on_demand_ymd: Option<(u16, u8, u8)>,
+    on_demand_aborted: bool,
     transfer: TransferState,
     init_frequency: spim::Frequency,
     run_frequency: spim::Frequency,
@@ -497,6 +707,10 @@ impl SdLogger {
             last_nrf_timestamp: 0,
             compacting_ymd: None,
             compacting_aborted: false,
+            dl_cache: None,
+            on_demand_active: false,
+            on_demand_ymd: None,
+            on_demand_aborted: false,
             transfer: TransferState::new(),
             init_frequency,
             run_frequency,
@@ -515,6 +729,9 @@ impl SdLogger {
         if let Some(file) = self.transfer.open_file.take() {
             let _ = self.volume_mgr.close_file(file);
         }
+        self.on_demand_aborted = true;
+        self.dl_cache = None;
+        let _ = self.volume_mgr.delete_file_in_dir(self.root_dir, SD_DL_TMP_FAT);
         self.finish_listing();
         let _ = self.volume_mgr.close_dir(self.root_dir);
         let _ = self.volume_mgr.close_volume(self.volume);
@@ -931,11 +1148,20 @@ impl SdLogger {
         }
 
         let deleting_current = dir_path.is_empty() && self.is_current_log_file(file_name);
-        if let Some(ymd) = parse_ymd_from_path(trimmed.as_bytes()) {
+        let parsed_ymd = parse_ymd_from_path(trimmed.as_bytes());
+        if let Some(ymd) = parsed_ymd {
             if self.compacting_ymd == Some(ymd) {
                 self.compacting_aborted = true;
             }
+            if self.on_demand_ymd == Some(ymd) {
+                self.on_demand_aborted = true;
+            }
         }
+        let invalidate_cache = self.dl_cache.as_ref().map_or(false, |c| {
+            let match_path = core::str::from_utf8(&c.src_cpath[..c.src_cpath_len])
+                .map_or(false, |s| s.trim_matches('/').eq_ignore_ascii_case(trimmed));
+            match_path || (parsed_ymd.is_some() && c.ymd == parsed_ymd)
+        });
         self.close_current_file();
 
         let (dir, is_root) = match self.open_dir_from_path(dir_path.as_bytes()) {
@@ -965,6 +1191,10 @@ impl SdLogger {
             .volume_mgr
             .delete_file_in_dir(dir, file_name)
             .is_ok();
+        if ok && invalidate_cache {
+            self.dl_cache = None;
+            let _ = self.volume_mgr.delete_file_in_dir(self.root_dir, SD_DL_TMP_FAT);
+        }
         if ok && deleting_current {
             self.cache_len = 0;
             self.cache_dirty = false;
@@ -1248,7 +1478,20 @@ fn parse_ymd_from_path(path: &[u8]) -> Option<(u16, u8, u8)> {
     Some((y, m as u8, d as u8))
 }
 
-struct SdCompactFs;
+struct SdCompactFs {
+    on_demand: bool,
+}
+
+impl SdCompactFs {
+    #[inline]
+    fn is_aborted(&self, logger: &SdLogger) -> bool {
+        if self.on_demand {
+            logger.on_demand_aborted
+        } else {
+            logger.compacting_aborted
+        }
+    }
+}
 
 impl CompactFs for SdCompactFs {
     async fn read_chunk(
@@ -1259,7 +1502,7 @@ impl CompactFs for SdCompactFs {
     ) -> Result<usize, NorError> {
         let mut guard = SD_LOGGER.lock().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
-        if logger.compacting_aborted {
+        if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
         let (dir_path, file_name) = split_cstr_dir_and_name(path_cstr)?;
@@ -1300,7 +1543,7 @@ impl CompactFs for SdCompactFs {
     ) -> Result<R, NorError> {
         let mut guard = SD_LOGGER.lock().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
-        if logger.compacting_aborted {
+        if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
         let (dir_path, file_name) = split_cstr_dir_and_name(path_cstr)?;
@@ -1338,7 +1581,7 @@ impl CompactFs for SdCompactFs {
     async fn write_new_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
         let mut guard = SD_LOGGER.lock().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
-        if logger.compacting_aborted {
+        if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
         let (dir_path, file_name) = split_cstr_dir_and_name(path_cstr)?;
@@ -1505,6 +1748,106 @@ impl CompactFs for SdCompactFs {
         Ok(())
     }
 
+    async fn finalize_snapshot(
+        &mut self,
+        tmp_out_cstr: &[u8],
+        dst_tmp_cstr: &[u8],
+        tmp_pay_cstr: &[u8],
+    ) -> Result<(), NorError> {
+        let mut guard = SD_LOGGER.lock().await;
+        let logger = guard.as_mut().ok_or(NorError::Aborted)?;
+        if self.is_aborted(logger) {
+            return Err(NorError::Aborted);
+        }
+        let _ = logger.flush_cache();
+        logger.close_current_file();
+
+        let (tmp_out_dir_path, tmp_out_name) = split_cstr_dir_and_name(tmp_out_cstr)?;
+        let (dst_dir_path, dst_name) = split_cstr_dir_and_name(dst_tmp_cstr)?;
+
+        let (tmp_dir, tmp_is_root) = logger
+            .open_dir_from_path(tmp_out_dir_path.as_bytes())
+            .map_err(|_| NorError::NotFound)?;
+        let tmp_file = match logger
+            .volume_mgr
+            .open_file_in_dir(tmp_dir, tmp_out_name, Mode::ReadOnly)
+        {
+            Ok(file) => file,
+            Err(_) => {
+                logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+                return Err(NorError::NotFound);
+            }
+        };
+        let total_len = logger.volume_mgr.file_length(tmp_file).unwrap_or(0);
+
+        let (dst_dir, dst_is_root) = match logger.open_dir_from_path(dst_dir_path.as_bytes()) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = logger.volume_mgr.close_file(tmp_file);
+                logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+                return Err(NorError::BusError);
+            }
+        };
+
+        let _ = logger.volume_mgr.delete_file_in_dir(dst_dir, dst_name);
+        let dst_file = match logger.volume_mgr.open_file_in_dir(
+            dst_dir,
+            dst_name,
+            Mode::ReadWriteCreateOrTruncate,
+        ) {
+            Ok(file) => file,
+            Err(_) => {
+                logger.close_dir_if_needed(dst_dir, dst_is_root);
+                let _ = logger.volume_mgr.close_file(tmp_file);
+                logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+                return Err(NorError::BusError);
+            }
+        };
+
+        let mut buf = [0u8; 512];
+        let mut copied = 0u32;
+        let mut copy_ok = true;
+        loop {
+            match logger.volume_mgr.read(tmp_file, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if logger.volume_mgr.write(dst_file, &buf[..n]).is_err() {
+                        copy_ok = false;
+                        break;
+                    }
+                    copied = copied.saturating_add(n as u32);
+                }
+                Err(_) => {
+                    copy_ok = false;
+                    break;
+                }
+            }
+        }
+        let flush_ok =
+            copy_ok && copied == total_len && logger.volume_mgr.flush_file(dst_file).is_ok();
+        let _ = logger.volume_mgr.close_file(dst_file);
+        let _ = logger.volume_mgr.close_file(tmp_file);
+
+        if !flush_ok {
+            let _ = logger.volume_mgr.delete_file_in_dir(dst_dir, dst_name);
+            logger.close_dir_if_needed(dst_dir, dst_is_root);
+            logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+            return Err(NorError::BusError);
+        }
+
+        logger.close_dir_if_needed(dst_dir, dst_is_root);
+        let _ = logger.volume_mgr.delete_file_in_dir(tmp_dir, tmp_out_name);
+        logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+
+        if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
+            if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
+                let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+                logger.close_dir_if_needed(pay_dir, pay_is_root);
+            }
+        }
+        Ok(())
+    }
+
     async fn remove_empty_source(
         &mut self,
         src_cstr: &[u8],
@@ -1520,20 +1863,87 @@ impl CompactFs for SdCompactFs {
     }
 }
 
+async fn run_on_demand_job(
+    req: OnDemandReq,
+    encoder: &mut StreamingEncoderV3,
+    stage_buf: &mut [u8; 4096],
+) {
+    let t0 = Instant::now();
+    let mut fs = SdCompactFs { on_demand: true };
+    let res = compact_gpz_snapshot_to_tmp(
+        &mut fs,
+        encoder,
+        stage_buf,
+        &req.src_cpath[..req.src_cpath_len + 1],
+        COMP_DL_TMP,
+        req.snapshot_len,
+        req.ymd.0,
+        req.ymd.1,
+        req.ymd.2,
+    )
+    .await;
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    {
+        let mut guard = SD_LOGGER.lock().await;
+        if let Some(logger) = guard.as_mut() {
+            logger.on_demand_active = false;
+            logger.on_demand_ymd = None;
+            logger.on_demand_aborted = false;
+        }
+    }
+
+    match &res {
+        Ok(stats) => {
+            defmt::info!(
+                "SD on-demand GPSL0 v3: {} pts, {}B -> {}B in {}ms (yields={})",
+                stats.n_points,
+                stats.gpz_bytes,
+                stats.gpsl0_bytes,
+                elapsed_ms,
+                stats.yields
+            );
+        }
+        Err(e) => {
+            defmt::warn!(
+                "SD on-demand GPSL0 v3 failed in {}ms: {:?}",
+                elapsed_ms,
+                defmt::Debug2Format(e)
+            );
+        }
+    }
+
+    ON_DEMAND_RESP.signal(OnDemandResp {
+        req_id: req.req_id,
+        result: res.map(|s| s.gpsl0_bytes),
+    });
+}
+
 /// Background task on `board-v1`: converts completed prior-day `.gpz` tracks to `.gl0`
-/// (FAT 8.3 GPSL0 v3) with cooperative async yielding.
+/// (FAT 8.3 GPSL0 v3) and serves high-priority on-demand download snapshots with cooperative async yielding.
 #[embassy_executor::task]
 pub async fn compaction_task() {
     let encoder = GPSL0_ENCODER.take();
     let stage_buf = COMPACT_STAGE_BUF.take();
-    let mut fs = SdCompactFs;
+    let mut fs = SdCompactFs { on_demand: false };
     let mut failed_after_ymd: Option<(u16, u8, u8)> = None;
     let mut last_today_packed: u32 = 0;
 
     loop {
-        COMPACT_SIGNAL.wait().await;
+        match select(ON_DEMAND_REQ.wait(), COMPACT_SIGNAL.wait()).await {
+            Either::First(req) => {
+                run_on_demand_job(req, encoder, stage_buf).await;
+                continue;
+            }
+            Either::Second(()) => {}
+        }
 
         loop {
+            if let Some(req) = ON_DEMAND_REQ.try_take() {
+                run_on_demand_job(req, encoder, stage_buf).await;
+                continue;
+            }
+
             let today_packed = TODAY_YMD_PACKED.load(AtomicOrdering::Relaxed);
             let Some(today) = unpack_ymd(today_packed) else {
                 break;
@@ -1579,7 +1989,9 @@ pub async fn compaction_task() {
             };
 
             defmt::info!("Compacting SD {:04}-{:02}-{:02}.gpz -> .gl0", y, m, d);
+            let t0 = Instant::now();
             let res = compact_gpz_file_with_ext(&mut fs, encoder, stage_buf, y, m, d, b"gl0").await;
+            let elapsed_ms = t0.elapsed().as_millis();
 
             {
                 let mut guard = SD_LOGGER.lock().await;
@@ -1592,13 +2004,14 @@ pub async fn compaction_task() {
             match res {
                 Ok(stats) => {
                     defmt::info!(
-                        "SD GPSL0 v3 compacted {:04}-{:02}-{:02}: {} pts, {}B -> {}B (yields={})",
+                        "SD GPSL0 v3 compacted {:04}-{:02}-{:02}: {} pts, {}B -> {}B in {}ms (yields={})",
                         stats.year,
                         stats.month,
                         stats.day,
                         stats.n_points,
                         stats.gpz_bytes,
                         stats.gpsl0_bytes,
+                        elapsed_ms,
                         stats.yields
                     );
                 }
@@ -1608,7 +2021,12 @@ pub async fn compaction_task() {
                 }
                 Err(NorError::Aborted) => {
                     defmt::debug!("SD GPSL0 compaction aborted/preempted; will retry later");
-                    Timer::after_secs(5).await;
+                    match select(ON_DEMAND_REQ.wait(), Timer::after_secs(5)).await {
+                        Either::First(req) => {
+                            run_on_demand_job(req, encoder, stage_buf).await;
+                        }
+                        Either::Second(()) => {}
+                    }
                 }
                 Err(e) => {
                     defmt::warn!(

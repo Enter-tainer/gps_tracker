@@ -13,8 +13,37 @@ use super::nor_w25q128::NorError;
 
 pub const COMP_PAY_TMP: &[u8] = b"/_comp.pay\0";
 pub const COMP_OUT_TMP: &[u8] = b"/_comp.out\0";
+pub const COMP_DL_TMP: &[u8] = b"/_dl.gl0\0";
+pub const ON_DEMAND_MIN_GPZ_BYTES: u32 = 2048;
+pub const ON_DEMAND_MIN_FREE_BYTES: u32 = 64 * 1024;
 const MAX_COMPACT_BLOCKS: usize = 32;
 const YIELD_EVERY_ENCODED_POINTS: u32 = 32;
+
+#[inline]
+pub const fn required_free_bytes_for_snapshot(snapshot_len: u32) -> u32 {
+    let half = snapshot_len / 2;
+    if half > ON_DEMAND_MIN_FREE_BYTES {
+        half
+    } else {
+        ON_DEMAND_MIN_FREE_BYTES
+    }
+}
+
+#[inline]
+pub const fn should_compact_on_demand(
+    is_gpz: bool,
+    low_battery: bool,
+    snapshot_len: u32,
+    free_bytes: Option<u32>,
+) -> bool {
+    if !is_gpz || low_battery || snapshot_len < ON_DEMAND_MIN_GPZ_BYTES {
+        return false;
+    }
+    match free_bytes {
+        Some(free) => free >= required_free_bytes_for_snapshot(snapshot_len),
+        None => true,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactStats {
@@ -47,6 +76,12 @@ pub trait CompactFs {
         year: u16,
         month: u8,
         day: u8,
+    ) -> Result<(), NorError>;
+    async fn finalize_snapshot(
+        &mut self,
+        tmp_out_cstr: &[u8],
+        dst_tmp_cstr: &[u8],
+        tmp_pay_cstr: &[u8],
     ) -> Result<(), NorError>;
     async fn remove_empty_source(
         &mut self,
@@ -119,45 +154,47 @@ pub async fn compact_gpz_file<F: CompactFs>(
     compact_gpz_file_with_ext(fs, encoder, stage_buf, year, month, day, b"gpsl0").await
 }
 
-/// Compact `/YYYY/MM/YYYYMMDD.gpz` into `/YYYY/MM/YYYYMMDD.<dst_ext>` using caller's `.bss`
-/// `StreamingEncoderV3` and 4 KiB staging buffer (`gpsl0` on LittleFS v2, 8.3 `gl0` on FAT32 v1).
-pub async fn compact_gpz_file_with_ext<F: CompactFs>(
+enum PrefixEncodeOutcome {
+    Empty,
+    Encoded {
+        n_points: u32,
+        gpsl0_bytes: u32,
+        yields: u32,
+    },
+}
+
+async fn cleanup_tmp_files<F: CompactFs>(fs: &mut F) {
+    let _ = fs.remove(COMP_PAY_TMP).await;
+    let _ = fs.remove(COMP_OUT_TMP).await;
+}
+
+/// Encode a frozen `[0, snapshot_len)` prefix of `src` into `COMP_OUT_TMP` without
+/// touching `src` or any sibling file.
+async fn encode_gpz_prefix_to_tmp<F: CompactFs>(
     fs: &mut F,
     encoder: &mut StreamingEncoderV3,
     stage_buf: &mut [u8; 4096],
-    year: u16,
-    month: u8,
-    day: u8,
-    dst_ext: &[u8],
-) -> Result<CompactStats, NorError> {
-    let mut src_buf = [0u8; 32];
-    let src_len = format_track_cpath(year, month, day, b"gpz", &mut src_buf);
-    let src = &src_buf[..src_len + 1];
-
-    let mut dst_buf = [0u8; 36];
-    let dst_len = format_track_cpath(year, month, day, dst_ext, &mut dst_buf);
-    let dst = &dst_buf[..dst_len + 1];
-
-    if fs.file_size(dst).await.is_some() {
-        return Err(NorError::AlreadyExists);
-    }
-
-    let gpz_bytes = fs.file_size(src).await.ok_or(NorError::NotFound)?;
+    src: &[u8],
+    snapshot_len: u32,
+) -> Result<PrefixEncodeOutcome, NorError> {
     let mut yields: u32 = 0;
 
-    // --- Pass 1: QuantumScanner (stream 256 B chunks) ---
+    // --- Pass 1: QuantumScanner (stream 256 B chunks up to snapshot_len) ---
     let mut scanner = QuantumScanner::new();
     let mut decoder = GpzStreamDecoder::new();
     let mut chunk = [0u8; 256];
     let mut offset: u32 = 0;
 
-    loop {
-        let n = fs.read_chunk(src, offset, &mut chunk).await?;
+    while offset < snapshot_len {
+        let remaining = (snapshot_len - offset) as usize;
+        let to_read = remaining.min(chunk.len());
+        let n = fs.read_chunk(src, offset, &mut chunk[..to_read]).await?;
         if n == 0 {
-            break;
+            return Err(NorError::Aborted);
         }
-        offset += n as u32;
-        for &b in &chunk[..n] {
+        let take = n.min(remaining);
+        offset += take as u32;
+        for &b in &chunk[..take] {
             if let Some(pt) = decoder.push_byte(b) {
                 scanner.push_point(
                     pt.timestamp as i32,
@@ -173,17 +210,8 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
 
     let n_points = scanner.n_points();
     if n_points == 0 {
-        if gpz_bytes == 0 {
-            fs.remove_empty_source(src, year, month, day).await?;
-            return Ok(CompactStats {
-                year,
-                month,
-                day,
-                n_points: 0,
-                gpz_bytes,
-                gpsl0_bytes: 0,
-                yields,
-            });
+        if snapshot_len == 0 {
+            return Ok(PrefixEncodeOutcome::Empty);
         }
         return Err(NorError::FsCorrupt(-84));
     }
@@ -194,8 +222,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
         return Err(NorError::FsCorrupt(-22));
     }
 
-    let _ = fs.remove(COMP_PAY_TMP).await;
-    let _ = fs.remove(COMP_OUT_TMP).await;
+    cleanup_tmp_files(fs).await;
     fs.write_new_bytes(COMP_PAY_TMP, &[]).await?;
 
     let mut entries = [Gpsl0BlockEntry {
@@ -212,8 +239,10 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
     decoder.reset();
     offset = 0;
 
-    loop {
-        let n = match fs.read_chunk(src, offset, &mut chunk).await {
+    while offset < snapshot_len {
+        let remaining = (snapshot_len - offset) as usize;
+        let to_read = remaining.min(chunk.len());
+        let n = match fs.read_chunk(src, offset, &mut chunk[..to_read]).await {
             Ok(n) => n,
             Err(e) => {
                 let _ = fs.remove(COMP_PAY_TMP).await;
@@ -221,12 +250,14 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
             }
         };
         if n == 0 {
-            break;
+            let _ = fs.remove(COMP_PAY_TMP).await;
+            return Err(NorError::Aborted);
         }
-        offset += n as u32;
+        let take = n.min(remaining);
+        offset += take as u32;
 
         let mut pos = 0usize;
-        while pos < n {
+        while pos < take {
             let session_res = fs
                 .with_append_session(COMP_PAY_TMP, |flush| -> Result<(), NorError> {
                     let mut sink = StageSink {
@@ -235,7 +266,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
                         flush,
                     };
                     let mut encoded_in_batch: u32 = 0;
-                    while pos < n {
+                    while pos < take {
                         let b = chunk[pos];
                         pos += 1;
                         if let Some(pt) = decoder.push_byte(b) {
@@ -277,7 +308,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
                 }
             }
 
-            if pos < n {
+            if pos < take {
                 fs.yield_now().await;
                 yields += 1;
             }
@@ -318,7 +349,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
         }
     }
 
-    // --- Pass 3: Assemble HeaderV2 + BlockIndexV2 + payload -> /_comp.out -> atomic finalize ---
+    // --- Pass 3: Assemble HeaderV2 + BlockIndexV2 + payload -> /_comp.out ---
     let mut hdr = encoder.make_header(&entries[..n_entries]);
     let mut hdr_buf = [0u8; 832];
     let mut hdr_sink = SliceSink::new(&mut hdr_buf);
@@ -328,8 +359,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
     }
 
     if let Err(e) = fs.write_new_bytes(COMP_OUT_TMP, hdr_sink.written()).await {
-        let _ = fs.remove(COMP_PAY_TMP).await;
-        let _ = fs.remove(COMP_OUT_TMP).await;
+        cleanup_tmp_files(fs).await;
         return Err(e);
     }
 
@@ -338,8 +368,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
         let n = match fs.read_chunk(COMP_PAY_TMP, pay_off, stage_buf).await {
             Ok(n) => n,
             Err(e) => {
-                let _ = fs.remove(COMP_PAY_TMP).await;
-                let _ = fs.remove(COMP_OUT_TMP).await;
+                cleanup_tmp_files(fs).await;
                 return Err(e);
             }
         };
@@ -353,8 +382,7 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
         match append_res {
             Ok(Ok(())) => {}
             Ok(Err(e)) | Err(e) => {
-                let _ = fs.remove(COMP_PAY_TMP).await;
-                let _ = fs.remove(COMP_OUT_TMP).await;
+                cleanup_tmp_files(fs).await;
                 return Err(e);
             }
         }
@@ -363,13 +391,63 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
     }
 
     let gpsl0_bytes = hdr_sink.written().len() as u32 + pay_off;
+    Ok(PrefixEncodeOutcome::Encoded {
+        n_points,
+        gpsl0_bytes,
+        yields,
+    })
+}
+
+/// Compact `/YYYY/MM/YYYYMMDD.gpz` into `/YYYY/MM/YYYYMMDD.<dst_ext>` using caller's `.bss`
+/// `StreamingEncoderV3` and 4 KiB staging buffer (`gpsl0` on LittleFS v2, 8.3 `gl0` on FAT32 v1).
+pub async fn compact_gpz_file_with_ext<F: CompactFs>(
+    fs: &mut F,
+    encoder: &mut StreamingEncoderV3,
+    stage_buf: &mut [u8; 4096],
+    year: u16,
+    month: u8,
+    day: u8,
+    dst_ext: &[u8],
+) -> Result<CompactStats, NorError> {
+    let mut src_buf = [0u8; 32];
+    let src_len = format_track_cpath(year, month, day, b"gpz", &mut src_buf);
+    let src = &src_buf[..src_len + 1];
+
+    let mut dst_buf = [0u8; 36];
+    let dst_len = format_track_cpath(year, month, day, dst_ext, &mut dst_buf);
+    let dst = &dst_buf[..dst_len + 1];
+
+    if fs.file_size(dst).await.is_some() {
+        return Err(NorError::AlreadyExists);
+    }
+
+    let gpz_bytes = fs.file_size(src).await.ok_or(NorError::NotFound)?;
+    let (n_points, gpsl0_bytes, yields) =
+        match encode_gpz_prefix_to_tmp(fs, encoder, stage_buf, src, gpz_bytes).await? {
+            PrefixEncodeOutcome::Empty => {
+                fs.remove_empty_source(src, year, month, day).await?;
+                return Ok(CompactStats {
+                    year,
+                    month,
+                    day,
+                    n_points: 0,
+                    gpz_bytes,
+                    gpsl0_bytes: 0,
+                    yields: 0,
+                });
+            }
+            PrefixEncodeOutcome::Encoded {
+                n_points,
+                gpsl0_bytes,
+                yields,
+            } => (n_points, gpsl0_bytes, yields),
+        };
 
     if let Err(e) = fs
         .finalize_compaction(src, dst, COMP_OUT_TMP, COMP_PAY_TMP, year, month, day)
         .await
     {
-        let _ = fs.remove(COMP_PAY_TMP).await;
-        let _ = fs.remove(COMP_OUT_TMP).await;
+        cleanup_tmp_files(fs).await;
         return Err(e);
     }
 
@@ -379,6 +457,48 @@ pub async fn compact_gpz_file_with_ext<F: CompactFs>(
         day,
         n_points,
         gpz_bytes,
+        gpsl0_bytes,
+        yields,
+    })
+}
+
+/// Compact a frozen `[0, snapshot_len)` prefix of `src_cstr` into temporary `dst_tmp_cstr`
+/// without checking siblings or removing `src_cstr`.
+pub async fn compact_gpz_snapshot_to_tmp<F: CompactFs>(
+    fs: &mut F,
+    encoder: &mut StreamingEncoderV3,
+    stage_buf: &mut [u8; 4096],
+    src_cstr: &[u8],
+    dst_tmp_cstr: &[u8],
+    snapshot_len: u32,
+    year: u16,
+    month: u8,
+    day: u8,
+) -> Result<CompactStats, NorError> {
+    let (n_points, gpsl0_bytes, yields) =
+        match encode_gpz_prefix_to_tmp(fs, encoder, stage_buf, src_cstr, snapshot_len).await? {
+            PrefixEncodeOutcome::Empty => return Err(NorError::FsCorrupt(-84)),
+            PrefixEncodeOutcome::Encoded {
+                n_points,
+                gpsl0_bytes,
+                yields,
+            } => (n_points, gpsl0_bytes, yields),
+        };
+
+    if let Err(e) = fs
+        .finalize_snapshot(COMP_OUT_TMP, dst_tmp_cstr, COMP_PAY_TMP)
+        .await
+    {
+        cleanup_tmp_files(fs).await;
+        return Err(e);
+    }
+
+    Ok(CompactStats {
+        year,
+        month,
+        day,
+        n_points,
+        gpz_bytes: snapshot_len,
         gpsl0_bytes,
         yields,
     })

@@ -755,7 +755,7 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
       stmts,
       env.TRACKS_DB,
       parsedMeta.visitedRegions,
-      true
+      false
     );
   }
 

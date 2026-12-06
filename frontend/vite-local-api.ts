@@ -1339,10 +1339,18 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
             for (const [rid, cellCount, firstTs, lastTs] of validTrackRegions) {
               filteredTR.push([rid, trackId, cellCount, firstTs, lastTs]);
             }
+            let nextVisitedRegions = reg.visitedRegions;
+            if (Array.isArray(parsedMeta.visitedRegions)) {
+              const merged = new Map(
+                reg.visitedRegions.map((r) => [r.rid, r])
+              );
+              for (const r of parsedMeta.visitedRegions) {
+                merged.set(r.rid, r);
+              }
+              nextVisitedRegions = Array.from(merged.values());
+            }
             saveLocalRegions(dataDir, {
-              visitedRegions: Array.isArray(parsedMeta.visitedRegions)
-                ? parsedMeta.visitedRegions
-                : reg.visitedRegions,
+              visitedRegions: nextVisitedRegions,
               trackRegions: filteredTR
             });
           }

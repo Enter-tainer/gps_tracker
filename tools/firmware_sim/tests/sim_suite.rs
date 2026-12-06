@@ -4,7 +4,7 @@ use core::task::{Context, Poll};
 use std::collections::HashMap;
 
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
-use gpsl0_core::stream::StreamingEncoderV3;
+use gpsl0_core::stream::{encode_v3_streaming_to_vec, QuantumScanner, StreamV3Options, StreamingEncoderV3};
 use gpsl0_core::MODEL_ID_V3;
 
 use firmware_sim::battery::calc::{adc_raw_to_mv, estimate_battery_level, LowBatteryGuard};
@@ -32,7 +32,10 @@ use firmware_sim::gnss::state_machine::{SleepReason, SmAction, SmCore, SmState};
 use firmware_sim::imu::filter::{MotionEvent, MotionFilter};
 use firmware_sim::imu::lis2dw12::{bits, reg, Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_WHO_AM_I};
 use firmware_sim::power_core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
-use firmware_sim::storage::gpsl0_compact::{compact_gpz_file, compact_gpz_file_with_ext, CompactFs};
+use firmware_sim::storage::gpsl0_compact::{
+    compact_gpz_file, compact_gpz_file_with_ext, compact_gpz_snapshot_to_tmp,
+    required_free_bytes_for_snapshot, should_compact_on_demand, CompactFs, COMP_DL_TMP,
+};
 use firmware_sim::storage::gpz::{
     format_track_cpath, unix_to_date, GpsDataEncoder, GpxPointInternal, GpzStreamDecoder,
     FULL_BLOCK_INTERVAL,
@@ -482,6 +485,80 @@ fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
 }
 
 #[test]
+fn test_motion_level_is_resampled_every_tick() {
+    // Regression: motion used to reach the state machine as a single `GnssCmd::Motion`
+    // edge. If that one message was dropped, `SmCore::moving` stayed true for the rest
+    // of the day and stillness sleep never fired. The GNSS task now re-samples the IMU
+    // level every tick, so replaying the same level must be idempotent — and a still
+    // device must still reach S2 60 s later.
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    assert!(!sm.is_moving());
+
+    for _ in 0..59 {
+        assert_eq!(sm.on_motion_change(false), SmAction::None);
+        assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(true, 0.0, true),
+        SmAction::PowerOffGps {
+            reason: SleepReason::Stillness,
+            next_sniff_in_s: None,
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
+
+    // Motion while asleep still has to wake immediately (level rising edge).
+    assert_eq!(
+        sm.on_motion_change(true),
+        SmAction::PowerOnGps {
+            warm_restart: false
+        }
+    );
+    assert!(sm.is_awake());
+}
+
+#[test]
+fn test_stillness_during_indoor_backoff_cancels_wakeup() {
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Sniffing);
+
+    for _ in 0..7 {
+        assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 0.0, false),
+        SmAction::PowerOffGps {
+            reason: SleepReason::IndoorNoSky,
+            next_sniff_in_s: Some(20),
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
+    assert_eq!(sm.sleep_sniff_countdown_s, Some(20));
+    assert!(sm.is_moving());
+
+    // Simulate `apply_motion_level` running before `advance_sleep_elapsed_s` when the
+    // 20 s backoff expires after the device became still in a bag.
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    assert_eq!(sm.advance_sleep_elapsed_s(20), SmAction::None);
+    assert!(!sm.is_awake());
+    assert_eq!(sm.state, SmState::S2Sleep);
+    assert_eq!(sm.sleep_sniff_countdown_s, None);
+
+    assert_eq!(
+        sm.on_motion_change(true),
+        SmAction::PowerOnGps {
+            warm_restart: false
+        }
+    );
+    assert!(sm.is_awake());
+}
+
+#[test]
 fn test_gnss_tracking_debounces_single_second_fix_blip() {
     let mut sm = SmCore::new(&L76K_CAPS);
     assert_eq!(sm.tick_1s(true, 10.0, true), SmAction::None);
@@ -817,6 +894,7 @@ struct SimCompactEnv<'a> {
     bus: &'a mut SimNorFlash,
     lock_after_reads: Option<u32>,
     abort_after_reads: Option<u32>,
+    append_after_reads: Option<(u32, &'static [u8], Vec<u8>)>,
     aborted: bool,
     reads_seen: u32,
 }
@@ -837,6 +915,15 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         if let Some(limit) = self.abort_after_reads {
             if self.reads_seen >= limit {
                 self.aborted = true;
+            }
+        }
+        if let Some((trigger_read, target_path, extra_bytes)) = self.append_after_reads.take() {
+            if self.reads_seen >= trigger_read {
+                self.lfs
+                    .as_mut()
+                    .append_bytes(self.bus, target_path, &extra_bytes)?;
+            } else {
+                self.append_after_reads = Some((trigger_read, target_path, extra_bytes));
             }
         }
         let res = self.lfs.as_mut().read_file_chunk(self.bus, path_cstr, offset, out);
@@ -908,6 +995,25 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
             Ok(()) | Err(NorError::NotFound) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    async fn finalize_snapshot(
+        &mut self,
+        tmp_out_cstr: &[u8],
+        dst_tmp_cstr: &[u8],
+        tmp_pay_cstr: &[u8],
+    ) -> Result<(), NorError> {
+        if self.aborted {
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            return Err(NorError::Aborted);
+        }
+        let _ = self.lfs.as_mut().remove_path(self.bus, dst_tmp_cstr);
+        self.lfs
+            .as_mut()
+            .rename_path(self.bus, tmp_out_cstr, dst_tmp_cstr)?;
+        let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+        Ok(())
     }
 
     async fn remove_empty_source(
@@ -1103,6 +1209,7 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
             bus: &mut bus,
             lock_after_reads: None,
             abort_after_reads: None,
+            append_after_reads: None,
             aborted: false,
             reads_seen: 0,
         };
@@ -1181,6 +1288,7 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
             bus: &mut bus,
             lock_after_reads: Some(pass1_reads + 2),
             abort_after_reads: None,
+            append_after_reads: None,
             aborted: false,
             reads_seen: 0,
         };
@@ -1237,6 +1345,7 @@ fn test_compaction_preempted_aborts_and_cleans_temp_files() {
             bus: &mut bus,
             lock_after_reads: None,
             abort_after_reads: Some(pass1_reads + 2),
+            append_after_reads: None,
             aborted: false,
             reads_seen: 0,
         };
@@ -1300,6 +1409,7 @@ fn test_rollover_gpz_to_gl0_fat32_extension() {
         bus: &mut bus,
         lock_after_reads: None,
         abort_after_reads: None,
+        append_after_reads: None,
         aborted: false,
         reads_seen: 0,
     };
@@ -1564,6 +1674,132 @@ fn test_lc76g_epo_record_validation_and_svid_mapping() {
     );
 }
 
+// =========================================================================
+// 10. TECH-116: On-Demand GPZ -> GPSL0 v3 Snapshot Compaction & Degradation
+// =========================================================================
+
+fn generate_gpz_track(
+    start_ts: u32,
+    count: u32,
+) -> (Vec<u8>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+    let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
+    let mut gpz = Vec::new();
+    let mut t = Vec::with_capacity(count as usize);
+    let mut lat = Vec::with_capacity(count as usize);
+    let mut lon = Vec::with_capacity(count as usize);
+    let mut alt = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let ts = start_ts + i;
+        let la = 31.23040 + (i as f64) * 0.00004;
+        let lo = 121.47370 - (i as f64) * 0.00003;
+        let al = 18.0 + ((i % 25) as f32) * 0.2;
+        let pt = GpxPointInternal::from_raw(ts, la, lo, al);
+        t.push(pt.timestamp as i32);
+        lat.push(pt.latitude_scaled_1e5 * 100);
+        lon.push(pt.longitude_scaled_1e5 * 100);
+        alt.push(pt.altitude_m_scaled_1e1);
+        let n = enc.encode(pt);
+        gpz.extend_from_slice(&enc.buffer()[..n]);
+    }
+    (gpz, t, lat, lon, alt)
+}
+
+fn reference_gpsl0_v3(t: &[i32], lat: &[i32], lon: &[i32], alt: &[i32]) -> Vec<u8> {
+    let mut scanner = QuantumScanner::new();
+    for i in 0..t.len() {
+        scanner.push_point(t[i], lat[i], lon[i], alt[i]);
+    }
+    let opts = StreamV3Options::from_scan(&scanner);
+    encode_v3_streaming_to_vec(t, lat, lon, alt, &opts).unwrap()
+}
+
+#[test]
+fn test_on_demand_snapshot_compaction_byte_exact_vs_gpsl0_core() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let (gpz_bytes, t, lat, lon, alt) = generate_gpz_track(1_796_515_200, 2_400);
+    assert!(gpz_bytes.len() >= 2048);
+
+    let src_path = b"/2026/12/20261206.gpz\0";
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 12).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, src_path, &gpz_bytes)
+        .unwrap();
+
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut stage_buf = [0u8; 4096];
+    let stats = {
+        let mut env = SimCompactEnv {
+            lfs: lfs_box.as_mut(),
+            bus: &mut bus,
+            lock_after_reads: None,
+            abort_after_reads: None,
+            append_after_reads: None,
+            aborted: false,
+            reads_seen: 0,
+        };
+        pollster::block_on(compact_gpz_snapshot_to_tmp(
+            &mut env,
+            &mut encoder,
+            &mut stage_buf,
+            src_path,
+            COMP_DL_TMP,
+            gpz_bytes.len() as u32,
+            2026,
+            12,
+            6,
+        ))
+        .unwrap()
+    };
+
+    assert_eq!(stats.n_points, 2_400);
+    assert_eq!(stats.gpz_bytes, gpz_bytes.len() as u32);
+    assert!(stats.gpsl0_bytes < stats.gpz_bytes);
+
+    // Original .gpz MUST remain intact; staging temps MUST be cleaned up.
+    assert_eq!(
+        lfs_box.as_mut().file_size(&mut bus, src_path),
+        Some(gpz_bytes.len() as u32)
+    );
+    assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.pay\0"));
+    assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.out\0"));
+    assert!(lfs_box.as_mut().exists(&mut bus, COMP_DL_TMP));
+
+    // /_dl.gl0 MUST be hidden from LIST_DIR on root.
+    let root0 = lfs_box
+        .as_mut()
+        .list_dir_at(&mut bus, b"/\0", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&root0.1[..root0.2], b"2026");
+    assert_eq!(
+        lfs_box.as_mut().list_dir_at(&mut bus, b"/\0", 1).unwrap(),
+        None
+    );
+
+    // Byte-for-byte identical to host gpsl0_core::encode_v3_streaming_to_vec!
+    let mut dl_blob = vec![0u8; stats.gpsl0_bytes as usize];
+    let nread = lfs_box
+        .as_mut()
+        .read_file_chunk(&mut bus, COMP_DL_TMP, 0, &mut dl_blob)
+        .unwrap();
+    assert_eq!(nread, stats.gpsl0_bytes as usize);
+    let expected_blob = reference_gpsl0_v3(&t, &lat, &lon, &alt);
+    assert_eq!(dl_blob, expected_blob);
+
+    // Remount cleans up orphaned /_dl.gl0 without touching /2026/12/20261206.gpz.
+    let mut lfs_reboot = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_reboot.as_mut().mount_or_format(&mut bus).unwrap();
+    assert!(!lfs_reboot.as_mut().exists(&mut bus, COMP_DL_TMP));
+    assert_eq!(
+        lfs_reboot.as_mut().file_size(&mut bus, src_path),
+        Some(gpz_bytes.len() as u32)
+    );
+}
+
 #[test]
 fn test_lc76g_epo_run_framer_multi_constellation() {
     let stream = [
@@ -1671,4 +1907,605 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
     assert!(verify_pair470_against_sent(&[12, 12, 12, 12], &[11, 12, 11, 12]));
     assert!(!verify_pair470_against_sent(&[12, 12, 12, 12], &[12, 0, 12, 12]));
     assert!(!verify_pair470_against_sent(&[0, 0, 0, 0], &[0, 0, 0, 0]));
+}
+
+#[test]
+fn test_on_demand_snapshot_concurrent_gps_append_mid_compaction() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    // Generate 1400-point GPZ, split cleanly at point 1200 (encoded with a single encoder).
+    let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
+    let mut prefix_gpz = Vec::new();
+    let mut suffix_gpz = Vec::new();
+    let mut prefix_t = Vec::new();
+    let mut prefix_lat = Vec::new();
+    let mut prefix_lon = Vec::new();
+    let mut prefix_alt = Vec::new();
+    for i in 0..1_400u32 {
+        let pt = GpxPointInternal::from_raw(
+            1_796_515_200u32 + i,
+            31.23040 + (i as f64) * 0.00004,
+            121.47370 - (i as f64) * 0.00003,
+            15.0 + ((i % 20) as f32) * 0.25,
+        );
+        let n = enc.encode(pt);
+        if i < 1_200 {
+            prefix_gpz.extend_from_slice(&enc.buffer()[..n]);
+            prefix_t.push(pt.timestamp as i32);
+            prefix_lat.push(pt.latitude_scaled_1e5 * 100);
+            prefix_lon.push(pt.longitude_scaled_1e5 * 100);
+            prefix_alt.push(pt.altitude_m_scaled_1e1);
+        } else {
+            suffix_gpz.extend_from_slice(&enc.buffer()[..n]);
+        }
+    }
+
+    let src_path: &'static [u8] = b"/2026/12/20261206.gpz\0";
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 12).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, src_path, &prefix_gpz)
+        .unwrap();
+
+    let snapshot_len = prefix_gpz.len() as u32;
+    let pass1_reads = snapshot_len.div_ceil(256);
+
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut stage_buf = [0u8; 4096];
+    let stats = {
+        let mut env = SimCompactEnv {
+            lfs: lfs_box.as_mut(),
+            bus: &mut bus,
+            lock_after_reads: None,
+            abort_after_reads: None,
+            append_after_reads: Some((pass1_reads + 2, src_path, suffix_gpz.clone())),
+            aborted: false,
+            reads_seen: 0,
+        };
+        pollster::block_on(compact_gpz_snapshot_to_tmp(
+            &mut env,
+            &mut encoder,
+            &mut stage_buf,
+            src_path,
+            COMP_DL_TMP,
+            snapshot_len,
+            2026,
+            12,
+            6,
+        ))
+        .unwrap()
+    };
+
+    assert_eq!(stats.n_points, 1_200);
+    let mut dl_blob = vec![0u8; stats.gpsl0_bytes as usize];
+    assert_eq!(
+        lfs_box
+            .as_mut()
+            .read_file_chunk(&mut bus, COMP_DL_TMP, 0, &mut dl_blob)
+            .unwrap(),
+        stats.gpsl0_bytes as usize
+    );
+    assert_eq!(
+        dl_blob,
+        reference_gpsl0_v3(&prefix_t, &prefix_lat, &prefix_lon, &prefix_alt)
+    );
+
+    // Live .gpz now contains all 1400 points intact!
+    let full_sz = lfs_box.as_mut().file_size(&mut bus, src_path).unwrap() as usize;
+    assert_eq!(full_sz, prefix_gpz.len() + suffix_gpz.len());
+    let mut full_gpz = vec![0u8; full_sz];
+    lfs_box
+        .as_mut()
+        .read_file_chunk(&mut bus, src_path, 0, &mut full_gpz)
+        .unwrap();
+    let mut dec = GpzStreamDecoder::new();
+    let mut decoded_count = 0usize;
+    for b in full_gpz {
+        if dec.push_byte(b).is_some() {
+            decoded_count += 1;
+        }
+    }
+    assert_eq!(decoded_count, 1_400);
+}
+
+#[test]
+fn test_on_demand_degradation_low_battery_low_space_and_small_file() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let free_empty = lfs_box.as_mut().free_bytes(&mut bus).unwrap();
+    assert!(free_empty > FLASH_TOTAL_BYTES - 64 * 1024);
+
+    assert_eq!(required_free_bytes_for_snapshot(40_000), 64 * 1024);
+    assert_eq!(required_free_bytes_for_snapshot(400_000), 200_000);
+
+    // Policy degradation matrix
+    assert!(should_compact_on_demand(
+        true,
+        false,
+        400_000,
+        Some(free_empty)
+    ));
+    assert!(!should_compact_on_demand(
+        false,
+        false,
+        400_000,
+        Some(free_empty)
+    ));
+    assert!(!should_compact_on_demand(
+        true,
+        true,
+        400_000,
+        Some(free_empty)
+    ));
+    assert!(!should_compact_on_demand(
+        true,
+        false,
+        1_500,
+        Some(free_empty)
+    ));
+    assert!(!should_compact_on_demand(
+        true,
+        false,
+        400_000,
+        Some(199_999)
+    ));
+
+    // Mid-snapshot LowBatteryWriteLocked leaves source .gpz intact and cleans temps
+    let (gpz_bytes, _, _, _, _) = generate_gpz_track(1_796_515_200, 600);
+    let src_path = b"/2026/12/20261206.gpz\0";
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 12).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, src_path, &gpz_bytes)
+        .unwrap();
+    let free_after_write = lfs_box.as_mut().free_bytes(&mut bus).unwrap();
+    assert!(free_after_write < free_empty);
+
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut stage_buf = [0u8; 4096];
+    let pass1_reads = (gpz_bytes.len() as u32).div_ceil(256);
+    let err = {
+        let mut env = SimCompactEnv {
+            lfs: lfs_box.as_mut(),
+            bus: &mut bus,
+            lock_after_reads: Some(pass1_reads + 2),
+            abort_after_reads: None,
+            append_after_reads: None,
+            aborted: false,
+            reads_seen: 0,
+        };
+        pollster::block_on(compact_gpz_snapshot_to_tmp(
+            &mut env,
+            &mut encoder,
+            &mut stage_buf,
+            src_path,
+            COMP_DL_TMP,
+            gpz_bytes.len() as u32,
+            2026,
+            12,
+            6,
+        ))
+        .unwrap_err()
+    };
+    assert_eq!(err, NorError::LowBatteryWriteLocked);
+    assert_eq!(
+        lfs_box.as_mut().file_size(&mut bus, src_path),
+        Some(gpz_bytes.len() as u32)
+    );
+    // Note: while write_locked == true, flash erases/removes are blocked; once lock clears
+    // (or on remount), orphaned /_comp.pay is cleaned up without harming source .gpz.
+    assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.out\0"));
+    assert!(!lfs_box.as_mut().exists(&mut bus, COMP_DL_TMP));
+    assert_eq!(bus.dpd_transitions, bus.wake_transitions);
+
+    bus.write_locked = false;
+    let mut lfs_reboot = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_reboot.as_mut().mount_or_format(&mut bus).unwrap();
+    assert!(!lfs_reboot.as_mut().exists(&mut bus, b"/_comp.pay\0"));
+    assert_eq!(
+        lfs_reboot.as_mut().file_size(&mut bus, src_path),
+        Some(gpz_bytes.len() as u32)
+    );
+}
+
+#[test]
+fn test_on_demand_chunked_read_and_reconnect_resume_byte_exact() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let (gpz_bytes, t, lat, lon, alt) = generate_gpz_track(1_796_515_200, 3_000);
+    let src_path = b"/2026/12/20261206.gpz\0";
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 12).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, src_path, &gpz_bytes)
+        .unwrap();
+
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut stage_buf = [0u8; 4096];
+    let stats = {
+        let mut env = SimCompactEnv {
+            lfs: lfs_box.as_mut(),
+            bus: &mut bus,
+            lock_after_reads: None,
+            abort_after_reads: None,
+            append_after_reads: None,
+            aborted: false,
+            reads_seen: 0,
+        };
+        pollster::block_on(compact_gpz_snapshot_to_tmp(
+            &mut env,
+            &mut encoder,
+            &mut stage_buf,
+            src_path,
+            COMP_DL_TMP,
+            gpz_bytes.len() as u32,
+            2026,
+            12,
+            6,
+        ))
+        .unwrap()
+    };
+
+    // Simulate BLE READ_CHUNK (237 B max) disconnecting around ~45%, then resuming on reconnect.
+    let total_sz = stats.gpsl0_bytes as usize;
+    let disconnect_at = (total_sz * 45) / 100;
+    let mut assembled = Vec::with_capacity(total_sz);
+    let mut chunk_buf = [0u8; 237];
+    while assembled.len() < disconnect_at {
+        let req = chunk_buf.len().min(total_sz - assembled.len());
+        let n = lfs_box
+            .as_mut()
+            .read_file_chunk(
+                &mut bus,
+                COMP_DL_TMP,
+                assembled.len() as u32,
+                &mut chunk_buf[..req],
+            )
+            .unwrap();
+        assert!(n > 0);
+        assembled.extend_from_slice(&chunk_buf[..n]);
+    }
+
+    // Reconnect: verify 36-byte FileHeaderV2 matches before resuming from assembled.len().
+    let mut hdr_probe = [0u8; 36];
+    assert_eq!(
+        lfs_box
+            .as_mut()
+            .read_file_chunk(&mut bus, COMP_DL_TMP, 0, &mut hdr_probe)
+            .unwrap(),
+        36
+    );
+    assert_eq!(&hdr_probe[..], &assembled[..36]);
+
+    while assembled.len() < total_sz {
+        let req = chunk_buf.len().min(total_sz - assembled.len());
+        let n = lfs_box
+            .as_mut()
+            .read_file_chunk(
+                &mut bus,
+                COMP_DL_TMP,
+                assembled.len() as u32,
+                &mut chunk_buf[..req],
+            )
+            .unwrap();
+        assert!(n > 0);
+        assembled.extend_from_slice(&chunk_buf[..n]);
+    }
+
+    assert_eq!(assembled, reference_gpsl0_v3(&t, &lat, &lon, &alt));
+}
+
+fn decode_window_frame(frame: &[u8]) -> (u32, u8, Vec<u8>) {
+    assert!(frame.len() >= 9);
+    let outer_len = u16::from_le_bytes([frame[0], frame[1]]) as usize;
+    assert_eq!(outer_len + 2, frame.len());
+    let offset = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+    let flags = frame[6];
+    let data_len = u16::from_le_bytes([frame[7], frame[8]]) as usize;
+    assert_eq!(outer_len, 7 + data_len);
+    (offset, flags, frame[9..].to_vec())
+}
+
+#[test]
+fn test_ble_read_window_parse_and_frame_roundtrip() {
+    use firmware_sim::ble_read_window::{
+        encode_read_window_frame, parse_read_window_request, ReadWindowRequest,
+        READ_WINDOW_FLAG_DONE, READ_WINDOW_MAX_FRAME_LEN,
+    };
+
+    assert_eq!(parse_read_window_request(&[]), None);
+    assert_eq!(parse_read_window_request(&[1; 9]), None);
+
+    let mut req_buf = [0u8; 10];
+    req_buf[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    req_buf[4..8].copy_from_slice(&8192u32.to_le_bytes());
+    req_buf[8..10].copy_from_slice(&235u16.to_le_bytes());
+    assert_eq!(
+        parse_read_window_request(&req_buf),
+        Some(ReadWindowRequest {
+            offset: 0x1234_5678,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        })
+    );
+
+    let mut frame = [0u8; READ_WINDOW_MAX_FRAME_LEN];
+    let payload: Vec<u8> = (0..120u8).collect();
+    let n = encode_read_window_frame(4096, READ_WINDOW_FLAG_DONE, &payload, &mut frame);
+    assert_eq!(n, 9 + 120);
+    let (off, flags, data) = decode_window_frame(&frame[..n]);
+    assert_eq!(off, 4096);
+    assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+    assert_eq!(data, payload);
+}
+
+#[test]
+fn test_ble_read_window_multi_page_and_short_reads() {
+    use firmware_sim::ble_read_window::{
+        stream_read_window, ReadWindowRequest, READ_WINDOW_FLAG_DONE, READ_WINDOW_FLAG_ERROR,
+    };
+
+    let total_data: Vec<u8> = (0..10_000usize)
+        .map(|i| ((i * 37 + (i >> 5)) & 0xFF) as u8)
+        .collect();
+
+    for &(max_gatt_payload, req_chunk) in &[(244usize, 235u16), (182usize, 235u16), (20usize, 235u16)]
+    {
+        let mut page_buf = [0u8; 4096];
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let req = ReadWindowRequest {
+            offset: 123,
+            window_len: 9000,
+            max_chunk_bytes: req_chunk,
+        };
+        let summary = pollster::block_on(stream_read_window(
+            req,
+            max_gatt_payload,
+            &mut page_buf,
+            async |off, dst| {
+                let start = off as usize;
+                if start >= total_data.len() {
+                    return Ok(0);
+                }
+                // Simulate FAT32 cluster boundary short reads (at most 512 B per call).
+                let avail = (total_data.len() - start).min(dst.len()).min(512);
+                dst[..avail].copy_from_slice(&total_data[start..start + avail]);
+                Ok(avail)
+            },
+            async |frame| {
+                assert!(frame.len() <= max_gatt_payload);
+                frames.push(frame.to_vec());
+                Ok(())
+            },
+        ));
+
+        assert!(!summary.eof);
+        assert!(!summary.error);
+        assert!(!summary.aborted);
+        assert_eq!(summary.bytes_sent, 9000);
+        assert_eq!(summary.packets_sent as usize, frames.len());
+
+        let mut reassembled = Vec::with_capacity(9000);
+        let mut expected_off = 123u32;
+        for (idx, f) in frames.iter().enumerate() {
+            let (off, flags, data) = decode_window_frame(f);
+            assert_eq!(off, expected_off);
+            assert_eq!(flags & READ_WINDOW_FLAG_ERROR, 0);
+            if idx + 1 == frames.len() {
+                assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+            } else {
+                assert_eq!(flags, 0);
+            }
+            reassembled.extend_from_slice(&data);
+            expected_off += data.len() as u32;
+        }
+        assert_eq!(reassembled, total_data[123..123 + 9000]);
+    }
+}
+
+#[test]
+fn test_ble_read_window_eof_boundaries_and_errors() {
+    use firmware_sim::ble_read_window::{
+        stream_read_window, ReadWindowRequest, READ_WINDOW_FLAG_DONE, READ_WINDOW_FLAG_ERROR,
+    };
+
+    // 1. Exact page-boundary EOF: 4096 B file with 8192 B window.
+    let exact_page: Vec<u8> = (0..4096usize).map(|i| (i & 0xFF) as u8).collect();
+    let mut page_buf = [0u8; 4096];
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let s1 = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            let start = off as usize;
+            if start >= exact_page.len() {
+                return Ok(0);
+            }
+            let n = (exact_page.len() - start).min(dst.len());
+            dst[..n].copy_from_slice(&exact_page[start..start + n]);
+            Ok(n)
+        },
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(s1.eof && !s1.error && !s1.aborted);
+    assert_eq!(s1.bytes_sent, 4096);
+    let mut out1 = Vec::new();
+    for (i, f) in frames.iter().enumerate() {
+        let (_off, flags, data) = decode_window_frame(f);
+        if i + 1 == frames.len() {
+            assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+            assert!(data.is_empty());
+        } else {
+            assert_eq!(flags, 0);
+        }
+        out1.extend_from_slice(&data);
+    }
+    assert_eq!(out1, exact_page);
+
+    // 2. Offset at/past EOF & zero-length request.
+    frames.clear();
+    let s_eof = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 5000,
+            window_len: 1024,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |_off, _dst| Ok(0),
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(s_eof.eof && s_eof.bytes_sent == 0 && frames.len() == 1);
+    assert_eq!(decode_window_frame(&frames[0]), (5000, READ_WINDOW_FLAG_DONE, vec![]));
+
+    frames.clear();
+    let s_zero = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 10,
+            window_len: 0,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |_off, _dst| Ok(0),
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(!s_zero.eof && !s_zero.error && s_zero.packets_sent == 1);
+    assert_eq!(decode_window_frame(&frames[0]), (10, READ_WINDOW_FLAG_DONE, vec![]));
+
+    // 3. Storage error mid-window (first 4 KiB ok, second page errors).
+    frames.clear();
+    let s_err = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            if off >= 4096 {
+                return Err(());
+            }
+            let n = (4096 - off as usize).min(dst.len());
+            dst[..n].fill(0xAA);
+            Ok(n)
+        },
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(s_err.error && s_err.bytes_sent == 4096);
+    let (err_off, err_flags, err_data) = decode_window_frame(frames.last().unwrap());
+    assert_eq!(err_off, 4096);
+    assert_eq!(err_flags, READ_WINDOW_FLAG_DONE | READ_WINDOW_FLAG_ERROR);
+    assert!(err_data.is_empty());
+
+    // 4. BLE disconnect abort after 3 packets.
+    let mut sent = 0usize;
+    let s_abort = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            let n = (8192 - off as usize).min(dst.len());
+            dst[..n].fill(0x55);
+            Ok(n)
+        },
+        async |_frame| {
+            if sent >= 3 {
+                return Err(());
+            }
+            sent += 1;
+            Ok(())
+        },
+    ));
+    assert!(s_abort.aborted && s_abort.packets_sent == 3);
+}
+
+#[test]
+fn test_ble_read_window_over_simulated_littlefs() {
+    use firmware_sim::ble_read_window::{
+        stream_read_window, ReadWindowRequest, READ_WINDOW_FLAG_DONE,
+    };
+
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let payload: Vec<u8> = (0..12_288usize)
+        .map(|i| ((i * 73 + 19) ^ (i >> 4)) as u8)
+        .collect();
+    let path = b"/win_test.bin\0";
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, path, &payload)
+        .unwrap();
+
+    let mut page_buf = [0u8; 4096];
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut read_calls = 0usize;
+    let summary = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 12_288,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            read_calls += 1;
+            lfs_box
+                .as_mut()
+                .read_file_chunk(&mut bus, path, off, dst)
+                .map_err(|_| ())
+        },
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+
+    assert!(!summary.error && !summary.aborted);
+    assert_eq!(summary.bytes_sent, 12_288);
+    // 12,288 B / 4,096 B page = 3 LittleFS reads (vs ~52 with 240 B READ_CHUNK!).
+    assert_eq!(read_calls, 3);
+
+    let mut reassembled = Vec::with_capacity(payload.len());
+    for (idx, f) in frames.iter().enumerate() {
+        let (off, flags, data) = decode_window_frame(f);
+        assert_eq!(off as usize, reassembled.len());
+        if idx + 1 == frames.len() {
+            assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+        } else {
+            assert_eq!(flags, 0);
+        }
+        reassembled.extend_from_slice(&data);
+    }
+    assert_eq!(reassembled, payload);
 }
