@@ -385,7 +385,7 @@ function perpendicularDistance(
   return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
 }
 
-export function rdpSimplify(coords: LonLat[], epsilon: number): LonLat[] {
+function rdpSimplify(coords: LonLat[], epsilon: number): LonLat[] {
   if (coords.length <= 2) return coords;
 
   const keep = new Uint8Array(coords.length);

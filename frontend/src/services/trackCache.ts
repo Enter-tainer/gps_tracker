@@ -5,43 +5,10 @@ import type {
 } from "../types/track.ts";
 import { pointToSegmentDistanceMeters, haversineMeters } from "../utils/coordTransform.ts";
 import { decodeFogPack } from "./fogEngine.ts";
-import { decodeGpsl0, initGpsl0Wasm } from "./gpsl0/index.ts";
-
-export type TrackPointArrays = {
-  t: Int32Array;
-  lat: Int32Array;
-  lon: Int32Array;
-  alt: Int32Array;
-};
-
-const MAX_CACHED_ARRAYS = 200;
+import { decodeGpsl0ToPoints, initGpsl0Wasm } from "./gpsl0/index.ts";
 
 const trackPointsCache = new Map<string, GpsPoint[]>();
 const inflightRequests = new Map<string, Promise<GpsPoint[]>>();
-const trackArraysCache = new Map<string, TrackPointArrays>();
-const inflightArrayRequests = new Map<string, Promise<TrackPointArrays>>();
-
-function setCachedArrays(trackId: string, arrays: TrackPointArrays): void {
-  if (trackArraysCache.has(trackId)) {
-    trackArraysCache.delete(trackId);
-  }
-  trackArraysCache.set(trackId, arrays);
-  if (trackArraysCache.size > MAX_CACHED_ARRAYS) {
-    const oldest = trackArraysCache.keys().next().value;
-    if (oldest !== undefined) {
-      trackArraysCache.delete(oldest);
-    }
-  }
-}
-
-export function getCachedTrackArrays(trackId: string): TrackPointArrays | undefined {
-  const hit = trackArraysCache.get(trackId);
-  if (hit) {
-    trackArraysCache.delete(trackId);
-    trackArraysCache.set(trackId, hit);
-  }
-  return hit;
-}
 
 export function getCachedTrackPoints(trackId: string): GpsPoint[] | undefined {
   return trackPointsCache.get(trackId);
@@ -49,61 +16,10 @@ export function getCachedTrackPoints(trackId: string): GpsPoint[] | undefined {
 
 export function setTrackPointsInCache(trackId: string, points: GpsPoint[]): void {
   trackPointsCache.set(trackId, points);
-  const n = points.length;
-  const t = new Int32Array(n);
-  const lat = new Int32Array(n);
-  const lon = new Int32Array(n);
-  const alt = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    const p = points[i];
-    t[i] = p.timestamp | 0;
-    lat[i] = Math.round(p.latitude_scaled_1e7);
-    lon[i] = Math.round(p.longitude_scaled_1e7);
-    alt[i] = Math.round(p.altitude_m_scaled_1e1);
-  }
-  setCachedArrays(trackId, { t, lat, lon, alt });
 }
 
 export function removeTrackFromCache(trackId: string): void {
   trackPointsCache.delete(trackId);
-  trackArraysCache.delete(trackId);
-}
-
-export async function fetchAndDecodeTrackArrays(
-  trackId: string
-): Promise<TrackPointArrays> {
-  const cached = getCachedTrackArrays(trackId);
-  if (cached) return cached;
-
-  const inflight = inflightArrayRequests.get(trackId);
-  if (inflight) return inflight;
-
-  const req = (async () => {
-    const [, resp] = await Promise.all([
-      initGpsl0Wasm(),
-      fetch(`/api/tracks/${encodeURIComponent(trackId)}/gpsl0`)
-    ]);
-    if (!resp.ok) {
-      throw new Error(`Failed to fetch track ${trackId}: HTTP ${resp.status}`);
-    }
-    const buf = await resp.arrayBuffer();
-    const d = decodeGpsl0(new Uint8Array(buf));
-    const arrays: TrackPointArrays = {
-      t: d.t,
-      lat: d.lat,
-      lon: d.lon,
-      alt: d.alt
-    };
-    setCachedArrays(trackId, arrays);
-    return arrays;
-  })();
-
-  inflightArrayRequests.set(trackId, req);
-  try {
-    return await req;
-  } finally {
-    inflightArrayRequests.delete(trackId);
-  }
 }
 
 export async function fetchAndDecodeTrack(trackId: string): Promise<GpsPoint[]> {
@@ -114,17 +30,15 @@ export async function fetchAndDecodeTrack(trackId: string): Promise<GpsPoint[]> 
   if (inflight) return inflight;
 
   const req = (async () => {
-    const arrays = await fetchAndDecodeTrackArrays(trackId);
-    const n = arrays.t.length;
-    const points: GpsPoint[] = new Array(n);
-    for (let i = 0; i < n; i++) {
-      points[i] = {
-        timestamp: arrays.t[i] >>> 0,
-        latitude_scaled_1e7: arrays.lat[i],
-        longitude_scaled_1e7: arrays.lon[i],
-        altitude_m_scaled_1e1: arrays.alt[i]
-      };
+    const [, resp] = await Promise.all([
+      initGpsl0Wasm(),
+      fetch(`/api/tracks/${encodeURIComponent(trackId)}/gpsl0`),
+    ]);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch track ${trackId}: HTTP ${resp.status}`);
     }
+    const buf = await resp.arrayBuffer();
+    const points = decodeGpsl0ToPoints(new Uint8Array(buf));
     trackPointsCache.set(trackId, points);
     return points;
   })();

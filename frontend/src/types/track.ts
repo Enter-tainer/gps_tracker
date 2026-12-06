@@ -46,13 +46,6 @@ export type BootstrapStats = {
 export type FogRenderStyle = "hybrid" | "fine" | "regions";
 export type RegionLevel = 0 | 1 | 2 | 3;
 export type LodTier = "l0" | "l1" | "l2" | "l3" | "fine";
-export type TrackLodTier = "overview" | "medium" | "high" | "raw";
-export type TrackLodStatus = {
-  tier: TrackLodTier;
-  loadedCount: number;
-  totalCount: number;
-  loading: boolean;
-};
 
 export type RegionMetaRecord = {
   rid: number;
