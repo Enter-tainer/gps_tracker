@@ -44,6 +44,8 @@ import type {
   SelectedRegionInfo,
   SpatialQueryMatch,
   TrackColorMode,
+  TrackLodStatus,
+  TrackLodTier,
   TrackMetadata,
   VisitedRegion
 } from "../types/track.ts";
@@ -77,6 +79,13 @@ const LOD_TIER_LABELS: Record<LodTier, string> = {
   l2: "地市级热力",
   l3: "区·县级热力",
   fine: "街道精准迷雾"
+};
+
+const TRACK_LOD_TIER_LABELS: Record<TrackLodTier, string> = {
+  overview: "概览轨迹",
+  medium: "中精度轨迹",
+  high: "高精度轨迹",
+  raw: "原始精度"
 };
 
 const MODE_TABS = [
@@ -132,6 +141,13 @@ export default function MapWorkspace({
   const [selectedRegion, setSelectedRegion] =
     useState<SelectedRegionInfo | null>(null);
   const [activeLodTier, setActiveLodTier] = useState<LodTier>("l1");
+  const [trackLodEnabled, setTrackLodEnabled] = useState(true);
+  const [trackLodStatus, setTrackLodStatus] = useState<TrackLodStatus>({
+    tier: "overview",
+    loadedCount: 0,
+    totalCount: 0,
+    loading: false
+  });
   const [loadingRegionTracks, setLoadingRegionTracks] = useState(false);
 
   const [loadingTrackId, setLoadingTrackId] = useState<string | null>(null);
@@ -643,6 +659,32 @@ export default function MapWorkspace({
     setSpatialSearching(false);
   }, []);
 
+  const trackLodPillContent = (
+    <>
+      <span className="font-medium text-sky-700">
+        {
+          TRACK_LOD_TIER_LABELS[
+            trackLodEnabled ? trackLodStatus.tier : "overview"
+          ]
+        }
+      </span>
+      {!trackLodEnabled ? (
+        <span className="text-[10px] text-muted-foreground">· LOD 已关</span>
+      ) : trackLodStatus.tier === "overview" ? (
+        <span className="text-[10px] text-muted-foreground">· 放大提精</span>
+      ) : trackLodStatus.loading ? (
+        <span className="inline-flex items-center gap-1 font-mono text-[10px] tabular-nums text-muted-foreground">
+          <Loader2 className="h-3 w-3 animate-spin text-sky-600" />
+          {trackLodStatus.loadedCount}/{trackLodStatus.totalCount}
+        </span>
+      ) : trackLodStatus.loadedCount > 0 ? (
+        <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+          · {trackLodStatus.loadedCount}条
+        </span>
+      ) : null}
+    </>
+  );
+
   return (
     <div
       style={
@@ -654,11 +696,13 @@ export default function MapWorkspace({
     >
       {/* Full-viewport MapLibre + 60fps Fog + Global Regions LOD */}
       <FogMapView
+        staticMode={staticMode}
         disableRegionTiles={staticMode}
         mode={mode}
         useGcj02={useGcj02}
         showRailway={showRailway}
         showTerrain={showTerrain}
+        trackLodEnabled={trackLodEnabled}
         fogPack={fogPack}
         fogStyle={fogStyle}
         fogOpacity={fogOpacity}
@@ -679,6 +723,7 @@ export default function MapWorkspace({
         onSelectTrack={handleSelectTrack}
         onSelectRegion={handleSelectRegionFromMap}
         onActiveLodChange={setActiveLodTier}
+        onTrackLodStatusChange={setTrackLodStatus}
         onSpatialPointQuery={handleSpatialPointQuery}
         onSpatialBboxQuery={handleSpatialBboxQuery}
       />
@@ -780,6 +825,7 @@ export default function MapWorkspace({
           {(isBootstrapping ||
             bootError ||
             mode === "spatial" ||
+            mode === "tracks" ||
             (mode === "fog" && fogStyle !== "fine")) && (
             <div
               style={{
@@ -805,6 +851,12 @@ export default function MapWorkspace({
                       <span>热</span>
                     </div>
                   )}
+                </div>
+              )}
+
+              {mode === "tracks" && (
+                <div className="pointer-events-auto inline-flex items-center gap-1.5 self-start rounded-full border border-border/90 bg-background/90 px-2.5 py-1 text-[11px] text-foreground shadow-md backdrop-blur-md">
+                  {trackLodPillContent}
                 </div>
               )}
 
@@ -1046,6 +1098,8 @@ export default function MapWorkspace({
             onRebuildFog={handleRebuildFog}
             useGcj02={useGcj02}
             onToggleGcj02={() => setUseGcj02((v) => !v)}
+            trackLodEnabled={trackLodEnabled}
+            onToggleTrackLod={() => setTrackLodEnabled((v) => !v)}
             showRailway={showRailway}
             onToggleRailway={() => setShowRailway((v) => !v)}
             showTerrain={showTerrain}
@@ -1078,6 +1132,12 @@ export default function MapWorkspace({
                     <span>热</span>
                   </div>
                 )}
+              </div>
+            )}
+
+            {mode === "tracks" && (
+              <div className="pointer-events-auto inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background/90 px-2.5 py-1.5 text-[11px] shadow-md backdrop-blur-md">
+                {trackLodPillContent}
               </div>
             )}
 
@@ -1147,6 +1207,8 @@ export default function MapWorkspace({
                   onRebuildFog={handleRebuildFog}
                   useGcj02={useGcj02}
                   onToggleGcj02={() => setUseGcj02((v) => !v)}
+                  trackLodEnabled={trackLodEnabled}
+                  onToggleTrackLod={() => setTrackLodEnabled((v) => !v)}
                   showRailway={showRailway}
                   onToggleRailway={() => setShowRailway((v) => !v)}
                   showTerrain={showTerrain}
