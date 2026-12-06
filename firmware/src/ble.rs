@@ -367,6 +367,34 @@ async fn stream_read_window_ble(
     }
 }
 
+async fn notify_with_backpressure(
+    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
+    chunk: &Vec<u8, MAX_GATT_PAYLOAD>,
+) -> Result<(), ()> {
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    loop {
+        match server.nus.tx.notify(gatt_conn, chunk, false).await {
+            Ok(()) => return Ok(()),
+            Err(
+                err @ (trouble_host::Error::OutOfMemory
+                | trouble_host::Error::Busy
+                | trouble_host::Error::NoPermits),
+            ) => {
+                if Instant::now() >= deadline {
+                    defmt::warn!("BLE notify backpressure timeout: {:?}", err);
+                    return Err(());
+                }
+                Timer::after_millis(2).await;
+            }
+            Err(err) => {
+                defmt::warn!("BLE notify failed: {:?}", err);
+                return Err(());
+            }
+        }
+    }
+}
+
 async fn ble_send_single_notify(
     gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
     server: &Server<'_>,
@@ -379,11 +407,7 @@ async fn ble_send_single_notify(
     if chunk.extend_from_slice(frame).is_err() {
         return Err(());
     }
-    if let Err(err) = server.nus.tx.notify(gatt_conn, &chunk, false).await {
-        defmt::warn!("BLE window notify failed: {:?}", err);
-        return Err(());
-    }
-    Ok(())
+    notify_with_backpressure(gatt_conn, server, &chunk).await
 }
 
 async fn ble_send(
@@ -404,8 +428,7 @@ async fn ble_send(
         if chunk.extend_from_slice(&data[offset..offset + chunk_len]).is_err() {
             break;
         }
-        if let Err(err) = server.nus.tx.notify(gatt_conn, &chunk, false).await {
-            defmt::warn!("BLE notify failed: {:?}", err);
+        if notify_with_backpressure(gatt_conn, server, &chunk).await.is_err() {
             break;
         }
         offset += chunk_len;

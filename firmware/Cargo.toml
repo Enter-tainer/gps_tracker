@@ -34,7 +34,7 @@ trouble-host = { version = "0.8.0", default-features = false, features = [
     "derive",
     "extended-advertising",
     "default-packet-pool-mtu-251",
-    "default-packet-pool-size-8",
+    "default-packet-pool-size-16",
     "connection-params-update",
 ], optional = true }
 bt-hci = { version = "0.10", features = ["uuid", "defmt"], optional = true }
