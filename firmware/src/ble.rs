@@ -16,7 +16,8 @@ use heapless::Vec;
 use nrf_sdc::SoftdeviceController;
 use trouble_host::prelude::*;
 
-use crate::protocol::FileTransferProtocol;
+use crate::ble_read_window::{stream_read_window, ReadWindowRequest};
+use crate::protocol::{FileTransferProtocol, ProtocolAction};
 
 pub const DEVICE_NAME: &str = "MGT GPS Tracker";
 const NUS_SERVICE_UUID_BYTES: [u8; 16] = 0x6e400001_b5a3_f393_e0a9_e50e24dcca9e_u128.to_le_bytes();
@@ -42,9 +43,10 @@ static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyA
     BlockingMutex::new(RefCell::new(None));
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FAST_ADV_REQUESTED: AtomicBool = AtomicBool::new(false);
-// Kept in .bss so the ~40 KB AGNSS buffer inside FileTransferProtocol never touches the call stack.
+// Kept in .bss so large protocol/read-window buffers never touch the call stack.
 static PROTOCOL: Mutex<CriticalSectionRawMutex, FileTransferProtocol> =
     Mutex::new(FileTransferProtocol::new());
+static READ_WINDOW_BUF: Mutex<CriticalSectionRawMutex, [u8; 4096]> = Mutex::new([0u8; 4096]);
 
 #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
 pub(crate) struct NusService {
@@ -259,7 +261,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                                 reply.send().await;
                             }
                             if handle == rx_handle && !payload.is_empty() {
-                                let _ = RX_CHANNEL.try_send(payload);
+                                RX_CHANNEL.send(payload).await;
                             }
                         }
                         other => {
@@ -323,10 +325,65 @@ async fn process_bytes(
     data: &[u8],
 ) {
     for &byte in data {
-        if let Some(len) = protocol.push_byte(byte).await {
-            ble_send(gatt_conn, server, protocol.response(len)).await;
+        match protocol.push_byte(byte).await {
+            ProtocolAction::None => {}
+            ProtocolAction::Respond(len) => {
+                ble_send(gatt_conn, server, protocol.response(len)).await;
+            }
+            ProtocolAction::StreamReadWindow(req) => {
+                stream_read_window_ble(gatt_conn, server, req).await;
+            }
         }
     }
+}
+
+async fn stream_read_window_ble(
+    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
+    req: ReadWindowRequest,
+) {
+    let mut page_buf = READ_WINDOW_BUF.lock().await;
+    let max_gatt_payload = cmp::min(
+        gatt_conn.raw().att_mtu().saturating_sub(3) as usize,
+        MAX_GATT_PAYLOAD,
+    );
+    let summary = stream_read_window(
+        req,
+        max_gatt_payload,
+        &mut page_buf[..],
+        async |offset, dst| crate::storage::read_file(offset, dst).await,
+        async |frame| ble_send_single_notify(gatt_conn, server, frame).await,
+    )
+    .await;
+    if summary.error || summary.aborted {
+        defmt::warn!(
+            "BLE read_window offset={} ended: sent={}B pkts={} err={} aborted={}",
+            req.offset,
+            summary.bytes_sent,
+            summary.packets_sent,
+            summary.error,
+            summary.aborted
+        );
+    }
+}
+
+async fn ble_send_single_notify(
+    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
+    frame: &[u8],
+) -> Result<(), ()> {
+    if frame.len() > MAX_GATT_PAYLOAD {
+        return Err(());
+    }
+    let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+    if chunk.extend_from_slice(frame).is_err() {
+        return Err(());
+    }
+    if let Err(err) = server.nus.tx.notify(gatt_conn, &chunk, false).await {
+        defmt::warn!("BLE window notify failed: {:?}", err);
+        return Err(());
+    }
+    Ok(())
 }
 
 async fn ble_send(

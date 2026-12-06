@@ -1,4 +1,8 @@
 use crate::battery;
+use crate::ble_read_window::{
+    encode_read_window_frame, parse_read_window_request, ReadWindowRequest,
+    READ_WINDOW_FLAG_DONE, READ_WINDOW_FLAG_ERROR,
+};
 #[cfg(feature = "board-v1")]
 use crate::bmp280;
 #[cfg(feature = "findmy")]
@@ -27,6 +31,8 @@ const CMD_READ_FINDMY_KEYS: u8 = 0x0D;
 #[cfg(feature = "findmy")]
 const CMD_GET_FINDMY_STATUS: u8 = 0x0E;
 const CMD_OPEN_FILE_COMPRESSED: u8 = 0x0F;
+// 0x10 reserved for CMD_GET_AGNSS_INFO (TECH-115)
+const CMD_READ_WINDOW: u8 = 0x11;
 
 const MAX_CMD_PAYLOAD: usize = 570;
 const MAX_RESPONSE_PAYLOAD: usize = 256;
@@ -36,6 +42,13 @@ const READ_CHUNK_MAX_DATA: usize = 240;
 const LIST_DIR_RESPONSE_MAX: usize = 128;
 #[cfg(feature = "gps-l76k")]
 const MAX_AGNSS_MESSAGES: usize = 70;
+
+#[allow(dead_code)]
+pub enum ProtocolAction {
+    None,
+    Respond(usize),
+    StreamReadWindow(ReadWindowRequest),
+}
 
 #[derive(Clone, Copy)]
 enum CommandState {
@@ -86,7 +99,7 @@ impl FileTransferProtocol {
         self.agnss_write_in_progress = false;
     }
 
-    pub async fn push_byte(&mut self, byte: u8) -> Option<usize> {
+    pub async fn push_byte(&mut self, byte: u8) -> ProtocolAction {
         match self.cmd_state {
             CommandState::WaitCmdId => {
                 self.cmd_id = byte;
@@ -103,7 +116,7 @@ impl FileTransferProtocol {
                     self.cmd_state = CommandState::DrainOversize {
                         remaining: self.payload_len,
                     };
-                    return None;
+                    return ProtocolAction::None;
                 }
                 if self.payload_len == 0 {
                     self.cmd_state = CommandState::ProcessCommand;
@@ -134,7 +147,7 @@ impl FileTransferProtocol {
                 self.reset_state();
             }
         }
-        None
+        ProtocolAction::None
     }
 
     fn reset_state(&mut self) {
@@ -144,7 +157,7 @@ impl FileTransferProtocol {
         self.bytes_read = 0;
     }
 
-    async fn handle_command(&mut self) -> Option<usize> {
+    async fn handle_command(&mut self) -> ProtocolAction {
         let payload_len = self.payload_len as usize;
         // Copy payload to a separate buffer so we can pass it to &mut self methods
         // without conflicting borrows on self.buffer.
@@ -154,37 +167,59 @@ impl FileTransferProtocol {
         }
         let payload = &payload_buf[..payload_len];
 
-        let response_len = match self.cmd_id {
-            CMD_LIST_DIR => self.handle_list_dir(payload).await,
-            CMD_OPEN_FILE => self.handle_open_file(payload).await,
-            CMD_READ_CHUNK => self.handle_read_chunk(payload).await,
-            CMD_CLOSE_FILE => Some(self.encode_empty_response()),
-            CMD_DELETE_FILE => Some(self.encode_empty_response()),
-            CMD_GET_SYS_INFO => self.handle_get_sys_info().await,
-            CMD_START_AGNSS_WRITE => self.handle_start_agnss_write(),
-            CMD_WRITE_AGNSS_CHUNK => self.handle_write_agnss_chunk(payload),
-            CMD_END_AGNSS_WRITE => self.handle_end_agnss_write().await,
-            CMD_GPS_WAKEUP => self.handle_gps_wakeup().await,
-            CMD_GPS_KEEP_ALIVE => self.handle_gps_keep_alive(payload).await,
-            #[cfg(feature = "findmy")]
-            CMD_WRITE_FINDMY_KEYS => self.handle_write_findmy_keys(payload).await,
-            #[cfg(feature = "findmy")]
-            CMD_READ_FINDMY_KEYS => self.handle_read_findmy_keys().await,
-            #[cfg(feature = "findmy")]
-            CMD_GET_FINDMY_STATUS => self.handle_get_findmy_status().await,
-            CMD_OPEN_FILE_COMPRESSED => self.handle_open_file_compressed(payload).await,
-            _ => Some(self.encode_empty_response()),
+        let action = match self.cmd_id {
+            CMD_READ_WINDOW => {
+                if let Some(req) = parse_read_window_request(payload) {
+                    ProtocolAction::StreamReadWindow(req)
+                } else {
+                    let len = encode_read_window_frame(
+                        0,
+                        READ_WINDOW_FLAG_DONE | READ_WINDOW_FLAG_ERROR,
+                        &[],
+                        &mut self.response,
+                    );
+                    ProtocolAction::Respond(len)
+                }
+            }
+            _ => {
+                let response_len = match self.cmd_id {
+                    CMD_LIST_DIR => self.handle_list_dir(payload).await,
+                    CMD_OPEN_FILE => self.handle_open_file(payload).await,
+                    CMD_READ_CHUNK => self.handle_read_chunk(payload).await,
+                    CMD_CLOSE_FILE => Some(self.encode_empty_response()),
+                    CMD_DELETE_FILE => Some(self.encode_empty_response()),
+                    CMD_GET_SYS_INFO => self.handle_get_sys_info().await,
+                    CMD_START_AGNSS_WRITE => self.handle_start_agnss_write(),
+                    CMD_WRITE_AGNSS_CHUNK => self.handle_write_agnss_chunk(payload),
+                    CMD_END_AGNSS_WRITE => self.handle_end_agnss_write().await,
+                    CMD_GPS_WAKEUP => self.handle_gps_wakeup().await,
+                    CMD_GPS_KEEP_ALIVE => self.handle_gps_keep_alive(payload).await,
+                    #[cfg(feature = "findmy")]
+                    CMD_WRITE_FINDMY_KEYS => self.handle_write_findmy_keys(payload).await,
+                    #[cfg(feature = "findmy")]
+                    CMD_READ_FINDMY_KEYS => self.handle_read_findmy_keys().await,
+                    #[cfg(feature = "findmy")]
+                    CMD_GET_FINDMY_STATUS => self.handle_get_findmy_status().await,
+                    CMD_OPEN_FILE_COMPRESSED => self.handle_open_file_compressed(payload).await,
+                    _ => Some(self.encode_empty_response()),
+                };
+
+                if self.cmd_id == CMD_CLOSE_FILE {
+                    let _ = storage::close_file().await;
+                } else if self.cmd_id == CMD_DELETE_FILE {
+                    let path = extract_path(payload);
+                    let _ = storage::delete_file(path).await;
+                }
+
+                match response_len {
+                    Some(len) => ProtocolAction::Respond(len),
+                    None => ProtocolAction::None,
+                }
+            }
         };
 
-        if self.cmd_id == CMD_CLOSE_FILE {
-            let _ = storage::close_file().await;
-        } else if self.cmd_id == CMD_DELETE_FILE {
-            let path = extract_path(payload);
-            let _ = storage::delete_file(path).await;
-        }
-
         self.reset_state();
-        response_len
+        action
     }
 
     async fn handle_list_dir(&mut self, payload: &[u8]) -> Option<usize> {

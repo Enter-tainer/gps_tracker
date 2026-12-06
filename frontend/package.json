@@ -7,6 +7,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "test:ble": "node --test scripts/test_ble_read_window.mjs",
     "ingest": "node scripts/ingest_downloads.mjs",
     "regions:build": "node scripts/build_regions.mjs",
     "regions:ingest": "node scripts/ingest_regions.mjs",
