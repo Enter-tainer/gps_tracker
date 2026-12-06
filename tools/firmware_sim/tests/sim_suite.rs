@@ -472,6 +472,80 @@ fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
 }
 
 #[test]
+fn test_motion_level_is_resampled_every_tick() {
+    // Regression: motion used to reach the state machine as a single `GnssCmd::Motion`
+    // edge. If that one message was dropped, `SmCore::moving` stayed true for the rest
+    // of the day and stillness sleep never fired. The GNSS task now re-samples the IMU
+    // level every tick, so replaying the same level must be idempotent — and a still
+    // device must still reach S2 60 s later.
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    assert!(!sm.is_moving());
+
+    for _ in 0..59 {
+        assert_eq!(sm.on_motion_change(false), SmAction::None);
+        assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(true, 0.0, true),
+        SmAction::PowerOffGps {
+            reason: SleepReason::Stillness,
+            next_sniff_in_s: None,
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
+
+    // Motion while asleep still has to wake immediately (level rising edge).
+    assert_eq!(
+        sm.on_motion_change(true),
+        SmAction::PowerOnGps {
+            warm_restart: false
+        }
+    );
+    assert!(sm.is_awake());
+}
+
+#[test]
+fn test_stillness_during_indoor_backoff_cancels_wakeup() {
+    let mut sm = SmCore::new(&L76K_CAPS);
+    assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Sniffing);
+
+    for _ in 0..7 {
+        assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 0.0, false),
+        SmAction::PowerOffGps {
+            reason: SleepReason::IndoorNoSky,
+            next_sniff_in_s: Some(20),
+        }
+    );
+    assert_eq!(sm.state, SmState::S2Sleep);
+    assert_eq!(sm.sleep_sniff_countdown_s, Some(20));
+    assert!(sm.is_moving());
+
+    // Simulate `apply_motion_level` running before `advance_sleep_elapsed_s` when the
+    // 20 s backoff expires after the device became still in a bag.
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    assert_eq!(sm.advance_sleep_elapsed_s(20), SmAction::None);
+    assert!(!sm.is_awake());
+    assert_eq!(sm.state, SmState::S2Sleep);
+    assert_eq!(sm.sleep_sniff_countdown_s, None);
+
+    assert_eq!(
+        sm.on_motion_change(true),
+        SmAction::PowerOnGps {
+            warm_restart: false
+        }
+    );
+    assert!(sm.is_awake());
+}
+
+#[test]
 fn test_gnss_tracking_debounces_single_second_fix_blip() {
     let mut sm = SmCore::new(&L76K_CAPS);
     assert_eq!(sm.tick_1s(true, 10.0, true), SmAction::None);

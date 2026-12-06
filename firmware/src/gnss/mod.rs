@@ -30,6 +30,7 @@ use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_nrf::{peripherals, Peri};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::board::BOARD_CAPS;
@@ -62,7 +63,6 @@ const LC76G_BOOT_WAIT_TIMEOUT_MS: u64 = 1_200;
 
 #[derive(Clone, Copy, Debug)]
 enum GnssCmd {
-    Motion(bool),
     UserWake,
     BleWake,
     KeepAliveSecs(u32),
@@ -72,7 +72,15 @@ enum GnssCmd {
 }
 
 static GNSS_CMD_CHANNEL: Channel<CriticalSectionRawMutex, GnssCmd, 8> = Channel::new();
-static MOTION_FLAG: AtomicBool = AtomicBool::new(true);
+/// Level of the IMU motion classification (`true` = moving).
+///
+/// Motion is a *level*, not an event: the IMU task overwrites this on every
+/// sample and the GNSS task re-samples it on every tick. A dropped notification
+/// can therefore delay a transition by at most one tick instead of pinning the
+/// state machine in `moving` until the next physical move.
+static MOTION: AtomicBool = AtomicBool::new(true);
+/// Rising-edge latch so motion can cut a `S2Sleep` wait short immediately.
+static MOTION_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static KEEP_ALIVE_REMAINING_S: AtomicU16 = AtomicU16::new(0);
 
 /// Wake GNSS from BLE command (`CMD_GPS_WAKEUP`).
@@ -97,18 +105,20 @@ pub async fn get_keep_alive_remaining_s() -> u16 {
     KEEP_ALIVE_REMAINING_S.load(Ordering::Relaxed)
 }
 
-/// Notify GNSS state machine of IMU motion classification (`true` = moving, `false` = still).
-pub fn notify_motion_state(moving: bool) {
-    if MOTION_FLAG.load(Ordering::Relaxed) != moving
-        && GNSS_CMD_CHANNEL.try_send(GnssCmd::Motion(moving)).is_ok()
-    {
-        MOTION_FLAG.store(moving, Ordering::Relaxed);
+/// Publish the IMU motion classification (`true` = moving, `false` = still).
+///
+/// Safe to call at the IMU sample rate: a same-value store is a no-op and the
+/// wake signal is only raised on the still -> moving edge.
+pub fn set_motion(moving: bool) {
+    let was_moving = MOTION.swap(moving, Ordering::Relaxed);
+    if !was_moving && moving {
+        MOTION_WAKE.signal(());
     }
 }
 
-#[allow(dead_code)]
-pub fn is_motion_active() -> bool {
-    MOTION_FLAG.load(Ordering::Relaxed)
+/// Latest motion level, sampled by the GNSS task once per tick.
+pub fn motion_state() -> bool {
+    MOTION.load(Ordering::Relaxed)
 }
 
 pub fn notify_low_batt_lock(locked: bool) {
@@ -175,39 +185,54 @@ pub async fn gnss_task(mut hw: GnssHw) {
                 info.keep_alive_remaining_s = 0;
             }
             crate::imu::set_gps_sleeping(true);
+            MOTION_WAKE.reset();
+            apply_motion_level(&mut sm).await;
 
             let mut sleep_deadline = sm
                 .sleep_sniff_countdown_s
                 .map(|s| Instant::now() + Duration::from_secs(s as u64));
             let mut last_tick = Instant::now();
 
-            loop {
-                match sleep_deadline {
+            while !sm.is_awake() {
+                let mut backoff_expired = false;
+                let cmd = match sleep_deadline {
                     Some(deadline) => {
-                        match select(GNSS_CMD_CHANNEL.receive(), Timer::at(deadline)).await {
-                            Either::First(cmd) => {
-                                let now = Instant::now();
-                                let elapsed_s = now.duration_since(last_tick).as_secs() as u32;
-                                last_tick = now;
-                                let _ = sm.advance_sleep_elapsed_s(elapsed_s);
-                                apply_cmd(&mut sm, cmd).await;
-                            }
-                            Either::Second(_) => {
-                                let now = Instant::now();
-                                let elapsed_s = now.duration_since(last_tick).as_secs() as u32;
-                                last_tick = now;
-                                let _ = sm.advance_sleep_elapsed_s(elapsed_s.max(1));
+                        match select3(
+                            GNSS_CMD_CHANNEL.receive(),
+                            MOTION_WAKE.wait(),
+                            Timer::at(deadline),
+                        )
+                        .await
+                        {
+                            Either3::First(cmd) => Some(cmd),
+                            Either3::Second(()) => None,
+                            Either3::Third(()) => {
+                                backoff_expired = true;
+                                None
                             }
                         }
                     }
-                    None => {
-                        let cmd = GNSS_CMD_CHANNEL.receive().await;
-                        let now = Instant::now();
-                        let elapsed_s = now.duration_since(last_tick).as_secs() as u32;
-                        last_tick = now;
-                        let _ = sm.advance_sleep_elapsed_s(elapsed_s);
-                        apply_cmd(&mut sm, cmd).await;
-                    }
+                    None => match select(GNSS_CMD_CHANNEL.receive(), MOTION_WAKE.wait()).await {
+                        Either::First(cmd) => Some(cmd),
+                        Either::Second(()) => None,
+                    },
+                };
+
+                let now = Instant::now();
+                let elapsed_s = now.duration_since(last_tick).as_secs() as u32;
+                last_tick = now;
+                let elapsed_s = if backoff_expired {
+                    elapsed_s.max(1)
+                } else {
+                    elapsed_s
+                };
+                // Sample the latest motion level BEFORE advancing the sleep backoff timer so a
+                // device that became still during indoor backoff cancels the sniff instead of
+                // spuriously powering on GPS for 8 s.
+                apply_motion_level(&mut sm).await;
+                let _ = sm.advance_sleep_elapsed_s(elapsed_s);
+                if let Some(cmd) = cmd {
+                    apply_cmd(&mut sm, cmd).await;
                 }
                 KEEP_ALIVE_REMAINING_S
                     .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
@@ -496,6 +521,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             }
                         });
 
+                        // Motion is a level: refresh it once per tick so a lost
+                        // edge notification cannot keep `stillness_elapsed_s` at 0.
+                        apply_motion_level(&mut sm).await;
+
                         let (fix_ok, avg_spd, fix_ts, lat, lon, alt) = compute_fix_metrics(
                             &fix_tracker,
                             &mut speed_avg,
@@ -691,14 +720,24 @@ async fn wait_sleep_ack(
     }
 }
 
+/// Sample the IMU motion level and fold any change into the state machine.
+///
+/// Motion is a level, not an event: the IMU overwrites `MOTION` every sample and
+/// both the awake tick and the sleep wait re-read it. A missed edge can delay a
+/// transition by at most one tick instead of leaving `SmCore::moving` stuck at
+/// `true` (which would disable stillness sleep indefinitely).
+async fn apply_motion_level(sm: &mut SmCore) {
+    let moving = motion_state();
+    if moving != sm.is_moving() {
+        if moving {
+            agnss::agnss_note_motion().await;
+        }
+        let _ = sm.on_motion_change(moving);
+    }
+}
+
 async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
     match cmd {
-        GnssCmd::Motion(m) => {
-            if m {
-                agnss::agnss_note_motion().await;
-            }
-            let _ = sm.on_motion_change(m);
-        }
         GnssCmd::UserWake | GnssCmd::BleWake => {
             agnss::agnss_note_motion().await;
             let _ = sm.on_user_wake();
