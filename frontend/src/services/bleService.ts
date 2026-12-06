@@ -2,6 +2,13 @@
 import { bytesToHex } from "../utils/helpers";
 import type { FileEntry, SysInfo } from "../types/ble";
 import type { Logger } from "../hooks/useLogger";
+import {
+  createReadWindowAssembler,
+  encodeReadWindowCommand,
+  parseReadWindowFrame,
+  type ReadWindowAssembler,
+  type ReadWindowResult
+} from "./bleReadWindow";
 
 type ConnectionChangedCallback = (isConnected: boolean, deviceName?: string) => void;
 
@@ -24,6 +31,14 @@ type ReadChunkPromise = {
   reject: (error: Error) => void;
 };
 
+type ReadWindowPromise = {
+  assembler: ReadWindowAssembler;
+  resetWatchdog: () => void;
+  onPacketProgress?: (windowReceivedBytes: number) => void;
+  resolve: (result: ReadWindowResult) => void;
+  reject: (error: Error) => void;
+};
+
 type VoidPromise = {
   resolve: (value?: void) => void;
   reject: (error: Error) => void;
@@ -43,6 +58,7 @@ type PromiseMap = {
   listDir: ListDirPromise | null;
   openFile: OpenFilePromise | null;
   readChunk: ReadChunkPromise | null;
+  readWindow: ReadWindowPromise | null;
   closeFile: VoidPromise | null;
   deleteFile: VoidPromise | null;
   getSysInfo: { resolve: (info: SysInfo) => void; reject: (error: Error) => void } | null;
@@ -66,11 +82,13 @@ export function createBleService(logger: Logger) {
 
   let listDirEntries: FileEntry[] = [];
   let connectionChangedCallback: ConnectionChangedCallback | null = null;
+  let readWindowSupported: boolean | null = null;
 
   const currentPromises: PromiseMap = {
     listDir: null,
     openFile: null,
     readChunk: null,
+    readWindow: null,
     closeFile: null,
     deleteFile: null,
     getSysInfo: null,
@@ -130,6 +148,7 @@ export function createBleService(logger: Logger) {
       logger.log(`Assumed/Reported MTU: ${mtuSize} bytes.`);
 
       isConnected = true;
+      readWindowSupported = null;
 
       bleDevice.addEventListener("gattserverdisconnected", onDisconnected);
 
@@ -164,6 +183,7 @@ export function createBleService(logger: Logger) {
     logger.log("Device disconnected.");
 
     isConnected = false;
+    readWindowSupported = null;
     rxCharacteristic = null;
     txCharacteristic = null;
     uartService = null;
@@ -182,7 +202,7 @@ export function createBleService(logger: Logger) {
     }
   }
 
-  async function sendBleData(data: ArrayBuffer) {
+  async function sendBleData(data: ArrayBuffer, quietLog = false) {
     if (!txCharacteristic || !isConnected) {
       logger.error("TX characteristic not available or not connected.");
       return Promise.reject(new Error("Not connected or TX characteristic not available"));
@@ -194,7 +214,9 @@ export function createBleService(logger: Logger) {
       } else {
         await txCharacteristic.writeValue(data);
       }
-      logger.log(`Sent ${data.byteLength} bytes: ${bytesToHex(new Uint8Array(data))}`);
+      if (!quietLog) {
+        logger.log(`Sent ${data.byteLength} bytes: ${bytesToHex(new Uint8Array(data))}`);
+      }
       return true;
     } catch (error) {
       logger.error(`Error sending data: ${error}`);
@@ -210,8 +232,11 @@ export function createBleService(logger: Logger) {
       return;
     }
 
-    const dataArray = new Uint8Array(value.buffer);
-    logger.log(`Received ${dataArray.byteLength} bytes: ${bytesToHex(dataArray)}`);
+    const quietRx = Boolean(currentPromises.readWindow);
+    const dataArray = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (!quietRx) {
+      logger.log(`Received ${dataArray.byteLength} bytes: ${bytesToHex(dataArray)}`);
+    }
 
     if (dataArray.length < 2) {
       logger.error("RX data too short for payload length.");
@@ -223,8 +248,10 @@ export function createBleService(logger: Logger) {
       logger.error(`RX payload length ${payloadLen} exceeds packet size.`);
       return;
     }
-    const payload = new DataView(value.buffer, 2, payloadLen);
-    logger.log(`Parsed RX payload length: ${payloadLen}`);
+    const payload = new DataView(value.buffer, value.byteOffset + 2, payloadLen);
+    if (!quietRx) {
+      logger.log(`Parsed RX payload length: ${payloadLen}`);
+    }
 
     if (currentPromises.getSysInfo && (payloadLen === CONSTANTS.SYSINFO_V1_LEN || payloadLen === CONSTANTS.SYSINFO_V2_LEN)) {
       try {
@@ -265,6 +292,43 @@ export function createBleService(logger: Logger) {
       return;
     }
 
+    if (currentPromises.readWindow) {
+      const promise = currentPromises.readWindow;
+      const frame = parseReadWindowFrame(payload);
+      const outcome = promise.assembler.push(frame);
+      if (outcome.status === "more") {
+        promise.resetWatchdog();
+        promise.onPacketProgress?.(outcome.receivedBytes);
+        return;
+      }
+      currentPromises.readWindow = null;
+      if (outcome.status === "unsupported") {
+        readWindowSupported = false;
+        promise.resolve({
+          supported: false,
+          bytesRead: 0,
+          data: new Uint8Array(0),
+          eof: false
+        });
+        return;
+      }
+      if (outcome.status === "error") {
+        logger.error(outcome.message);
+        promise.reject(new Error(outcome.message));
+        return;
+      }
+      if (readWindowSupported === null) {
+        readWindowSupported = true;
+      }
+      promise.resolve({
+        supported: true,
+        bytesRead: outcome.bytesRead,
+        data: outcome.data,
+        eof: outcome.eof
+      });
+      return;
+    }
+
     if (currentPromises.readChunk) {
       const promise = currentPromises.readChunk;
       currentPromises.readChunk = null;
@@ -279,7 +343,7 @@ export function createBleService(logger: Logger) {
               payload.buffer,
               payload.byteOffset + 2,
               actualBytesRead
-            );
+            ).slice();
             promise.resolve({ actualBytesRead, data: fileData });
           } else {
             logger.error("READ_CHUNK_RSP: payload too short for data.");
@@ -824,6 +888,61 @@ export function createBleService(logger: Logger) {
     });
   }
 
+  async function readFileWindow(
+    offset: number,
+    windowLen: number,
+    maxChunkBytes: number,
+    onPacketProgress?: (windowReceivedBytes: number) => void
+  ): Promise<ReadWindowResult> {
+    if (!isConnected) {
+      return Promise.reject(new Error("Not connected"));
+    }
+    if (readWindowSupported === false) {
+      return {
+        supported: false,
+        bytesRead: 0,
+        data: new Uint8Array(0),
+        eof: false
+      };
+    }
+
+    return new Promise<ReadWindowResult>((resolve, reject) => {
+      const assembler = createReadWindowAssembler(offset, windowLen);
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      const armWatchdog = () => {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => {
+          if (currentPromises.readWindow) {
+            currentPromises.readWindow = null;
+            reject(new Error("Timeout waiting for READ_WINDOW data"));
+          }
+        }, 5000);
+      };
+      armWatchdog();
+
+      currentPromises.readWindow = {
+        assembler,
+        resetWatchdog: armWatchdog,
+        onPacketProgress,
+        resolve: (result) => {
+          if (timeoutId !== null) clearTimeout(timeoutId);
+          resolve(result);
+        },
+        reject: (error) => {
+          if (timeoutId !== null) clearTimeout(timeoutId);
+          reject(error);
+        }
+      };
+
+      const buffer = encodeReadWindowCommand(offset, windowLen, maxChunkBytes);
+      sendBleData(buffer, true).catch((error) => {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        currentPromises.readWindow = null;
+        reject(error as Error);
+      });
+    });
+  }
+
   async function closeFile() {
     if (!isConnected) {
       return Promise.reject(new Error("Not connected"));
@@ -1247,6 +1366,7 @@ export function createBleService(logger: Logger) {
     openFile,
     openFileCompressed,
     readFileChunk,
+    readFileWindow,
     closeFile,
     deleteFile,
     startAgnssWrite,

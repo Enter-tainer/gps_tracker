@@ -4,6 +4,7 @@ import { decodeGpsl0ToPoints, initGpsl0Wasm, isGpsl0Buffer } from "./gpsl0/index
 import { createGpxConverter } from "./gpxConverter";
 import type { GpxPreviewer } from "./gpxConverter";
 import type { createBleService } from "./bleService";
+import { computeMaxReadWindowChunk, DEFAULT_READ_WINDOW_BYTES } from "./bleReadWindow";
 
 export type BleService = ReturnType<typeof createBleService>;
 
@@ -130,21 +131,76 @@ export function createFileService(
 
       const mtuSize = bleService.getMtuSize();
       const chunkSizeToRequest = Math.max(16, Math.min(251, mtuSize - 10));
-      logger.log(`Requesting chunks of size: ${chunkSizeToRequest}`);
+      const maxWindowChunk = computeMaxReadWindowChunk(mtuSize);
+      const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+      let lastStatusMs = 0;
+      const emitProgressStatus = (loadedBytes: number, force = false) => {
+        const curMs = nowMs();
+        if (!force && curMs - lastStatusMs < 120) return;
+        lastStatusMs = curMs;
+        const pct = effectiveFileSize > 0 ? Math.round((loadedBytes / effectiveFileSize) * 100) : 100;
+        const elapsedS = Math.max(0.05, (curMs - t0) / 1000);
+        const kbps = (loadedBytes / 1024 / elapsedS).toFixed(1);
+        updateStatus(`Downloading ${fileName}: ${pct}% (${kbps} KB/s)`);
+      };
+
+      let useLegacyChunkReader = false;
+      let windowRetries = 0;
 
       while (receivedBytes < effectiveFileSize) {
+        if (!useLegacyChunkReader) {
+          const bytesToRead = Math.min(DEFAULT_READ_WINDOW_BYTES, effectiveFileSize - receivedBytes);
+          if (bytesToRead <= 0) break;
+          emitProgressStatus(receivedBytes);
+
+          try {
+            const winRes = await bleService.readFileWindow(
+              receivedBytes,
+              bytesToRead,
+              maxWindowChunk,
+              (winBytes) => emitProgressStatus(receivedBytes + winBytes)
+            );
+            if (!winRes.supported) {
+              useLegacyChunkReader = true;
+              logger.log("Device does not support READ_WINDOW (0x11); falling back to READ_CHUNK (0x03).");
+              continue;
+            }
+            windowRetries = 0;
+            if (winRes.bytesRead > 0) {
+              fileChunks.push(winRes.data);
+              receivedBytes += winRes.bytesRead;
+              emitProgressStatus(receivedBytes, receivedBytes >= effectiveFileSize);
+            }
+            if (winRes.bytesRead === 0 || winRes.eof) {
+              if (receivedBytes < effectiveFileSize) {
+                logger.error(
+                  `Warning: download ended prematurely. Expected ${effectiveFileSize}, got ${receivedBytes}.`
+                );
+              }
+              break;
+            }
+            continue;
+          } catch (winError) {
+            if (bleService.isConnected() && windowRetries < 1) {
+              windowRetries += 1;
+              const msg = winError instanceof Error ? winError.message : String(winError);
+              logger.log(`READ_WINDOW transient error at ${receivedBytes} B (${msg}); retrying window...`);
+              continue;
+            }
+            throw winError;
+          }
+        }
+
         const bytesToRead = Math.min(chunkSizeToRequest, effectiveFileSize - receivedBytes);
         if (bytesToRead <= 0) break;
 
-        const progress = effectiveFileSize > 0 ? (receivedBytes / effectiveFileSize) * 100 : 100;
-        updateStatus(`Downloading ${fileName}: ${Math.round(progress)}%`);
+        emitProgressStatus(receivedBytes);
 
         const { actualBytesRead, data } = await bleService.readFileChunk(receivedBytes, bytesToRead);
 
         if (actualBytesRead > 0 && data) {
           fileChunks.push(data);
           receivedBytes += actualBytesRead;
-          logger.log(`Downloaded ${receivedBytes} / ${effectiveFileSize} bytes...`);
         } else {
           logger.log("Reached EOF or read error (actualBytesRead is 0 or no data).");
           if (receivedBytes < effectiveFileSize) {

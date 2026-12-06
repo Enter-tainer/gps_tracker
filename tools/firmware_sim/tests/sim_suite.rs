@@ -1901,3 +1901,312 @@ fn test_on_demand_chunked_read_and_reconnect_resume_byte_exact() {
 
     assert_eq!(assembled, reference_gpsl0_v3(&t, &lat, &lon, &alt));
 }
+
+fn decode_window_frame(frame: &[u8]) -> (u32, u8, Vec<u8>) {
+    assert!(frame.len() >= 9);
+    let outer_len = u16::from_le_bytes([frame[0], frame[1]]) as usize;
+    assert_eq!(outer_len + 2, frame.len());
+    let offset = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+    let flags = frame[6];
+    let data_len = u16::from_le_bytes([frame[7], frame[8]]) as usize;
+    assert_eq!(outer_len, 7 + data_len);
+    (offset, flags, frame[9..].to_vec())
+}
+
+#[test]
+fn test_ble_read_window_parse_and_frame_roundtrip() {
+    use firmware_sim::ble_read_window::{
+        encode_read_window_frame, parse_read_window_request, ReadWindowRequest,
+        READ_WINDOW_FLAG_DONE, READ_WINDOW_MAX_FRAME_LEN,
+    };
+
+    assert_eq!(parse_read_window_request(&[]), None);
+    assert_eq!(parse_read_window_request(&[1; 9]), None);
+
+    let mut req_buf = [0u8; 10];
+    req_buf[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    req_buf[4..8].copy_from_slice(&8192u32.to_le_bytes());
+    req_buf[8..10].copy_from_slice(&235u16.to_le_bytes());
+    assert_eq!(
+        parse_read_window_request(&req_buf),
+        Some(ReadWindowRequest {
+            offset: 0x1234_5678,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        })
+    );
+
+    let mut frame = [0u8; READ_WINDOW_MAX_FRAME_LEN];
+    let payload: Vec<u8> = (0..120u8).collect();
+    let n = encode_read_window_frame(4096, READ_WINDOW_FLAG_DONE, &payload, &mut frame);
+    assert_eq!(n, 9 + 120);
+    let (off, flags, data) = decode_window_frame(&frame[..n]);
+    assert_eq!(off, 4096);
+    assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+    assert_eq!(data, payload);
+}
+
+#[test]
+fn test_ble_read_window_multi_page_and_short_reads() {
+    use firmware_sim::ble_read_window::{
+        stream_read_window, ReadWindowRequest, READ_WINDOW_FLAG_DONE, READ_WINDOW_FLAG_ERROR,
+    };
+
+    let total_data: Vec<u8> = (0..10_000usize)
+        .map(|i| ((i * 37 + (i >> 5)) & 0xFF) as u8)
+        .collect();
+
+    for &(max_gatt_payload, req_chunk) in &[(244usize, 235u16), (182usize, 235u16), (20usize, 235u16)]
+    {
+        let mut page_buf = [0u8; 4096];
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let req = ReadWindowRequest {
+            offset: 123,
+            window_len: 9000,
+            max_chunk_bytes: req_chunk,
+        };
+        let summary = pollster::block_on(stream_read_window(
+            req,
+            max_gatt_payload,
+            &mut page_buf,
+            async |off, dst| {
+                let start = off as usize;
+                if start >= total_data.len() {
+                    return Ok(0);
+                }
+                // Simulate FAT32 cluster boundary short reads (at most 512 B per call).
+                let avail = (total_data.len() - start).min(dst.len()).min(512);
+                dst[..avail].copy_from_slice(&total_data[start..start + avail]);
+                Ok(avail)
+            },
+            async |frame| {
+                assert!(frame.len() <= max_gatt_payload);
+                frames.push(frame.to_vec());
+                Ok(())
+            },
+        ));
+
+        assert!(!summary.eof);
+        assert!(!summary.error);
+        assert!(!summary.aborted);
+        assert_eq!(summary.bytes_sent, 9000);
+        assert_eq!(summary.packets_sent as usize, frames.len());
+
+        let mut reassembled = Vec::with_capacity(9000);
+        let mut expected_off = 123u32;
+        for (idx, f) in frames.iter().enumerate() {
+            let (off, flags, data) = decode_window_frame(f);
+            assert_eq!(off, expected_off);
+            assert_eq!(flags & READ_WINDOW_FLAG_ERROR, 0);
+            if idx + 1 == frames.len() {
+                assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+            } else {
+                assert_eq!(flags, 0);
+            }
+            reassembled.extend_from_slice(&data);
+            expected_off += data.len() as u32;
+        }
+        assert_eq!(reassembled, total_data[123..123 + 9000]);
+    }
+}
+
+#[test]
+fn test_ble_read_window_eof_boundaries_and_errors() {
+    use firmware_sim::ble_read_window::{
+        stream_read_window, ReadWindowRequest, READ_WINDOW_FLAG_DONE, READ_WINDOW_FLAG_ERROR,
+    };
+
+    // 1. Exact page-boundary EOF: 4096 B file with 8192 B window.
+    let exact_page: Vec<u8> = (0..4096usize).map(|i| (i & 0xFF) as u8).collect();
+    let mut page_buf = [0u8; 4096];
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let s1 = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            let start = off as usize;
+            if start >= exact_page.len() {
+                return Ok(0);
+            }
+            let n = (exact_page.len() - start).min(dst.len());
+            dst[..n].copy_from_slice(&exact_page[start..start + n]);
+            Ok(n)
+        },
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(s1.eof && !s1.error && !s1.aborted);
+    assert_eq!(s1.bytes_sent, 4096);
+    let mut out1 = Vec::new();
+    for (i, f) in frames.iter().enumerate() {
+        let (_off, flags, data) = decode_window_frame(f);
+        if i + 1 == frames.len() {
+            assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+            assert!(data.is_empty());
+        } else {
+            assert_eq!(flags, 0);
+        }
+        out1.extend_from_slice(&data);
+    }
+    assert_eq!(out1, exact_page);
+
+    // 2. Offset at/past EOF & zero-length request.
+    frames.clear();
+    let s_eof = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 5000,
+            window_len: 1024,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |_off, _dst| Ok(0),
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(s_eof.eof && s_eof.bytes_sent == 0 && frames.len() == 1);
+    assert_eq!(decode_window_frame(&frames[0]), (5000, READ_WINDOW_FLAG_DONE, vec![]));
+
+    frames.clear();
+    let s_zero = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 10,
+            window_len: 0,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |_off, _dst| Ok(0),
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(!s_zero.eof && !s_zero.error && s_zero.packets_sent == 1);
+    assert_eq!(decode_window_frame(&frames[0]), (10, READ_WINDOW_FLAG_DONE, vec![]));
+
+    // 3. Storage error mid-window (first 4 KiB ok, second page errors).
+    frames.clear();
+    let s_err = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            if off >= 4096 {
+                return Err(());
+            }
+            let n = (4096 - off as usize).min(dst.len());
+            dst[..n].fill(0xAA);
+            Ok(n)
+        },
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+    assert!(s_err.error && s_err.bytes_sent == 4096);
+    let (err_off, err_flags, err_data) = decode_window_frame(frames.last().unwrap());
+    assert_eq!(err_off, 4096);
+    assert_eq!(err_flags, READ_WINDOW_FLAG_DONE | READ_WINDOW_FLAG_ERROR);
+    assert!(err_data.is_empty());
+
+    // 4. BLE disconnect abort after 3 packets.
+    let mut sent = 0usize;
+    let s_abort = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 8192,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            let n = (8192 - off as usize).min(dst.len());
+            dst[..n].fill(0x55);
+            Ok(n)
+        },
+        async |_frame| {
+            if sent >= 3 {
+                return Err(());
+            }
+            sent += 1;
+            Ok(())
+        },
+    ));
+    assert!(s_abort.aborted && s_abort.packets_sent == 3);
+}
+
+#[test]
+fn test_ble_read_window_over_simulated_littlefs() {
+    use firmware_sim::ble_read_window::{
+        stream_read_window, ReadWindowRequest, READ_WINDOW_FLAG_DONE,
+    };
+
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let payload: Vec<u8> = (0..12_288usize)
+        .map(|i| ((i * 73 + 19) ^ (i >> 4)) as u8)
+        .collect();
+    let path = b"/win_test.bin\0";
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, path, &payload)
+        .unwrap();
+
+    let mut page_buf = [0u8; 4096];
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut read_calls = 0usize;
+    let summary = pollster::block_on(stream_read_window(
+        ReadWindowRequest {
+            offset: 0,
+            window_len: 12_288,
+            max_chunk_bytes: 235,
+        },
+        244,
+        &mut page_buf,
+        async |off, dst| {
+            read_calls += 1;
+            lfs_box
+                .as_mut()
+                .read_file_chunk(&mut bus, path, off, dst)
+                .map_err(|_| ())
+        },
+        async |frame| {
+            frames.push(frame.to_vec());
+            Ok(())
+        },
+    ));
+
+    assert!(!summary.error && !summary.aborted);
+    assert_eq!(summary.bytes_sent, 12_288);
+    // 12,288 B / 4,096 B page = 3 LittleFS reads (vs ~52 with 240 B READ_CHUNK!).
+    assert_eq!(read_calls, 3);
+
+    let mut reassembled = Vec::with_capacity(payload.len());
+    for (idx, f) in frames.iter().enumerate() {
+        let (off, flags, data) = decode_window_frame(f);
+        assert_eq!(off as usize, reassembled.len());
+        if idx + 1 == frames.len() {
+            assert_eq!(flags, READ_WINDOW_FLAG_DONE);
+        } else {
+            assert_eq!(flags, 0);
+        }
+        reassembled.extend_from_slice(&data);
+    }
+    assert_eq!(reassembled, payload);
+}
