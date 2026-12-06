@@ -337,14 +337,16 @@
     *   `Flags`:
         *   bit 0 (`0x01`): `RefUtcSec` 有效（用于 `$PAIR590`）；
         *   bit 1 (`0x02`): `RefLatE7/LonE7/AltDm` 有效（用于 `$PAIR600`）；
-        *   bit 2 (`0x04`): `FLAG_PIPELINED`，主机请求开启窗口流水线 ACK 模式（仅 LC76G Flash EPO 支持）。
-    *   `TotalBytes`: 即将下发的原始 72 B EPO 记录拼接流总字节数（必须为 `72` 的整数倍且 `<= 368,640`）。
+        *   bit 2 (`0x04`): `FLAG_PIPELINED`，主机请求开启窗口流水线 ACK 模式（v1 CASIC 与 v2 LC76G Flash EPO 均支持）。
+    *   `TotalBytes`: 即将下发的 AGNSS 数据总字节数（LC76G Flash EPO 须为 `72` 的整数倍且 `<= 368,640`）。
 
 #### 4.7.2. 响应包 (`START_AGNSS_WRITE_RSP`)
 
 *   **Payload**:
     *   未启用流水线或老固件成功时：为 `0` 字节（或 `[0x00]`）；
-    *   启用 `FLAG_PIPELINED (0x04)` 且 LC76G 固件协商成功时：为 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8 = 18), MaxChunkBytes(2B u16 LE = 232)]`（恰好对齐 4 KiB LittleFS 页：`17 * 232 + 152 = 4096 B`）；
+    *   启用 `FLAG_PIPELINED (0x04)` 且固件协商成功时：为 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8), MaxChunkBytes(2B u16 LE)]`：
+        *   v1 CASIC：`MaxWindowChunks = 16`, `MaxChunkBytes = 128`（每窗口最多连续下发 16 条完整 CASIC 消息）；
+        *   v2 LC76G Flash EPO：`MaxWindowChunks = 18`, `MaxChunkBytes = 232`（恰好对齐 4 KiB LittleFS 页：`17 * 232 + 152 = 4096 B`）；
     *   失败时：为 `1` 字节 `[err_code]`（`1=Storage`, `2=InvalidFormat`, `3=LowBattery`, `6=Busy`）。
 *   **行为**: 收到成功响应即表示设备准备接收 AGNSS 数据；若返回 `4` 字节协商结果，主机方可启用 `NO_ACK` 窗口分片传输。
 

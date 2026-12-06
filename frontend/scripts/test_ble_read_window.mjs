@@ -262,6 +262,11 @@ function createMockBleEnv(filesMap, opts = {}) {
       return;
     }
 
+    if (opts.onCustomCommand) {
+      const handled = opts.onCustomCommand(cmdId, payload, dv, emitRxPacket, encodeEnvelope);
+      if (handled) return;
+    }
+
     emitRxPacket(encodeEnvelope(new Uint8Array(0)));
   }
 
@@ -557,4 +562,89 @@ test("e2e OPEN_FILE_COMPRESSED (0x0F) composes seamlessly with READ_WINDOW (0x11
   assert.equal(env.cmdHistory[0], 0x0f);
   assert.equal(env.cmdHistory.filter((c) => c === CMD_READ_WINDOW).length, 2);
   ble.disconnect();
+});
+
+test("e2e AGNSS pipelined write negotiation, NO_ACK chunks, and legacy fallback", async () => {
+  const receivedChunks = [];
+  let agnssPipelined = false;
+  let agnssTotal = 0;
+
+  const envPipelined = createMockBleEnv(new Map(), {
+    mtu: 247,
+    onCustomCommand(cmdId, payload, dv, emitRxPacket, encodeEnvelope) {
+      if (cmdId === 0x07) {
+        const wantPipe = payload.byteLength >= 26 && (payload[1] & 0x04) !== 0;
+        agnssPipelined = wantPipe;
+        agnssTotal = 0;
+        receivedChunks.length = 0;
+        const rsp = new Uint8Array(4);
+        rsp[0] = 0;
+        rsp[1] = 16;
+        new DataView(rsp.buffer).setUint16(2, 128, true);
+        emitRxPacket(encodeEnvelope(rsp));
+        return true;
+      }
+      if (cmdId === 0x08) {
+        const rawSize = dv.getUint16(0, true);
+        const noAck = agnssPipelined && (rawSize & 0x8000) !== 0;
+        const size = rawSize & 0x7fff;
+        receivedChunks.push({ noAck, data: new Uint8Array(payload.subarray(2, 2 + size)) });
+        agnssTotal += size;
+        if (!noAck) {
+          const rsp = new Uint8Array(5);
+          rsp[0] = 0;
+          new DataView(rsp.buffer).setUint32(1, agnssTotal, true);
+          emitRxPacket(encodeEnvelope(rsp));
+        }
+        return true;
+      }
+      if (cmdId === 0x09) {
+        emitRxPacket(encodeEnvelope(new Uint8Array(0)));
+        return true;
+      }
+      return false;
+    }
+  });
+
+  const logger = createMockLogger();
+  const ble = createBleService(logger);
+  await ble.connect();
+
+  const startRes = await ble.startAgnssWrite({ profileCode: 0, totalBytes: 82 * 16, pipelined: true });
+  assert.deepEqual(startRes, { pipelined: true, maxWindowChunks: 16, maxChunkBytes: 128 });
+
+  let expectedBytes = 0;
+  for (let i = 0; i < 15; i++) {
+    const msg = new Uint8Array(82).fill(i + 1);
+    await ble.writeAgnssChunkNoAck(msg, true);
+    expectedBytes += msg.byteLength;
+  }
+  const tailMsg = new Uint8Array(66).fill(0xaa);
+  const ack = await ble.writeAgnssChunk(tailMsg, true);
+  expectedBytes += tailMsg.byteLength;
+  assert.equal(ack.receivedBytes, expectedBytes);
+  await ble.endAgnssWrite();
+
+  assert.equal(receivedChunks.length, 16);
+  assert.equal(receivedChunks.filter((c) => c.noAck).length, 15);
+  assert.equal(receivedChunks[15].noAck, false);
+  ble.disconnect();
+
+  // Legacy empty-ACK fallback (pipelined: false)
+  const envLegacy = createMockBleEnv(new Map(), {
+    mtu: 247,
+    onCustomCommand(cmdId, _payload, _dv, emitRxPacket, encodeEnvelope) {
+      if (cmdId === 0x07) {
+        emitRxPacket(encodeEnvelope(new Uint8Array(0)));
+        return true;
+      }
+      return false;
+    }
+  });
+  await ble.connect();
+  const legacyRes = await ble.startAgnssWrite({ profileCode: 0, totalBytes: 164, pipelined: true });
+  assert.equal(legacyRes.pipelined, false);
+  ble.disconnect();
+  void envPipelined;
+  void envLegacy;
 });

@@ -661,21 +661,68 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         if (!result || !Array.isArray(result) || result.length === 0) {
           throw new Error("No AGNSS data received.");
         }
-        await bleService.startAgnssWrite();
-        const maxChunkSize = Math.max(16, Math.min(128, bleService.getMtuSize() - 8));
-        for (let i = 0; i < result.length; i++) {
-          const chunkData = result[i];
-          if (!(chunkData instanceof Uint8Array)) continue;
-          setAgnssStatus(`Sending ${i + 1}/${result.length}...`);
-          let offset = 0;
-          while (offset < chunkData.length) {
-            const slice = chunkData.slice(
-              offset,
-              Math.min(offset + maxChunkSize, chunkData.length)
-            );
-            await bleService.writeAgnssChunk(slice);
-            offset += slice.length;
-            await new Promise((r) => setTimeout(r, 50));
+        const casicMessages = result.filter(
+          (chunk): chunk is Uint8Array => chunk instanceof Uint8Array && chunk.length > 0
+        );
+        if (casicMessages.length === 0) {
+          throw new Error("No AGNSS data received.");
+        }
+
+        const totalBytes = casicMessages.reduce((acc, m) => acc + m.byteLength, 0);
+        const startRes = await bleService.startAgnssWrite({
+          profileCode: 0,
+          totalBytes,
+          pipelined: true
+        });
+        const maxChunkSize = Math.max(
+          16,
+          Math.min(startRes.pipelined ? startRes.maxChunkBytes : 128, bleService.getMtuSize() - 8)
+        );
+        const canPipeline =
+          startRes.pipelined &&
+          startRes.maxWindowChunks > 1 &&
+          casicMessages.every((m) => m.byteLength <= maxChunkSize);
+        const startedAt = performance.now();
+
+        if (canPipeline) {
+          const maxWindowChunks = startRes.maxWindowChunks;
+          let sentBytes = 0;
+          let idx = 0;
+          while (idx < casicMessages.length) {
+            const winEnd = Math.min(idx + maxWindowChunks, casicMessages.length);
+            for (let j = idx; j < winEnd - 1; j++) {
+              await bleService.writeAgnssChunkNoAck(casicMessages[j], true);
+              sentBytes += casicMessages[j].byteLength;
+            }
+            const lastMsg = casicMessages[winEnd - 1];
+            const ack = await bleService.writeAgnssChunk(lastMsg, true);
+            sentBytes += lastMsg.byteLength;
+            if (ack.receivedBytes !== undefined && ack.receivedBytes !== sentBytes) {
+              throw new Error(
+                `CASIC AGNSS pipeline mismatch: device received ${ack.receivedBytes} B, expected ${sentBytes} B`
+              );
+            }
+            idx = winEnd;
+            setAgnssStatus(`Sending ${idx}/${casicMessages.length}...`);
+          }
+          const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
+          logger.log(
+            `CASIC AGNSS pipelined (${maxWindowChunks}-msg windows): ${casicMessages.length} msgs (${totalBytes} B) in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
+          );
+        } else {
+          for (let i = 0; i < casicMessages.length; i++) {
+            const chunkData = casicMessages[i];
+            setAgnssStatus(`Sending ${i + 1}/${casicMessages.length}...`);
+            let offset = 0;
+            while (offset < chunkData.length) {
+              const slice = chunkData.slice(
+                offset,
+                Math.min(offset + maxChunkSize, chunkData.length)
+              );
+              await bleService.writeAgnssChunk(slice);
+              offset += slice.length;
+              await new Promise((r) => setTimeout(r, 50));
+            }
           }
         }
         await bleService.endAgnssWrite();
