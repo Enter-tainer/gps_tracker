@@ -6,6 +6,7 @@ use crate::findmy;
 use crate::gnss as gps;
 #[cfg(feature = "gps-l76k")]
 use crate::gnss::AgnssMessage;
+use crate::gnss::AGNSS_INFO_SERIALIZED_LEN;
 use crate::storage;
 use crate::system_info::{SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN, serialize_system_info};
 
@@ -26,6 +27,8 @@ const CMD_WRITE_FINDMY_KEYS: u8 = 0x0C;
 const CMD_READ_FINDMY_KEYS: u8 = 0x0D;
 #[cfg(feature = "findmy")]
 const CMD_GET_FINDMY_STATUS: u8 = 0x0E;
+// 0x0F reserved for CMD_OPEN_FILE_COMPRESSED (TECH-116)
+const CMD_GET_AGNSS_INFO: u8 = 0x10;
 
 const MAX_CMD_PAYLOAD: usize = 570;
 const MAX_RESPONSE_PAYLOAD: usize = 256;
@@ -83,6 +86,8 @@ impl FileTransferProtocol {
         self.reset_state();
         self.agnss_len = 0;
         self.agnss_write_in_progress = false;
+        #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+        gps::agnss_lc76g::request_abort_upload();
     }
 
     pub async fn push_byte(&mut self, byte: u8) -> Option<usize> {
@@ -160,8 +165,8 @@ impl FileTransferProtocol {
             CMD_CLOSE_FILE => Some(self.encode_empty_response()),
             CMD_DELETE_FILE => Some(self.encode_empty_response()),
             CMD_GET_SYS_INFO => self.handle_get_sys_info().await,
-            CMD_START_AGNSS_WRITE => self.handle_start_agnss_write(),
-            CMD_WRITE_AGNSS_CHUNK => self.handle_write_agnss_chunk(payload),
+            CMD_START_AGNSS_WRITE => self.handle_start_agnss_write(payload).await,
+            CMD_WRITE_AGNSS_CHUNK => self.handle_write_agnss_chunk(payload).await,
             CMD_END_AGNSS_WRITE => self.handle_end_agnss_write().await,
             CMD_GPS_WAKEUP => self.handle_gps_wakeup().await,
             CMD_GPS_KEEP_ALIVE => self.handle_gps_keep_alive(payload).await,
@@ -171,6 +176,7 @@ impl FileTransferProtocol {
             CMD_READ_FINDMY_KEYS => self.handle_read_findmy_keys().await,
             #[cfg(feature = "findmy")]
             CMD_GET_FINDMY_STATUS => self.handle_get_findmy_status().await,
+            CMD_GET_AGNSS_INFO => self.handle_get_agnss_info().await,
             _ => Some(self.encode_empty_response()),
         };
 
@@ -288,15 +294,92 @@ impl FileTransferProtocol {
         Some(self.encode_response(payload_len))
     }
 
-    fn handle_start_agnss_write(&mut self) -> Option<usize> {
+    async fn handle_get_agnss_info(&mut self) -> Option<usize> {
+        let snap = gps::get_agnss_info_snapshot().await;
+        let mut payload = [0u8; AGNSS_INFO_SERIALIZED_LEN];
+        let payload_len = snap.serialize(&mut payload);
+        self.response[2..2 + payload_len].copy_from_slice(&payload[..payload_len]);
+        Some(self.encode_response(payload_len))
+    }
+
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    fn encode_agnss_error(&mut self, err_code: u8) -> Option<usize> {
+        self.response[2] = err_code;
+        Some(self.encode_response(1))
+    }
+
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    async fn handle_start_agnss_write(&mut self, payload: &[u8]) -> Option<usize> {
+        let (profile, total_bytes, ref_utc, ref_pos) = if payload.is_empty() {
+            (0u8, 0u32, None, None)
+        } else if payload.len() >= 26 {
+            let profile = payload[0];
+            let flags = payload[1];
+            let total_bytes = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+            let ref_utc = if (flags & 0x01) != 0 {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&payload[6..14]);
+                Some(u64::from_le_bytes(b))
+            } else {
+                None
+            };
+            let ref_pos = if (flags & 0x02) != 0 {
+                let lat = i32::from_le_bytes([payload[14], payload[15], payload[16], payload[17]]);
+                let lon = i32::from_le_bytes([payload[18], payload[19], payload[20], payload[21]]);
+                let alt = i32::from_le_bytes([payload[22], payload[23], payload[24], payload[25]]);
+                Some((lat, lon, alt))
+            } else {
+                None
+            };
+            (profile, total_bytes, ref_utc, ref_pos)
+        } else {
+            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
+        };
+
+        self.agnss_len = 0;
+        match gps::agnss_lc76g::begin_upload(profile, total_bytes, ref_utc, ref_pos).await {
+            Ok(()) => {
+                self.agnss_write_in_progress = true;
+                Some(self.encode_empty_response())
+            }
+            Err(err_code) => {
+                self.agnss_write_in_progress = false;
+                self.encode_agnss_error(err_code)
+            }
+        }
+    }
+
+    #[cfg(not(all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+    async fn handle_start_agnss_write(&mut self, _payload: &[u8]) -> Option<usize> {
         self.agnss_len = 0;
         self.agnss_write_in_progress = true;
         defmt::info!("AGNSS write start");
         Some(self.encode_empty_response())
     }
 
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    async fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
+        if !self.agnss_write_in_progress {
+            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_BUSY);
+        }
+        if payload.len() < 2 {
+            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
+        }
+        let chunk_size = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+        if chunk_size == 0 || chunk_size > payload.len().saturating_sub(2) {
+            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
+        }
+        match gps::agnss_lc76g::write_upload_chunk(&payload[2..2 + chunk_size]).await {
+            Ok(()) => Some(self.encode_empty_response()),
+            Err(err_code) => {
+                self.agnss_write_in_progress = false;
+                self.encode_agnss_error(err_code)
+            }
+        }
+    }
+
     #[cfg(feature = "gps-l76k")]
-    fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
+    async fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
         if !self.agnss_write_in_progress {
             defmt::warn!("AGNSS write chunk ignored: not in progress");
             return Some(self.encode_empty_response());
@@ -338,9 +421,21 @@ impl FileTransferProtocol {
         Some(self.encode_empty_response())
     }
 
-    #[cfg(not(feature = "gps-l76k"))]
-    fn handle_write_agnss_chunk(&mut self, _payload: &[u8]) -> Option<usize> {
+    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
+    async fn handle_write_agnss_chunk(&mut self, _payload: &[u8]) -> Option<usize> {
         Some(self.encode_empty_response())
+    }
+
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    async fn handle_end_agnss_write(&mut self) -> Option<usize> {
+        if !self.agnss_write_in_progress {
+            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_BUSY);
+        }
+        self.agnss_write_in_progress = false;
+        match gps::agnss_lc76g::finish_upload().await {
+            Ok(()) => Some(self.encode_empty_response()),
+            Err(err_code) => self.encode_agnss_error(err_code),
+        }
     }
 
     #[cfg(feature = "gps-l76k")]
@@ -373,7 +468,7 @@ impl FileTransferProtocol {
         Some(self.encode_empty_response())
     }
 
-    #[cfg(not(feature = "gps-l76k"))]
+    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
     async fn handle_end_agnss_write(&mut self) -> Option<usize> {
         self.agnss_write_in_progress = false;
         let _ = gps::set_agnss_message_queue(&[]).await;

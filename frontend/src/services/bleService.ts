@@ -1,6 +1,11 @@
 ﻿import { CONSTANTS, ENTRY_TYPE } from "../constants";
 import { bytesToHex } from "../utils/helpers";
-import type { FileEntry, SysInfo } from "../types/ble";
+import type {
+  AgnssInfo,
+  FileEntry,
+  StartAgnssWriteOptions,
+  SysInfo
+} from "../types/ble";
 import type { Logger } from "../hooks/useLogger";
 
 type ConnectionChangedCallback = (isConnected: boolean, deviceName?: string) => void;
@@ -54,6 +59,7 @@ type PromiseMap = {
   writeFindMyKeys: FindMyKeysPromise | null;
   readFindMyKeys: FindMyKeysPromise | null;
   getFindMyStatus: FindMyStatusPromise | null;
+  getAgnssInfo: { resolve: (info: AgnssInfo) => void; reject: (error: Error) => void } | null;
 };
 
 export function createBleService(logger: Logger) {
@@ -81,8 +87,10 @@ export function createBleService(logger: Logger) {
     gpsKeepAlive: null,
     writeFindMyKeys: null,
     readFindMyKeys: null,
-    getFindMyStatus: null
+    getFindMyStatus: null,
+    getAgnssInfo: null
   };
+  let suppressNextChunkLogs = false;
 
   async function connect() {
     if (isConnected) {
@@ -182,7 +190,7 @@ export function createBleService(logger: Logger) {
     }
   }
 
-  async function sendBleData(data: ArrayBuffer) {
+  async function sendBleData(data: ArrayBuffer, quietLog = false) {
     if (!txCharacteristic || !isConnected) {
       logger.error("TX characteristic not available or not connected.");
       return Promise.reject(new Error("Not connected or TX characteristic not available"));
@@ -194,7 +202,9 @@ export function createBleService(logger: Logger) {
       } else {
         await txCharacteristic.writeValue(data);
       }
-      logger.log(`Sent ${data.byteLength} bytes: ${bytesToHex(new Uint8Array(data))}`);
+      if (!quietLog) {
+        logger.log(`Sent ${data.byteLength} bytes: ${bytesToHex(new Uint8Array(data))}`);
+      }
       return true;
     } catch (error) {
       logger.error(`Error sending data: ${error}`);
@@ -211,7 +221,10 @@ export function createBleService(logger: Logger) {
     }
 
     const dataArray = new Uint8Array(value.buffer);
-    logger.log(`Received ${dataArray.byteLength} bytes: ${bytesToHex(dataArray)}`);
+    const quiet = suppressNextChunkLogs && Boolean(currentPromises.writeAgnssChunk);
+    if (!quiet) {
+      logger.log(`Received ${dataArray.byteLength} bytes: ${bytesToHex(dataArray)}`);
+    }
 
     if (dataArray.length < 2) {
       logger.error("RX data too short for payload length.");
@@ -224,7 +237,9 @@ export function createBleService(logger: Logger) {
       return;
     }
     const payload = new DataView(value.buffer, 2, payloadLen);
-    logger.log(`Parsed RX payload length: ${payloadLen}`);
+    if (!quiet) {
+      logger.log(`Parsed RX payload length: ${payloadLen}`);
+    }
 
     if (currentPromises.getSysInfo && (payloadLen === CONSTANTS.SYSINFO_V1_LEN || payloadLen === CONSTANTS.SYSINFO_V2_LEN)) {
       try {
@@ -323,12 +338,13 @@ export function createBleService(logger: Logger) {
       const promise = currentPromises.startAgnssWrite;
       currentPromises.startAgnssWrite = null;
 
-      if (payloadLen === 0) {
+      if (payloadLen === 0 || (payloadLen >= 1 && payload.getUint8(0) === 0)) {
         logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data.");
         promise.resolve();
       } else {
-        logger.error(`START_AGNSS_WRITE_RSP: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error("START_AGNSS_WRITE failed"));
+        const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
+        logger.error(`START_AGNSS_WRITE_RSP: error code ${errCode} (len=${payloadLen}).`);
+        promise.reject(new Error(`START_AGNSS_WRITE failed (code ${errCode})`));
       }
       return;
     }
@@ -336,13 +352,18 @@ export function createBleService(logger: Logger) {
     if (currentPromises.writeAgnssChunk) {
       const promise = currentPromises.writeAgnssChunk;
       currentPromises.writeAgnssChunk = null;
+      const wasQuiet = suppressNextChunkLogs;
+      suppressNextChunkLogs = false;
 
-      if (payloadLen === 0) {
-        logger.log("WRITE_AGNSS_CHUNK_RSP: chunk written successfully.");
+      if (payloadLen === 0 || (payloadLen >= 1 && payload.getUint8(0) === 0)) {
+        if (!wasQuiet) {
+          logger.log("WRITE_AGNSS_CHUNK_RSP: chunk written successfully.");
+        }
         promise.resolve();
       } else {
-        logger.error(`WRITE_AGNSS_CHUNK_RSP: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error("WRITE_AGNSS_CHUNK failed"));
+        const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
+        logger.error(`WRITE_AGNSS_CHUNK_RSP: error code ${errCode} (len=${payloadLen}).`);
+        promise.reject(new Error(`WRITE_AGNSS_CHUNK failed (code ${errCode})`));
       }
       return;
     }
@@ -351,12 +372,13 @@ export function createBleService(logger: Logger) {
       const promise = currentPromises.endAgnssWrite;
       currentPromises.endAgnssWrite = null;
 
-      if (payloadLen === 0) {
+      if (payloadLen === 0 || (payloadLen >= 1 && payload.getUint8(0) === 0)) {
         logger.log("END_AGNSS_WRITE_RSP: AGNSS transfer completed successfully.");
         promise.resolve();
       } else {
-        logger.error(`END_AGNSS_WRITE_RSP: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error("END_AGNSS_WRITE failed"));
+        const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
+        logger.error(`END_AGNSS_WRITE_RSP: error code ${errCode} (len=${payloadLen}).`);
+        promise.reject(new Error(`END_AGNSS_WRITE failed (code ${errCode})`));
       }
       return;
     }
@@ -432,6 +454,43 @@ export function createBleService(logger: Logger) {
       } else {
         logger.error("GET_FINDMY_STATUS_RSP: empty payload.");
         promise.reject(new Error("Empty GET_FINDMY_STATUS response"));
+      }
+      return;
+    }
+
+    if (currentPromises.getAgnssInfo) {
+      const promise = currentPromises.getAgnssInfo;
+      currentPromises.getAgnssInfo = null;
+
+      if (payloadLen === 0) {
+        promise.resolve({
+          supported: false,
+          version: 0,
+          protocol: CONSTANTS.AGNSS_PROTOCOL.CASIC,
+          state: CONSTANTS.AGNSS_STATE.IDLE,
+          lastError: 0,
+          totalRecords: 0,
+          sentRecords: 0,
+          verifiedSets: { gps: 0, glonass: 0, galileo: 0, bds: 0 }
+        });
+      } else if (payloadLen >= 16) {
+        promise.resolve({
+          supported: true,
+          version: payload.getUint8(0),
+          protocol: payload.getUint8(1),
+          state: payload.getUint8(2),
+          lastError: payload.getUint8(3),
+          totalRecords: payload.getUint16(4, true),
+          sentRecords: payload.getUint16(6, true),
+          verifiedSets: {
+            gps: payload.getUint16(8, true),
+            glonass: payload.getUint16(10, true),
+            galileo: payload.getUint16(12, true),
+            bds: payload.getUint16(14, true)
+          }
+        });
+      } else {
+        promise.reject(new Error(`Unexpected GET_AGNSS_INFO payload length ${payloadLen}`));
       }
       return;
     }
@@ -941,7 +1000,7 @@ export function createBleService(logger: Logger) {
     });
   }
 
-  async function startAgnssWrite() {
+  async function startAgnssWrite(options?: StartAgnssWriteOptions) {
     if (!isConnected) {
       return Promise.reject(new Error("Not connected"));
     }
@@ -967,12 +1026,41 @@ export function createBleService(logger: Logger) {
         }
       };
 
-      const payloadLength = 0;
+      const payloadLength = options ? 26 : 0;
       const buffer = new ArrayBuffer(1 + 2 + payloadLength);
       const view = new DataView(buffer);
 
       view.setUint8(0, CONSTANTS.CMD_ID.START_AGNSS_WRITE);
       view.setUint16(1, payloadLength, true);
+
+      if (options) {
+        let flags = 0;
+        const hasUtc =
+          typeof options.refUtcSec === "number" &&
+          Number.isFinite(options.refUtcSec) &&
+          options.refUtcSec > 0;
+        const hasPos =
+          typeof options.refLat === "number" &&
+          Number.isFinite(options.refLat) &&
+          typeof options.refLon === "number" &&
+          Number.isFinite(options.refLon);
+        if (hasUtc) flags |= 0x01;
+        if (hasPos) flags |= 0x02;
+
+        view.setUint8(3, options.profileCode & 0xff);
+        view.setUint8(4, flags);
+        view.setUint32(5, options.totalBytes >>> 0, true);
+        view.setBigUint64(9, hasUtc ? BigInt(Math.floor(options.refUtcSec!)) : 0n, true);
+        view.setInt32(17, hasPos ? Math.round(options.refLat! * 1e7) : 0, true);
+        view.setInt32(21, hasPos ? Math.round(options.refLon! * 1e7) : 0, true);
+        view.setInt32(
+          25,
+          hasPos && typeof options.refAltM === "number" && Number.isFinite(options.refAltM)
+            ? Math.round(options.refAltM * 10)
+            : 0,
+          true
+        );
+      }
 
       sendBleData(buffer).catch((error) => {
         clearTimeout(timeoutId);
@@ -982,22 +1070,26 @@ export function createBleService(logger: Logger) {
     });
   }
 
-  async function writeAgnssChunk(chunkData: Uint8Array) {
+  async function writeAgnssChunk(chunkData: Uint8Array, quietLog = false) {
     if (!isConnected) {
       return Promise.reject(new Error("Not connected"));
     }
 
     const chunkSize = chunkData.byteLength;
-    logger.log(`Writing AGNSS chunk of ${chunkSize} bytes...`);
+    if (!quietLog) {
+      logger.log(`Writing AGNSS chunk of ${chunkSize} bytes...`);
+    }
 
     return new Promise<void>((resolve, reject) => {
       const timeoutId = setTimeout(() => {
         if (currentPromises.writeAgnssChunk) {
           currentPromises.writeAgnssChunk = null;
+          suppressNextChunkLogs = false;
           reject(new Error("Timeout waiting for WRITE_AGNSS_CHUNK response"));
         }
       }, 10000);
 
+      suppressNextChunkLogs = quietLog;
       currentPromises.writeAgnssChunk = {
         resolve: (result) => {
           clearTimeout(timeoutId);
@@ -1021,9 +1113,10 @@ export function createBleService(logger: Logger) {
       offset += 2;
       new Uint8Array(buffer, offset).set(chunkData);
 
-      sendBleData(buffer).catch((error) => {
+      sendBleData(buffer, quietLog).catch((error) => {
         clearTimeout(timeoutId);
         currentPromises.writeAgnssChunk = null;
+        suppressNextChunkLogs = false;
         reject(error as Error);
       });
     });
@@ -1042,7 +1135,7 @@ export function createBleService(logger: Logger) {
           currentPromises.endAgnssWrite = null;
           reject(new Error("Timeout waiting for END_AGNSS_WRITE response"));
         }
-      }, 10000);
+      }, 15000);
 
       currentPromises.endAgnssWrite = {
         resolve: (result) => {
@@ -1213,6 +1306,43 @@ export function createBleService(logger: Logger) {
     });
   }
 
+  async function getAgnssInfo() {
+    if (!isConnected) {
+      return Promise.reject(new Error("Not connected"));
+    }
+
+    return new Promise<AgnssInfo>((resolve, reject) => {
+      const timeoutId = setTimeout(() => {
+        if (currentPromises.getAgnssInfo) {
+          currentPromises.getAgnssInfo = null;
+          reject(new Error("Timeout waiting for GET_AGNSS_INFO response"));
+        }
+      }, 5000);
+
+      currentPromises.getAgnssInfo = {
+        resolve: (result) => {
+          clearTimeout(timeoutId);
+          resolve(result);
+        },
+        reject: (error) => {
+          clearTimeout(timeoutId);
+          reject(error);
+        }
+      };
+
+      const buffer = new ArrayBuffer(1 + 2);
+      const view = new DataView(buffer);
+      view.setUint8(0, CONSTANTS.CMD_ID.GET_AGNSS_INFO);
+      view.setUint16(1, 0, true);
+
+      sendBleData(buffer, true).catch((error) => {
+        clearTimeout(timeoutId);
+        currentPromises.getAgnssInfo = null;
+        reject(error as Error);
+      });
+    });
+  }
+
   return {
     connect,
     disconnect,
@@ -1220,6 +1350,7 @@ export function createBleService(logger: Logger) {
     getMtuSize,
     onConnectionChanged,
     getSysInfo,
+    getAgnssInfo,
     listDirectory,
     openFile,
     readFileChunk,

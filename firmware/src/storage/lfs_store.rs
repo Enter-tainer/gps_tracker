@@ -366,7 +366,12 @@ impl LfsWorkspace {
                 }
                 // Clean up orphaned temp files while flash is already awake in this BusCtx.
                 if !ctx.bus.is_write_locked() {
-                    for tmp in [b"/_comp.pay\0".as_slice(), b"/_comp.out\0", b"/_fm.tmp\0"] {
+                    for tmp in [
+                        b"/_comp.pay\0".as_slice(),
+                        b"/_comp.out\0".as_slice(),
+                        b"/_fm.tmp\0".as_slice(),
+                        b"/_epo.tmp\0".as_slice(),
+                    ] {
                         let _ = unsafe { lfs_remove(&raw mut (*ptr).lfs, tmp.as_ptr()) };
                     }
                 }

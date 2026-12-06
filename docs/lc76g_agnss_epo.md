@@ -168,8 +168,10 @@ ftp://agnss.queclocator.com/  ← 账号来自官方开源工具 QGNSS(GPLv3) �
 
 ## 7. 待办（若要把这条链路做产品化）
 
-- [ ] `agnss-server` 增加 `/api/epo`：拉取 → `.MD5` 校验 → 切 6 h SET → 返回 `$PAIR471` 序列（或原始 `.DAT` 给设备侧转换）
-- [ ] 固件 `S5` 改成 `$PAIR001` 逐条 ACK 的流式注入（Host EPO 优先），并补 `$PAIR470` 状态回读
-- [ ] 睡前流程补 `$PAIR511`（EASY/EPOC 落 Flash）+ `$PAIR650,0`
-- [ ] `$PAIR590/$PAIR600` 在上电/唤醒后必发（时间用 BLE 手机时间或 RTC，位置用上次 fix，≤30 km）
+- [x] `agnss-server` 增加 `/api/epo` 与 `/api/epo/manifest`（原样拼接 7 个 `.DAT`、72 B XOR 校验、KV 缓存与 last-good）
+- [x] 前端接入 `/api/epo` + `/api/epo/manifest`（3 天全星座 / 14 天满配分档裁剪、XOR 校验、BLE 流式上传与状态轮询）
+- [x] 固件改为 921600 波特率、LittleFS 暂存 + `04 24`（1200/1201/1202）流式注入 + `$PAIR472` 擦除 + `$PAIR003/002` 重启 + `$PAIR470` 闭环回读
+- [x] 睡前流程补 `$PAIR511`（EASY/EPOC 落 Flash）+ `$PAIR650,0`
+- [x] `$PAIR590/$PAIR600` 在上电/唤醒后必发（BLE 手机时间/位置 + 上次 fix 锚点）
+- [ ] P2 上机实测：921600 连灌 10 轮缺帧率、TTFF 对比与停电保持验证
 - [ ] 若仍要 payload 语义（算米级老化/自造 EPO）：从 DSP 固件侧想办法（需要 MTK DSP 工具链），或继续统计拟合——当前已停在"容器 100% + ω/Ω 可解 + `√A/e/i0` 未解"

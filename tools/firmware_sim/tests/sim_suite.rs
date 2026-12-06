@@ -16,6 +16,13 @@ use firmware_sim::gnss::agnss_core::{
 };
 use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, L76K_CAPS, LC76G_PA_CAPS};
 use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
+use firmware_sim::gnss::epo_frame::{
+    encode_data_frame, encode_end_frame, encode_start_frame, format_pair002_power_on,
+    format_pair003_power_off, format_pair470_query, format_pair472_erase, format_pair511_save_nav,
+    format_pair513_save_cfg, format_pair590_utc, format_pair600_pos, format_pair864_baud,
+    parse_pair470, validate_epo_record, verify_pair470_against_sent, EpoConstellation,
+    EpoRecordError, EpoRunFramer, EPO_RECORD_BYTES,
+};
 use firmware_sim::gnss::nmea_stream::{
     format_nmea_command, is_fix_quality_good, parse_pair_ack, parse_pqtmepe,
     parse_pqtmepe_status, verify_nmea_sentence, FixTracker, GsvSnrTracker, PqtmepeParse,
@@ -71,6 +78,7 @@ fn test_board_and_gnss_caps_invariants() {
 
     assert_eq!(LC76G_PA_CAPS.chip, GnssChip::Lc76gPa);
     assert_eq!(LC76G_PA_CAPS.default_baud, 115200);
+    assert_eq!(LC76G_PA_CAPS.target_baud, 921600);
     assert!(LC76G_PA_CAPS.reset_pulse_low_ms >= 110);
     assert_eq!(LC76G_PA_CAPS.backoff_schedule_s, [20, 40, 60]);
 
@@ -292,6 +300,11 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     assert_eq!(&cmds[4][..cmd_lens[4]], b"$PAIR732,1*21\r\n");
 
     let mut buf = [0u8; 64];
+    let nv_len = lc.build_nv_save_cmd(&mut buf).unwrap();
+    assert_eq!(&buf[..nv_len], b"$PAIR511*3F\r\n");
+    let nv_ack_len = format_nmea_command(b"PAIR001,511,0", &mut buf).unwrap();
+    assert_eq!(lc.nv_save_ack_result(&buf[..nv_ack_len]), Some(0));
+
     let sleep_len = lc.build_sleep_cmd(&mut buf).unwrap();
     assert_eq!(&buf[..sleep_len], b"$PAIR650,0*25\r\n");
     let mut ack_buf = [0u8; 32];
@@ -1446,4 +1459,216 @@ fn test_agnss_core_total_timeout_hard_cap() {
     let _ = core.start_processing(start_ms).unwrap();
     assert!(!core.total_timeout(start_ms + T_AGNSS_TOTAL_TIMEOUT_MS - 1));
     assert!(core.total_timeout(start_ms + T_AGNSS_TOTAL_TIMEOUT_MS));
+}
+
+// =========================================================================
+// 9. LC76G(PA) Flash EPO Framing, Record Validation & $PAIR470 Verification
+// =========================================================================
+
+fn make_epo_record(svid: u8, gps_hour: u32, fill: u32) -> [u8; EPO_RECORD_BYTES] {
+    let mut words = [fill; 18];
+    words[0] = ((svid as u32) << 24) | (gps_hour & 0x00FF_FFFF);
+    let mut xor = 0u32;
+    for w in &words[..17] {
+        xor ^= *w;
+    }
+    words[17] = xor;
+    let mut rec = [0u8; EPO_RECORD_BYTES];
+    for (i, w) in words.iter().enumerate() {
+        rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    rec
+}
+
+#[test]
+fn test_lc76g_epo_frame_encoding_and_vectors() {
+    let mut buf = [0u8; 512];
+    let start_len = encode_start_frame(EpoConstellation::Gps, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..start_len],
+        &[0x04, 0x24, 0xB0, 0x04, 0x01, 0x00, 0x47, 0xF2, 0xAA, 0x44]
+    );
+
+    let end_len = encode_end_frame(EpoConstellation::Bds, &mut buf).unwrap();
+    assert_eq!(end_len, 10);
+    assert_eq!(&buf[..2], &[0x04, 0x24]);
+    assert_eq!(&buf[2..6], &[0xB2, 0x04, 0x01, 0x00]);
+    assert_eq!(buf[6], b'C');
+    assert_eq!(&buf[8..10], &[0xAA, 0x44]);
+
+    let rec1 = make_epo_record(1, 411_264, 0x1234_5678);
+    let d1_len = encode_data_frame(&rec1, &mut buf).unwrap();
+    assert_eq!(d1_len, 81);
+    assert_eq!(&buf[..6], &[0x04, 0x24, 0xB1, 0x04, 0x48, 0x00]);
+    assert_eq!(&buf[d1_len - 2..d1_len], &[0xAA, 0x44]);
+
+    let mut six_recs = [0u8; 6 * EPO_RECORD_BYTES];
+    for i in 0..6 {
+        let r = make_epo_record((i + 1) as u8, 411_264, i as u32);
+        six_recs[i * EPO_RECORD_BYTES..(i + 1) * EPO_RECORD_BYTES].copy_from_slice(&r);
+    }
+    let d6_len = encode_data_frame(&six_recs, &mut buf).unwrap();
+    assert_eq!(d6_len, 441);
+
+    let mut seven_recs = [0u8; 7 * EPO_RECORD_BYTES];
+    seven_recs[..6 * EPO_RECORD_BYTES].copy_from_slice(&six_recs);
+    assert!(encode_data_frame(&seven_recs, &mut buf).is_none());
+}
+
+#[test]
+fn test_lc76g_epo_record_validation_and_svid_mapping() {
+    let gps = make_epo_record(12, 411_264, 0xA5A5_5A5A);
+    let p_gps = validate_epo_record(&gps).unwrap();
+    assert_eq!(p_gps.svid, 12);
+    assert_eq!(p_gps.gps_hour, 411_264);
+    assert_eq!(p_gps.constellation, Some(EpoConstellation::Gps));
+
+    assert_eq!(
+        validate_epo_record(&make_epo_record(86, 411_264, 1)).unwrap().constellation,
+        Some(EpoConstellation::Glonass)
+    );
+    assert_eq!(
+        validate_epo_record(&make_epo_record(120, 411_264, 2)).unwrap().constellation,
+        Some(EpoConstellation::Galileo)
+    );
+    assert_eq!(
+        validate_epo_record(&make_epo_record(215, 411_264, 3)).unwrap().constellation,
+        Some(EpoConstellation::Bds)
+    );
+    assert_eq!(
+        validate_epo_record(&make_epo_record(0, 411_264, 0)).unwrap().constellation,
+        None
+    );
+    assert_eq!(
+        validate_epo_record(&make_epo_record(254, 1, 0)).unwrap().constellation,
+        None
+    );
+    assert_eq!(
+        validate_epo_record(&make_epo_record(255, 1, 0)).unwrap().constellation,
+        None
+    );
+
+    let mut corrupted = gps;
+    corrupted[10] ^= 0x01;
+    assert_eq!(
+        validate_epo_record(&corrupted),
+        Err(EpoRecordError::ChecksumMismatch)
+    );
+    assert_eq!(
+        validate_epo_record(&gps[..71]),
+        Err(EpoRecordError::InvalidLength)
+    );
+    assert_eq!(
+        validate_epo_record(&make_epo_record(50, 411_264, 0)),
+        Err(EpoRecordError::UnknownSvid(50))
+    );
+}
+
+#[test]
+fn test_lc76g_epo_run_framer_multi_constellation() {
+    let stream = [
+        make_epo_record(1, 411_264, 1),
+        make_epo_record(2, 411_264, 2),
+        make_epo_record(65, 411_264, 3),
+        make_epo_record(254, 1, 4), // GAL iono -> drop
+        make_epo_record(102, 411_264, 5),
+        make_epo_record(103, 411_264, 6),
+        make_epo_record(104, 411_264, 7),
+        make_epo_record(255, 1, 8), // BDS iono -> drop
+        make_epo_record(0, 411_264, 9), // BDS unassigned slot -> drop
+        make_epo_record(201, 411_264, 10),
+    ];
+
+    let mut framer1 = EpoRunFramer::new(1);
+    let mut frames1: Vec<Vec<u8>> = Vec::new();
+    for rec in &stream {
+        framer1
+            .push_record(rec, &mut |f| frames1.push(f.to_vec()))
+            .unwrap();
+    }
+    framer1.finish(&mut |f| frames1.push(f.to_vec()));
+
+    assert_eq!(framer1.records_sent, 7);
+    assert_eq!(framer1.records_dropped, 3);
+    assert_eq!(framer1.sets_per_sys, [1, 1, 1, 1]);
+    // 4 runs * (start + end) + 7 single-record data frames = 15 frames
+    assert_eq!(frames1.len(), 15);
+    assert_eq!(u16::from_le_bytes([frames1[0][2], frames1[0][3]]), 1200);
+    assert_eq!(frames1[0][6], b'G');
+    assert_eq!(u16::from_le_bytes([frames1[3][2], frames1[3][3]]), 1202);
+    assert_eq!(frames1[3][6], b'G');
+    assert_eq!(u16::from_le_bytes([frames1[4][2], frames1[4][3]]), 1200);
+    assert_eq!(frames1[4][6], b'R');
+
+    let mut framer6 = EpoRunFramer::new(6);
+    let mut frames6: Vec<Vec<u8>> = Vec::new();
+    for rec in &stream {
+        framer6
+            .push_record(rec, &mut |f| frames6.push(f.to_vec()))
+            .unwrap();
+    }
+    framer6.finish(&mut |f| frames6.push(f.to_vec()));
+
+    assert_eq!(framer6.records_sent, 7);
+    assert_eq!(framer6.records_dropped, 3);
+    // G(start, 2-rec data, end) + R(start, 1-rec data, end) + E(start, 3-rec data, end) + C(start, 1-rec data, end) = 12 frames
+    assert_eq!(frames6.len(), 12);
+    assert_eq!(u16::from_le_bytes([frames6[1][4], frames6[1][5]]), 144);
+    assert_eq!(u16::from_le_bytes([frames6[7][4], frames6[7][5]]), 216);
+}
+
+#[test]
+fn test_lc76g_pair_commands_and_pair470_verification() {
+    let mut cmd = [0u8; 96];
+
+    let n470 = format_pair470_query(EpoConstellation::Galileo, &mut cmd).unwrap();
+    assert!(verify_nmea_sentence(&cmd[..n470]));
+    assert!(std::str::from_utf8(&cmd[..n470]).unwrap().starts_with("$PAIR470,2*"));
+
+    let n472 = format_pair472_erase(&mut cmd).unwrap();
+    assert_eq!(&cmd[..n472], b"$PAIR472*3B\r\n");
+
+    let n590 = format_pair590_utc(1_796_558_400, &mut cmd).unwrap();
+    assert!(verify_nmea_sentence(&cmd[..n590]));
+    assert!(std::str::from_utf8(&cmd[..n590])
+        .unwrap()
+        .starts_with("$PAIR590,2026,12,06,12,00,00*"));
+
+    let n600 = format_pair600_pos(312_304_000, 1_214_737_000, 175, 50, &mut cmd).unwrap();
+    assert!(verify_nmea_sentence(&cmd[..n600]));
+    assert!(std::str::from_utf8(&cmd[..n600])
+        .unwrap()
+        .starts_with("$PAIR600,31.230400,121.473700,17.5,50.0,50.0,0.0,100.0*"));
+
+    let n864 = format_pair864_baud(921_600, &mut cmd).unwrap();
+    assert!(verify_nmea_sentence(&cmd[..n864]));
+    assert!(std::str::from_utf8(&cmd[..n864])
+        .unwrap()
+        .starts_with("$PAIR864,0,0,921600*"));
+
+    let n511 = format_pair511_save_nav(&mut cmd).unwrap();
+    assert_eq!(&cmd[..n511], b"$PAIR511*3F\r\n");
+    let n513 = format_pair513_save_cfg(&mut cmd).unwrap();
+    assert_eq!(&cmd[..n513], b"$PAIR513*3D\r\n");
+    let n003 = format_pair003_power_off(&mut cmd).unwrap();
+    assert_eq!(&cmd[..n003], b"$PAIR003*39\r\n");
+    let n002 = format_pair002_power_on(&mut cmd).unwrap();
+    assert_eq!(&cmd[..n002], b"$PAIR002*38\r\n");
+
+    let n_rsp = format_nmea_command(
+        b"PAIR470,0,56,2448,0,2450,0,2448,0,2450,0",
+        &mut cmd,
+    )
+    .unwrap();
+    let parsed = parse_pair470(&cmd[..n_rsp]).unwrap();
+    assert_eq!(parsed.system_id, 0);
+    assert_eq!(parsed.set_count, 56);
+    assert_eq!(parsed.fwn, 2448);
+    assert_eq!(parsed.lwn, 2450);
+
+    // 14d bundle sends 60 sets of GPS+GLO, module keeps 56 sets max; tolerates 1 leading set drop
+    assert!(verify_pair470_against_sent(&[60, 60, 28, 12], &[56, 56, 28, 12]));
+    assert!(verify_pair470_against_sent(&[12, 12, 12, 12], &[11, 12, 11, 12]));
+    assert!(!verify_pair470_against_sent(&[12, 12, 12, 12], &[12, 0, 12, 12]));
+    assert!(!verify_pair470_against_sent(&[0, 0, 0, 0], &[0, 0, 0, 0]));
 }

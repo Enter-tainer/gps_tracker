@@ -33,3 +33,31 @@ export type SysInfo = {
   pressurePa?: number;
 };
 
+export type EpoProfile = "3d" | "14d";
+
+export type AgnssInfo = {
+  supported: boolean;
+  version: number;
+  protocol: number;
+  state: number;
+  lastError: number;
+  totalRecords: number;
+  sentRecords: number;
+  verifiedSets: {
+    gps: number;
+    glonass: number;
+    galileo: number;
+    bds: number;
+  };
+};
+
+export type StartAgnssWriteOptions = {
+  profileCode: number;
+  totalBytes: number;
+  refUtcSec?: number;
+  refLat?: number;
+  refLon?: number;
+  refAltM?: number;
+};
+
+

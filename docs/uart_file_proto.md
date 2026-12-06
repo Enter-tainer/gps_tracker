@@ -63,6 +63,8 @@
 | `WRITE_FINDMY_KEYS`   | `0x0C` | 写入 Find My 密钥材料    |
 | `READ_FINDMY_KEYS`    | `0x0D` | 读取 Find My 密钥材料    |
 | `GET_FINDMY_STATUS`   | `0x0E` | 查询 Find My 状态        |
+| (保留)                | `0x0F` | 保留给按需压缩读取 (TECH-116) |
+| `GET_AGNSS_INFO`      | `0x10` | 查询 AGNSS 协议与 Flash EPO 注入状态 |
 
 ## 4. 详细命令规范
 
@@ -321,12 +323,23 @@
 
 #### 4.7.1. 命令包 (`START_AGNSS_WRITE_CMD`)
 
-*   **Payload**: 无
+*   **Payload (CASIC / L76K)**: 无（`Payload Len = 0`）。
+*   **Payload (LC76G Flash EPO, 可选 26 字节小端)**:
+    ```
+    +------------+----------+----------------+-------------------+
+    | Profile(1B)| Flags(1B)| TotalBytes(4B) | RefUtcSec (8B LE) |
+    +------------+----------+----------------+-------------------+
+    | RefLatE7 (4B i32 LE) | RefLonE7 (4B i32 LE) | RefAltDm (4B i32 LE) |
+    +----------------------+----------------------+----------------------+
+    ```
+    *   `Profile`: `0` = 14 天满配 (`EPO_GR_3_1..5 + EPO_GAL_7 + EPO_BDS_3`)，`1` = 3 天全星座。
+    *   `Flags`: bit 0 = `RefUtcSec` 有效（用于 `$PAIR590`）；bit 1 = `RefLatE7/LonE7/AltDm` 有效（用于 `$PAIR600`）。
+    *   `TotalBytes`: 即将下发的原始 72 B EPO 记录拼接流总字节数（必须为 `72` 的整数倍且 `<= 368,640`）。
 
 #### 4.7.2. 响应包 (`START_AGNSS_WRITE_RSP`)
 
-*   **Payload**: 无（`Payload Len` 为 `0`）
-*   **行为**: 收到此响应包即表示设备准备接收 AGNSS 数据。
+*   **Payload**: 成功时为 `0` 字节（或 `[0x00]`）；失败时为 `1` 字节 `[err_code]`（`1=Storage`, `2=InvalidFormat`, `3=LowBattery`, `6=Busy`）。
+*   **行为**: 收到成功响应即表示设备准备接收 AGNSS 数据。
 
 ### 4.8. `WRITE_AGNSS_CHUNK`
 
@@ -344,12 +357,12 @@
     +--------------------------+
     ```
     *   **Chunk Size**: `Data` 字段的大小（字节），小端字节序。
-    *   **Data**: 要写入的 AGNSS 数据块。大小应考虑 MTU 限制。
+    *   **Data**: 要写入的 AGNSS 数据块（CASIC 单包，或 LC76G 原始 72 B EPO 记录流切片）。大小应考虑 MTU 限制。
 
 #### 4.8.2. 响应包 (`WRITE_AGNSS_CHUNK_RSP`)
 
-*   **Payload**: 无（`Payload Len` 为 `0`）
-*   **行为**: 收到此响应包即表示 AGNSS 数据块写入成功。
+*   **Payload**: 成功时为 `0` 字节（或 `[0x00]`）；失败时为 `1` 字节 `[err_code]`。
+*   **行为**: 收到成功响应即表示 AGNSS 数据块写入成功。
 
 ### 4.9. `END_AGNSS_WRITE`
 
@@ -362,12 +375,11 @@
 
 #### 4.9.2. 响应包 (`END_AGNSS_WRITE_RSP`)
 
-*   **Payload**: 无（`Payload Len` 为 `0`）
+*   **Payload**: 成功时为 `0` 字节（或 `[0x00]`）；失败时为 `1` 字节 `[err_code]`。
 
 *   **行为**:
-    *   设备收到 `END_AGNSS_WRITE` 命令后，完成 AGNSS 数据处理。
-    *   设备会将 AGNSS 数据发送给 GPS 模块。
-    *   收到响应包即表示 AGNSS 数据传输完成。
+    *   设备收到 `END_AGNSS_WRITE` 命令后，完成 AGNSS 数据暂存并唤醒 GNSS 任务。
+    *   LC76G 侧在后台以 `0x04 0x24 ... 0xAA 0x44`（MsgID `1200/1201/1202`）注入 Flash EPO 并以 `$PAIR470` 回读校验，进度与结果可通过 `GET_AGNSS_INFO (0x10)` 轮询。
 
 ### 4.10. `GPS_WAKEUP`
 
@@ -480,6 +492,35 @@
     +--------------------------+
     ```
     *   **Enabled**: `0x01` = Find My 已启用且正在广播，`0x00` = 未启用。
+
+### 4.15. `GET_AGNSS_INFO`
+
+*   **目的**: 查询固件支持的 AGNSS 协议类型、当前上传/注入状态、错误码及最近一次 `$PAIR470` 回读集数。
+*   **CMD ID**: `0x10`（`0x0F` 保留）
+
+#### 4.15.1. 命令包 (`GET_AGNSS_INFO_CMD`)
+
+*   **Payload**: 无（`Payload Len` 为 `0`）
+
+#### 4.15.2. 响应包 (`GET_AGNSS_INFO_RSP`)
+
+*   **Payload** (`16` 字节，小端字节序；不支持该命令的老固件返回 `0` 字节):
+    ```
+    +------------+-------------+----------+---------------+
+    | Version(1B)| Protocol(1B)| State(1B)| LastError(1B) |
+    +------------+-------------+----------+---------------+
+    | TotalRecords (2B u16 LE) | SentRecords (2B u16 LE)  |
+    +--------------------------+--------------------------+
+    | VerifiedGps (2B u16 LE)  | VerifiedGlo (2B u16 LE)  |
+    +--------------------------+--------------------------+
+    | VerifiedGal (2B u16 LE)  | VerifiedBds (2B u16 LE)  |
+    +--------------------------+--------------------------+
+    ```
+    *   `Version`: `1`
+    *   `Protocol`: `0` = CASIC (L76K)，`1` = LC76G Flash EPO
+    *   `State`: `0` = Idle，`1` = Uploading，`2` = Injecting，`3` = VerifiedOk，`4` = Failed
+    *   `LastError`: `0` = None，`1` = StorageError，`2` = InvalidFormat，`3` = LowBattery，`4` = UartTimeout，`5` = VerifyMismatch，`6` = Busy
+    *   `VerifiedGps/Glo/Gal/Bds`: 最近一次 `$PAIR470` 回读的各星座 6 小时集数。
 
 ## 5. 流程示例
 
@@ -596,6 +637,7 @@
 
 ## 7. 协议版本和兼容性
 
-*   当前协议版本: 1.4
+*   当前协议版本: 1.5
 *   Find My 命令（0x0C-0x0E）需要固件编译时启用 `findmy` feature flag，未启用时设备不识别这些命令。
+*   `0x0F` 保留给按需压缩读取；`GET_AGNSS_INFO` (`0x10`) 对老固件返回空包时主机应自动回退到 CASIC (`0x07` 无载荷)。
 *   新增功能保持向后兼容，不影响现有的文件读取和 AGNSS 功能。

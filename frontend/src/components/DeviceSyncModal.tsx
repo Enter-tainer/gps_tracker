@@ -21,9 +21,10 @@ import {
   X
 } from "lucide-react";
 
-import { ENTRY_TYPE } from "../constants.ts";
+import { CONSTANTS, ENTRY_TYPE } from "../constants.ts";
 import { useLogger } from "../hooks/useLogger.ts";
 import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
+import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
 import { createBleService } from "../services/bleService.ts";
 import {
   cloneFogPack,
@@ -41,7 +42,7 @@ import type { FindMyKeyBundle } from "../services/findmyKeyGen.ts";
 import { createGpsDecoder } from "../services/gpsDecoder.ts";
 import { decodeGpsl0ToPoints, initGpsl0Wasm } from "../services/gpsl0/index.ts";
 import { createGpxConverter } from "../services/gpxConverter.ts";
-import type { FileEntry, SysInfo } from "../types/ble.ts";
+import type { AgnssInfo, EpoProfile, FileEntry, SysInfo } from "../types/ble.ts";
 import type {
   FogPackData,
   GpsPoint,
@@ -203,6 +204,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const [isConnecting, setIsConnecting] = useState(false);
   const [agnssStatus, setAgnssStatus] = useState<string | null>(null);
   const [isAgnssBusy, setIsAgnssBusy] = useState(false);
+  const [agnssInfo, setAgnssInfo] = useState<AgnssInfo | null>(null);
+  const [epoProfile, setEpoProfile] = useState<EpoProfile>("3d");
   const [sysInfo, setSysInfo] = useState<SysInfo | null>(null);
   const [sysInfoError, setSysInfoError] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState("/");
@@ -254,6 +257,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       setStatusMessage(connected ? `Connected to ${name ?? "device"}` : "Disconnected");
       if (!connected) {
         setSysInfo(null);
+        setAgnssInfo(null);
+        setAgnssStatus(null);
         setFileEntries([]);
         setCurrentPath("/");
       }
@@ -387,10 +392,25 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
 
   useEffect(() => {
     if (isConnected) {
+      let cancelled = false;
       const timer = setTimeout(() => {
-        listDirectory("/");
+        void (async () => {
+          await listDirectory("/");
+          if (cancelled || !bleServiceRef.current?.isConnected()) return;
+          try {
+            const info = await bleServiceRef.current.getAgnssInfo();
+            if (!cancelled) {
+              setAgnssInfo(info);
+            }
+          } catch {
+            // Older firmware without 0x10 support falls back to CASIC on AGNSS sync
+          }
+        })();
       }, 300);
-      return () => clearTimeout(timer);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
     }
     return undefined;
   }, [isConnected, listDirectory]);
@@ -440,6 +460,12 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     try {
       const info = await bleService.getSysInfo();
       setSysInfo(info);
+      try {
+        const aInfo = await bleService.getAgnssInfo();
+        setAgnssInfo(aInfo);
+      } catch {
+        // Ignore if firmware predates 0x10
+      }
       logger.success("System info updated.");
       resetStatus(1200);
     } catch (error) {
@@ -493,42 +519,120 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     const bleService = bleServiceRef.current;
     if (!bleService || !bleService.isConnected()) return;
     setIsAgnssBusy(true);
-    setAgnssStatus("Downloading ephemeris...");
+    setAgnssStatus("探测设备 AGNSS 协议...");
     try {
-      const result = await processAGNSSData();
-      if (!result || !Array.isArray(result) || result.length === 0) {
-        throw new Error("No AGNSS data received.");
-      }
-      await bleService.startAgnssWrite();
-      const maxChunkSize = Math.max(16, Math.min(128, bleService.getMtuSize() - 8));
-      for (let i = 0; i < result.length; i++) {
-        const chunkData = result[i];
-        if (!(chunkData instanceof Uint8Array)) continue;
-        setAgnssStatus(`Sending ${i + 1}/${result.length}...`);
-        let offset = 0;
-        while (offset < chunkData.length) {
-          const slice = chunkData.slice(
-            offset,
-            Math.min(offset + maxChunkSize, chunkData.length)
-          );
-          await bleService.writeAgnssChunk(slice);
-          offset += slice.length;
-          await new Promise((r) => setTimeout(r, 50));
+      let currentAgnssInfo = agnssInfo;
+      if (!currentAgnssInfo) {
+        try {
+          currentAgnssInfo = await bleService.getAgnssInfo();
+          setAgnssInfo(currentAgnssInfo);
+        } catch {
+          currentAgnssInfo = null;
         }
       }
-      await bleService.endAgnssWrite();
-      setAgnssStatus("AGNSS transfer completed.");
-      logger.success("AGNSS transfer completed.");
+
+      if (currentAgnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO) {
+        setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天全星座" : "14天满配"})...`);
+        const prepared = await prepareLc76gEpoUpload(epoProfile);
+        const totalBytes = prepared.payload.byteLength;
+
+        setAgnssStatus(
+          `准备写入 ${(totalBytes / 1024).toFixed(1)} KB (${prepared.recordCount} 条)...`
+        );
+        await bleService.startAgnssWrite({
+          profileCode: prepared.profileCode,
+          totalBytes,
+          refUtcSec: Math.floor(Date.now() / 1000),
+          refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
+          refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
+          refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined
+        });
+
+        const maxChunkSize = Math.min(216, Math.max(16, bleService.getMtuSize() - 8));
+        const startedAt = performance.now();
+        let offset = 0;
+        let chunkIdx = 0;
+        while (offset < totalBytes) {
+          const end = Math.min(offset + maxChunkSize, totalBytes);
+          await bleService.writeAgnssChunk(prepared.payload.subarray(offset, end), true);
+          offset = end;
+          chunkIdx += 1;
+          if (chunkIdx % 20 === 0 || offset === totalBytes) {
+            const pct = Math.round((offset / totalBytes) * 100);
+            const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
+            const kbps = (offset / 1024 / elapsedS).toFixed(1);
+            setAgnssStatus(
+              `BLE 上传 ${(offset / 1024).toFixed(1)}/${(totalBytes / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
+            );
+          }
+        }
+
+        setAgnssStatus("提交暂存并唤醒 LC76G 写入 Flash...");
+        await bleService.endAgnssWrite();
+
+        const pollDeadline = Date.now() + 90_000;
+        let latest: AgnssInfo | null = null;
+        while (Date.now() < pollDeadline && bleService.isConnected()) {
+          await new Promise((r) => setTimeout(r, 500));
+          latest = await bleService.getAgnssInfo();
+          setAgnssInfo(latest);
+          if (latest.state === CONSTANTS.AGNSS_STATE.INJECTING) {
+            setAgnssStatus(
+              `写入 LC76G Flash: ${latest.sentRecords}/${latest.totalRecords} 条...`
+            );
+            continue;
+          }
+          break;
+        }
+
+        if (latest?.state === CONSTANTS.AGNSS_STATE.VERIFIED_OK) {
+          const v = latest.verifiedSets;
+          const okMsg = `Flash EPO 注入并校验完成 (GPS ${v.gps} / GLO ${v.glonass} / GAL ${v.galileo} / BDS ${v.bds} 集)`;
+          setAgnssStatus(okMsg);
+          logger.success(okMsg);
+        } else if (latest?.state === CONSTANTS.AGNSS_STATE.FAILED) {
+          throw new Error(`LC76G Flash EPO 注入失败 (err=${latest.lastError})`);
+        } else {
+          setAgnssStatus("已下发至设备，请稍后点击查询状态确认 $PAIR470 校验结果");
+          logger.log("LC76G EPO upload finished; injection still in progress.");
+        }
+      } else {
+        setAgnssStatus("Downloading ephemeris...");
+        const result = await processAGNSSData();
+        if (!result || !Array.isArray(result) || result.length === 0) {
+          throw new Error("No AGNSS data received.");
+        }
+        await bleService.startAgnssWrite();
+        const maxChunkSize = Math.max(16, Math.min(128, bleService.getMtuSize() - 8));
+        for (let i = 0; i < result.length; i++) {
+          const chunkData = result[i];
+          if (!(chunkData instanceof Uint8Array)) continue;
+          setAgnssStatus(`Sending ${i + 1}/${result.length}...`);
+          let offset = 0;
+          while (offset < chunkData.length) {
+            const slice = chunkData.slice(
+              offset,
+              Math.min(offset + maxChunkSize, chunkData.length)
+            );
+            await bleService.writeAgnssChunk(slice);
+            offset += slice.length;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+        await bleService.endAgnssWrite();
+        setAgnssStatus("AGNSS transfer completed.");
+        logger.success("AGNSS transfer completed.");
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       setAgnssStatus(`Failed: ${msg}`);
       logger.error(`AGNSS failed: ${msg}`);
     } finally {
       setIsAgnssBusy(false);
-      setTimeout(() => setAgnssStatus(null), 5000);
+      setTimeout(() => setAgnssStatus(null), 8000);
       resetStatus(1600);
     }
-  }, [logger, resetStatus]);
+  }, [agnssInfo, epoProfile, logger, resetStatus]);
 
   const handleBleSyncToCloud = useCallback(
     async (entry: FileEntry) => {
@@ -1022,6 +1126,18 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   <Activity className="h-3.5 w-3.5" />
                   查询状态
                 </button>
+                {agnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO && (
+                  <select
+                    aria-label="LC76G EPO 档位"
+                    value={epoProfile}
+                    disabled={!isConnected || isAgnssBusy}
+                    onChange={(e) => setEpoProfile(e.target.value as EpoProfile)}
+                    className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-sm disabled:opacity-40"
+                  >
+                    <option value="3d">3天全星座 (~96KB)</option>
+                    <option value="14d">14天满配 (~314KB)</option>
+                  </select>
+                )}
                 <button
                   type="button"
                   onClick={handleAgnss}
@@ -1077,6 +1193,18 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   AGNSS: {agnssStatus}
                 </div>
               )}
+              {!agnssStatus &&
+                agnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO &&
+                (agnssInfo.verifiedSets.gps > 0 ||
+                  agnssInfo.verifiedSets.glonass > 0 ||
+                  agnssInfo.verifiedSets.galileo > 0 ||
+                  agnssInfo.verifiedSets.bds > 0) && (
+                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800">
+                    LC76G Flash EPO ($PAIR470): GPS {agnssInfo.verifiedSets.gps} · GLO{" "}
+                    {agnssInfo.verifiedSets.glonass} · GAL {agnssInfo.verifiedSets.galileo} · BDS{" "}
+                    {agnssInfo.verifiedSets.bds} 集
+                  </div>
+                )}
               {sysInfoError && (
                 <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700">
                   {sysInfoError}
