@@ -17,6 +17,8 @@ export type LayerSettingsPanelProps = {
   onRebuildFog: () => void;
   useGcj02: boolean;
   onToggleGcj02: () => void;
+  trackLodEnabled: boolean;
+  onToggleTrackLod: () => void;
   showRailway: boolean;
   onToggleRailway: () => void;
   showTerrain: boolean;
@@ -47,6 +49,8 @@ export const LayerSettingsPanel: React.FC<LayerSettingsPanelProps> = ({
   onRebuildFog,
   useGcj02,
   onToggleGcj02,
+  trackLodEnabled,
+  onToggleTrackLod,
   showRailway,
   onToggleRailway,
   showTerrain,
@@ -174,6 +178,33 @@ export const LayerSettingsPanel: React.FC<LayerSettingsPanelProps> = ({
       </div>
 
       <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-foreground">
+              轨迹动态提精 (LOD)
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              全部轨迹模式放大时按视野加载高精度点位
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={trackLodEnabled}
+            aria-label="切换轨迹动态提精"
+            onClick={onToggleTrackLod}
+            className={`inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors ${
+              trackLodEnabled ? "bg-primary" : "bg-input"
+            }`}
+          >
+            <span
+              className={`pointer-events-none block h-5 w-5 rounded-full bg-background shadow-lg transition-transform ${
+                trackLodEnabled ? "translate-x-4" : "translate-x-0"
+              }`}
+            />
+          </button>
+        </div>
+
         <div className="flex items-center justify-between gap-3">
           <div>
             <div className="text-xs font-medium text-foreground">

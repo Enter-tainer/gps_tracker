@@ -6,6 +6,7 @@ import {
   ScaleControl,
   setWorkerUrl,
   type DataDrivenPropertyValueSpecification,
+  type FilterSpecification,
   type GeoJSONSource,
   type MapMouseEvent
 } from "maplibre-gl";
@@ -30,6 +31,8 @@ import type {
   RegionLevel,
   SelectedRegionInfo,
   TrackColorMode,
+  TrackLodStatus,
+  TrackLodTier,
   TrackMetadata,
   VisitedRegion
 } from "../types/track.ts";
@@ -54,6 +57,18 @@ import {
   fetchRegionsTileVersion,
   getRegionsTileTemplateUrl
 } from "../services/regionClassifier.ts";
+import {
+  fetchAndDecodeTrackArrays,
+  getCachedTrackArrays
+} from "../services/trackCache.ts";
+import {
+  buildTrackLodSegments,
+  computeTrackLodTier,
+  expandWgsBbox,
+  findViewportTracks,
+  MAX_TRACK_LOD_FETCH_PER_VIEWPORT,
+  type WgsBbox
+} from "../services/trackLod.ts";
 
 export type SpatialOverlayShape =
   | { kind: "point"; lat: number; lon: number; radiusM: number }
@@ -74,11 +89,13 @@ export type FitPadding = {
 };
 
 type FogMapViewProps = {
+  staticMode?: boolean;
   disableRegionTiles?: boolean;
   mode: MapVisualizationMode;
   useGcj02: boolean;
   showRailway?: boolean;
   showTerrain?: boolean;
+  trackLodEnabled?: boolean;
   fogPack: FogPackData | null;
   fogStyle: FogRenderStyle;
   fogOpacity: number;
@@ -102,6 +119,7 @@ type FogMapViewProps = {
   onSelectTrack: (trackId: string, multi: boolean) => void;
   onSelectRegion: (info: SelectedRegionInfo | null) => void;
   onActiveLodChange?: (tier: LodTier) => void;
+  onTrackLodStatusChange?: (status: TrackLodStatus) => void;
   onSpatialPointQuery: (lat: number, lon: number) => void;
   onSpatialBboxQuery: (
     minLat: number,
@@ -336,6 +354,84 @@ const ELEV_BUCKETS = [
   { ratio: 1.01, color: "#ef4444" }
 ];
 
+const ALL_TRACKS_CASING_WIDTH_EXPR: DataDrivenPropertyValueSpecification<number> =
+  [
+    "interpolate",
+    ["linear"],
+    ["zoom"],
+    3,
+    [
+      "case",
+      ["==", ["get", "isMatched"], 1],
+      4.5,
+      ["==", ["get", "isSelected"], 1],
+      3.8,
+      2.4
+    ],
+    10,
+    [
+      "case",
+      ["==", ["get", "isMatched"], 1],
+      5.5,
+      ["==", ["get", "isSelected"], 1],
+      4.5,
+      3.6
+    ],
+    15,
+    [
+      "case",
+      ["==", ["get", "isMatched"], 1],
+      6.8,
+      ["==", ["get", "isSelected"], 1],
+      5.8,
+      5.2
+    ]
+  ];
+
+const ALL_TRACKS_LINE_WIDTH_EXPR: DataDrivenPropertyValueSpecification<number> =
+  [
+    "interpolate",
+    ["linear"],
+    ["zoom"],
+    3,
+    [
+      "case",
+      ["==", ["get", "isMatched"], 1],
+      2.8,
+      ["==", ["get", "isSelected"], 1],
+      2.2,
+      1.3
+    ],
+    10,
+    [
+      "case",
+      ["==", ["get", "isMatched"], 1],
+      3.4,
+      ["==", ["get", "isSelected"], 1],
+      2.6,
+      2.1
+    ],
+    15,
+    [
+      "case",
+      ["==", ["get", "isMatched"], 1],
+      4.4,
+      ["==", ["get", "isSelected"], 1],
+      3.6,
+      3.2
+    ]
+  ];
+
+const ALL_TRACKS_LINE_COLOR_EXPR: DataDrivenPropertyValueSpecification<string> =
+  [
+    "case",
+    ["==", ["get", "isMatched"], 1],
+    "#f59e0b",
+    ["==", ["get", "year"], 2026],
+    "#06b6d4",
+    "#0284c7"
+  ];
+
 function isStyleReady(map: MapLibreMap): boolean {
   const internalStyle = (map as unknown as { style?: { _loaded?: boolean } })
     .style;
@@ -472,11 +568,13 @@ function emptyFeatureCollection(): GeoJSON.FeatureCollection {
 }
 
 export const FogMapView: React.FC<FogMapViewProps> = ({
+  staticMode = false,
   disableRegionTiles = false,
   mode,
   useGcj02,
   showRailway = true,
   showTerrain = true,
+  trackLodEnabled = true,
   fogPack,
   fogStyle,
   fogOpacity,
@@ -497,6 +595,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   onSelectTrack,
   onSelectRegion,
   onActiveLodChange,
+  onTrackLodStatusChange,
   onSpatialPointQuery,
   onSpatialBboxQuery
 }) => {
@@ -515,6 +614,16 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   const z15CanvasCacheRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const z10CanvasCacheRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const z10MacroMapRef = useRef<Map<number, Uint8Array>>(new Map());
+
+  const detailTracksGeoJsonRef = useRef<GeoJSON.FeatureCollection>(
+    emptyFeatureCollection()
+  );
+  const detailTrackIdsRef = useRef<string[]>([]);
+  const detailClipZoomRef = useRef<number | null>(null);
+  const trackLodSeqRef = useRef(0);
+  const trackLodTimerRef = useRef<number | null>(null);
+  const failedTrackIdsRef = useRef<Set<string>>(new Set());
+  const lastTrackLodStatusRef = useRef<TrackLodStatus | null>(null);
 
   const visitedRegionsMapRef = useRef<Map<number, VisitedRegion>>(new Map());
   useMemo(() => {
@@ -536,11 +645,13 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   const activePointerIdRef = useRef<number | null>(null);
 
   const propsRef = useRef({
+    staticMode,
     disableRegionTiles,
     mode,
     useGcj02,
     showRailway,
     showTerrain,
+    trackLodEnabled,
     fogPack,
     fogStyle,
     fogOpacity,
@@ -550,20 +661,24 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     tracks,
     selectedTrackIds,
     loadedTrackPoints,
+    spatialMatchIds,
     spatialDrawTool,
     fitPadding,
     onSpatialPointQuery,
     onSpatialBboxQuery,
     onSelectTrack,
     onSelectRegion,
-    onActiveLodChange
+    onActiveLodChange,
+    onTrackLodStatusChange
   });
   propsRef.current = {
+    staticMode,
     disableRegionTiles,
     mode,
     useGcj02,
     showRailway,
     showTerrain,
+    trackLodEnabled,
     fogPack,
     fogStyle,
     fogOpacity,
@@ -573,13 +688,15 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     tracks,
     selectedTrackIds,
     loadedTrackPoints,
+    spatialMatchIds,
     spatialDrawTool,
     fitPadding,
     onSpatialPointQuery,
     onSpatialBboxQuery,
     onSelectTrack,
     onSelectRegion,
-    onActiveLodChange
+    onActiveLodChange,
+    onTrackLodStatusChange
   };
 
   // Rebuild macro Z10 pyramid whenever fogPack updates
@@ -980,6 +1097,42 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       }
       map.setPaintProperty("all-tracks-layer", "line-opacity", opacity);
     }
+
+    const showDetailTracks =
+      data.mode === "tracks" &&
+      Boolean(propsRef.current.trackLodEnabled) &&
+      detailTrackIdsRef.current.length > 0;
+    const excludeFilter: FilterSpecification | null = showDetailTracks
+      ? ([
+          "!",
+          ["in", ["get", "id"], ["literal", detailTrackIdsRef.current]]
+        ] as FilterSpecification)
+      : null;
+
+    if (map.getLayer("all-tracks-casing")) {
+      map.setFilter("all-tracks-casing", excludeFilter);
+    }
+    if (map.getLayer("all-tracks-layer")) {
+      map.setFilter("all-tracks-layer", excludeFilter);
+    }
+
+    const detailVis = showDetailTracks ? "visible" : "none";
+    if (map.getLayer("detail-tracks-casing")) {
+      map.setLayoutProperty("detail-tracks-casing", "visibility", detailVis);
+      map.setPaintProperty(
+        "detail-tracks-casing",
+        "line-opacity",
+        showDetailTracks ? 0.65 : 0
+      );
+    }
+    if (map.getLayer("detail-tracks-layer")) {
+      map.setLayoutProperty("detail-tracks-layer", "visibility", detailVis);
+      map.setPaintProperty(
+        "detail-tracks-layer",
+        "line-opacity",
+        showDetailTracks ? 0.88 : 0
+      );
+    }
   }
 
   function syncCustomSourcesAndLayers(map: MapLibreMap): void {
@@ -1009,6 +1162,14 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     ensureGeoJsonSource("world-shroud", WORLD_SHROUD_GEOJSON);
     ensureGeoJsonSource("heatmap-points", data.heatmapGeoJson);
     ensureGeoJsonSource("all-tracks", data.allTracksGeoJson);
+    if (!map.getSource("detail-tracks")) {
+      map.addSource("detail-tracks", {
+        type: "geojson",
+        data: detailTracksGeoJsonRef.current,
+        maxzoom: 18,
+        tolerance: 0.15
+      });
+    }
     ensureGeoJsonSource("selected-tracks", data.selectedTracksGeoJson);
     ensureGeoJsonSource("spatial-query", data.spatialGeoJson);
     ensureGeoJsonSource("hover-marker", data.hoverGeoJson);
@@ -1195,38 +1356,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
           "line-join": "round"
         },
         paint: {
-          "line-width": [
-            "interpolate",
-            ["linear"],
-            ["zoom"],
-            3,
-            [
-              "case",
-              ["==", ["get", "isMatched"], 1],
-              4.5,
-              ["==", ["get", "isSelected"], 1],
-              3.8,
-              2.4
-            ],
-            10,
-            [
-              "case",
-              ["==", ["get", "isMatched"], 1],
-              5.5,
-              ["==", ["get", "isSelected"], 1],
-              4.5,
-              3.6
-            ],
-            15,
-            [
-              "case",
-              ["==", ["get", "isMatched"], 1],
-              6.8,
-              ["==", ["get", "isSelected"], 1],
-              5.8,
-              5.2
-            ]
-          ],
+          "line-width": ALL_TRACKS_CASING_WIDTH_EXPR,
           "line-color": "rgba(15, 23, 42, 0.78)",
           "line-opacity": 0.55
         }
@@ -1243,47 +1373,45 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
           "line-join": "round"
         },
         paint: {
-          "line-width": [
-            "interpolate",
-            ["linear"],
-            ["zoom"],
-            3,
-            [
-              "case",
-              ["==", ["get", "isMatched"], 1],
-              2.8,
-              ["==", ["get", "isSelected"], 1],
-              2.2,
-              1.3
-            ],
-            10,
-            [
-              "case",
-              ["==", ["get", "isMatched"], 1],
-              3.4,
-              ["==", ["get", "isSelected"], 1],
-              2.6,
-              2.1
-            ],
-            15,
-            [
-              "case",
-              ["==", ["get", "isMatched"], 1],
-              4.4,
-              ["==", ["get", "isSelected"], 1],
-              3.6,
-              3.2
-            ]
-          ],
-          "line-color": [
-            "case",
-            ["==", ["get", "isMatched"], 1],
-            "#f59e0b",
-            ["==", ["get", "year"], 2026],
-            "#06b6d4",
-            "#0284c7"
-          ],
+          "line-width": ALL_TRACKS_LINE_WIDTH_EXPR,
+          "line-color": ALL_TRACKS_LINE_COLOR_EXPR,
           "line-opacity": 0.78
+        }
+      });
+    }
+
+    if (!map.getLayer("detail-tracks-casing")) {
+      map.addLayer({
+        id: "detail-tracks-casing",
+        type: "line",
+        source: "detail-tracks",
+        layout: {
+          "line-cap": "round",
+          "line-join": "round",
+          visibility: "none"
+        },
+        paint: {
+          "line-width": ALL_TRACKS_CASING_WIDTH_EXPR,
+          "line-color": "rgba(15, 23, 42, 0.78)",
+          "line-opacity": 0.65
+        }
+      });
+    }
+
+    if (!map.getLayer("detail-tracks-layer")) {
+      map.addLayer({
+        id: "detail-tracks-layer",
+        type: "line",
+        source: "detail-tracks",
+        layout: {
+          "line-cap": "round",
+          "line-join": "round",
+          visibility: "none"
+        },
+        paint: {
+          "line-width": ALL_TRACKS_LINE_WIDTH_EXPR,
+          "line-color": ALL_TRACKS_LINE_COLOR_EXPR,
+          "line-opacity": 0.88
         }
       });
     }
@@ -1394,6 +1522,259 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
     updateAllTracksLayerAppearance(map);
     syncRegionFeatureStates(map);
+  }
+
+  function emitTrackLodStatus(status: TrackLodStatus): void {
+    const prev = lastTrackLodStatusRef.current;
+    if (
+      prev &&
+      prev.tier === status.tier &&
+      prev.loadedCount === status.loadedCount &&
+      prev.totalCount === status.totalCount &&
+      prev.loading === status.loading
+    ) {
+      return;
+    }
+    lastTrackLodStatusRef.current = status;
+    propsRef.current.onTrackLodStatusChange?.(status);
+  }
+
+  function applyDetailTracksToMap(map: MapLibreMap): void {
+    const src = map.getSource("detail-tracks") as GeoJSONSource | undefined;
+    if (src) {
+      src.setData(detailTracksGeoJsonRef.current);
+    }
+    updateAllTracksLayerAppearance(map);
+  }
+
+  function clearDetailTracks(
+    map: MapLibreMap | null,
+    tier: TrackLodTier
+  ): void {
+    trackLodSeqRef.current++;
+    if (trackLodTimerRef.current !== null) {
+      window.clearTimeout(trackLodTimerRef.current);
+      trackLodTimerRef.current = null;
+    }
+    const hadDetails =
+      detailTrackIdsRef.current.length > 0 ||
+      detailTracksGeoJsonRef.current.features.length > 0;
+    detailTracksGeoJsonRef.current = emptyFeatureCollection();
+    detailTrackIdsRef.current = [];
+    detailClipZoomRef.current = null;
+    if (hadDetails && map && (styleReadyRef.current || isStyleReady(map))) {
+      applyDetailTracksToMap(map);
+    }
+    emitTrackLodStatus({
+      tier,
+      loadedCount: 0,
+      totalCount: 0,
+      loading: false
+    });
+  }
+
+  async function updateTrackLodForViewport(): Promise<void> {
+    const map = mapRef.current;
+    const {
+      mode: curMode,
+      trackLodEnabled: enabled,
+      useGcj02: gcj,
+      tracks: curTracks,
+      staticMode: isStatic
+    } = propsRef.current;
+
+    const seq = ++trackLodSeqRef.current;
+    if (!map || (!styleReadyRef.current && !isStyleReady(map))) {
+      return;
+    }
+
+    const zoom = map.getZoom();
+    const tier = computeTrackLodTier(zoom);
+
+    if (curMode !== "tracks" || !enabled || tier === "overview") {
+      clearDetailTracks(map, tier);
+      return;
+    }
+
+    const bounds = map.getBounds();
+    const rawSouth = Math.max(-85.05, bounds.getSouth());
+    const rawNorth = Math.min(85.05, bounds.getNorth());
+    const rawWest = Math.max(-180, bounds.getWest());
+    const rawEast = Math.min(180, bounds.getEast());
+
+    const [southWgs, westWgs] = gcj
+      ? gcj02ToWgs84(rawSouth, rawWest)
+      : [rawSouth, rawWest];
+    const [northWgs, eastWgs] = gcj
+      ? gcj02ToWgs84(rawNorth, rawEast)
+      : [rawNorth, rawEast];
+
+    const viewportWgs: WgsBbox = {
+      west: Math.max(-180, Math.min(westWgs, eastWgs)),
+      south: Math.max(-85.05, Math.min(southWgs, northWgs)),
+      east: Math.min(180, Math.max(westWgs, eastWgs)),
+      north: Math.min(85.05, Math.max(southWgs, northWgs))
+    };
+    const clipBbox = expandWgsBbox(viewportWgs, 1.0, 0.02);
+
+    const cachedIds = new Set<string>();
+    for (const t of curTracks) {
+      if (getCachedTrackArrays(t.id)) {
+        cachedIds.add(t.id);
+      }
+    }
+
+    const candidates = findViewportTracks(curTracks, viewportWgs, cachedIds);
+
+    const makeFeature = (
+      t: TrackMetadata,
+      coords: LonLat[][]
+    ): GeoJSON.Feature => {
+      const matchSet = new Set(propsRef.current.spatialMatchIds);
+      const selectedSet = new Set(propsRef.current.selectedTrackIds);
+      return {
+        type: "Feature",
+        geometry: {
+          type: "MultiLineString",
+          coordinates: coords
+        },
+        properties: {
+          id: t.id,
+          date: t.date,
+          title: t.title,
+          year: Number.parseInt(t.date.slice(0, 4), 10) || 2025,
+          isMatched: matchSet.has(t.id) ? 1 : 0,
+          isSelected: selectedSet.has(t.id) ? 1 : 0
+        }
+      };
+    };
+
+    const features: GeoJSON.Feature[] = [];
+    const detailIds: string[] = [];
+    const toFetch: TrackMetadata[] = [];
+
+    for (const t of candidates) {
+      const arrays = getCachedTrackArrays(t.id);
+      if (arrays) {
+        const segs = buildTrackLodSegments(arrays, clipBbox, tier, gcj);
+        if (segs.length > 0) {
+          features.push(makeFeature(t, segs));
+          detailIds.push(t.id);
+        }
+      } else if (
+        !isStatic &&
+        !t.id.startsWith("preview-") &&
+        Boolean(t.r2_key) &&
+        !failedTrackIdsRef.current.has(t.id)
+      ) {
+        toFetch.push(t);
+      }
+    }
+
+    detailTracksGeoJsonRef.current = {
+      type: "FeatureCollection",
+      features: features.slice()
+    };
+    detailTrackIdsRef.current = detailIds.slice();
+    detailClipZoomRef.current = zoom;
+    applyDetailTracksToMap(map);
+
+    const fetchBatch = toFetch.slice(0, MAX_TRACK_LOD_FETCH_PER_VIEWPORT);
+    if (fetchBatch.length === 0) {
+      emitTrackLodStatus({
+        tier,
+        loadedCount: features.length,
+        totalCount: candidates.length,
+        loading: false
+      });
+      return;
+    }
+
+    emitTrackLodStatus({
+      tier,
+      loadedCount: features.length,
+      totalCount: candidates.length,
+      loading: true
+    });
+
+    let cursor = 0;
+    let newlyDecoded = 0;
+    let lastFlushAt = performance.now();
+
+    const flushProgress = () => {
+      if (seq !== trackLodSeqRef.current || mapRef.current !== map) return;
+      detailTracksGeoJsonRef.current = {
+        type: "FeatureCollection",
+        features: features.slice()
+      };
+      detailTrackIdsRef.current = detailIds.slice();
+      applyDetailTracksToMap(map);
+      emitTrackLodStatus({
+        tier,
+        loadedCount: features.length,
+        totalCount: candidates.length,
+        loading: true
+      });
+      newlyDecoded = 0;
+      lastFlushAt = performance.now();
+    };
+
+    const worker = async () => {
+      while (cursor < fetchBatch.length) {
+        if (seq !== trackLodSeqRef.current) return;
+        const t = fetchBatch[cursor++];
+        try {
+          const arrays = await fetchAndDecodeTrackArrays(t.id);
+          if (seq !== trackLodSeqRef.current) return;
+          const curGcj = propsRef.current.useGcj02;
+          const segs = buildTrackLodSegments(arrays, clipBbox, tier, curGcj);
+          if (segs.length > 0) {
+            features.push(makeFeature(t, segs));
+            detailIds.push(t.id);
+          }
+          newlyDecoded++;
+          if (newlyDecoded >= 5 || performance.now() - lastFlushAt >= 150) {
+            flushProgress();
+          }
+        } catch {
+          failedTrackIdsRef.current.add(t.id);
+        }
+      }
+    };
+
+    const workerCount = Math.min(5, fetchBatch.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (seq !== trackLodSeqRef.current || mapRef.current !== map) return;
+
+    detailTracksGeoJsonRef.current = {
+      type: "FeatureCollection",
+      features: features.slice()
+    };
+    detailTrackIdsRef.current = detailIds.slice();
+    detailClipZoomRef.current = zoom;
+    applyDetailTracksToMap(map);
+    emitTrackLodStatus({
+      tier,
+      loadedCount: features.length,
+      totalCount: candidates.length,
+      loading: false
+    });
+  }
+
+  function scheduleTrackLodUpdate(immediate = false): void {
+    if (trackLodTimerRef.current !== null) {
+      window.clearTimeout(trackLodTimerRef.current);
+      trackLodTimerRef.current = null;
+    }
+    if (immediate) {
+      void updateTrackLodForViewport();
+      return;
+    }
+    trackLodTimerRef.current = window.setTimeout(() => {
+      trackLodTimerRef.current = null;
+      void updateTrackLodForViewport();
+    }, 80);
   }
 
   function applyFitBounds(
@@ -1832,6 +2213,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         syncCustomSourcesAndLayers(map);
         drawFogCanvas();
         emitActiveLod();
+        scheduleTrackLodUpdate(true);
       };
 
       map.on("load", onStyleReady);
@@ -1847,7 +2229,28 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         onStyleReady();
       }
 
-      map.on("zoom", emitActiveLod);
+      map.on("zoom", () => {
+        if (!map) return;
+        emitActiveLod();
+        const p = propsRef.current;
+        if (p.mode === "tracks" && p.trackLodEnabled) {
+          const z = map.getZoom();
+          const tier = computeTrackLodTier(z);
+          if (
+            tier === "overview" ||
+            (detailClipZoomRef.current !== null &&
+              z < detailClipZoomRef.current - 1.25)
+          ) {
+            clearDetailTracks(map, tier);
+          }
+        }
+      });
+
+      map.on("moveend", () => {
+        if (propsRef.current.mode === "tracks" && propsRef.current.trackLodEnabled) {
+          scheduleTrackLodUpdate(false);
+        }
+      });
 
       map.on("render", () => {
         drawFogCanvas();
@@ -1873,8 +2276,12 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
           return;
         }
 
+        const curMap = map;
+        const queryTrackLayers = ["detail-tracks-layer", "all-tracks-layer"].filter(
+          (id) => Boolean(curMap.getLayer(id))
+        );
         if (
-          map.getLayer("all-tracks-layer") &&
+          queryTrackLayers.length > 0 &&
           !isAllTracksHiddenInFog(p.mode, p.fogStyle, map.getZoom())
         ) {
           const isCoarse =
@@ -1886,7 +2293,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
               [e.point.x - tol, e.point.y - tol],
               [e.point.x + tol, e.point.y + tol]
             ],
-            { layers: ["all-tracks-layer"] }
+            { layers: queryTrackLayers }
           );
           if (hits.length > 0) {
             const trackId = hits[0].properties?.id;
@@ -1973,24 +2380,26 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         }
       );
 
-      map.on("mousemove", "all-tracks-layer", () => {
-        if (
-          map &&
-          propsRef.current.mode !== "spatial" &&
-          !isAllTracksHiddenInFog(
-            propsRef.current.mode,
-            propsRef.current.fogStyle,
-            map.getZoom()
-          )
-        ) {
-          map.getCanvas().style.cursor = "pointer";
-        }
-      });
-      map.on("mouseleave", "all-tracks-layer", () => {
-        if (map && propsRef.current.mode !== "spatial") {
-          map.getCanvas().style.cursor = "";
-        }
-      });
+      for (const trackLayerId of ["all-tracks-layer", "detail-tracks-layer"]) {
+        map.on("mousemove", trackLayerId, () => {
+          if (
+            map &&
+            propsRef.current.mode !== "spatial" &&
+            !isAllTracksHiddenInFog(
+              propsRef.current.mode,
+              propsRef.current.fogStyle,
+              map.getZoom()
+            )
+          ) {
+            map.getCanvas().style.cursor = "pointer";
+          }
+        });
+        map.on("mouseleave", trackLayerId, () => {
+          if (map && propsRef.current.mode !== "spatial") {
+            map.getCanvas().style.cursor = "";
+          }
+        });
+      }
 
       if (pendingFitBoundsRef.current) {
         const bbox = pendingFitBoundsRef.current;
@@ -2014,6 +2423,11 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
     return () => {
       cancelled = true;
+      trackLodSeqRef.current++;
+      if (trackLodTimerRef.current !== null) {
+        window.clearTimeout(trackLodTimerRef.current);
+        trackLodTimerRef.current = null;
+      }
       if (orientationRaf !== null) {
         cancelAnimationFrame(orientationRaf);
       }
@@ -2098,6 +2512,38 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     if (!map || (!styleReadyRef.current && !isStyleReady(map))) return;
     syncRegionFeatureStates(map);
   }, [visitedRegions, selectedRegionRid]);
+
+  // Refresh viewport Track LOD whenever mode, toggle, projection, or tracks change
+  useEffect(() => {
+    scheduleTrackLodUpdate(true);
+  }, [mode, trackLodEnabled, useGcj02, tracks, staticMode]);
+
+  // Sync selection/match styling onto already-built detail-tracks features without re-clipping
+  useEffect(() => {
+    const map = mapRef.current;
+    const features = detailTracksGeoJsonRef.current.features;
+    if (!map || features.length === 0) return;
+
+    const selectedSet = new Set(selectedTrackIds);
+    const matchSet = new Set(spatialMatchIds);
+    let changed = false;
+    for (const f of features) {
+      const props = f.properties;
+      if (!props) continue;
+      const tid = String(props.id ?? "");
+      const nextSelected = selectedSet.has(tid) ? 1 : 0;
+      const nextMatched = matchSet.has(tid) ? 1 : 0;
+      if (props.isSelected !== nextSelected || props.isMatched !== nextMatched) {
+        props.isSelected = nextSelected;
+        props.isMatched = nextMatched;
+        changed = true;
+      }
+    }
+    if (changed && (styleReadyRef.current || isStyleReady(map))) {
+      const src = map.getSource("detail-tracks") as GeoJSONSource | undefined;
+      src?.setData(detailTracksGeoJsonRef.current);
+    }
+  }, [selectedTrackIds, spatialMatchIds]);
 
   // Fly/fit bounds when requested (also queues if initial style is still fetching)
   useEffect(() => {
