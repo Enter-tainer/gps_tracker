@@ -12,9 +12,9 @@ use core::pin::Pin;
 use littlefs_rust_core::lfs_type::{lfs_open_flags, lfs_type, lfs_whence_flags};
 use littlefs_rust_core::{
     lfs_dir_close, lfs_dir_open, lfs_dir_read, lfs_file_close, lfs_file_opencfg, lfs_file_read,
-    lfs_file_seek, lfs_file_size, lfs_file_write, lfs_format, lfs_mkdir, lfs_mount, lfs_remove,
-    lfs_rename, lfs_stat, Lfs, LfsConfig, LfsDir, LfsFile, LfsFileConfig, LfsInfo, LFS_ERR_CORRUPT,
-    LFS_ERR_EXIST, LFS_ERR_IO, LFS_ERR_NOENT, LFS_ERR_NOSPC,
+    lfs_file_seek, lfs_file_size, lfs_file_write, lfs_format, lfs_fs_size, lfs_mkdir, lfs_mount,
+    lfs_remove, lfs_rename, lfs_stat, Lfs, LfsConfig, LfsDir, LfsFile, LfsFileConfig, LfsInfo,
+    LFS_ERR_CORRUPT, LFS_ERR_EXIST, LFS_ERR_IO, LFS_ERR_NOENT, LFS_ERR_NOSPC,
 };
 
 const LFS_ERR_OK: i32 = 0;
@@ -366,7 +366,12 @@ impl LfsWorkspace {
                 }
                 // Clean up orphaned temp files while flash is already awake in this BusCtx.
                 if !ctx.bus.is_write_locked() {
-                    for tmp in [b"/_comp.pay\0".as_slice(), b"/_comp.out\0", b"/_fm.tmp\0"] {
+                    for tmp in [
+                        b"/_comp.pay\0".as_slice(),
+                        b"/_comp.out\0".as_slice(),
+                        b"/_fm.tmp\0".as_slice(),
+                        b"/_dl.gl0\0".as_slice(),
+                    ] {
                         let _ = unsafe { lfs_remove(&raw mut (*ptr).lfs, tmp.as_ptr()) };
                     }
                 }
@@ -546,6 +551,17 @@ impl LfsWorkspace {
             }
         });
         res.ok()
+    }
+
+    pub fn free_bytes(self: Pin<&mut Self>, bus: &mut dyn NorFlashBus) -> Result<u32, NorError> {
+        self.with_bus(bus, |ptr| unsafe {
+            let used = lfs_fs_size(&raw mut (*ptr).lfs);
+            if used < 0 {
+                return Err(map_lfs_err(used, false));
+            }
+            let free_blocks = LFS_BLOCK_COUNT.saturating_sub(used as u32);
+            Ok(free_blocks.saturating_mul(FLASH_SECTOR_SIZE))
+        })
     }
 
     pub fn exists(self: Pin<&mut Self>, bus: &mut dyn NorFlashBus, path_cstr: &[u8]) -> bool {

@@ -39,7 +39,7 @@ import {
 } from "../services/findmyKeyGen.ts";
 import type { FindMyKeyBundle } from "../services/findmyKeyGen.ts";
 import { createGpsDecoder } from "../services/gpsDecoder.ts";
-import { decodeGpsl0ToPoints, initGpsl0Wasm } from "../services/gpsl0/index.ts";
+import { decodeGpsl0ToPoints, initGpsl0Wasm, isGpsl0Buffer } from "../services/gpsl0/index.ts";
 import { createGpxConverter } from "../services/gpxConverter.ts";
 import type { FileEntry, SysInfo } from "../types/ble.ts";
 import type {
@@ -598,7 +598,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.size
         );
         let pts;
-        if (/\.(gpsl0|gl0)$/i.test(entry.name)) {
+        if (isGpsl0Buffer(rawBuf) || /\.(gpsl0|gl0)$/i.test(entry.name)) {
           await initGpsl0Wasm();
           pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
         } else {
@@ -632,7 +632,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.size
         );
         let pts;
-        if (/\.(gpsl0|gl0)$/i.test(entry.name)) {
+        if (isGpsl0Buffer(rawBuf) || /\.(gpsl0|gl0)$/i.test(entry.name)) {
           await initGpsl0Wasm();
           pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
         } else {

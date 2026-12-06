@@ -1,7 +1,6 @@
 ﻿import type { Logger } from "../hooks/useLogger";
-import type { FileEntry } from "../types/ble";
 import { createGpsDecoder } from "./gpsDecoder";
-import { decodeGpsl0ToPoints, initGpsl0Wasm } from "./gpsl0/index";
+import { decodeGpsl0ToPoints, initGpsl0Wasm, isGpsl0Buffer } from "./gpsl0/index";
 import { createGpxConverter } from "./gpxConverter";
 import type { GpxPreviewer } from "./gpxConverter";
 import type { createBleService } from "./bleService";
@@ -13,6 +12,35 @@ export type FileServiceOptions = {
   onPreview?: GpxPreviewer;
 };
 
+type PartialDownloadEntry = {
+  fileSize: number;
+  header36: Uint8Array | null;
+  receivedBytes: number;
+  chunks: Uint8Array[];
+};
+
+function extractHeaderPrefix(chunks: Uint8Array[], totalBytes: number, maxLen = 36): Uint8Array | null {
+  const targetLen = Math.min(maxLen, totalBytes);
+  if (targetLen === 0) return null;
+  const prefix = new Uint8Array(targetLen);
+  let pos = 0;
+  for (const chunk of chunks) {
+    if (pos >= targetLen) break;
+    const take = Math.min(chunk.byteLength, targetLen - pos);
+    prefix.set(chunk.subarray(0, take), pos);
+    pos += take;
+  }
+  return pos === targetLen ? prefix : null;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export function createFileService(
   bleService: BleService,
   logger: Logger,
@@ -20,6 +48,7 @@ export function createFileService(
 ) {
   const gpsDecoder = createGpsDecoder();
   const gpxConverter = createGpxConverter(logger, options.onPreview);
+  const partialDownloads = new Map<string, PartialDownloadEntry>();
 
   const updateStatus = (message: string) => {
     options.onStatus?.(message);
@@ -38,7 +67,12 @@ export function createFileService(
     return bleService.listDirectory(path, onEntry, onEmpty);
   }
 
-  async function downloadFileCore(filePath: string, fileName: string, expectedSize: number | null) {
+  async function downloadFileCore(
+    filePath: string,
+    fileName: string,
+    expectedSize: number | null,
+    downloadOptions?: { preferCompressed?: boolean }
+  ) {
     if (!bleService.isConnected()) {
       logger.error("Cannot download: not connected.");
       return Promise.reject(new Error("Not connected"));
@@ -46,22 +80,54 @@ export function createFileService(
 
     logger.log(`Starting raw download for: ${filePath} (Size: ${expectedSize ?? "unknown"} bytes)`);
 
+    const useCompressed = downloadOptions?.preferCompressed ?? /\.gpz$/i.test(fileName);
+    let effectiveFileSize = 0;
+    let receivedBytes = 0;
+    let fileChunks: Uint8Array[] = [];
+
     try {
-      const { fileSize: openedFileSize } = await bleService.openFile(filePath);
-      let effectiveFileSize = openedFileSize;
+      if (useCompressed) {
+        updateStatus(`Preparing ${fileName} on device...`);
+      }
+      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const { fileSize: openedFileSize } = useCompressed
+        ? await bleService.openFileCompressed(filePath)
+        : await bleService.openFile(filePath);
+      effectiveFileSize = openedFileSize;
 
       if (expectedSize !== null && openedFileSize !== expectedSize) {
         logger.log(
-          `Warning: opened file size (${openedFileSize}) differs from listed size (${expectedSize}). Using opened size.`
+          `Opened size (${openedFileSize} B) differs from listed size (${expectedSize} B); using opened size.`
         );
-      } else if (expectedSize !== null) {
-        effectiveFileSize = expectedSize;
       }
 
       logger.log(`File opened: ${filePath}, Effective Size: ${effectiveFileSize} bytes.`);
 
-      let receivedBytes = 0;
-      const fileChunks: Uint8Array[] = [];
+      const cached = partialDownloads.get(filePath);
+      if (
+        cached &&
+        cached.fileSize === effectiveFileSize &&
+        cached.receivedBytes > 0 &&
+        cached.receivedBytes < effectiveFileSize &&
+        cached.header36
+      ) {
+        const verifyLen = cached.header36.byteLength;
+        const probe = await bleService.readFileChunk(0, verifyLen);
+        if (
+          probe.actualBytesRead === verifyLen &&
+          bytesEqual(probe.data.subarray(0, verifyLen), cached.header36)
+        ) {
+          fileChunks = [...cached.chunks];
+          receivedBytes = cached.receivedBytes;
+          logger.log(
+            `Resuming ${fileName} from ${receivedBytes} / ${effectiveFileSize} bytes.`
+          );
+        } else {
+          partialDownloads.delete(filePath);
+          logger.log(`Snapshot changed on device for ${fileName}; restarting from offset 0.`);
+        }
+      }
+
       const mtuSize = bleService.getMtuSize();
       const chunkSizeToRequest = Math.max(16, Math.min(251, mtuSize - 10));
       logger.log(`Requesting chunks of size: ${chunkSizeToRequest}`);
@@ -96,6 +162,16 @@ export function createFileService(
         );
       }
 
+      partialDownloads.delete(filePath);
+
+      const elapsedMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+      if (effectiveFileSize > 0 && elapsedMs > 0) {
+        const kbps = effectiveFileSize / 1024 / (elapsedMs / 1000);
+        logger.log(
+          `Downloaded ${fileName} (${effectiveFileSize} B) in ${Math.round(elapsedMs)} ms (${kbps.toFixed(2)} KB/s).`
+        );
+      }
+
       if (effectiveFileSize > 0) {
         updateStatus(`Downloaded ${fileName}: 100% complete.`);
       } else {
@@ -123,15 +199,31 @@ export function createFileService(
 
       return finalBuffer.buffer;
     } catch (error) {
+      if (receivedBytes > 0 && receivedBytes < effectiveFileSize) {
+        const header36 = extractHeaderPrefix(fileChunks, receivedBytes);
+        if (header36) {
+          partialDownloads.set(filePath, {
+            fileSize: effectiveFileSize,
+            header36,
+            receivedBytes,
+            chunks: fileChunks
+          });
+          logger.log(
+            `Saved partial download state for ${filePath}: ${receivedBytes} / ${effectiveFileSize} bytes.`
+          );
+        }
+      }
       logger.error(`Error during raw download of ${filePath}: ${error}`);
       updateStatus(`Error downloading ${filePath}`);
       throw error;
     } finally {
-      try {
-        await bleService.closeFile();
-        logger.log(`File closed after raw download attempt for ${filePath}`);
-      } catch (closeError) {
-        logger.error(`Error closing file after raw download of ${filePath}: ${closeError}`);
+      if (bleService.isConnected()) {
+        try {
+          await bleService.closeFile();
+          logger.log(`File closed after raw download attempt for ${filePath}`);
+        } catch (closeError) {
+          logger.error(`Error closing file after raw download of ${filePath}: ${closeError}`);
+        }
       }
     }
   }
@@ -140,20 +232,24 @@ export function createFileService(
     try {
       const rawFileBuffer = await downloadFileCore(filePath, fileName, expectedSize);
       if (rawFileBuffer) {
+        const saveName =
+          isGpsl0Buffer(rawFileBuffer) && /\.gpz$/i.test(fileName)
+            ? fileName.replace(/\.gpz$/i, ".gpsl0")
+            : fileName;
         const fileBlob = new Blob([rawFileBuffer]);
         const downloadUrl = URL.createObjectURL(fileBlob);
         const a = document.createElement("a");
 
         a.href = downloadUrl;
-        a.download = fileName;
+        a.download = saveName;
         document.body.appendChild(a);
         a.click();
 
         URL.revokeObjectURL(downloadUrl);
         a.remove();
 
-        logger.log(`Raw file "${fileName}" saved.`);
-        updateStatus(`Saved ${fileName}`);
+        logger.log(`Raw file "${saveName}" saved.`);
+        updateStatus(`Saved ${saveName}`);
       }
     } catch (error) {
       logger.error(`Overall download process for ${fileName} failed: ${error}`);
@@ -177,7 +273,7 @@ export function createFileService(
       }
 
       let points;
-      if (/\.(gpsl0|gl0)$/i.test(fileName)) {
+      if (isGpsl0Buffer(rawFileBuffer) || /\.(gpsl0|gl0)$/i.test(fileName)) {
         await initGpsl0Wasm();
         points = decodeGpsl0ToPoints(new Uint8Array(rawFileBuffer));
       } else {
