@@ -26,6 +26,7 @@ const CMD_WRITE_FINDMY_KEYS: u8 = 0x0C;
 const CMD_READ_FINDMY_KEYS: u8 = 0x0D;
 #[cfg(feature = "findmy")]
 const CMD_GET_FINDMY_STATUS: u8 = 0x0E;
+const CMD_OPEN_FILE_COMPRESSED: u8 = 0x0F;
 
 const MAX_CMD_PAYLOAD: usize = 570;
 const MAX_RESPONSE_PAYLOAD: usize = 256;
@@ -171,6 +172,7 @@ impl FileTransferProtocol {
             CMD_READ_FINDMY_KEYS => self.handle_read_findmy_keys().await,
             #[cfg(feature = "findmy")]
             CMD_GET_FINDMY_STATUS => self.handle_get_findmy_status().await,
+            CMD_OPEN_FILE_COMPRESSED => self.handle_open_file_compressed(payload).await,
             _ => Some(self.encode_empty_response()),
         };
 
@@ -229,6 +231,16 @@ impl FileTransferProtocol {
         let path = extract_path(payload);
 
         let Some(size) = storage::open_file(path).await else {
+            return Some(self.encode_empty_response());
+        };
+        self.response[2..6].copy_from_slice(&size.to_le_bytes());
+        Some(self.encode_response(4))
+    }
+
+    async fn handle_open_file_compressed(&mut self, payload: &[u8]) -> Option<usize> {
+        let path = extract_path(payload);
+
+        let Some(size) = storage::open_file_compressed(path).await else {
             return Some(self.encode_empty_response());
         };
         self.response[2..6].copy_from_slice(&size.to_le_bytes());

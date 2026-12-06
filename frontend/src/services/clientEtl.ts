@@ -24,6 +24,7 @@ import {
   decodeGpsl0ToPoints,
   encodeGpsl0Points,
   initGpsl0Wasm,
+  isGpsl0Buffer,
 } from "./gpsl0/index.ts";
 import {
   classifyUploadedTrackRegions,
@@ -146,15 +147,20 @@ export async function runBrowserTrackEtl(
   onStage?.("浏览器解析轨迹...");
   let points: GpsPoint[];
   let preencodedGpsl0: Uint8Array | undefined;
-  if (lowerName.endsWith(".gpsl0") || lowerName.endsWith(".gl0")) {
-    await initGpsl0Wasm();
+  if (lowerName.endsWith(".gpsl0") || lowerName.endsWith(".gl0") || lowerName.endsWith(".gpz")) {
     const buf = file instanceof File ? await file.arrayBuffer() : file.buffer;
     const rawBytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-    points = decodeGpsl0ToPoints(rawBytes);
-    preencodedGpsl0 = rawBytes;
-  } else if (lowerName.endsWith(".gpz")) {
-    const buf = file instanceof File ? await file.arrayBuffer() : file.buffer;
-    points = decodeGpsPoints(buf);
+    if (
+      lowerName.endsWith(".gpsl0") ||
+      lowerName.endsWith(".gl0") ||
+      isGpsl0Buffer(rawBytes)
+    ) {
+      await initGpsl0Wasm();
+      points = decodeGpsl0ToPoints(rawBytes);
+      preencodedGpsl0 = rawBytes;
+    } else {
+      points = decodeGpsPoints(buf);
+    }
   } else if (lowerName.endsWith(".gpx")) {
     const xml =
       file instanceof File

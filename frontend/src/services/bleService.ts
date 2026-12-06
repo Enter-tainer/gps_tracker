@@ -253,7 +253,11 @@ export function createBleService(logger: Logger) {
         promise.resolve({ filePath: promise.filePath, fileSize });
       } else if (payloadLen === 0) {
         logger.error(`OPEN_FILE_RSP for ${promise.filePath}: failed to open file.`);
-        promise.reject(new Error(`Failed to open file: ${promise.filePath}`));
+        const err = new Error(`Failed to open file: ${promise.filePath}`) as Error & {
+          emptyOpenResponse?: boolean;
+        };
+        err.emptyOpenResponse = true;
+        promise.reject(err);
       } else {
         logger.error(`OPEN_FILE_RSP for ${promise.filePath}: unexpected payload length ${payloadLen}.`);
         promise.reject(new Error(`OPEN_FILE_RSP unexpected payload for ${promise.filePath}`));
@@ -708,12 +712,12 @@ export function createBleService(logger: Logger) {
     });
   }
 
-  async function openFile(filePath: string) {
+  async function sendOpenFileCommand(cmdId: number, filePath: string, timeoutMs: number) {
     if (!isConnected) {
       return Promise.reject(new Error("Not connected"));
     }
 
-    logger.log(`Opening file: ${filePath}...`);
+    logger.log(`Opening file (cmd=0x${cmdId.toString(16)}): ${filePath}...`);
 
     return new Promise<{ filePath: string; fileSize: number }>((resolve, reject) => {
       const timeoutId = setTimeout(() => {
@@ -721,7 +725,7 @@ export function createBleService(logger: Logger) {
           currentPromises.openFile = null;
           reject(new Error("Timeout waiting for file open response"));
         }
-      }, 5000);
+      }, timeoutMs);
 
       currentPromises.openFile = {
         resolve: (result) => {
@@ -741,7 +745,7 @@ export function createBleService(logger: Logger) {
       const view = new DataView(buffer);
 
       let offset = 0;
-      view.setUint8(offset++, CONSTANTS.CMD_ID.OPEN_FILE);
+      view.setUint8(offset++, cmdId);
       view.setUint16(offset, payloadLength, true);
       offset += 2;
       view.setUint8(offset++, pathBytes.byteLength);
@@ -753,6 +757,25 @@ export function createBleService(logger: Logger) {
         reject(error as Error);
       });
     });
+  }
+
+  async function openFile(filePath: string) {
+    return sendOpenFileCommand(CONSTANTS.CMD_ID.OPEN_FILE, filePath, 5000);
+  }
+
+  async function openFileCompressed(filePath: string) {
+    try {
+      return await sendOpenFileCommand(CONSTANTS.CMD_ID.OPEN_FILE_COMPRESSED, filePath, 20000);
+    } catch (error) {
+      const err = error as Error & { emptyOpenResponse?: boolean };
+      if (err.emptyOpenResponse && isConnected) {
+        logger.log(
+          `OPEN_FILE_COMPRESSED returned empty payload for ${filePath}; falling back to OPEN_FILE (0x02).`
+        );
+        return openFile(filePath);
+      }
+      throw error;
+    }
   }
 
   async function readFileChunk(offsetValue: number, bytesToRead: number) {
@@ -1222,6 +1245,7 @@ export function createBleService(logger: Logger) {
     getSysInfo,
     listDirectory,
     openFile,
+    openFileCompressed,
     readFileChunk,
     closeFile,
     deleteFile,

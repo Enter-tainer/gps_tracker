@@ -511,3 +511,22 @@ export function decodeGpsl0ToPoints(bytes: Uint8Array): GpsPointLike[] {
   }
   return out;
 }
+
+export const GPSL0_MAGIC_BYTES = new Uint8Array([
+  0x47, 0x50, 0x53, 0x4c, 0x30, 0x00, 0x00, 0x00,
+]);
+
+export function isGpsl0Buffer(data: ArrayBuffer | Uint8Array): boolean {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.byteLength < 8) return false;
+  return (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x53 &&
+    bytes[3] === 0x4c &&
+    bytes[4] === 0x30 &&
+    bytes[5] === 0x00 &&
+    bytes[6] === 0x00 &&
+    bytes[7] === 0x00
+  );
+}

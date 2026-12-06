@@ -60,9 +60,10 @@
 | `END_AGNSS_WRITE`     | `0x09` | 结束 AGNSS 数据写入      |
 | `GPS_WAKEUP`          | `0x0A` | 手动触发 GPS 唤醒        |
 | `GPS_KEEP_ALIVE`      | `0x0B` | 设置 GPS 持续开启时长    |
-| `WRITE_FINDMY_KEYS`   | `0x0C` | 写入 Find My 密钥材料    |
-| `READ_FINDMY_KEYS`    | `0x0D` | 读取 Find My 密钥材料    |
-| `GET_FINDMY_STATUS`   | `0x0E` | 查询 Find My 状态        |
+| `WRITE_FINDMY_KEYS`    | `0x0C` | 写入 Find My 密钥材料                  |
+| `READ_FINDMY_KEYS`     | `0x0D` | 读取 Find My 密钥材料                  |
+| `GET_FINDMY_STATUS`    | `0x0E` | 查询 Find My 状态                      |
+| `OPEN_FILE_COMPRESSED` | `0x0F` | 按需将 `.gpz` 现场转成 GPSL0 v3 后打开 |
 
 ## 4. 详细命令规范
 
@@ -481,6 +482,28 @@
     ```
     *   **Enabled**: `0x01` = Find My 已启用且正在广播，`0x00` = 未启用。
 
+### 4.15. `OPEN_FILE_COMPRESSED`
+
+*   **目的**: 打开文件并优先按需将 `.gpz` 快照在设备端压成 GPSL0 v3（单槽缓存 `/_dl.gl0`），后续通过 `READ_CHUNK` 分块读取。
+*   **CMD ID**: `0x0F`
+
+#### 4.15.1. 命令包 (`OPEN_FILE_COMPRESSED_CMD`)
+
+*   与 `OPEN_FILE_CMD` (`0x02`) 完全相同：`[Path Length: 1B] [File Path: UTF-8]`。
+
+#### 4.15.2. 响应包 (`OPEN_FILE_COMPRESSED_RSP`)
+
+*   与 `OPEN_FILE_RSP` (`0x02`) 完全相同：
+    *   成功：`Payload Len` = `4`，`Payload` = `File Size` (`u32` LE)，表示随后 `READ_CHUNK` 可读取的实际字节长度（可能是 GPSL0 v3 压缩流，也可能在降级时为原 `.gpz`）。
+    *   失败（或老固件未实现 `0x0F`）：`Payload Len` = `0`；新主机收到空响应且连接仍有效时应自动回退到 `OPEN_FILE` (`0x02`)。
+
+#### 4.15.3. 行为与降级策略
+
+*   **Sibling 命中**：若请求 `.gpz` 且同日已存在 `.gpsl0` / `.gl0`，直接打开已压实文件。
+*   **单槽缓存命中**：若上一次生成的 `/_dl.gl0` 对应同路径且原 `.gpz` 字节长度未变化，直接复用（零额外擦写），支持 BLE 断连重连后从原 `offset` 续传。
+*   **现场压实**：仅读取当前已落盘的 `[0, snapshot_len)` 前缀做 2-pass GPSL0 v3 编码（不删除原 `.gpz`，不阻塞 1 Hz 写点）。
+*   **自动降级为原文件**：非 `.gpz`、文件 `< 2048 B`、低电量、LittleFS 剩余空间不足 `max(64 KiB, snapshot_len / 2)` 或内部错误时，直接回退打开原文件；主机通过前 8 字节魔数 `"GPSL0\0\0\0"` 自动区分实际格式。
+
 ## 5. 流程示例
 
 ### 5.1. 列出根目录并读取文件 "/log.txt"
@@ -596,6 +619,7 @@
 
 ## 7. 协议版本和兼容性
 
-*   当前协议版本: 1.4
+*   当前协议版本: 1.5
 *   Find My 命令（0x0C-0x0E）需要固件编译时启用 `findmy` feature flag，未启用时设备不识别这些命令。
+*   `OPEN_FILE_COMPRESSED` (`0x0F`) 请求/响应线格式与 `OPEN_FILE` (`0x02`) 完全一致。当打开 `.gpz` 文件且电量与剩余空间满足条件时，固件会在片内将当前 `.gpz` 前缀快照按需编码为 GPSL0 v3 并缓存在单槽临时文件 `/_dl.gl0` 中返回其大小；低电量、低存储、小文件（`< 2048 B`）或非 `.gpz` 时自动退化为直接打开原文件。主机通过前 8 字节魔数 `"GPSL0\0\0\0"` 区分实际返回载荷格式，并在收到老固件空响应时回退到 `OPEN_FILE` (`0x02`)。
 *   新增功能保持向后兼容，不影响现有的文件读取和 AGNSS 功能。
