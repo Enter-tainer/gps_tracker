@@ -323,6 +323,7 @@ async fn test_nrf52840_controller_constraints_enforced() {
         let (controller, _sim) = create_sim_controller(SimSdcConfig {
             max_adv_sets: 1,
             has_public_addr: false,
+            ..Default::default()
         });
         let mut resources: HostResources<DefaultPacketPool, 1, 2, 2> = HostResources::new();
         let stack = trouble_host::new(controller, &mut resources)
