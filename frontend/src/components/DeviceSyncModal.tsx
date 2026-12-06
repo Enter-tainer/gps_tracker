@@ -59,6 +59,7 @@ type DeviceSyncModalProps = {
   fogPack: FogPackData | null;
   existingVisitedRegions?: VisitedRegion[];
   ensureFogPack: () => Promise<FogPackData>;
+  ensureVisitedRegions?: () => Promise<VisitedRegion[] | null>;
   onTrackUploaded: (
     track: TrackMetadata,
     points: GpsPoint[],
@@ -163,6 +164,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   fogPack,
   existingVisitedRegions = [],
   ensureFogPack,
+  ensureVisitedRegions,
   onTrackUploaded,
   onPreviewLocalTrack,
   onFogRebuilt
@@ -286,8 +288,12 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         list.map((f) => ({ name: f.name, status: "等待浏览器 ETL..." }))
       );
 
-      let workingPack = fogPack ? cloneFogPack(fogPack) : await ensureFogPack();
-      let workingRegions = existingVisitedRegions;
+      let [workingPack, workingRegions] = await Promise.all([
+        fogPack ? Promise.resolve(cloneFogPack(fogPack)) : ensureFogPack(),
+        ensureVisitedRegions
+          ? ensureVisitedRegions()
+          : Promise.resolve<VisitedRegion[] | null>(existingVisitedRegions)
+      ]);
 
       const setItemStatus = (idx: number, status: string, ok?: boolean) => {
         setUploadQueue((prev) =>
@@ -302,7 +308,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           const etl = await runBrowserTrackEtl({
             file: f,
             baseFogPack: workingPack,
-            existingVisitedRegions: workingRegions,
+            existingVisitedRegions: workingRegions ?? undefined,
             encodeFogBinary: isFinal,
             onStage: (stage) => setItemStatus(i, stage)
           });
@@ -342,7 +348,14 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       }
       setIsUploading(false);
     },
-    [ensureFogPack, existingVisitedRegions, fogPack, logger, onTrackUploaded]
+    [
+      ensureFogPack,
+      ensureVisitedRegions,
+      existingVisitedRegions,
+      fogPack,
+      logger,
+      onTrackUploaded
+    ]
   );
 
   const listDirectory = useCallback(
@@ -547,11 +560,16 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           lowerName.endsWith(".gpz") || lowerName.endsWith(".gpsl0") || lowerName.endsWith(".gl0")
             ? entry.name
             : `${entry.name}.gpz`;
-        const basePack = fogPack ? cloneFogPack(fogPack) : await ensureFogPack();
+        const [basePack, loadedRegions] = await Promise.all([
+          fogPack ? Promise.resolve(cloneFogPack(fogPack)) : ensureFogPack(),
+          ensureVisitedRegions
+            ? ensureVisitedRegions()
+            : Promise.resolve<VisitedRegion[] | null>(existingVisitedRegions)
+        ]);
         const etl = await runBrowserTrackEtl({
           file: { name: fileName, buffer: rawBuf },
           baseFogPack: basePack,
-          existingVisitedRegions,
+          existingVisitedRegions: loadedRegions ?? undefined,
           encodeFogBinary: true,
           onStage: (stage) => setStatusMessage(`${fileName}: ${stage}`)
         });
@@ -578,6 +596,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     },
     [
       ensureFogPack,
+      ensureVisitedRegions,
       existingVisitedRegions,
       fogPack,
       logger,
