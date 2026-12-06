@@ -170,6 +170,7 @@ ftp://agnss.queclocator.com/  ← 账号来自官方开源工具 QGNSS(GPLv3) �
 
 - [x] `agnss-server` 增加 `/api/epo` 与 `/api/epo/manifest`（原样拼接 7 个 `.DAT`、72 B XOR 校验、KV 缓存与 last-good）
 - [x] 前端接入 `/api/epo` + `/api/epo/manifest`（3 天全星座 / 14 天满配分档裁剪、XOR 校验、BLE 4 KiB 窗口流水线上传与状态轮询）
+- [x] `EPOC v1`（`"EPC1"`）无损分块压缩：同星座按 SVID 时序 XOR 差分 + 64 字节位面转置 + LZ4 块压缩（带无损原样回退与 IEEE CRC-32 整包校验），BLE 上传字节数再压半（实测 14 天 318 KB -> 173 KB / 54.4%，3 天 98 KB -> 56.3 KB / 57.4%）
 - [x] 固件改为 921600 波特率、LittleFS 暂存 + `04 24`（1200/1201/1202）流式注入 + `$PAIR472` 擦除 + `$PAIR003/002` 重启 + `$PAIR470` 闭环回读
 - [x] 睡前流程补 `$PAIR511`（EASY/EPOC 落 Flash）+ `$PAIR650,0`
 - [x] `$PAIR590/$PAIR600` 在上电/唤醒后必发（BLE 手机时间/位置 + 上次 fix 锚点）

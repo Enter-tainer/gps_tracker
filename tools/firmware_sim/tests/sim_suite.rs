@@ -16,6 +16,10 @@ use firmware_sim::gnss::agnss_core::{
 };
 use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, L76K_CAPS, LC76G_PA_CAPS};
 use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
+use firmware_sim::gnss::epo_codec::{
+    crc32_update, lz4_decompress_block, EpocError, EpocV1Decoder, BLOCK_FLAG_RESET_PREV,
+    EPOC_MAGIC, EPOC_MAX_BLOCK_RECORDS, EPOC_VERSION,
+};
 use firmware_sim::gnss::epo_frame::{
     encode_data_frame, encode_end_frame, encode_start_frame, format_pair002_power_on,
     format_pair003_power_off, format_pair470_query, format_pair472_erase, format_pair511_save_nav,
@@ -1907,6 +1911,231 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
     assert!(verify_pair470_against_sent(&[12, 12, 12, 12], &[11, 12, 11, 12]));
     assert!(!verify_pair470_against_sent(&[12, 12, 12, 12], &[12, 0, 12, 12]));
     assert!(!verify_pair470_against_sent(&[0, 0, 0, 0], &[0, 0, 0, 0]));
+}
+
+fn decode_epoc_chunks(
+    stream: &[u8],
+    expected_raw: u32,
+    chunk_size: usize,
+) -> Result<Vec<u8>, EpocError> {
+    let mut dec = EpocV1Decoder::new();
+    dec.reset(expected_raw);
+    let mut out = Vec::new();
+    for chunk in stream.chunks(chunk_size.max(1)) {
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            let (consumed, _ready) = dec.feed_until_block(&chunk[pos..])?;
+            pos += consumed;
+            let mut rec = [0u8; EPO_RECORD_BYTES];
+            while dec.next_record(&mut rec)? {
+                out.extend_from_slice(&rec);
+            }
+        }
+    }
+    let finished = dec.finish()?;
+    assert_eq!(finished as usize, out.len());
+    Ok(out)
+}
+
+#[test]
+fn test_lc76g_epo_codec_ts_golden_vector_cross_compat() {
+    // Generated verbatim by frontend/src/modules/agnss/EpoCodec.ts compressEpoToEpocV1()
+    const EPOC_TS_GOLDEN: [u8; 238] = [
+        0x45, 0x50, 0x43, 0x31, 0x01, 0x00, 0x40, 0x00, 0x70, 0x08, 0x00, 0x00, 0x00, 0x01, 0xb1,
+        0x04, 0x51, 0x00, 0xa3, 0x06, 0x80, 0x46, 0x06, 0x00, 0x03, 0x01, 0x02, 0x0c, 0x86, 0x08,
+        0x00, 0x13, 0x8c, 0x08, 0x00, 0x13, 0x92, 0x08, 0x00, 0x13, 0x98, 0x08, 0x00, 0x13, 0x9e,
+        0x08, 0x00, 0xfa, 0x07, 0x64, 0xc8, 0xb0, 0x01, 0x01, 0x01, 0x03, 0x03, 0x03, 0x01, 0x01,
+        0x01, 0x0f, 0x07, 0x07, 0x01, 0x01, 0x01, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x3b, 0x20,
+        0x20, 0x20, 0x12, 0x00, 0x3b, 0x10, 0x10, 0x10, 0x12, 0x00, 0x0f, 0x48, 0x00, 0xff, 0xff,
+        0xff, 0xff, 0x24, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x0f, 0x01, 0x27, 0x00,
+        0x92, 0x02, 0x80, 0x46, 0x06, 0x00, 0x02, 0x41, 0x42, 0x86, 0x07, 0x00, 0xff, 0x01, 0x8a,
+        0x94, 0x01, 0x01, 0x02, 0x02, 0x00, 0x00, 0x30, 0x30, 0x00, 0x00, 0x20, 0x20, 0x00, 0x00,
+        0x10, 0x00, 0xd8, 0x50, 0x00, 0x20, 0x20, 0x00, 0x00, 0x02, 0x01, 0x0f, 0x01, 0x27, 0x00,
+        0x92, 0x02, 0x80, 0x46, 0x06, 0x00, 0x02, 0x65, 0x66, 0x86, 0x07, 0x00, 0xff, 0x01, 0xf2,
+        0xfc, 0x01, 0x01, 0x03, 0x03, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x30, 0x30, 0x00, 0x00,
+        0x10, 0x00, 0xd8, 0x50, 0x00, 0x30, 0x30, 0x00, 0x00, 0x03, 0x01, 0x0f, 0x01, 0x27, 0x00,
+        0x92, 0x02, 0x80, 0x46, 0x06, 0x00, 0x02, 0xbe, 0xc9, 0x86, 0x07, 0x00, 0xff, 0x01, 0x6c,
+        0xda, 0x01, 0x01, 0x07, 0x07, 0x00, 0x00, 0x50, 0x50, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00,
+        0x10, 0x00, 0xd8, 0x50, 0x00, 0x40, 0x40, 0x00, 0x00, 0xf5, 0xec, 0xa5, 0x00,
+    ];
+
+    let mut expected = Vec::with_capacity(30 * EPO_RECORD_BYTES);
+    for k in 0..6u32 {
+        let h = 411_264 + k * 6;
+        for s in [1u8, 2, 12] {
+            expected.extend_from_slice(&make_epo_record(s, h, 0x1020_0000 + (s as u32) * 100 + k));
+        }
+    }
+    for k in 0..2u32 {
+        let h = 411_264 + k * 6;
+        for s in [65u8, 66] {
+            expected.extend_from_slice(&make_epo_record(s, h, 0x2030_0000 + (s as u32) * 10 + k));
+        }
+    }
+    for k in 0..2u32 {
+        let h = 411_264 + k * 6;
+        for s in [101u8, 102] {
+            expected.extend_from_slice(&make_epo_record(s, h, 0x3040_0000 + (s as u32) * 10 + k));
+        }
+    }
+    for k in 0..2u32 {
+        let h = 411_264 + k * 6;
+        for s in [190u8, 201] {
+            expected.extend_from_slice(&make_epo_record(s, h, 0x4050_0000 + (s as u32) * 10 + k));
+        }
+    }
+    assert_eq!(expected.len(), 30 * EPO_RECORD_BYTES);
+
+    for chunk_sz in [1usize, 7, 37, 232, EPOC_TS_GOLDEN.len()] {
+        let decoded = decode_epoc_chunks(&EPOC_TS_GOLDEN, expected.len() as u32, chunk_sz)
+            .expect("golden TS EPOC v1 vector must decode cleanly in Rust");
+        assert_eq!(decoded, expected, "mismatch for chunk size {chunk_sz}");
+    }
+
+    // Verify decoded records stream cleanly into EpoRunFramer (exact sets_per_sys)
+    let mut framer = EpoRunFramer::new(1);
+    let mut emitted = 0usize;
+    for rec in expected.chunks_exact(EPO_RECORD_BYTES) {
+        assert_eq!(framer.push_record(rec, &mut |_| emitted += 1), Ok(true));
+    }
+    framer.finish(&mut |_| emitted += 1);
+    assert_eq!(framer.records_sent, 30);
+    assert_eq!(framer.sets_per_sys, [6, 2, 2, 2]);
+    assert!(emitted >= 38);
+}
+
+fn encode_raw_epoc_block_stream(blocks: &[(u8, u8, u32, u8, &[u8; 64])]) -> (Vec<u8>, Vec<u8>) {
+    let expected_raw = blocks.len() * EPO_RECORD_BYTES;
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&EPOC_MAGIC);
+    stream.push(EPOC_VERSION);
+    stream.push(0);
+    stream.extend_from_slice(&(EPOC_MAX_BLOCK_RECORDS as u16).to_le_bytes());
+    stream.extend_from_slice(&(expected_raw as u32).to_le_bytes());
+
+    let mut raw_out = Vec::new();
+    let mut crc = 0u32;
+    let mut active_sys = None;
+    let mut prev = [0u8; 64];
+    let mut has_prev = false;
+
+    for &(sys, flags, hour, svid, body) in blocks {
+        if active_sys != Some(sys) || (flags & BLOCK_FLAG_RESET_PREV) != 0 {
+            has_prev = false;
+            active_sys = Some(sys);
+        }
+        let mut delta = [0u8; 64];
+        for b in 0..64 {
+            delta[b] = if has_prev { body[b] ^ prev[b] } else { body[b] };
+        }
+        prev = *body;
+        has_prev = true;
+
+        let mut plain = Vec::new();
+        plain.push(1); // num_sets = 1
+        plain.extend_from_slice(&hour.to_le_bytes());
+        plain.push(1); // rec_count = 1
+        plain.push(svid);
+        plain.extend_from_slice(&delta);
+
+        stream.push(sys);
+        stream.push(flags); // raw uncompressed block (BLOCK_FLAG_LZ4 == 0)
+        stream.extend_from_slice(&(plain.len() as u16).to_le_bytes());
+        stream.extend_from_slice(&(plain.len() as u16).to_le_bytes());
+        stream.extend_from_slice(&plain);
+
+        let mut rec = [0u8; EPO_RECORD_BYTES];
+        let w0 = ((svid as u32) << 24) | (hour & 0x00FF_FFFF);
+        rec[0..4].copy_from_slice(&w0.to_le_bytes());
+        rec[4..68].copy_from_slice(body);
+        let mut xor = w0;
+        for w in 0..16 {
+            let off = 4 + w * 4;
+            xor ^= u32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]]);
+        }
+        rec[68..72].copy_from_slice(&xor.to_le_bytes());
+        crc = crc32_update(crc, &rec);
+        raw_out.extend_from_slice(&rec);
+    }
+
+    stream.extend_from_slice(&crc.to_le_bytes());
+    (stream, raw_out)
+}
+
+#[test]
+fn test_lc76g_epo_codec_raw_fallback_reset_prev_and_lz4_overlap() {
+    // Overlapping LZ4 block (`offset = 3 < match_len`)
+    let mut lz4_src = vec![
+        0x3F, 0xAA, 0xBB, 0xCC, // 3 literals + match len base 15 + 4 = 19
+        0x03, 0x00, // offset = 3
+        231,  // total match = 19 + 231 = 250; total decoded = 253
+    ];
+    let mut lz4_dst = [0u8; 253];
+    assert_eq!(lz4_decompress_block(&lz4_src, &mut lz4_dst), Ok(253));
+    for (idx, &b) in lz4_dst.iter().enumerate() {
+        assert_eq!(b, [0xAA, 0xBB, 0xCC][idx % 3]);
+    }
+    // Truncated LZ4 should reject cleanly
+    lz4_src.pop();
+    assert_eq!(
+        lz4_decompress_block(&lz4_src, &mut lz4_dst),
+        Err(EpocError::Lz4Corrupt)
+    );
+
+    let b1 = [0x11u8; 64];
+    let b2 = [0x22u8; 64];
+    let b3 = [0x33u8; 64];
+    let (stream, expected) = encode_raw_epoc_block_stream(&[
+        (0, 0, 411_264, 1, &b1),
+        (0, 0, 411_270, 1, &b2),
+        (0, BLOCK_FLAG_RESET_PREV, 411_276, 1, &b3),
+    ]);
+    let decoded = decode_epoc_chunks(&stream, expected.len() as u32, 19).unwrap();
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn test_lc76g_epo_codec_rejects_corrupt_and_malformed_streams() {
+    let b1 = [0x5Au8; 64];
+    let b2 = [0xA5u8; 64];
+    let (valid, expected) =
+        encode_raw_epoc_block_stream(&[(0, 0, 411_264, 1, &b1), (0, 0, 411_270, 1, &b2)]);
+    let raw_len = expected.len() as u32;
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(decode_epoc_chunks(&bad_magic, raw_len, 64), Err(EpocError::BadMagic));
+
+    let mut bad_ver = valid.clone();
+    bad_ver[4] = 99;
+    assert_eq!(
+        decode_epoc_chunks(&bad_ver, raw_len, 64),
+        Err(EpocError::UnsupportedVersion)
+    );
+
+    assert_eq!(decode_epoc_chunks(&valid, raw_len + 72, 64), Err(EpocError::SizeMismatch));
+
+    let mut bad_svid = valid.clone();
+    // First block plain payload starts at offset 18: [num_sets=1, hour(4), rec_count=1, svid(1)] -> svid at 24
+    bad_svid[24] = 200; // BDS SVID inside GPS constellation
+    assert_eq!(decode_epoc_chunks(&bad_svid, raw_len, 64), Err(EpocError::InvalidSvid));
+
+    let mut bad_crc = valid.clone();
+    *bad_crc.last_mut().unwrap() ^= 0x01;
+    assert_eq!(decode_epoc_chunks(&bad_crc, raw_len, 64), Err(EpocError::CrcMismatch));
+
+    let trunc = &valid[..valid.len() - 2];
+    assert_eq!(
+        decode_epoc_chunks(trunc, raw_len, 64),
+        Err(EpocError::IncompleteStream)
+    );
+
+    let mut trailing = valid.clone();
+    trailing.push(0x00);
+    assert_eq!(
+        decode_epoc_chunks(&trailing, raw_len, 64),
+        Err(EpocError::TrailingData)
+    );
 }
 
 #[test]

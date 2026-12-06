@@ -55,6 +55,7 @@ export type StartAgnssWriteOptions = {
   profileCode: number;
   totalBytes: number;
   pipelined?: boolean;
+  compressed?: boolean;
   refUtcSec?: number;
   refLat?: number;
   refLon?: number;
@@ -63,6 +64,7 @@ export type StartAgnssWriteOptions = {
 
 export type StartAgnssWriteResult = {
   pipelined: boolean;
+  compressed: boolean;
   maxWindowChunks: number;
   maxChunkBytes: number;
 };

@@ -46,6 +46,10 @@ const MAX_AGNSS_MESSAGES: usize = 70;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
 const AGNSS_FLAG_PIPELINED: u8 = 0x04;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const AGNSS_FLAG_COMPRESSED: u8 = 0x08;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const AGNSS_CAP_EPOC_V1: u8 = 0x01;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
 const AGNSS_CHUNK_FLAG_NO_ACK: u16 = 0x8000;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
 const AGNSS_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 18;
@@ -388,35 +392,44 @@ impl FileTransferProtocol {
     async fn handle_start_agnss_write(&mut self, payload: &[u8]) -> Option<usize> {
         self.agnss_pipelined = false;
         self.agnss_pipelined_err = None;
-        let (profile, want_pipelined, total_bytes, ref_utc, ref_pos) = if payload.is_empty() {
-            (0u8, false, 0u32, None, None)
-        } else if payload.len() >= 26 {
-            let profile = payload[0];
-            let flags = payload[1];
-            let want_pipelined = (flags & AGNSS_FLAG_PIPELINED) != 0;
-            let total_bytes = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
-            let ref_utc = if (flags & 0x01) != 0 {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&payload[6..14]);
-                Some(u64::from_le_bytes(b))
+        let (profile, want_pipelined, want_compressed, total_bytes, ref_utc, ref_pos) =
+            if payload.is_empty() {
+                (0u8, false, false, 0u32, None, None)
+            } else if payload.len() >= 26 {
+                let profile = payload[0];
+                let flags = payload[1];
+                let want_pipelined = (flags & AGNSS_FLAG_PIPELINED) != 0;
+                let want_compressed = (flags & AGNSS_FLAG_COMPRESSED) != 0;
+                let total_bytes =
+                    u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                let ref_utc = if (flags & 0x01) != 0 {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&payload[6..14]);
+                    Some(u64::from_le_bytes(b))
+                } else {
+                    None
+                };
+                let ref_pos = if (flags & 0x02) != 0 {
+                    let lat = i32::from_le_bytes([payload[14], payload[15], payload[16], payload[17]]);
+                    let lon = i32::from_le_bytes([payload[18], payload[19], payload[20], payload[21]]);
+                    let alt = i32::from_le_bytes([payload[22], payload[23], payload[24], payload[25]]);
+                    Some((lat, lon, alt))
+                } else {
+                    None
+                };
+                (profile, want_pipelined, want_compressed, total_bytes, ref_utc, ref_pos)
             } else {
-                None
+                return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
             };
-            let ref_pos = if (flags & 0x02) != 0 {
-                let lat = i32::from_le_bytes([payload[14], payload[15], payload[16], payload[17]]);
-                let lon = i32::from_le_bytes([payload[18], payload[19], payload[20], payload[21]]);
-                let alt = i32::from_le_bytes([payload[22], payload[23], payload[24], payload[25]]);
-                Some((lat, lon, alt))
-            } else {
-                None
-            };
-            (profile, want_pipelined, total_bytes, ref_utc, ref_pos)
-        } else {
+
+        if want_compressed && !want_pipelined {
             return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-        };
+        }
 
         self.agnss_len = 0;
-        match gps::agnss_lc76g::begin_upload(profile, total_bytes, ref_utc, ref_pos).await {
+        match gps::agnss_lc76g::begin_upload(profile, total_bytes, want_compressed, ref_utc, ref_pos)
+            .await
+        {
             Ok(()) => {
                 self.agnss_write_in_progress = true;
                 if want_pipelined {
@@ -426,7 +439,12 @@ impl FileTransferProtocol {
                     self.response[3] = AGNSS_PIPELINE_MAX_WINDOW_CHUNKS;
                     self.response[4] = max_chunk[0];
                     self.response[5] = max_chunk[1];
-                    Some(self.encode_response(4))
+                    if want_compressed {
+                        self.response[6] = AGNSS_CAP_EPOC_V1;
+                        Some(self.encode_response(5))
+                    } else {
+                        Some(self.encode_response(4))
+                    }
                 } else {
                     Some(self.encode_empty_response())
                 }

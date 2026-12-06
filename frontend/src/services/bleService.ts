@@ -405,17 +405,18 @@ export function createBleService(logger: Logger) {
 
       if (payloadLen === 0) {
         logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data (legacy ACK).");
-        promise.resolve({ pipelined: false, maxWindowChunks: 1, maxChunkBytes: 216 });
+        promise.resolve({ pipelined: false, compressed: false, maxWindowChunks: 1, maxChunkBytes: 216 });
       } else if (payloadLen >= 4 && payload.getUint8(0) === 0) {
         const maxWindowChunks = Math.max(1, payload.getUint8(1));
         const maxChunkBytes = Math.max(16, payload.getUint16(2, true));
+        const compressed = payloadLen >= 5 && payload.getUint8(4) === 0x01;
         logger.log(
-          `START_AGNSS_WRITE_RSP: pipelined mode negotiated (window=${maxWindowChunks} chunks, maxChunk=${maxChunkBytes} B).`
+          `START_AGNSS_WRITE_RSP: pipelined mode negotiated (window=${maxWindowChunks} chunks, maxChunk=${maxChunkBytes} B, compressed=${compressed}).`
         );
-        promise.resolve({ pipelined: true, maxWindowChunks, maxChunkBytes });
+        promise.resolve({ pipelined: true, compressed, maxWindowChunks, maxChunkBytes });
       } else if (payloadLen >= 1 && payload.getUint8(0) === 0) {
         logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data.");
-        promise.resolve({ pipelined: false, maxWindowChunks: 1, maxChunkBytes: 216 });
+        promise.resolve({ pipelined: false, compressed: false, maxWindowChunks: 1, maxChunkBytes: 216 });
       } else {
         const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
         logger.error(`START_AGNSS_WRITE_RSP: error code ${errCode} (len=${payloadLen}).`);
@@ -1207,6 +1208,7 @@ export function createBleService(logger: Logger) {
         if (hasUtc) flags |= 0x01;
         if (hasPos) flags |= 0x02;
         if (options.pipelined) flags |= 0x04;
+        if (options.compressed) flags |= 0x08;
 
         view.setUint8(3, options.profileCode & 0xff);
         view.setUint8(4, flags);
