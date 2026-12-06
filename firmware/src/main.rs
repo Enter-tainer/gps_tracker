@@ -4,6 +4,8 @@
 mod battery;
 #[cfg(feature = "ble")]
 mod ble;
+#[cfg(feature = "ble")]
+mod ble_tx;
 mod ble_read_window;
 /// Simulator build: the BLE stack is not linked (`ble` feature off). The only
 /// surface the rest of the firmware uses when BLE is absent is the advertising

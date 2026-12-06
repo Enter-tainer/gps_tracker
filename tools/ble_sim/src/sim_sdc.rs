@@ -9,9 +9,10 @@
 //! - Simulates Central connect on Set 0 while leaving Set 1 (Find My) enabled
 //! - Injects/captures real L2CAP CID `0x0004` ATT PDUs and manages host ACL flow credits
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,27 +68,41 @@ pub struct AdvSetSnapshot {
 pub struct SimSdcState {
     pub max_adv_sets: u8,
     pub has_public_addr: bool,
+    pub acl_tx_buffers: u8,
     pub used_adv_api: Option<AdvApiMode>,
     pub default_random_addr: Option<[u8; 6]>,
     pub adv_sets: BTreeMap<u8, AdvSetSnapshot>,
     pub cmd_log: Vec<u16>,
     pub tx_acl_packets: Vec<(u16, Vec<u8>)>,
+    pub acl_tx_queue: VecDeque<(u16, Option<Vec<u8>>)>,
+    pub max_in_flight_acl: usize,
     pub active_connections: BTreeMap<u16, u8>,
 }
 
 impl SimSdcState {
-    fn new(max_adv_sets: u8, has_public_addr: bool) -> Self {
+    fn new(max_adv_sets: u8, has_public_addr: bool, acl_tx_buffers: u8) -> Self {
         Self {
             max_adv_sets,
             has_public_addr,
+            acl_tx_buffers,
             used_adv_api: None,
             default_random_addr: None,
             adv_sets: BTreeMap::new(),
             cmd_log: Vec::new(),
             tx_acl_packets: Vec::new(),
+            acl_tx_queue: VecDeque::new(),
+            max_in_flight_acl: 0,
             active_connections: BTreeMap::new(),
         }
     }
+}
+
+/// Pacing parameters emulating controller ACL TX buffering & connection-interval drain.
+#[derive(Debug, Clone, Copy)]
+pub struct AclTxPacing {
+    pub controller_buffers: u8,
+    pub conn_interval: Duration,
+    pub packets_per_interval: usize,
 }
 
 /// Controller configuration knobs for simulation tests.
@@ -95,6 +110,7 @@ impl SimSdcState {
 pub struct SimSdcConfig {
     pub max_adv_sets: u8,
     pub has_public_addr: bool,
+    pub acl_pacing: Option<AclTxPacing>,
 }
 
 impl Default for SimSdcConfig {
@@ -102,6 +118,7 @@ impl Default for SimSdcConfig {
         Self {
             max_adv_sets: 2,
             has_public_addr: false,
+            acl_pacing: None,
         }
     }
 }
@@ -112,6 +129,7 @@ pub struct SimSdcHandle {
     state: Arc<Mutex<SimSdcState>>,
     to_host_tx: mpsc::UnboundedSender<Vec<u8>>,
     att_out_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<(u16, Vec<u8>)>>>,
+    acl_tx_stalled: Arc<AtomicBool>,
 }
 
 struct VecWriter(Vec<u8>);
@@ -137,30 +155,94 @@ pub struct SimHciTransport {
     to_host_tx: mpsc::UnboundedSender<Vec<u8>>,
     to_host_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     att_out_tx: mpsc::UnboundedSender<(u16, Vec<u8>)>,
+    acl_pacing_enabled: bool,
 }
 
 pub type SimController = ExternalController<SimHciTransport, 10>;
 
 /// Create a paired `(ExternalController<SimHciTransport, 10>, SimSdcHandle)`.
 pub fn create_sim_controller(cfg: SimSdcConfig) -> (SimController, SimSdcHandle) {
+    let acl_tx_buffers = cfg.acl_pacing.map(|p| p.controller_buffers).unwrap_or(8);
     let state = Arc::new(Mutex::new(SimSdcState::new(
         cfg.max_adv_sets,
         cfg.has_public_addr,
+        acl_tx_buffers,
     )));
     let (to_host_tx, to_host_rx) = mpsc::unbounded_channel();
     let (att_out_tx, att_out_rx) = mpsc::unbounded_channel();
+    let acl_tx_stalled = Arc::new(AtomicBool::new(false));
+
+    if let Some(pacing) = cfg.acl_pacing {
+        let state_bg = Arc::clone(&state);
+        let to_host_bg = to_host_tx.clone();
+        let att_out_bg = att_out_tx.clone();
+        let stalled_bg = Arc::clone(&acl_tx_stalled);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(pacing.conn_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if to_host_bg.is_closed() {
+                    break;
+                }
+                if stalled_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                let drained: Vec<(u16, Option<Vec<u8>>)> = {
+                    let mut st = state_bg.lock().expect("sim state lock");
+                    let count = pacing.packets_per_interval.min(st.acl_tx_queue.len());
+                    let mut items = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        if let Some(item) = st.acl_tx_queue.pop_front() {
+                            items.push(item);
+                        }
+                    }
+                    items
+                };
+
+                if drained.is_empty() {
+                    continue;
+                }
+
+                let mut completed_counts: BTreeMap<u16, u16> = BTreeMap::new();
+                for (conn_handle, att_opt) in drained {
+                    if let Some(att) = att_opt {
+                        let _ = att_out_bg.send((conn_handle, att));
+                    }
+                    let entry = completed_counts.entry(conn_handle).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+
+                for (conn_handle, count) in completed_counts {
+                    let mut pkt = Vec::with_capacity(8);
+                    pkt.push(PacketKind::Event as u8);
+                    pkt.push(0x13); // NumberOfCompletedPackets
+                    pkt.push(5);
+                    pkt.push(1); // num_handles
+                    pkt.extend_from_slice(&conn_handle.to_le_bytes());
+                    pkt.extend_from_slice(&count.to_le_bytes());
+                    if to_host_bg.send(pkt).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
 
     let transport = SimHciTransport {
         state: Arc::clone(&state),
         to_host_tx: to_host_tx.clone(),
         to_host_rx: tokio::sync::Mutex::new(to_host_rx),
         att_out_tx,
+        acl_pacing_enabled: cfg.acl_pacing.is_some(),
     };
 
     let handle = SimSdcHandle {
         state,
         to_host_tx,
         att_out_rx: Arc::new(tokio::sync::Mutex::new(att_out_rx)),
+        acl_tx_stalled,
     };
 
     (ExternalController::new(transport), handle)
@@ -243,7 +325,7 @@ impl SimHciTransport {
                 let mut ret = [0u8; 4];
                 ret[0] = 0x00;
                 ret[1..3].copy_from_slice(&251u16.to_le_bytes());
-                ret[3] = 8; // total_num_le_acl_data_packets
+                ret[3] = st.acl_tx_buffers; // total_num_le_acl_data_packets
                 self.emit_cmd_complete(opcode, &ret);
             }
             // LE Read Filter Accept List Size
@@ -518,18 +600,31 @@ impl SimHciTransport {
         let payload_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
         let payload = &bytes[4..bytes.len().min(4 + payload_len)];
 
-        {
-            let mut st = self.state.lock().expect("sim state lock");
-            st.tx_acl_packets.push((conn_handle, payload.to_vec()));
-        }
-
-        if payload.len() >= 4 {
+        let att_opt = if payload.len() >= 4 {
             let l2cap_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
             let cid = u16::from_le_bytes([payload[2], payload[3]]);
             if cid == 0x0004 && payload.len() >= 4 + l2cap_len {
-                let att = payload[4..4 + l2cap_len].to_vec();
-                let _ = self.att_out_tx.send((conn_handle, att));
+                Some(payload[4..4 + l2cap_len].to_vec())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        {
+            let mut st = self.state.lock().expect("sim state lock");
+            st.tx_acl_packets.push((conn_handle, payload.to_vec()));
+            if self.acl_pacing_enabled {
+                st.acl_tx_queue.push_back((conn_handle, att_opt));
+                let qlen = st.acl_tx_queue.len();
+                st.max_in_flight_acl = st.max_in_flight_acl.max(qlen);
+                return;
+            }
+        }
+
+        if let Some(att) = att_opt {
+            let _ = self.att_out_tx.send((conn_handle, att));
         }
 
         // Return ACL credit via NumberOfCompletedPackets (0x13)
@@ -682,13 +777,30 @@ impl SimSdcHandle {
         tokio::time::timeout(timeout, rx.recv()).await.ok().flatten()
     }
 
-    /// Simulate Central disconnecting `conn_handle`.
-    pub fn simulate_disconnect(&self, conn_handle: u16, reason: u8) {
+    /// Control whether paced ACL TX draining is temporarily stalled (e.g. RF ARQ pause).
+    pub fn set_acl_tx_stalled(&self, stalled: bool) {
+        self.acl_tx_stalled.store(stalled, Ordering::Release);
+    }
+
+    pub fn max_in_flight_acl(&self) -> usize {
+        self.state.lock().expect("sim state lock").max_in_flight_acl
+    }
+
+    pub fn in_flight_acl(&self) -> usize {
         self.state
             .lock()
             .expect("sim state lock")
-            .active_connections
-            .remove(&conn_handle);
+            .acl_tx_queue
+            .len()
+    }
+
+    /// Simulate Central disconnecting `conn_handle`.
+    pub fn simulate_disconnect(&self, conn_handle: u16, reason: u8) {
+        {
+            let mut st = self.state.lock().expect("sim state lock");
+            st.active_connections.remove(&conn_handle);
+            st.acl_tx_queue.retain(|(h, _)| *h != conn_handle);
+        }
         let mut pkt = Vec::with_capacity(7);
         pkt.push(PacketKind::Event as u8);
         pkt.push(0x05); // Disconnection Complete

@@ -372,25 +372,19 @@ async fn notify_with_backpressure(
     server: &Server<'_>,
     chunk: &Vec<u8, MAX_GATT_PAYLOAD>,
 ) -> Result<(), ()> {
-    let deadline = Instant::now() + Duration::from_millis(2000);
-    loop {
-        match server.nus.tx.notify(gatt_conn, chunk, false).await {
-            Ok(()) => return Ok(()),
-            Err(
-                err @ (trouble_host::Error::OutOfMemory
-                | trouble_host::Error::Busy
-                | trouble_host::Error::NoPermits),
-            ) => {
-                if Instant::now() >= deadline {
-                    defmt::warn!("BLE notify backpressure timeout: {:?}", err);
-                    return Err(());
-                }
-                Timer::after_millis(2).await;
-            }
-            Err(err) => {
-                defmt::warn!("BLE notify failed: {:?}", err);
-                return Err(());
-            }
+    match crate::ble_tx::notify_with_backpressure(async || {
+        server.nus.tx.notify(gatt_conn, chunk, false).await
+    })
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) if crate::ble_tx::is_transient_notify_error(&err) => {
+            defmt::warn!("BLE notify backpressure timeout: {:?}", err);
+            Err(())
+        }
+        Err(err) => {
+            defmt::warn!("BLE notify failed: {:?}", err);
+            Err(())
         }
     }
 }
