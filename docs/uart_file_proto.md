@@ -64,6 +64,8 @@
 | `READ_FINDMY_KEYS`     | `0x0D` | 读取 Find My 密钥材料                  |
 | `GET_FINDMY_STATUS`    | `0x0E` | 查询 Find My 状态                      |
 | `OPEN_FILE_COMPRESSED` | `0x0F` | 按需将 `.gpz` 现场转成 GPSL0 v3 后打开 |
+| `GET_AGNSS_INFO`       | `0x10` | 查询 AGNSS 协议与 Flash EPO 注入状态   |
+| `READ_WINDOW`          | `0x11` | 流式窗口读取文件数据                   |
 
 ## 4. 详细命令规范
 
@@ -322,12 +324,29 @@
 
 #### 4.7.1. 命令包 (`START_AGNSS_WRITE_CMD`)
 
-*   **Payload**: 无
+*   **Payload (CASIC / L76K)**: 无（`Payload Len = 0`）。
+*   **Payload (LC76G Flash EPO, 可选 26 字节小端)**:
+    ```
+    +------------+----------+----------------+-------------------+
+    | Profile(1B)| Flags(1B)| TotalBytes(4B) | RefUtcSec (8B LE) |
+    +------------+----------+----------------+-------------------+
+    | RefLatE7 (4B i32 LE) | RefLonE7 (4B i32 LE) | RefAltDm (4B i32 LE) |
+    +----------------------+----------------------+----------------------+
+    ```
+    *   `Profile`: `0` = 14 天满配 (`EPO_GR_3_1..5 + EPO_GAL_7 + EPO_BDS_3`)，`1` = 3 天全星座。
+    *   `Flags`:
+        *   bit 0 (`0x01`): `RefUtcSec` 有效（用于 `$PAIR590`）；
+        *   bit 1 (`0x02`): `RefLatE7/LonE7/AltDm` 有效（用于 `$PAIR600`）；
+        *   bit 2 (`0x04`): `FLAG_PIPELINED`，主机请求开启窗口流水线 ACK 模式（仅 LC76G Flash EPO 支持）。
+    *   `TotalBytes`: 即将下发的原始 72 B EPO 记录拼接流总字节数（必须为 `72` 的整数倍且 `<= 368,640`）。
 
 #### 4.7.2. 响应包 (`START_AGNSS_WRITE_RSP`)
 
-*   **Payload**: 无（`Payload Len` 为 `0`）
-*   **行为**: 收到此响应包即表示设备准备接收 AGNSS 数据。
+*   **Payload**:
+    *   未启用流水线或老固件成功时：为 `0` 字节（或 `[0x00]`）；
+    *   启用 `FLAG_PIPELINED (0x04)` 且 LC76G 固件协商成功时：为 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8 = 18), MaxChunkBytes(2B u16 LE = 232)]`（恰好对齐 4 KiB LittleFS 页：`17 * 232 + 152 = 4096 B`）；
+    *   失败时：为 `1` 字节 `[err_code]`（`1=Storage`, `2=InvalidFormat`, `3=LowBattery`, `6=Busy`）。
+*   **行为**: 收到成功响应即表示设备准备接收 AGNSS 数据；若返回 `4` 字节协商结果，主机方可启用 `NO_ACK` 窗口分片传输。
 
 ### 4.8. `WRITE_AGNSS_CHUNK`
 
@@ -339,18 +358,26 @@
 *   **Payload**:
     ```
     +--------------------------+
-    | Chunk Size (2B)          |
+    | Chunk Size / Flags (2B)  |
     +--------------------------+
     | Data (Variable)          |
     +--------------------------+
     ```
-    *   **Chunk Size**: `Data` 字段的大小（字节），小端字节序。
-    *   **Data**: 要写入的 AGNSS 数据块。大小应考虑 MTU 限制。
+    *   **Chunk Size / Flags**: 小端 `u16`：
+        *   bit 15 (`0x8000`) = `NO_ACK`（仅在 `START_AGNSS_WRITE` 成功协商流水线后生效）：置位时设备静默写入暂存并**不回发 Notify**；若窗内某静默包出错，固件会锁存错误码、忽略该窗后续 `NO_ACK` 包，并在窗尾同步包（或 `END_AGNSS_WRITE`）时统一上报；
+        *   低 15 位 (`0x7FFF`) = `Data` 长度（字节）。非流水线模式下忽略 bit 15，直接按完整 16 位长度处理。
+    *   **Data**: 要写入的 AGNSS 数据块（CASIC 单包，或 LC76G 原始 72 B EPO 记录流切片）。大小应考虑 MTU 与协商后的 `MaxChunkBytes` 限制。
 
 #### 4.8.2. 响应包 (`WRITE_AGNSS_CHUNK_RSP`)
 
-*   **Payload**: 无（`Payload Len` 为 `0`）
-*   **行为**: 收到此响应包即表示 AGNSS 数据块写入成功。
+*   **Payload**:
+    *   `NO_ACK (0x8000)` 置位时：**无响应**（不发送 Notify）；
+    *   非流水线同步包成功时：为 `0` 字节（或 `[0x00]`）；
+    *   流水线窗尾同步包（`NO_ACK = 0`）成功时：为 `5` 字节 `[0x00, ReceivedBytes(4B u32 LE)]`，用于主机核对累计接收字节数；
+    *   失败时：为 `1` 字节 `[err_code]`。
+*   **行为**:
+    *   停等模式：收到成功响应即表示 AGNSS 数据块写入成功；
+    *   流水线模式：主机每窗最多连发 `MaxWindowChunks - 1` 个 `NO_ACK` 分片 + 1 个同步分片（窗总字节建议对齐 `4096 B`，使 LittleFS 刷盘恰好落在窗尾 ACK 前完成），待收到 5 字节 ACK 并校验 `ReceivedBytes` 一致后再发送下一窗。
 
 ### 4.9. `END_AGNSS_WRITE`
 
@@ -363,12 +390,11 @@
 
 #### 4.9.2. 响应包 (`END_AGNSS_WRITE_RSP`)
 
-*   **Payload**: 无（`Payload Len` 为 `0`）
+*   **Payload**: 成功时为 `0` 字节（或 `[0x00]`）；失败时为 `1` 字节 `[err_code]`。
 
 *   **行为**:
-    *   设备收到 `END_AGNSS_WRITE` 命令后，完成 AGNSS 数据处理。
-    *   设备会将 AGNSS 数据发送给 GPS 模块。
-    *   收到响应包即表示 AGNSS 数据传输完成。
+    *   设备收到 `END_AGNSS_WRITE` 命令后，完成 AGNSS 数据暂存并唤醒 GNSS 任务。
+    *   LC76G 侧在后台以 `0x04 0x24 ... 0xAA 0x44`（MsgID `1200/1201/1202`）注入 Flash EPO 并以 `$PAIR470` 回读校验，进度与结果可通过 `GET_AGNSS_INFO (0x10)` 轮询。
 
 ### 4.10. `GPS_WAKEUP`
 
@@ -484,7 +510,7 @@
 
 ### 4.15. `OPEN_FILE_COMPRESSED`
 
-*   **目的**: 打开文件并优先按需将 `.gpz` 快照在设备端压成 GPSL0 v3（单槽缓存 `/_dl.gl0`），后续通过 `READ_CHUNK` 分块读取。
+*   **目的**: 打开文件并优先按需将 `.gpz` 快照在设备端压成 GPSL0 v3（单槽缓存 `/_dl.gl0`），后续通过 `READ_WINDOW` / `READ_CHUNK` 分块读取。
 *   **CMD ID**: `0x0F`
 
 #### 4.15.1. 命令包 (`OPEN_FILE_COMPRESSED_CMD`)
@@ -494,7 +520,7 @@
 #### 4.15.2. 响应包 (`OPEN_FILE_COMPRESSED_RSP`)
 
 *   与 `OPEN_FILE_RSP` (`0x02`) 完全相同：
-    *   成功：`Payload Len` = `4`，`Payload` = `File Size` (`u32` LE)，表示随后 `READ_CHUNK` 可读取的实际字节长度（可能是 GPSL0 v3 压缩流，也可能在降级时为原 `.gpz`）。
+    *   成功：`Payload Len` = `4`，`Payload` = `File Size` (`u32` LE)，表示随后 `READ_WINDOW` / `READ_CHUNK` 可读取的实际字节长度（可能是 GPSL0 v3 压缩流，也可能在降级时为原 `.gpz`）。
     *   失败（或老固件未实现 `0x0F`）：`Payload Len` = `0`；新主机收到空响应且连接仍有效时应自动回退到 `OPEN_FILE` (`0x02`)。
 
 #### 4.15.3. 行为与降级策略
@@ -504,12 +530,41 @@
 *   **现场压实**：仅读取当前已落盘的 `[0, snapshot_len)` 前缀做 2-pass GPSL0 v3 编码（不删除原 `.gpz`，不阻塞 1 Hz 写点）。
 *   **自动降级为原文件**：非 `.gpz`、文件 `< 2048 B`、低电量、LittleFS 剩余空间不足 `max(64 KiB, snapshot_len / 2)` 或内部错误时，直接回退打开原文件；主机通过前 8 字节魔数 `"GPSL0\0\0\0"` 自动区分实际格式。
 
-### 4.16. `READ_WINDOW`
+### 4.16. `GET_AGNSS_INFO`
+
+*   **目的**: 查询固件支持的 AGNSS 协议类型、当前上传/注入状态、错误码及最近一次 `$PAIR470` 回读集数。
+*   **CMD ID**: `0x10`
+
+#### 4.16.1. 命令包 (`GET_AGNSS_INFO_CMD`)
+
+*   **Payload**: 无（`Payload Len` 为 `0`）
+
+#### 4.16.2. 响应包 (`GET_AGNSS_INFO_RSP`)
+
+*   **Payload** (`16` 字节，小端字节序；不支持该命令的老固件返回 `0` 字节):
+    ```
+    +------------+-------------+----------+---------------+
+    | Version(1B)| Protocol(1B)| State(1B)| LastError(1B) |
+    +------------+-------------+----------+---------------+
+    | TotalRecords (2B u16 LE) | SentRecords (2B u16 LE)  |
+    +--------------------------+--------------------------+
+    | VerifiedGps (2B u16 LE)  | VerifiedGlo (2B u16 LE)  |
+    +--------------------------+--------------------------+
+    | VerifiedGal (2B u16 LE)  | VerifiedBds (2B u16 LE)  |
+    +--------------------------+--------------------------+
+    ```
+    *   `Version`: `1`
+    *   `Protocol`: `0` = CASIC (L76K)，`1` = LC76G Flash EPO
+    *   `State`: `0` = Idle，`1` = Uploading，`2` = Injecting，`3` = VerifiedOk，`4` = Failed
+    *   `LastError`: `0` = None，`1` = StorageError，`2` = InvalidFormat，`3` = LowBattery，`4` = UartTimeout，`5` = VerifyMismatch，`6` = Busy
+    *   `VerifiedGps/Glo/Gal/Bds`: 最近一次 `$PAIR470` 回读的各星座 6 小时集数。
+
+### 4.17. `READ_WINDOW`
 
 *   **目的**: 从当前打开的文件中连续流式读取一个窗口（默认 8 KiB，上限 32 KiB），由设备按 4 KiB 整页读盘并连续发送多条 Notify，替代逐包停等的 `READ_CHUNK`。
-*   **CMD ID**: `0x11`（`0x10` 保留给 `GET_AGNSS_INFO`）
+*   **CMD ID**: `0x11`
 
-#### 4.16.1. 命令包 (`READ_WINDOW_CMD`)
+#### 4.17.1. 命令包 (`READ_WINDOW_CMD`)
 
 *   **Payload** (`10` 字节，小端字节序):
     ```
@@ -521,7 +576,7 @@
     *   `WindowLen`: 请求窗口字节数，固件侧上限钳制为 `32768`（32 KiB）。
     *   `MaxChunk`: 单条 Notify 的最大数据负载，固件侧按 `min(req, att_mtu - 3 - 9, 235)` 钳制（`0` 表示默认 `235`）。
 
-#### 4.16.2. 流式响应包 (`READ_WINDOW_RSP`)
+#### 4.17.2. 流式响应包 (`READ_WINDOW_RSP`)
 
 *   每窗触发 1 至 N 条独立 GATT Notify，每条仍采用 `[PayloadLen: u16 LE][Payload...]` 外框封装，`Payload` 为：
     ```
@@ -651,5 +706,6 @@
 *   当前协议版本: 1.5
 *   Find My 命令（0x0C-0x0E）需要固件编译时启用 `findmy` feature flag，未启用时设备不识别这些命令。
 *   `OPEN_FILE_COMPRESSED` (`0x0F`) 请求/响应线格式与 `OPEN_FILE` (`0x02`) 完全一致。当打开 `.gpz` 文件且电量与剩余空间满足条件时，固件会在片内将当前 `.gpz` 前缀快照按需编码为 GPSL0 v3 并缓存在单槽临时文件 `/_dl.gl0` 中返回其大小；低电量、低存储、小文件（`< 2048 B`）或非 `.gpz` 时自动退化为直接打开原文件。主机通过前 8 字节魔数 `"GPSL0\0\0\0"` 区分实际返回载荷格式，并在收到老固件空响应时回退到 `OPEN_FILE` (`0x02`)。
+*   `GET_AGNSS_INFO` (`0x10`) 对老固件返回空包时主机应自动回退到 CASIC (`0x07` 无载荷)。
 *   `READ_WINDOW` (`0x11`) 与 `OPEN_FILE` (`0x02`) / `OPEN_FILE_COMPRESSED` (`0x0F`) 正交组合；老固件返回空包时主机自动回退 `READ_CHUNK` (`0x03`)。
 *   新增功能保持向后兼容，不影响现有的文件读取和 AGNSS 功能。

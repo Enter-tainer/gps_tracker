@@ -59,6 +59,8 @@ mod v2_nor {
     const FINDMY_KEY_PATH: &[u8] = b"/FINDMY.KEY\0";
     const FINDMY_SKC_PATH: &[u8] = b"/FINDMY.SKC\0";
     const FINDMY_TMP_PATH: &[u8] = b"/_fm.tmp\0";
+    const EPO_TMP_PATH: &[u8] = b"/_epo.tmp\0";
+    const EPO_BIN_PATH: &[u8] = b"/_epo.bin\0";
 
     #[derive(Clone)]
     pub enum ListDirOutcome {
@@ -944,6 +946,7 @@ mod v2_nor {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
         let mut guard = NOR_RT.lock().await;
         let Some(rt) = guard.as_mut() else {
@@ -958,6 +961,109 @@ mod v2_nor {
             }),
             Some(Ok(()))
         )
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_begin_write() -> bool {
+        if crate::battery::is_low_battery() {
+            return false;
+        }
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+        matches!(
+            with_lfs(rt, |lfs, bus| lfs.write_new_file(bus, EPO_TMP_PATH, &[])),
+            Some(Ok(()))
+        )
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_append_chunk(data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        if crate::battery::is_low_battery() {
+            return false;
+        }
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+        matches!(
+            with_lfs(rt, |lfs, bus| lfs.append_bytes(bus, EPO_TMP_PATH, data)),
+            Some(Ok(()))
+        )
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_commit_write() -> Option<u32> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut()?;
+        if !rt.present {
+            return None;
+        }
+        let size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, EPO_TMP_PATH)).flatten()?;
+        let committed = with_lfs(rt, |mut lfs, bus| {
+            match lfs.as_mut().remove_path(bus, EPO_BIN_PATH) {
+                Ok(()) | Err(NorError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            lfs.rename_path(bus, EPO_TMP_PATH, EPO_BIN_PATH)
+        });
+        match committed {
+            Some(Ok(())) => Some(size),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_abort_write() {
+        let mut guard = NOR_RT.lock().await;
+        if let Some(rt) = guard.as_mut() {
+            if rt.present {
+                let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, EPO_TMP_PATH));
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_read_chunk(offset: u32, out: &mut [u8]) -> Result<usize, ()> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut().ok_or(())?;
+        if !rt.present {
+            return Err(());
+        }
+        match with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, EPO_BIN_PATH, offset, out)) {
+            Some(Ok(n)) => Ok(n),
+            _ => Err(()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_file_size() -> Option<u32> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut()?;
+        if !rt.present {
+            return None;
+        }
+        with_lfs(rt, |lfs, bus| lfs.file_size(bus, EPO_BIN_PATH)).flatten()
+    }
+
+    #[allow(dead_code)]
+    pub async fn epo_remove_staged() {
+        let mut guard = NOR_RT.lock().await;
+        if let Some(rt) = guard.as_mut() {
+            if rt.present {
+                let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, EPO_BIN_PATH));
+            }
+        }
     }
 
     struct McuCompactFs {
@@ -1309,8 +1415,10 @@ mod v2_nor {
 #[allow(unused_imports)]
 pub use v2_nor::{
     append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
-    flush_sd_cache, init_nor_flash, list_dir_next, open_file, open_file_compressed, read_file,
-    read_findmy_keys, read_findmy_sk_cache, reset_transfer_state, set_gps_time, trigger_compaction,
-    write_findmy_keys, write_findmy_sk_cache, ListDirOutcome, FINDMY_KEY_SIZE,
+    epo_abort_write, epo_append_chunk, epo_begin_write, epo_commit_write, epo_file_size,
+    epo_read_chunk, epo_remove_staged, flush_sd_cache, init_nor_flash, list_dir_next, open_file,
+    open_file_compressed, read_file, read_findmy_keys, read_findmy_sk_cache, reset_transfer_state,
+    set_gps_time, trigger_compaction, write_findmy_keys, write_findmy_sk_cache, ListDirOutcome,
+    FINDMY_KEY_SIZE,
     FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
 };

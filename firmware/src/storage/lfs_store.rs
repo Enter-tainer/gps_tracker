@@ -370,6 +370,7 @@ impl LfsWorkspace {
                         b"/_comp.pay\0".as_slice(),
                         b"/_comp.out\0".as_slice(),
                         b"/_fm.tmp\0".as_slice(),
+                        b"/_epo.tmp\0".as_slice(),
                         b"/_dl.gl0\0".as_slice(),
                     ] {
                         let _ = unsafe { lfs_remove(&raw mut (*ptr).lfs, tmp.as_ptr()) };

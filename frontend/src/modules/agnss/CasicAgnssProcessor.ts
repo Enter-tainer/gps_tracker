@@ -1,8 +1,9 @@
 ﻿import AGNSSDataFetcher from "./AgnssDataFetcher";
 
-type GeoData = {
+export type GeoData = {
   latitude: number;
   longitude: number;
+  altitude?: number;
   accuracy?: number;
   hasPosition: boolean;
 };
@@ -260,11 +261,17 @@ export async function getBrowserLocation(timeout = 10000): Promise<GeoData> {
 
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        const { latitude, longitude, accuracy } = position.coords;
+        const { latitude, longitude, altitude, accuracy } = position.coords;
         console.log(
           `Geolocation success: lat=${latitude.toFixed(6)}, lon=${longitude.toFixed(6)}, accuracy=${accuracy.toFixed(0)}m`
         );
-        resolve({ latitude, longitude, accuracy, hasPosition: true });
+        resolve({
+          latitude,
+          longitude,
+          altitude: altitude ?? undefined,
+          accuracy,
+          hasPosition: true
+        });
       },
       (error) => {
         let errorMsg = "Unknown error";

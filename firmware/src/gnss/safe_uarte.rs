@@ -66,6 +66,9 @@ fn park_pin_hi_z(port_is_1: bool, pin: u8) {
 fn baud_to_nrf(baud: u32) -> uarte::Baudrate {
     match baud {
         115200 => uarte::Baudrate::Baud115200,
+        230400 => uarte::Baudrate::Baud230400,
+        460800 => uarte::Baudrate::Baud460800,
+        921600 => uarte::Baudrate::Baud921600,
         _ => uarte::Baudrate::Baud9600,
     }
 }

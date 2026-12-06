@@ -10,6 +10,16 @@ pub trait GnssProtocol {
     /// Returns number of commands written (each ended with `\r\n`).
     fn build_init_commands(&self, out: &mut [[u8; 64]; 6], lens: &mut [usize; 6]) -> usize;
 
+    /// If non-empty, send before entering sleep to persist RTC RAM (e.g. EASY/EPOC) to flash.
+    fn build_nv_save_cmd(&self, _out: &mut [u8; 64]) -> Option<usize> {
+        None
+    }
+
+    /// Classify an incoming NMEA line as an NV-save ACK result (`Some(0)` = OK).
+    fn nv_save_ack_result(&self, _line: &[u8]) -> Option<u8> {
+        None
+    }
+
     /// If non-empty, send before entering sleep and await ACK up to timeout.
     fn build_sleep_cmd(&self, out: &mut [u8; 64]) -> Option<usize>;
 
@@ -48,6 +58,15 @@ impl GnssProtocol for Lc76gPaProtocol {
         lens[3] = n3;
         lens[4] = n4;
         5
+    }
+
+    fn build_nv_save_cmd(&self, out: &mut [u8; 64]) -> Option<usize> {
+        // $PAIR511*3F\r\n (sync EASY/EPOC RTC RAM navigation data to flash before sleep)
+        super::epo_frame::format_pair511_save_nav(out)
+    }
+
+    fn nv_save_ack_result(&self, line: &[u8]) -> Option<u8> {
+        parse_pair_ack(line).and_then(|ack| (ack.cmd_id == 511).then_some(ack.result))
     }
 
     fn build_sleep_cmd(&self, out: &mut [u8; 64]) -> Option<usize> {

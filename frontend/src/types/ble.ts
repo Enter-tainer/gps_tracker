@@ -33,3 +33,42 @@ export type SysInfo = {
   pressurePa?: number;
 };
 
+export type EpoProfile = "3d" | "14d";
+
+export type AgnssInfo = {
+  supported: boolean;
+  version: number;
+  protocol: number;
+  state: number;
+  lastError: number;
+  totalRecords: number;
+  sentRecords: number;
+  verifiedSets: {
+    gps: number;
+    glonass: number;
+    galileo: number;
+    bds: number;
+  };
+};
+
+export type StartAgnssWriteOptions = {
+  profileCode: number;
+  totalBytes: number;
+  pipelined?: boolean;
+  refUtcSec?: number;
+  refLat?: number;
+  refLon?: number;
+  refAltM?: number;
+};
+
+export type StartAgnssWriteResult = {
+  pipelined: boolean;
+  maxWindowChunks: number;
+  maxChunkBytes: number;
+};
+
+export type WriteAgnssChunkResult = {
+  receivedBytes?: number;
+};
+
+

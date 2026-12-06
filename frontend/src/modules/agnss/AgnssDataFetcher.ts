@@ -1,4 +1,28 @@
-﻿export default class AGNSSDataFetcher {
+﻿export type EpoManifestSource = {
+  name: string;
+  url: string;
+  etag: string | null;
+  offset: number;
+  bytes: number;
+  records: number;
+  sha256: string;
+};
+
+export type EpoManifest = {
+  generatedAt: string;
+  bytes: number;
+  records: number;
+  files: number;
+  validUntil: string | null;
+  sources: EpoManifestSource[];
+  note?: string;
+  cache?: string;
+};
+
+export const EPO_DATA_URL = "https://agnss.mgt.moe/api/epo";
+export const EPO_MANIFEST_URL = "https://agnss.mgt.moe/api/epo/manifest";
+
+export default class AGNSSDataFetcher {
   baseUrl: string;
 
   constructor() {
@@ -25,6 +49,38 @@
       console.error("Failed to download ephemeris:", error);
       throw error;
     }
+  }
+
+  async fetchEpoManifest(): Promise<EpoManifest> {
+    const response = await fetch(EPO_MANIFEST_URL);
+    if (!response.ok) {
+      throw new Error(`EPO manifest HTTP error: ${response.status} ${response.statusText}`);
+    }
+    return (await response.json()) as EpoManifest;
+  }
+
+  async fetchEpoBundle(): Promise<{ data: Uint8Array; manifest: EpoManifest }> {
+    const [manifest, dataBuf] = await Promise.all([
+      this.fetchEpoManifest(),
+      (async () => {
+        const response = await fetch(EPO_DATA_URL);
+        if (!response.ok) {
+          throw new Error(`EPO data HTTP error: ${response.status} ${response.statusText}`);
+        }
+        return response.arrayBuffer();
+      })()
+    ]);
+
+    const data = new Uint8Array(dataBuf);
+    if (data.byteLength === 0 || data.byteLength % 72 !== 0) {
+      throw new Error(`Invalid /api/epo size: ${data.byteLength} bytes`);
+    }
+    if (manifest.bytes && data.byteLength !== manifest.bytes) {
+      throw new Error(
+        `EPO bundle length mismatch: got ${data.byteLength}, manifest expects ${manifest.bytes}`
+      );
+    }
+    return { data, manifest };
   }
 
   arrayBufferToUint8Array(buffer: ArrayBuffer) {

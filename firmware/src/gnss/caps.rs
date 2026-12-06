@@ -41,7 +41,7 @@ pub struct GnssCaps {
 pub const LC76G_PA_CAPS: GnssCaps = GnssCaps {
     chip: GnssChip::Lc76gPa,
     default_baud: 115200,
-    target_baud: 115200,
+    target_baud: 921600,
     uses_pair_cmds: true,
     supports_pqtmepe: true,
     agnss_protocol: AgnssProtocol::PairEasyAlp,

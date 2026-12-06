@@ -20,8 +20,19 @@
     READ_FINDMY_KEYS: 0x0d,
     GET_FINDMY_STATUS: 0x0e,
     OPEN_FILE_COMPRESSED: 0x0f,
-    // 0x10 reserved for GET_AGNSS_INFO (TECH-115)
+    GET_AGNSS_INFO: 0x10,
     READ_WINDOW: 0x11
+  },
+  AGNSS_PROTOCOL: {
+    CASIC: 0,
+    LC76G_FLASH_EPO: 1
+  },
+  AGNSS_STATE: {
+    IDLE: 0,
+    UPLOADING: 1,
+    INJECTING: 2,
+    VERIFIED_OK: 3,
+    FAILED: 4
   },
   ENTRY_TYPE: {
     FILE: 0x00,

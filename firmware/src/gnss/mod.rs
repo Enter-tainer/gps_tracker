@@ -1,7 +1,10 @@
 pub mod agnss;
 pub mod agnss_core;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+pub mod agnss_lc76g;
 pub mod caps;
 pub mod driver;
+pub mod epo_frame;
 pub mod l76k;
 pub mod lc76g_pa;
 #[cfg(not(feature = "sim"))]
@@ -20,7 +23,10 @@ pub type UartInterruptHandler = sim_uart::InterruptHandler;
 #[allow(unused_imports)]
 pub use agnss::AgnssMessage;
 #[allow(unused_imports)]
-pub use agnss::{set_agnss_message_queue, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE};
+pub use agnss::{
+    set_agnss_message_queue, AgnssInfoSnapshot, AgnssQueueError, AGNSS_INFO_SERIALIZED_LEN,
+    MAX_AGNSS_MESSAGE_SIZE,
+};
 #[allow(unused_imports)]
 pub use caps::{AgnssProtocol, GnssCaps, GnssChip, GNSS_CAPS};
 
@@ -67,7 +73,6 @@ enum GnssCmd {
     BleWake,
     KeepAliveSecs(u32),
     LowBattLock(bool),
-    #[cfg_attr(not(feature = "gps-l76k"), allow(dead_code))]
     AgnssPending,
 }
 
@@ -125,9 +130,24 @@ pub fn notify_low_batt_lock(locked: bool) {
     let _ = GNSS_CMD_CHANNEL.try_send(GnssCmd::LowBattLock(locked));
 }
 
-#[cfg(feature = "gps-l76k")]
 pub(super) fn notify_agnss_pending() {
     let _ = GNSS_CMD_CHANNEL.try_send(GnssCmd::AgnssPending);
+}
+
+#[allow(dead_code)]
+pub async fn get_agnss_info_snapshot() -> AgnssInfoSnapshot {
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    {
+        return agnss_lc76g::get_info_snapshot().await;
+    }
+    #[cfg(feature = "gps-l76k")]
+    {
+        return agnss::get_info_snapshot().await;
+    }
+    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
+    {
+        AgnssInfoSnapshot::new(agnss::AGNSS_PROTOCOL_CASIC)
+    }
 }
 
 #[inline]
@@ -278,6 +298,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
         {
             #[cfg(not(feature = "sim"))]
+            let initial_baud = if proto.caps().uses_pair_cmds {
+                proto.caps().target_baud
+            } else {
+                proto.caps().default_baud
+            };
+            #[cfg(not(feature = "sim"))]
             let mut uart = safe_uarte::GnssUart::new(
                 hw.uarte.reborrow(),
                 hw.timer1.reborrow(),
@@ -287,7 +313,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                 hw.rx.reborrow(),
                 hw.tx.reborrow(),
                 Irqs,
-                proto.caps().default_baud,
+                initial_baud,
             );
             #[cfg(feature = "sim")]
             let mut uart = {
@@ -299,7 +325,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
             // The simulator build talks to the polled legacy UART at the target rate
             // directly (the emulated model ignores BAUDRATE for RX), so skip it.
             #[cfg(not(feature = "sim"))]
-            if proto.caps().default_baud != proto.caps().target_baud {
+            if !proto.caps().uses_pair_cmds && proto.caps().default_baud != proto.caps().target_baud {
                 // Wait for L76K AT6558R cold/backup boot UART readiness (first byte or 1200 ms)
                 // so $PCAS01,5 is never dropped before the receiver starts listening at 9600 baud.
                 let mut boot_buf = [0u8; 32];
@@ -316,8 +342,82 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
             let mut read_buf = [0u8; 128];
 
-            // Wait for LC76G(PA) UART boot readiness (first NMEA/$PAIR010 byte or 1200 ms)
-            // so $PQTMCFGMSGRATE, $PAIR062, and $PAIR732,1 are never dropped during module power-up.
+            // LC76G(PA): probe target baud (921600) first; if no valid NMEA arrives,
+            // fall back to 115200, configure $PAIR864 + $PAIR513 + reset once, and verify 921600.
+            #[cfg(all(not(feature = "sim"), feature = "board-v2", feature = "gps-lc76g-pa"))]
+            if proto.caps().uses_pair_cmds {
+                if proto.caps().target_baud != proto.caps().default_baud {
+                    let probe_ok = wait_for_valid_nmea(
+                        &mut uart,
+                        &mut line_buf,
+                        &mut gsv_tracker,
+                        &mut fix_tracker,
+                        600,
+                    )
+                    .await;
+                    if !probe_ok {
+                        uart.set_baudrate(proto.caps().default_baud);
+                        line_buf.reset();
+                        let _ = wait_for_valid_nmea(
+                            &mut uart,
+                            &mut line_buf,
+                            &mut gsv_tracker,
+                            &mut fix_tracker,
+                            LC76G_BOOT_WAIT_TIMEOUT_MS,
+                        )
+                        .await;
+                        let mut cmd_buf = [0u8; 32];
+                        if let Some(len) =
+                            epo_frame::format_pair864_baud(proto.caps().target_baud, &mut cmd_buf)
+                        {
+                            let ack = agnss_lc76g::send_pair_and_wait_ack(
+                                &mut uart,
+                                &mut line_buf,
+                                &cmd_buf[..len],
+                                864,
+                                350,
+                            )
+                            .await;
+                            defmt::info!(
+                                "LC76G $PAIR864 baud={} ack={:?}",
+                                proto.caps().target_baud,
+                                ack
+                            );
+                        }
+                        if let Some(len) = epo_frame::format_pair513_save_cfg(&mut cmd_buf) {
+                            let ack = agnss_lc76g::send_pair_and_wait_ack(
+                                &mut uart,
+                                &mut line_buf,
+                                &cmd_buf[..len],
+                                513,
+                                350,
+                            )
+                            .await;
+                            defmt::info!("LC76G $PAIR513 save cfg ack={:?}", ack);
+                        }
+                        lc76g_pa::pulse_reset_pin(&mut hw.rst_n).await;
+                        Timer::after_millis(LC76G_POST_RESET_QUIET_MS).await;
+                        uart.set_baudrate(proto.caps().target_baud);
+                        line_buf.reset();
+                        if !wait_for_valid_nmea(
+                            &mut uart,
+                            &mut line_buf,
+                            &mut gsv_tracker,
+                            &mut fix_tracker,
+                            LC76G_BOOT_WAIT_TIMEOUT_MS,
+                        )
+                        .await
+                        {
+                            defmt::warn!("LC76G 921600 upgrade unconfirmed, falling back to 115200");
+                            uart.set_baudrate(proto.caps().default_baud);
+                            line_buf.reset();
+                        }
+                    }
+                    Timer::after_millis(50).await;
+                }
+            }
+
+            #[cfg(feature = "sim")]
             if proto.caps().uses_pair_cmds {
                 if let Either::First(Ok(n)) = select(
                     uart.read(&mut read_buf),
@@ -346,6 +446,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                     Timer::after_millis(50).await;
                 }
             }
+
+            #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+            agnss_lc76g::send_ref_aiding(&mut uart, &mut line_buf).await;
 
             let mut tick = Ticker::every(Duration::from_secs(1));
             let mut agnss_active = false;
@@ -513,6 +616,18 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             }
                         }
 
+                        #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+                        if agnss_lc76g::has_pending_injection().await {
+                            run_lc76g_injection(
+                                &mut uart,
+                                &mut line_buf,
+                                &mut fix_tracker,
+                                &mut gsv_tracker,
+                                &sm,
+                            )
+                            .await;
+                        }
+
                         let fresh_epe_2d = last_epe.and_then(|(epe, ts)| {
                             if now.duration_since(ts).as_millis() <= EPE_STALE_TIMEOUT_MS {
                                 Some(epe.epe_2d_m)
@@ -532,8 +647,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             now_ms,
                         );
 
-                        if fix_ok && fix_ts > 0 && fix_ts != last_logged_ts {
-                            if storage::append_gpx_point(fix_ts, lat, lon, alt).await {
+                        if fix_ok && fix_ts > 0 {
+                            #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+                            agnss_lc76g::update_ref_from_fix(fix_ts, lat, lon, alt, now_ms).await;
+                            if fix_ts != last_logged_ts
+                                && storage::append_gpx_point(fix_ts, lat, lon, alt).await
+                            {
                                 last_logged_ts = fix_ts;
                             }
                         }
@@ -582,11 +701,25 @@ pub async fn gnss_task(mut hw: GnssHw) {
                     }
 
                     Either3::Third(cmd) => {
+                        let is_agnss_pending = matches!(cmd, GnssCmd::AgnssPending);
                         apply_cmd(&mut sm, cmd).await;
                         if !sm.is_awake() {
                             send_sleep_and_wait_ack(&mut uart, &mut line_buf, &proto).await;
                             break;
                         }
+                        #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+                        if is_agnss_pending && agnss_lc76g::has_pending_injection().await {
+                            run_lc76g_injection(
+                                &mut uart,
+                                &mut line_buf,
+                                &mut fix_tracker,
+                                &mut gsv_tracker,
+                                &sm,
+                            )
+                            .await;
+                        }
+                        #[cfg(not(all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+                        let _ = is_agnss_pending;
                     }
                 }
             }
@@ -613,6 +746,66 @@ pub async fn gnss_task(mut hw: GnssHw) {
     }
 }
 
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+async fn run_lc76g_injection<U: agnss_lc76g::EpoUart>(
+    uart: &mut U,
+    line_buf: &mut NmeaLineBuffer,
+    fix_tracker: &mut FixTracker,
+    gsv_tracker: &mut GsvSnrTracker,
+    sm: &SmCore,
+) {
+    {
+        let mut info = SYSTEM_INFO.lock().await;
+        info.gps_state = GpsState::S5AgnssProcessing;
+    }
+    agnss_lc76g::run_flash_epo_injection(uart, line_buf).await;
+    line_buf.reset();
+    fix_tracker.reset();
+    gsv_tracker.reset();
+    {
+        let mut info = SYSTEM_INFO.lock().await;
+        info.gps_state = sm_to_wire_state(sm.state);
+    }
+}
+
+#[cfg(all(not(feature = "sim"), feature = "board-v2", feature = "gps-lc76g-pa"))]
+async fn wait_for_valid_nmea(
+    uart: &mut safe_uarte::GnssUart<'_>,
+    line_buf: &mut NmeaLineBuffer,
+    gsv_tracker: &mut GsvSnrTracker,
+    fix_tracker: &mut FixTracker,
+    timeout_ms: u64,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut buf = [0u8; 128];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        match select(uart.read(&mut buf), Timer::after(deadline - now)).await {
+            Either::First(Ok(n)) if n > 0 => {
+                let now_ms = Instant::now().as_millis();
+                for &b in &buf[..n] {
+                    if let Some(line) = line_buf.push_byte(b) {
+                        if nmea_stream::verify_nmea_sentence(line) {
+                            let _ = gsv_tracker.feed_sentence(line, now_ms);
+                            fix_tracker.feed_line(line, now_ms);
+                            return true;
+                        }
+                    }
+                }
+            }
+            Either::First(Ok(_)) => continue,
+            Either::First(Err(_)) => {
+                line_buf.reset();
+                continue;
+            }
+            Either::Second(()) => return false,
+        }
+    }
+}
+
 /// Simulator build: no peer answers the sleep ACK, so drain whatever NMEA
 /// is already on the wire and continue instead of waiting out the timeout.
 #[cfg(feature = "sim")]
@@ -621,6 +814,10 @@ async fn send_sleep_and_wait_ack(
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
 ) {
+    let mut nv_cmd = [0u8; 64];
+    if let Some(len) = proto.build_nv_save_cmd(&mut nv_cmd) {
+        uart.write_all(&nv_cmd[..len]).await;
+    }
     let mut sleep_cmd = [0u8; 64];
     if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
         uart.write_all(&sleep_cmd[..len]).await;
@@ -641,11 +838,32 @@ enum SleepAckOutcome {
 }
 
 #[cfg(not(feature = "sim"))]
+const NV_SAVE_ACK_TIMEOUT_MS: u64 = 250;
+
+#[cfg(not(feature = "sim"))]
 async fn send_sleep_and_wait_ack(
     uart: &mut safe_uarte::GnssUart<'_>,
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
 ) {
+    let mut nv_cmd = [0u8; 64];
+    if let Some(nv_len) = proto.build_nv_save_cmd(&mut nv_cmd) {
+        uart.write_all(&nv_cmd[..nv_len]).await;
+        match wait_proto_ack(uart, line_buf, NV_SAVE_ACK_TIMEOUT_MS, |line| {
+            proto.nv_save_ack_result(line)
+        })
+        .await
+        {
+            SleepAckOutcome::Ok => defmt::debug!("GPS NV save ACK ($PAIR001,511,0) received"),
+            SleepAckOutcome::Rejected(code) => {
+                defmt::warn!("GPS NV save rejected (code={})", code);
+            }
+            SleepAckOutcome::Timeout => {
+                defmt::debug!("GPS NV save ACK timeout after {}ms", NV_SAVE_ACK_TIMEOUT_MS);
+            }
+        }
+    }
+
     let mut sleep_cmd = [0u8; 64];
     let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) else {
         return;
@@ -653,7 +871,11 @@ async fn send_sleep_and_wait_ack(
 
     for attempt in 0..2 {
         uart.write_all(&sleep_cmd[..len]).await;
-        match wait_sleep_ack(uart, line_buf, proto).await {
+        match wait_proto_ack(uart, line_buf, SLEEP_ACK_TIMEOUT_MS, |line| {
+            proto.sleep_ack_result(line)
+        })
+        .await
+        {
             SleepAckOutcome::Ok => {
                 defmt::debug!("GPS sleep ACK ($PAIR001,650,0) received");
                 Timer::after_millis(SLEEP_POST_ACK_SETTLE_MS).await;
@@ -681,12 +903,13 @@ async fn send_sleep_and_wait_ack(
 }
 
 #[cfg(not(feature = "sim"))]
-async fn wait_sleep_ack(
+async fn wait_proto_ack(
     uart: &mut safe_uarte::GnssUart<'_>,
     line_buf: &mut NmeaLineBuffer,
-    proto: &impl GnssProtocol,
+    timeout_ms: u64,
+    classify: impl Fn(&[u8]) -> Option<u8>,
 ) -> SleepAckOutcome {
-    let deadline = Instant::now() + Duration::from_millis(SLEEP_ACK_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut buf = [0u8; 64];
     loop {
         let now = Instant::now();
@@ -698,7 +921,7 @@ async fn wait_sleep_ack(
             Either::First(Ok(n)) if n > 0 => {
                 for &b in &buf[..n] {
                     if let Some(line) = line_buf.push_byte(b) {
-                        if let Some(code) = proto.sleep_ack_result(line) {
+                        if let Some(code) = classify(line) {
                             return if code == 0 {
                                 SleepAckOutcome::Ok
                             } else {
@@ -749,7 +972,6 @@ async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
             let _ = sm.on_low_battery_lock(l);
         }
         GnssCmd::AgnssPending => {
-            #[cfg(feature = "gps-l76k")]
             let _ = sm.on_agnss_wake();
         }
     }
