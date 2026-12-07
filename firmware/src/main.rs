@@ -139,8 +139,9 @@ bind_interrupts!(struct Irqs {
 });
 
 #[cfg(feature = "ble")]
-// `sdc.h`: base 6256 B (4 TX / 4 RX) + 4*(251+15) + 4*(251+15) = 8384 B for (8, 8); round up (8-byte aligned) with 128 B headroom.
-const SDC_MEM_SIZE: usize = 8512;
+// `multirole` enables `central_count = 1` by default, so `.central_count(0)` drops the unused central link.
+// 1 peripheral link with `buffer_cfg(251, 251, 8, 8)` (4,288 B) + ext-adv sets (<= 1,920 B) <= 6,208 B; 7168 B (8 B aligned) gives ~1 KiB margin.
+const SDC_MEM_SIZE: usize = 7168;
 
 #[cfg(feature = "board-v1")]
 const SD_SPI_INIT_FREQ: spim::Frequency = spim::Frequency::K250;
@@ -364,6 +365,7 @@ async fn init_ble_and_findmy(
         .support_dle_peripheral()
         .support_le_2m_phy()
         .support_phy_update_peripheral();
+    let builder = unwrap!(builder.central_count(0));
     let builder = unwrap!(builder.peripheral_count(1));
     let builder = unwrap!(builder.adv_count(2));
     let builder = unwrap!(builder.adv_buffer_cfg(64));
