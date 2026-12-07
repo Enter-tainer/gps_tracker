@@ -412,9 +412,9 @@ test("e2e READ_WINDOW downloads multi-window, tiny, and empty files byte-exact",
     assert.equal(cmds[0], 0x02); // OPEN_FILE
     assert.equal(cmds[cmds.length - 1], 0x04); // CLOSE_FILE
     if (expected.byteLength === 20000) {
-      // 20000 B across 8192 B windows => only 3 READ_WINDOW commands!
+      // 20000 B across 16384 B windows => only 2 READ_WINDOW commands!
       const rwCount = cmds.filter((c) => c === CMD_READ_WINDOW).length;
-      assert.equal(rwCount, 3);
+      assert.equal(rwCount, 2);
     }
   }
   ble.disconnect();
@@ -450,7 +450,7 @@ test("e2e automatic fallback to READ_CHUNK on legacy firmware", async () => {
 });
 
 test("e2e transient dropped Notify packet mid-window triggers retry and recovers cleanly", async () => {
-  const expected = makePatternBytes(12000);
+  const expected = makePatternBytes(20000);
   const files = new Map([["/drop.bin", expected]]);
   let droppedOnce = false;
   const env = createMockBleEnv(files, {
@@ -479,19 +479,19 @@ test("e2e transient dropped Notify packet mid-window triggers retry and recovers
 });
 
 test("e2e mid-transfer ERROR or disconnect preserves partial cache and resumes cleanly on reconnect", async () => {
-  const expected = makePatternBytes(14000);
+  const expected = makePatternBytes(24000);
   const files = new Map([["/resume.bin", expected]]);
   const env = createMockBleEnv(files, {
     mtu: 247,
-    disconnectAfterPacket: 10 // disconnect inside first 8 KiB window, or we'll test after 1 window
+    disconnectAfterPacket: 10 // disconnect inside first 16 KiB window, or we'll test after 1 window
   });
-  // Actually let's succeed window 1 (8192 B), then disconnect during window 2 by arming disconnect on offset >= 8192!
+  // Actually let's succeed window 1 (16384 B), then fail during window 2 by arming error on offset >= 16384!
   const logger = createMockLogger();
   const ble = createBleService(logger);
   const fsSvc = createFileService(ble, logger);
 
-  // Use errorAtOffset at 9000 first: window 1 (0..8192) succeeds, window 2 fails after retry -> partialDownloads saves 8192 B!
-  const env2 = createMockBleEnv(files, { mtu: 247, errorAtOffset: 9000 });
+  // Use errorAtOffset at 17000 first: window 1 (0..16384) succeeds, window 2 fails after retry -> partialDownloads saves 16384 B!
+  const env2 = createMockBleEnv(files, { mtu: 247, errorAtOffset: 17000 });
   await ble.connect();
   await assert.rejects(() =>
     fsSvc.downloadRawBuffer("/resume.bin", "resume.bin", expected.byteLength, {
@@ -500,17 +500,17 @@ test("e2e mid-transfer ERROR or disconnect preserves partial cache and resumes c
   );
   ble.disconnect();
 
-  // Reconnect with clean flash (errorAtOffset cleared) -> should probe header36 at 0 then READ_WINDOW from 8192!
+  // Reconnect with clean flash (errorAtOffset cleared) -> should probe header36 at 0 then READ_WINDOW from 16384!
   const envClean = createMockBleEnv(files, { mtu: 185, reuseSharedBuffer: true });
   await ble.connect();
   const resumed = await fsSvc.downloadRawBuffer("/resume.bin", "resume.bin", expected.byteLength, {
     preferCompressed: false
   });
   assert.deepEqual(new Uint8Array(resumed), expected);
-  // Resumed via 36-byte header probe (0x03) + a single remaining READ_WINDOW (0x11) for 8192..14000!
+  // Resumed via 36-byte header probe (0x03) + a single remaining READ_WINDOW (0x11) for 16384..24000!
   assert.equal(envClean.cmdHistory.filter((c) => c === 0x03).length, 1);
   assert.equal(envClean.cmdHistory.filter((c) => c === CMD_READ_WINDOW).length, 1);
-  assert.ok(logger.logs.some((l) => l.includes("Resuming resume.bin from 8192 / 14000 bytes")));
+  assert.ok(logger.logs.some((l) => l.includes("Resuming resume.bin from 16384 / 24000 bytes")));
   ble.disconnect();
   void env;
   void env2;
@@ -546,7 +546,7 @@ test("e2e works under minimum BLE MTU = 23 and disconnect mid-window rejects cle
 
 test("e2e OPEN_FILE_COMPRESSED (0x0F) composes seamlessly with READ_WINDOW (0x11)", async () => {
   const gpzOrigSize = 65536;
-  const compressed = makePatternBytes(9500);
+  const compressed = makePatternBytes(20000);
   const env = createMockBleEnv(new Map(), {
     mtu: 247,
     compressedMap: new Map([["/20261206.gpz", compressed]]),

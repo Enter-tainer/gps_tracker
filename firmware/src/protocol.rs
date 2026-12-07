@@ -44,7 +44,7 @@ const LIST_DIR_RESPONSE_MAX: usize = 128;
 #[cfg(feature = "gps-l76k")]
 const MAX_AGNSS_MESSAGES: usize = 70;
 #[cfg(feature = "gps-l76k")]
-const CASIC_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 16;
+const CASIC_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 32;
 #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
 const AGNSS_FLAG_PIPELINED: u8 = 0x04;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
@@ -54,7 +54,7 @@ const AGNSS_CAP_EPOC_V1: u8 = 0x01;
 #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
 const AGNSS_CHUNK_FLAG_NO_ACK: u16 = 0x8000;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-const AGNSS_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 18;
+const AGNSS_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 36;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
 const AGNSS_PIPELINE_MAX_CHUNK_BYTES: u16 = 232;
 
