@@ -577,7 +577,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         const mtuMaxChunk = Math.max(16, bleService.getMtuSize() - 8);
         const maxChunkSize = Math.min(startRes.pipelined ? startRes.maxChunkBytes : 216, mtuMaxChunk);
         const maxWindowChunks = startRes.pipelined ? Math.max(1, startRes.maxWindowChunks) : 1;
-        const windowTargetBytes = 4096;
+        const windowTargetBytes = maxWindowChunks >= 36 ? 8192 : 4096;
         const startedAt = performance.now();
         let offset = 0;
 

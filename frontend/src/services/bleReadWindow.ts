@@ -2,7 +2,7 @@ export const CMD_READ_WINDOW = 0x11;
 export const READ_WINDOW_HDR_LEN = 7;
 export const READ_WINDOW_FLAG_DONE = 0x01;
 export const READ_WINDOW_FLAG_ERROR = 0x02;
-export const DEFAULT_READ_WINDOW_BYTES = 8192;
+export const DEFAULT_READ_WINDOW_BYTES = 16384;
 export const READ_WINDOW_MAX_CHUNK_DATA = 235;
 
 export type ReadWindowFrame =

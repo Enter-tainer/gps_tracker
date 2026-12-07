@@ -346,11 +346,11 @@
 *   **Payload**:
     *   未启用流水线或老固件成功时：为 `0` 字节（或 `[0x00]`）；
     *   启用 `FLAG_PIPELINED (0x04)` 且固件协商成功时：
-        *   v1 CASIC：返回 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8 = 16), MaxChunkBytes(2B u16 LE = 128)]`（每窗口最多连续下发 16 条完整 CASIC 消息）；
-        *   v2 LC76G Flash EPO（未请求压缩）：返回 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8 = 18), MaxChunkBytes(2B u16 LE = 232)]`（恰好对齐 4 KiB LittleFS 页）；
-        *   v2 LC76G Flash EPO（请求压缩且固件支持）：返回 `5` 字节 `[0x00, 18, 232 LE, 0x01(EPOC_V1)]`（不支持压缩的老固件仍返回 4 字节，主机自动退回未压缩流水线）；
+        *   v1 CASIC：返回 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8 = 32, 老固件 16), MaxChunkBytes(2B u16 LE = 128)]`（每窗口最多连续下发协商数目条完整 CASIC 消息）；
+        *   v2 LC76G Flash EPO（未请求压缩）：返回 `4` 字节小端 `[0x00, MaxWindowChunks(1B u8 = 36, 老固件 18), MaxChunkBytes(2B u16 LE = 232)]`（恰好对齐 8 KiB = 2×4 KiB LittleFS 页；老固件为 4 KiB）；
+        *   v2 LC76G Flash EPO（请求压缩且固件支持）：返回 `5` 字节 `[0x00, 36, 232 LE, 0x01(EPOC_V1)]`（不支持压缩的老固件仍返回 4 字节，主机自动退回未压缩流水线）；
     *   失败时：为 `1` 字节 `[err_code]`（`1=Storage`, `2=InvalidFormat`, `3=LowBattery`, `6=Busy`）。
-*   **行为**: 收到成功响应即表示设备准备接收 AGNSS 数据；若第 5 字节为 `0x01`，主机先将原始 72 B 记录流编码为 `EPOC v1` 线缆流再按 4 KiB 窗口分片传输（`WRITE_AGNSS_CHUNK_RSP` 的 `ReceivedBytes` 核对线缆压缩字节数）。
+*   **行为**: 收到成功响应即表示设备准备接收 AGNSS 数据；若第 5 字节为 `0x01`，主机先将原始 72 B 记录流编码为 `EPOC v1` 线缆流再按协商窗口大小（`MaxWindowChunks >= 36` 时 8 KiB，否则 4 KiB）分片传输（`WRITE_AGNSS_CHUNK_RSP` 的 `ReceivedBytes` 核对线缆压缩字节数）。
 
 ### 4.8. `WRITE_AGNSS_CHUNK`
 
@@ -381,7 +381,7 @@
     *   失败时：为 `1` 字节 `[err_code]`。
 *   **行为**:
     *   停等模式：收到成功响应即表示 AGNSS 数据块写入成功；
-    *   流水线模式：主机每窗最多连发 `MaxWindowChunks - 1` 个 `NO_ACK` 分片 + 1 个同步分片（窗总字节建议对齐 `4096 B`，使 LittleFS 刷盘恰好落在窗尾 ACK 前完成），待收到 5 字节 ACK 并校验 `ReceivedBytes` 一致后再发送下一窗。
+    *   流水线模式：主机每窗最多连发 `MaxWindowChunks - 1` 个 `NO_ACK` 分片 + 1 个同步分片（窗总字节建议对齐 `4096 B` / `8192 B`，使 LittleFS 刷盘恰好落在窗尾 ACK 前完成），待收到 5 字节 ACK 并校验 `ReceivedBytes` 一致后再发送下一窗。
 
 ### 4.9. `END_AGNSS_WRITE`
 
@@ -565,7 +565,7 @@
 
 ### 4.17. `READ_WINDOW`
 
-*   **目的**: 从当前打开的文件中连续流式读取一个窗口（默认 8 KiB，上限 32 KiB），由设备按 4 KiB 整页读盘并连续发送多条 Notify，替代逐包停等的 `READ_CHUNK`。
+*   **目的**: 从当前打开的文件中连续流式读取一个窗口（默认 16 KiB，上限 32 KiB），由设备按 4 KiB 整页读盘并连续发送多条 Notify，替代逐包停等的 `READ_CHUNK`。
 *   **CMD ID**: `0x11`
 
 #### 4.17.1. 命令包 (`READ_WINDOW_CMD`)
