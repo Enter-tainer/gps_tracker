@@ -24,6 +24,7 @@ import {
 import { CONSTANTS, ENTRY_TYPE } from "../constants.ts";
 import { useLogger } from "../hooks/useLogger.ts";
 import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
+import { compressEpoToEpocV1 } from "../modules/agnss/EpoCodec.ts";
 import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
 import { createBleService } from "../services/bleService.ts";
 import {
@@ -547,20 +548,31 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       if (currentAgnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO) {
         setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天全星座" : "14天满配"})...`);
         const prepared = await prepareLc76gEpoUpload(epoProfile);
-        const totalBytes = prepared.payload.byteLength;
+        const rawTotalBytes = prepared.payload.byteLength;
 
         setAgnssStatus(
-          `准备写入 ${(totalBytes / 1024).toFixed(1)} KB (${prepared.recordCount} 条)...`
+          `准备写入 ${(rawTotalBytes / 1024).toFixed(1)} KB (${prepared.recordCount} 条)...`
         );
         const startRes = await bleService.startAgnssWrite({
           profileCode: prepared.profileCode,
-          totalBytes,
+          totalBytes: rawTotalBytes,
           pipelined: true,
+          compressed: true,
           refUtcSec: Math.floor(Date.now() / 1000),
           refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
           refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
           refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined
         });
+
+        let uploadPayload = prepared.payload;
+        if (startRes.compressed) {
+          uploadPayload = compressEpoToEpocV1(prepared.payload);
+          const pctRatio = ((uploadPayload.byteLength / rawTotalBytes) * 100).toFixed(1);
+          logger.log(
+            `EPOC v1 lossless compression: ${(rawTotalBytes / 1024).toFixed(1)} KB -> ${(uploadPayload.byteLength / 1024).toFixed(1)} KB (${pctRatio}%)`
+          );
+        }
+        const totalBytes = uploadPayload.byteLength;
 
         const mtuMaxChunk = Math.max(16, bleService.getMtuSize() - 8);
         const maxChunkSize = Math.min(startRes.pipelined ? startRes.maxChunkBytes : 216, mtuMaxChunk);
@@ -573,7 +585,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           let chunkIdx = 0;
           while (offset < totalBytes) {
             const end = Math.min(offset + maxChunkSize, totalBytes);
-            await bleService.writeAgnssChunk(prepared.payload.subarray(offset, end), true);
+            await bleService.writeAgnssChunk(uploadPayload.subarray(offset, end), true);
             offset = end;
             chunkIdx += 1;
             if (chunkIdx % 20 === 0 || offset === totalBytes) {
@@ -598,7 +610,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
               const remainingTotal = totalBytes - (offset + windowBytes);
               const sliceLen = Math.min(maxChunkSize, remainingInWindow, remainingTotal);
               const sliceStart = offset + windowBytes;
-              slices.push(prepared.payload.subarray(sliceStart, sliceStart + sliceLen));
+              slices.push(uploadPayload.subarray(sliceStart, sliceStart + sliceLen));
               windowBytes += sliceLen;
             }
 
@@ -617,13 +629,13 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
             const kbps = (offset / 1024 / elapsedS).toFixed(1);
             setAgnssStatus(
-              `BLE 上传 ${(offset / 1024).toFixed(1)}/${(totalBytes / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
+              `BLE 上传${startRes.compressed ? "(EPOC压缩)" : ""} ${(offset / 1024).toFixed(1)}/${(totalBytes / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
             );
           }
         }
         const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
         logger.log(
-          `LC76G EPO BLE upload complete (${startRes.pipelined ? `pipelined ${maxWindowChunks}x${maxChunkSize}B` : `stop-and-wait ${maxChunkSize}B`}): ${(totalBytes / 1024).toFixed(1)} KB in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
+          `LC76G EPO BLE upload complete (${startRes.pipelined ? `pipelined ${maxWindowChunks}x${maxChunkSize}B` : `stop-and-wait ${maxChunkSize}B`}${startRes.compressed ? ", EPOC v1" : ""}): ${(totalBytes / 1024).toFixed(1)} KB wire in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
         );
 
         setAgnssStatus("提交暂存并唤醒 LC76G 写入 Flash...");

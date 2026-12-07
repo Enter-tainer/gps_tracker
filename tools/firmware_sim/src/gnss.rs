@@ -18,6 +18,9 @@ pub mod nmea_stream;
 #[path = "../../../firmware/src/gnss/driver.rs"]
 pub mod driver;
 
+#[path = "../../../firmware/src/gnss/epo_codec.rs"]
+pub mod epo_codec;
+
 #[path = "../../../firmware/src/gnss/epo_frame.rs"]
 pub mod epo_frame;
 

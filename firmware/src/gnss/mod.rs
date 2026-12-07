@@ -4,6 +4,8 @@ pub mod agnss_core;
 pub mod agnss_lc76g;
 pub mod caps;
 pub mod driver;
+#[cfg(any(feature = "host-test", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+pub mod epo_codec;
 pub mod epo_frame;
 pub mod l76k;
 pub mod lc76g_pa;

@@ -15,6 +15,7 @@ use super::agnss::{
     AGNSS_PROTOCOL_LC76G_EPO, AGNSS_STATE_FAILED, AGNSS_STATE_IDLE, AGNSS_STATE_INJECTING,
     AGNSS_STATE_UPLOADING, AGNSS_STATE_VERIFIED_OK,
 };
+use super::epo_codec::EpocV1Decoder;
 use super::epo_frame::{
     format_pair002_power_on, format_pair003_power_off, format_pair470_query, format_pair472_erase,
     format_pair590_utc, format_pair600_pos, parse_pair470, verify_pair470_against_sent,
@@ -132,8 +133,10 @@ impl EpoOutBatch {
 
 struct Lc76gAgnssState {
     profile: u8,
+    compressed: bool,
     expected_bytes: u32,
     received_bytes: u32,
+    decompressed_bytes: u32,
     pending_injection: bool,
     injecting: bool,
     state: u8,
@@ -149,8 +152,10 @@ impl Lc76gAgnssState {
     const fn new() -> Self {
         Self {
             profile: 0,
+            compressed: false,
             expected_bytes: 0,
             received_bytes: 0,
+            decompressed_bytes: 0,
             pending_injection: false,
             injecting: false,
             state: AGNSS_STATE_IDLE,
@@ -180,6 +185,8 @@ static LC76G_AGNSS: Mutex<CriticalSectionRawMutex, Lc76gAgnssState> =
     Mutex::new(Lc76gAgnssState::new());
 static EPO_STAGE: Mutex<CriticalSectionRawMutex, EpoStageBuf> =
     Mutex::new(EpoStageBuf::new());
+static EPO_CODEC: Mutex<CriticalSectionRawMutex, EpocV1Decoder> =
+    Mutex::new(EpocV1Decoder::new());
 static EPO_INJECT_SCRATCH: Mutex<CriticalSectionRawMutex, EpoInjectScratch> =
     Mutex::new(EpoInjectScratch::new());
 static ABORT_UPLOAD_REQ: AtomicBool = AtomicBool::new(false);
@@ -192,8 +199,10 @@ pub fn request_abort_upload() {
 fn apply_pending_abort(st: &mut Lc76gAgnssState) {
     if ABORT_UPLOAD_REQ.swap(false, Ordering::AcqRel) && st.state == AGNSS_STATE_UPLOADING {
         st.state = AGNSS_STATE_IDLE;
+        st.compressed = false;
         st.expected_bytes = 0;
         st.received_bytes = 0;
+        st.decompressed_bytes = 0;
         st.total_records = 0;
         st.sent_records = 0;
     }
@@ -208,6 +217,7 @@ pub async fn get_info_snapshot() -> AgnssInfoSnapshot {
 pub async fn begin_upload(
     profile: u8,
     expected_bytes: u32,
+    compressed: bool,
     ref_utc: Option<u64>,
     ref_pos: Option<(i32, i32, i32)>,
 ) -> Result<(), u8> {
@@ -216,6 +226,7 @@ pub async fn begin_upload(
     }
     if expected_bytes > MAX_EPO_BUNDLE_BYTES
         || (expected_bytes > 0 && expected_bytes % (EPO_RECORD_BYTES as u32) != 0)
+        || (compressed && expected_bytes == 0)
     {
         return Err(AGNSS_ERR_INVALID_FORMAT);
     }
@@ -239,6 +250,10 @@ pub async fn begin_upload(
         let mut stage = EPO_STAGE.lock().await;
         stage.len = 0;
     }
+    if compressed {
+        let mut codec = EPO_CODEC.lock().await;
+        codec.reset(expected_bytes);
+    }
 
     if !storage::epo_begin_write().await {
         let mut st = LC76G_AGNSS.lock().await;
@@ -249,50 +264,25 @@ pub async fn begin_upload(
 
     let mut st = LC76G_AGNSS.lock().await;
     st.profile = profile;
+    st.compressed = compressed;
     st.expected_bytes = expected_bytes;
     st.received_bytes = 0;
+    st.decompressed_bytes = 0;
     st.pending_injection = false;
     st.state = AGNSS_STATE_UPLOADING;
     st.last_error = AGNSS_ERR_NONE;
     st.total_records = (expected_bytes / EPO_RECORD_BYTES as u32) as u16;
     st.sent_records = 0;
     defmt::info!(
-        "LC76G EPO upload start: profile={} expected={}B",
+        "LC76G EPO upload start: profile={} compressed={} expected={}B",
         profile,
+        compressed,
         expected_bytes
     );
     Ok(())
 }
 
-pub async fn write_upload_chunk(data: &[u8]) -> Result<u32, u8> {
-    if data.is_empty() {
-        let mut st = LC76G_AGNSS.lock().await;
-        apply_pending_abort(&mut st);
-        if st.state != AGNSS_STATE_UPLOADING {
-            return Err(AGNSS_ERR_BUSY);
-        }
-        return Ok(st.received_bytes);
-    }
-    if crate::battery::is_low_battery() {
-        return Err(AGNSS_ERR_LOW_BATTERY);
-    }
-
-    {
-        let mut st = LC76G_AGNSS.lock().await;
-        apply_pending_abort(&mut st);
-        if st.state != AGNSS_STATE_UPLOADING {
-            return Err(AGNSS_ERR_BUSY);
-        }
-        let next_total = st.received_bytes.saturating_add(data.len() as u32);
-        if next_total > MAX_EPO_BUNDLE_BYTES
-            || (st.expected_bytes > 0 && next_total > st.expected_bytes)
-        {
-            st.state = AGNSS_STATE_FAILED;
-            st.last_error = AGNSS_ERR_INVALID_FORMAT;
-            return Err(AGNSS_ERR_INVALID_FORMAT);
-        }
-    }
-
+async fn stage_append_bytes(data: &[u8]) -> Result<(), u8> {
     let mut offset = 0usize;
     while offset < data.len() {
         let mut stage = EPO_STAGE.lock().await;
@@ -316,32 +306,137 @@ pub async fn write_upload_chunk(data: &[u8]) -> Result<u32, u8> {
             }
         }
     }
-
-    let mut st = LC76G_AGNSS.lock().await;
-    st.received_bytes = st.received_bytes.saturating_add(data.len() as u32);
-    Ok(st.received_bytes)
+    Ok(())
 }
 
-pub async fn finish_upload() -> Result<(), u8> {
-    let (expected_bytes, received_bytes) = {
+async fn fail_upload_format() -> u8 {
+    storage::epo_abort_write().await;
+    let mut st = LC76G_AGNSS.lock().await;
+    st.state = AGNSS_STATE_FAILED;
+    st.last_error = AGNSS_ERR_INVALID_FORMAT;
+    AGNSS_ERR_INVALID_FORMAT
+}
+
+pub async fn write_upload_chunk(data: &[u8]) -> Result<u32, u8> {
+    if data.is_empty() {
         let mut st = LC76G_AGNSS.lock().await;
         apply_pending_abort(&mut st);
         if st.state != AGNSS_STATE_UPLOADING {
             return Err(AGNSS_ERR_BUSY);
         }
-        (st.expected_bytes, st.received_bytes)
+        return Ok(st.received_bytes);
+    }
+    if crate::battery::is_low_battery() {
+        return Err(AGNSS_ERR_LOW_BATTERY);
+    }
+
+    let compressed = {
+        let mut st = LC76G_AGNSS.lock().await;
+        apply_pending_abort(&mut st);
+        if st.state != AGNSS_STATE_UPLOADING {
+            return Err(AGNSS_ERR_BUSY);
+        }
+        let next_total = st.received_bytes.saturating_add(data.len() as u32);
+        let max_wire = MAX_EPO_BUNDLE_BYTES.saturating_add(1024);
+        if next_total > max_wire
+            || (!st.compressed && st.expected_bytes > 0 && next_total > st.expected_bytes)
+        {
+            st.state = AGNSS_STATE_FAILED;
+            st.last_error = AGNSS_ERR_INVALID_FORMAT;
+            return Err(AGNSS_ERR_INVALID_FORMAT);
+        }
+        st.compressed
     };
 
-    if received_bytes == 0
-        || received_bytes % (EPO_RECORD_BYTES as u32) != 0
-        || (expected_bytes > 0 && received_bytes != expected_bytes)
-    {
-        storage::epo_abort_write().await;
-        let mut st = LC76G_AGNSS.lock().await;
-        st.state = AGNSS_STATE_FAILED;
-        st.last_error = AGNSS_ERR_INVALID_FORMAT;
-        return Err(AGNSS_ERR_INVALID_FORMAT);
+    if !compressed {
+        stage_append_bytes(data).await?;
+    } else {
+        let mut off = 0usize;
+        loop {
+            let mut batch = [0u8; 8 * EPO_RECORD_BYTES];
+            let mut batch_len = 0usize;
+            let mut done_input = false;
+            {
+                let mut codec = EPO_CODEC.lock().await;
+                for _ in 0..8 {
+                    let mut rec = [0u8; EPO_RECORD_BYTES];
+                    match codec.next_record(&mut rec) {
+                        Ok(true) => {
+                            batch[batch_len..batch_len + EPO_RECORD_BYTES].copy_from_slice(&rec);
+                            batch_len += EPO_RECORD_BYTES;
+                        }
+                        Ok(false) => break,
+                        Err(_) => {
+                            drop(codec);
+                            return Err(fail_upload_format().await);
+                        }
+                    }
+                }
+                if batch_len == 0 {
+                    if off < data.len() {
+                        match codec.feed_until_block(&data[off..]) {
+                            Ok((consumed, _ready)) => {
+                                off += consumed;
+                            }
+                            Err(_) => {
+                                drop(codec);
+                                return Err(fail_upload_format().await);
+                            }
+                        }
+                    } else {
+                        done_input = true;
+                    }
+                }
+            }
+            if batch_len > 0 {
+                stage_append_bytes(&batch[..batch_len]).await?;
+            }
+            if done_input {
+                break;
+            }
+        }
     }
+
+    let mut st = LC76G_AGNSS.lock().await;
+    st.received_bytes = st.received_bytes.saturating_add(data.len() as u32);
+    if compressed {
+        st.decompressed_bytes = EPO_CODEC.lock().await.emitted_raw_bytes();
+    } else {
+        st.decompressed_bytes = st.received_bytes;
+    }
+    Ok(st.received_bytes)
+}
+
+pub async fn finish_upload() -> Result<(), u8> {
+    let (compressed, expected_bytes, received_bytes) = {
+        let mut st = LC76G_AGNSS.lock().await;
+        apply_pending_abort(&mut st);
+        if st.state != AGNSS_STATE_UPLOADING {
+            return Err(AGNSS_ERR_BUSY);
+        }
+        (st.compressed, st.expected_bytes, st.received_bytes)
+    };
+
+    let target_raw_bytes = if compressed {
+        let res = EPO_CODEC.lock().await.finish();
+        match res {
+            Ok(decoded_bytes) => {
+                if expected_bytes > 0 && decoded_bytes != expected_bytes {
+                    return Err(fail_upload_format().await);
+                }
+                decoded_bytes
+            }
+            Err(_) => return Err(fail_upload_format().await),
+        }
+    } else {
+        if received_bytes == 0
+            || received_bytes % (EPO_RECORD_BYTES as u32) != 0
+            || (expected_bytes > 0 && received_bytes != expected_bytes)
+        {
+            return Err(fail_upload_format().await);
+        }
+        received_bytes
+    };
 
     {
         let mut stage = EPO_STAGE.lock().await;
@@ -368,7 +463,7 @@ pub async fn finish_upload() -> Result<(), u8> {
         return Err(AGNSS_ERR_STORAGE);
     };
 
-    if committed_size != received_bytes {
+    if committed_size != target_raw_bytes {
         storage::epo_remove_staged().await;
         let mut st = LC76G_AGNSS.lock().await;
         st.state = AGNSS_STATE_FAILED;

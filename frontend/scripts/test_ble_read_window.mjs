@@ -611,7 +611,12 @@ test("e2e AGNSS pipelined write negotiation, NO_ACK chunks, and legacy fallback"
   await ble.connect();
 
   const startRes = await ble.startAgnssWrite({ profileCode: 0, totalBytes: 82 * 16, pipelined: true });
-  assert.deepEqual(startRes, { pipelined: true, maxWindowChunks: 16, maxChunkBytes: 128 });
+  assert.deepEqual(startRes, {
+    pipelined: true,
+    compressed: false,
+    maxWindowChunks: 16,
+    maxChunkBytes: 128
+  });
 
   let expectedBytes = 0;
   for (let i = 0; i < 15; i++) {
