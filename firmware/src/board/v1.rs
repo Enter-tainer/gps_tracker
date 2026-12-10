@@ -16,12 +16,15 @@ pub struct Board {
     pub i2c_scl: Peri<'static, peripherals::P0_11>,
     pub twispi0: Peri<'static, peripherals::TWISPI0>,
 
-    // SD Card SPI (SPI3) - matches HEAD:firmware/src/board.rs
+    // SD Card SPI (SPI2 at 8 MHz on hardware to avoid nRF52840 SPIM3 Errata 195; SPI3 under `sim` for LabWired)
     pub spi_miso: Peri<'static, peripherals::P0_02>,
     pub spi_mosi: Peri<'static, peripherals::P1_15>,
     pub spi_sck: Peri<'static, peripherals::P1_11>,
     pub spi_cs: Peri<'static, peripherals::P1_13>,
-    pub spi3: Peri<'static, peripherals::SPI3>,
+    #[cfg(not(feature = "sim"))]
+    pub sd_spi: Peri<'static, peripherals::SPI2>,
+    #[cfg(feature = "sim")]
+    pub sd_spi: Peri<'static, peripherals::SPI3>,
 
     // Unused / extra UART pins on v1 carrier
     pub serial2_rx: Peri<'static, peripherals::P0_06>,
@@ -42,6 +45,9 @@ pub struct Board {
     pub ppi_ch8: Peri<'static, peripherals::PPI_CH8>,
     pub ppi_ch9: Peri<'static, peripherals::PPI_CH9>,
     pub ppi_group1: Peri<'static, peripherals::PPI_GROUP1>,
+
+    // Hardware Watchdog
+    pub wdt: Peri<'static, peripherals::WDT>,
 
     // BLE / MPSL resources. Absent when the `ble` feature is off (simulator build),
     // because MPSL and SDC are not linked in at all.
@@ -69,7 +75,10 @@ impl Board {
             spi_mosi: p.P1_15,
             spi_sck: p.P1_11,
             spi_cs: p.P1_13,
-            spi3: p.SPI3,
+            #[cfg(not(feature = "sim"))]
+            sd_spi: p.SPI2,
+            #[cfg(feature = "sim")]
+            sd_spi: p.SPI3,
             serial2_rx: p.P0_06,
             serial2_tx: p.P0_08,
             battery_adc: p.P0_31,
@@ -80,6 +89,7 @@ impl Board {
             ppi_ch8: p.PPI_CH8,
             ppi_ch9: p.PPI_CH9,
             ppi_group1: p.PPI_GROUP1,
+            wdt: p.WDT,
             #[cfg(feature = "ble")]
             rng: p.RNG,
             #[cfg(feature = "ble")]

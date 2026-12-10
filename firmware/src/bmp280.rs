@@ -7,9 +7,10 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::Timer;
 use libm::powf;
 
-use bmp280_rs::{BMP280, Config, I2CAddress, ModeNormal, ModeSleep};
+use bmp280_rs::{BMP280, Config, I2CAddress, ModeSleep};
 
-const BMP280_UPDATE_INTERVAL_MS: u64 = 50;
+const BMP280_UPDATE_INTERVAL_MS: u64 = 10_000;
+const BMP280_FORCED_MEAS_DELAY_MS: u64 = 20;
 const BMP280_SEA_LEVEL_HPA: f32 = 1017.9;
 
 type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
@@ -38,34 +39,29 @@ pub static BMP280_DATA: Mutex<CriticalSectionRawMutex, Bmp280Data> =
 
 #[task]
 pub async fn bmp280_task(mut i2c: SharedI2c) {
-    let mut ok = false;
-    let mut bmp: Option<BMP280<SharedI2c, ModeNormal>> = None;
-
-    match BMP280::<SharedI2c, ModeSleep>::new(
+    let mut bmp = match BMP280::<SharedI2c, ModeSleep>::new(
         &mut i2c,
         I2CAddress::SdoGrounded,
-        Config::indoor_navigation(),
+        Config::weather_monitoring(),
     ) {
-        Ok(bmp_sleep) => match bmp_sleep.into_normal_mode(&mut i2c) {
-            Ok(bmp_normal) => {
-                bmp = Some(bmp_normal);
-                ok = true;
-                defmt::info!("BMP280 initialized");
-            }
-            Err(_) => {
-                defmt::warn!("BMP280 mode set failed");
-            }
-        },
+        Ok(bmp_sleep) => {
+            defmt::info!("BMP280 initialized (forced sleep mode)");
+            bmp_sleep
+        }
         Err(_) => {
             defmt::warn!("BMP280 init failed");
+            let mut guard = BMP280_DATA.lock().await;
+            *guard = Bmp280Data::new();
+            return;
         }
-    }
+    };
 
     let mut data = Bmp280Data::new();
-    data.ok = ok;
+    data.ok = true;
 
     loop {
-        if let Some(bmp) = bmp.as_mut() {
+        if bmp.trigger_measurement(&mut i2c).is_ok() {
+            Timer::after_millis(BMP280_FORCED_MEAS_DELAY_MS).await;
             if let (Ok(temp), Ok(press)) = (
                 bmp.read_temperature(&mut i2c),
                 bmp.read_pressure(&mut i2c),

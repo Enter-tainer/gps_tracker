@@ -94,6 +94,7 @@ impl<'d> GnssUart<'d> {
         irq: impl Binding<embassy_nrf::interrupt::typelevel::UARTE0, InterruptHandler> + 'd,
         baud: u32,
     ) -> Self {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::GNSS_NEW);
         let rx_port1 = matches!(rx.port(), Port::Port1);
         let rx_pin = rx.pin();
         let tx_port1 = matches!(tx.port(), Port::Port1);
@@ -161,6 +162,7 @@ impl<'d> GnssUart<'d> {
 
 impl Drop for GnssUart<'_> {
     fn drop(&mut self) {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::GNSS_DROP);
         let Some(uart) = self.inner.take() else {
             return;
         };

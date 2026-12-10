@@ -1,5 +1,6 @@
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use embassy_embedded_hal::SetConfig;
@@ -9,7 +10,7 @@ use embassy_nrf::gpio::Output;
 use embassy_nrf::spim::{self, Spim};
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
-use embassy_sync::mutex::Mutex;
+use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::signal::Signal;
 use embassy_time::{Delay, Instant, Timer};
 use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
@@ -138,6 +139,34 @@ pub enum ListDirOutcome {
 }
 
 static SD_LOGGER: Mutex<CriticalSectionRawMutex, Option<SdLogger>> = Mutex::new(None);
+
+struct SdLoggerGuard<'a>(MutexGuard<'a, CriticalSectionRawMutex, Option<SdLogger>>);
+
+impl Deref for SdLoggerGuard<'_> {
+    type Target = Option<SdLogger>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SdLoggerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SdLoggerGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(logger) = self.0.as_mut() {
+            logger.finish_spi_op();
+        }
+    }
+}
+
+async fn lock_sd_logger() -> SdLoggerGuard<'static> {
+    SdLoggerGuard(SD_LOGGER.lock().await)
+}
 // ThreadModeRawMutex: USB_CARD is only accessed from the single-threaded executor,
 // so a lightweight thread-mode mutex (no critical section) is sufficient.
 static USB_CARD: BlockingMutex<ThreadModeRawMutex, RefCell<Option<UsbSdCard>>> =
@@ -251,7 +280,7 @@ pub async fn append_gpx_point(
     longitude: f64,
     altitude_m: f32,
 ) -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
@@ -259,7 +288,7 @@ pub async fn append_gpx_point(
 }
 
 pub async fn flush_sd_cache() -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
@@ -267,18 +296,20 @@ pub async fn flush_sd_cache() -> bool {
 }
 
 pub async fn list_dir_next(path: &[u8]) -> ListDirOutcome {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return ListDirOutcome::Error;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_BLE_IO);
     logger.list_dir_next(path)
 }
 
 pub async fn open_file(path: &[u8]) -> Option<u32> {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return None;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_BLE_IO);
     logger.open_transfer_file(path)
 }
 
@@ -315,7 +346,7 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
     cpath[clen] = 0;
 
     let src_size = {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut()?;
         let _ = logger.flush_cache();
         logger.close_current_file();
@@ -419,7 +450,7 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
 
     match comp_res {
         Ok(out_size) => {
-            let mut guard = SD_LOGGER.lock().await;
+            let mut guard = lock_sd_logger().await;
             let logger = guard.as_mut()?;
             if let Ok(file) =
                 logger
@@ -453,15 +484,16 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
 }
 
 pub async fn read_file(offset: u32, out: &mut [u8]) -> Result<usize, ()> {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return Err(());
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_BLE_IO);
     logger.read_transfer_file(offset, out)
 }
 
 pub async fn close_file() -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
@@ -469,7 +501,7 @@ pub async fn close_file() -> bool {
 }
 
 pub async fn reset_transfer_state() {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     if let Some(logger) = logger.as_mut() {
         let _ = logger.close_transfer_file();
         logger.finish_listing();
@@ -485,7 +517,7 @@ pub fn trigger_compaction() {
 }
 
 pub async fn delete_file(path: &[u8]) -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
@@ -500,28 +532,31 @@ pub const FINDMY_SK_CACHE_SIZE: usize = 36;
 
 /// Read FindMy key material from SD card (`/FINDMY.KEY`).
 pub async fn read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return None;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.read_findmy_keys()
 }
 
 /// Write FindMy key material to SD card (`/FINDMY.KEY`).
 pub async fn write_findmy_keys(data: &[u8; FINDMY_KEY_SIZE]) -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.write_findmy_keys(data)
 }
 
 /// Delete FindMy SK cache from SD card (`/FINDMY.SKC`).
 pub async fn delete_findmy_sk_cache() -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     let _ = logger
         .volume_mgr
         .delete_file_in_dir(logger.root_dir, "FINDMY.SKC");
@@ -530,19 +565,21 @@ pub async fn delete_findmy_sk_cache() -> bool {
 
 /// Read FindMy SK cache from SD card (`/FINDMY.SKC`).
 pub async fn read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return None;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.read_findmy_sk_cache()
 }
 
 /// Write FindMy SK cache to SD card (`/FINDMY.SKC`).
 pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
-    let mut logger = SD_LOGGER.lock().await;
+    let mut logger = lock_sd_logger().await;
     let Some(logger) = logger.as_mut() else {
         return false;
     };
+    let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.write_findmy_sk_cache(data)
 }
 
@@ -595,13 +632,15 @@ fn create_logger(
         GpsTimeSource
     });
 
-    Some(SdLogger::new(
+    let mut logger = SdLogger::new(
         volume_mgr,
         volume,
         root_dir,
         init_frequency,
         run_frequency,
-    ))
+    );
+    logger.finish_spi_op();
+    Some(logger)
 }
 
 fn rebuild_logger(usb_card: UsbSdCard) -> Option<SdLogger> {
@@ -626,13 +665,15 @@ fn rebuild_logger(usb_card: UsbSdCard) -> Option<SdLogger> {
         GpsTimeSource
     });
 
-    Some(SdLogger::new(
+    let mut logger = SdLogger::new(
         volume_mgr,
         volume,
         root_dir,
         usb_card.init_frequency,
         usb_card.run_frequency,
-    ))
+    );
+    logger.finish_spi_op();
+    Some(logger)
 }
 
 struct TransferState {
@@ -715,6 +756,13 @@ impl SdLogger {
             init_frequency,
             run_frequency,
         }
+    }
+
+    fn finish_spi_op(&mut self) {
+        let _ = self.volume_mgr.device(|sd| {
+            sd.spi(|spi| spi.finish_idle());
+            GpsTimeSource
+        });
     }
 
     fn into_usb_card(mut self) -> UsbSdCard {
@@ -887,10 +935,12 @@ impl SdLogger {
         if !self.cache_dirty || self.cache_len == 0 {
             return true;
         }
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FLUSH);
 
         let file = match self.current_file {
             Some(file) => file,
             None => {
+                let _diag_open = crate::diag::DiagScope::enter(crate::diag::SD_OPEN);
                 let Some(file) = self.open_log_file_for_current_date() else {
                     return false;
                 };
@@ -899,11 +949,14 @@ impl SdLogger {
             }
         };
 
-        let write_ok = self
-            .volume_mgr
-            .write(file, &self.cache[..self.cache_len])
-            .is_ok();
-        let flush_ok = write_ok && self.volume_mgr.flush_file(file).is_ok();
+        let flush_ok = {
+            let _diag_write = crate::diag::DiagScope::enter(crate::diag::SD_WRITE);
+            let write_ok = self
+                .volume_mgr
+                .write(file, &self.cache[..self.cache_len])
+                .is_ok();
+            write_ok && self.volume_mgr.flush_file(file).is_ok()
+        };
         self.close_current_file();
 
         if !flush_ok {
@@ -1500,8 +1553,9 @@ impl CompactFs for SdCompactFs {
         offset: u32,
         out: &mut [u8],
     ) -> Result<usize, NorError> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_STEP);
         if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
@@ -1541,8 +1595,9 @@ impl CompactFs for SdCompactFs {
         path_cstr: &[u8],
         f: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), NorError>) -> R,
     ) -> Result<R, NorError> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_STEP);
         if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
@@ -1579,8 +1634,9 @@ impl CompactFs for SdCompactFs {
     }
 
     async fn write_new_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_STEP);
         if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
@@ -1612,7 +1668,7 @@ impl CompactFs for SdCompactFs {
     }
 
     async fn remove(&mut self, path_cstr: &[u8]) -> Result<(), NorError> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
         let (dir_path, file_name) = split_cstr_dir_and_name(path_cstr)?;
         let (dir, is_root) = logger
@@ -1627,7 +1683,7 @@ impl CompactFs for SdCompactFs {
     }
 
     async fn file_size(&mut self, path_cstr: &[u8]) -> Option<u32> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut()?;
         let (dir_path, file_name) = split_cstr_dir_and_name(path_cstr).ok()?;
         let (dir, is_root) = logger.open_dir_from_path(dir_path.as_bytes()).ok()?;
@@ -1652,8 +1708,9 @@ impl CompactFs for SdCompactFs {
         month: u8,
         day: u8,
     ) -> Result<(), NorError> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_STEP);
         if logger.compacting_aborted || logger.transfer.open_ymd == Some((year, month, day)) {
             return Err(NorError::Aborted);
         }
@@ -1754,8 +1811,9 @@ impl CompactFs for SdCompactFs {
         dst_tmp_cstr: &[u8],
         tmp_pay_cstr: &[u8],
     ) -> Result<(), NorError> {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         let logger = guard.as_mut().ok_or(NorError::Aborted)?;
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_STEP);
         if self.is_aborted(logger) {
             return Err(NorError::Aborted);
         }
@@ -1885,7 +1943,7 @@ async fn run_on_demand_job(
     let elapsed_ms = t0.elapsed().as_millis();
 
     {
-        let mut guard = SD_LOGGER.lock().await;
+        let mut guard = lock_sd_logger().await;
         if let Some(logger) = guard.as_mut() {
             logger.on_demand_active = false;
             logger.on_demand_ymd = None;
@@ -1958,9 +2016,10 @@ pub async fn compaction_task() {
             }
 
             let next_target = {
-                let mut guard = SD_LOGGER.lock().await;
+                let mut guard = lock_sd_logger().await;
                 match guard.as_mut() {
                     Some(logger) => {
+                        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_FIND);
                         let skip_open = logger.transfer.open_ymd;
                         let target = logger.find_oldest_pending_gpz(today, skip_open, failed_after_ymd);
                         if let Some((y, m, d)) = target {
@@ -1994,7 +2053,7 @@ pub async fn compaction_task() {
             let elapsed_ms = t0.elapsed().as_millis();
 
             {
-                let mut guard = SD_LOGGER.lock().await;
+                let mut guard = lock_sd_logger().await;
                 if let Some(logger) = guard.as_mut() {
                     logger.compacting_ymd = None;
                     logger.compacting_aborted = false;
@@ -2146,12 +2205,31 @@ pub(crate) struct SdSpiDevice {
     spi: Spim<'static>,
     cs: Output<'static>,
     config: spim::Config,
+    needs_idle_byte: bool,
 }
 
 impl SdSpiDevice {
     fn new(spi: Spim<'static>, mut cs: Output<'static>, config: spim::Config) -> Self {
         cs.set_high();
-        Self { spi, cs, config }
+        Self {
+            spi,
+            cs,
+            config,
+            needs_idle_byte: false,
+        }
+    }
+
+    fn finish_idle(&mut self) {
+        if !self.needs_idle_byte {
+            return;
+        }
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_IDLE_CLK);
+        self.cs.set_high();
+        // SD SPI spec §7.2.2: clock out 8 trailing clocks with CS high so the card
+        // releases MISO and drops into low-power standby between high-level SD operations.
+        let _ = SpiBus::write(&mut self.spi, &[0xFF]);
+        let _ = SpiBus::flush(&mut self.spi);
+        self.needs_idle_byte = false;
     }
 
     fn set_frequency(&mut self, frequency: spim::Frequency) {
@@ -2164,6 +2242,7 @@ impl SdSpiDevice {
         let idle = [0xFFu8; 10];
         SpiBus::write(&mut self.spi, &idle)?;
         let _ = SpiBus::flush(&mut self.spi);
+        self.needs_idle_byte = false;
         Ok(())
     }
 }
@@ -2185,6 +2264,8 @@ impl embedded_hal::spi::ErrorType for SdSpiDevice {
 
 impl SpiDevice<u8> for SdSpiDevice {
     fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::SD_SPI_TX);
+        self.needs_idle_byte = true;
         self.cs.set_low();
 
         for op in operations {

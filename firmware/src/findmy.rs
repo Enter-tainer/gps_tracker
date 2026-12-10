@@ -181,21 +181,26 @@ fn advance_sk(start_sk: &[u8; 32], start_counter: u32, target_counter: u32) -> [
 /// Uses SK cache when available for incremental advancement.
 /// Falls back to iterating from SK₀ when cache is invalid.
 fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) -> DerivedKey {
-    // Step 1: Get SK at `counter`, using cache if possible
-    let sk = SK_CACHE.lock(|cell| {
-        let mut cache = cell.borrow_mut();
+    let _diag = crate::diag::DiagScope::enter(crate::diag::FM_KDF);
+    // Step 1: Snapshot cache under short critical section, then run SHA-256 loop
+    // OUTSIDE the critical section so MPSL/SOFTDEVICE/RTC/SPI interrupts aren't masked.
+    let (base_sk, base_counter) = SK_CACHE.lock(|cell| {
+        let cache = cell.borrow();
         if cache.valid && cache.counter <= counter {
-            let sk = advance_sk(&cache.sk, cache.counter, counter);
-            cache.sk = sk;
-            cache.counter = counter;
-            sk
+            (cache.sk, cache.counter)
         } else {
-            // Cold start: iterate from SK₀
-            let sk = advance_sk(sk0, 0, counter);
+            (*sk0, 0)
+        }
+    });
+
+    let sk = advance_sk(&base_sk, base_counter, counter);
+
+    SK_CACHE.lock(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.valid || cache.counter <= counter {
             cache.sk = sk;
             cache.counter = counter;
             cache.valid = true;
-            sk
         }
     });
 

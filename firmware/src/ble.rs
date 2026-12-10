@@ -174,25 +174,28 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         // Clear any lingering extended-adv set (e.g. Find My Set 1 while Set 0 connected)
         // so LeSetExtAdvParams never fails with Command Disallowed (0x0C).
-        let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
+        let advertiser = {
+            let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::BLE_ADV);
+            let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
 
-        let advertiser = if let Some(fm) = findmy_opt {
-            let sets = [
-                nus_set,
-                AdvertisementSet {
-                    params: findmy_params,
-                    data: Advertisement::NonconnectableNonscannableUndirected {
-                        adv_data: &fm.payload,
+            if let Some(fm) = findmy_opt {
+                let sets = [
+                    nus_set,
+                    AdvertisementSet {
+                        params: findmy_params,
+                        data: Advertisement::NonconnectableNonscannableUndirected {
+                            adv_data: &fm.payload,
+                        },
+                        address: Some(BdAddr::new(fm.addr)),
                     },
-                    address: Some(BdAddr::new(fm.addr)),
-                },
-            ];
-            let mut handles = AdvertisementSet::handles(&sets);
-            peripheral.advertise_ext(&sets, &mut handles).await
-        } else {
-            let sets = [nus_set];
-            let mut handles = AdvertisementSet::handles(&sets);
-            peripheral.advertise_ext(&sets, &mut handles).await
+                ];
+                let mut handles = AdvertisementSet::handles(&sets);
+                peripheral.advertise_ext(&sets, &mut handles).await
+            } else {
+                let sets = [nus_set];
+                let mut handles = AdvertisementSet::handles(&sets);
+                peripheral.advertise_ext(&sets, &mut handles).await
+            }
         };
 
         let advertiser = match advertiser {

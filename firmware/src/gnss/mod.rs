@@ -848,6 +848,7 @@ async fn send_sleep_and_wait_ack(
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
 ) {
+    let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::GNSS_SLEEP);
     let mut nv_cmd = [0u8; 64];
     if let Some(nv_len) = proto.build_nv_save_cmd(&mut nv_cmd) {
         uart.write_all(&nv_cmd[..nv_len]).await;

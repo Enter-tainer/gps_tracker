@@ -141,6 +141,7 @@ type Display<DI = DefaultDi> =
 enum DisplayPage {
     Main,
     FindMy,
+    Diag,
 }
 
 #[derive(Clone, Copy)]
@@ -573,28 +574,30 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
                 return;
             }
 
-            match *current_page {
-                DisplayPage::Main => {
-                    *current_page = DisplayPage::FindMy;
-                    let mut info = *SYSTEM_INFO.lock().await;
-                    info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
-                    render_current_page(
-                        display,
-                        text_style,
-                        text_settings,
-                        &info,
-                        tz_cache,
-                        *current_page,
-                        *findmy_addr,
-                        findmy_time_anchor,
-                    )
-                    .await;
-                    *last_activity = Instant::now();
-                }
-                DisplayPage::FindMy => {
-                    *current_page = DisplayPage::Main;
-                    turn_display_off(display, display_on);
-                }
+            let next_page = match *current_page {
+                DisplayPage::Main => Some(DisplayPage::FindMy),
+                DisplayPage::FindMy => Some(DisplayPage::Diag),
+                DisplayPage::Diag => None,
+            };
+            if let Some(page) = next_page {
+                *current_page = page;
+                let mut info = *SYSTEM_INFO.lock().await;
+                info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
+                render_current_page(
+                    display,
+                    text_style,
+                    text_settings,
+                    &info,
+                    tz_cache,
+                    *current_page,
+                    *findmy_addr,
+                    findmy_time_anchor,
+                )
+                .await;
+                *last_activity = Instant::now();
+            } else {
+                *current_page = DisplayPage::Main;
+                turn_display_off(display, display_on);
             }
         }
         DisplayCommand::TurnOn => {
@@ -678,6 +681,7 @@ fn turn_display_on<DI: WriteOnlyDataCommand>(
         *last_activity = Instant::now();
         return;
     }
+    let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
     let _ = display.set_display_on(true);
     *display_on = true;
     *last_activity = Instant::now();
@@ -687,6 +691,7 @@ fn turn_display_off<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, display
     if !*display_on {
         return;
     }
+    let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
     let _ = display.clear(BinaryColor::Off);
     let _ = display.flush();
     let _ = display.set_display_on(false);
@@ -725,7 +730,10 @@ fn render_logo<DI: WriteOnlyDataCommand>(display: &mut Display<DI>) {
         .draw(display)
         .ok();
 
-    let _ = display.flush();
+    {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
+        let _ = display.flush();
+    }
 }
 
 async fn render_current_page<DI: WriteOnlyDataCommand>(
@@ -751,6 +759,7 @@ async fn render_current_page<DI: WriteOnlyDataCommand>(
                 findmy_time,
             )
         }
+        DisplayPage::Diag => render_diag_page(display, text_style, text_settings, info),
     }
 }
 
@@ -865,7 +874,10 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
     .draw(display)
     .ok();
 
-    let _ = display.flush();
+    {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
+        let _ = display.flush();
+    }
 }
 
 fn render_findmy_page<DI: WriteOnlyDataCommand>(
@@ -929,7 +941,140 @@ fn render_findmy_page<DI: WriteOnlyDataCommand>(
         time_text,
     );
 
-    let _ = display.flush();
+    {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
+        let _ = display.flush();
+    }
+}
+
+fn render_diag_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    info: &SystemInfo,
+) {
+    let _ = display.clear(BinaryColor::Off);
+
+    Text::with_text_style("Diagnostics", Point::new(0, 0), *text_style, text_settings)
+        .draw(display)
+        .ok();
+
+    let mut battery = String::<16>::new();
+    if info.battery_voltage >= 0.0 {
+        let percent = estimate_battery_level(info.battery_voltage * 1000.0);
+        let _ = write!(battery, "{:.0}%", percent);
+    } else {
+        battery.push_str("N/A").ok();
+    }
+    let battery_width = text_width(text_style, &battery);
+    let battery_x = SCREEN_WIDTH - 1 - battery_width;
+    Text::with_text_style(
+        &battery,
+        Point::new(battery_x, 0),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    let (diag_code, reset_reas) = crate::diag::last_boot_diag();
+    let (crash_pc, crash_lr, trace) = crate::diag::last_boot_crash_info();
+
+    let mut line1 = String::<24>::new();
+    let _ = write!(
+        line1,
+        "Reset: {} ({:02X})",
+        crate::diag::reset_reason_name(reset_reas),
+        reset_reas
+    );
+    Text::with_text_style(
+        &line1,
+        Point::new(0, LINE_HEIGHT),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    let fault_prefix = if diag_code & crate::diag::FAULT_BIT != 0 {
+        "!"
+    } else {
+        ""
+    };
+    let mut line2 = String::<24>::new();
+    let _ = write!(
+        line2,
+        "Last: {}{} ({:02X})",
+        fault_prefix,
+        crate::diag::code_name(diag_code),
+        diag_code
+    );
+    Text::with_text_style(
+        &line2,
+        Point::new(0, LINE_HEIGHT * 2),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    let mut line3 = String::<24>::new();
+    let _ = write!(line3, "PC: 0x{:08X}", crash_pc);
+    Text::with_text_style(
+        &line3,
+        Point::new(0, LINE_HEIGHT * 3),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    let mut line4 = String::<24>::new();
+    let _ = write!(line4, "LR: 0x{:08X}", crash_lr);
+    Text::with_text_style(
+        &line4,
+        Point::new(0, LINE_HEIGHT * 4),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    let mut line5 = String::<24>::new();
+    let _ = write!(
+        line5,
+        "Tr: {:02X}-{:02X}-{:02X}-{:02X}",
+        trace[0], trace[1], trace[2], trace[3]
+    );
+    Text::with_text_style(
+        &line5,
+        Point::new(0, LINE_HEIGHT * 5),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    let up = Instant::now().as_secs();
+    let d = up / 86_400;
+    let h = (up % 86_400) / 3_600;
+    let m = (up % 3_600) / 60;
+    let s = up % 60;
+    let mut line6 = String::<24>::new();
+    let _ = write!(line6, "Up: {}d {:02}h {:02}m {:02}s", d, h, m, s);
+    Text::with_text_style(
+        &line6,
+        Point::new(0, LINE_HEIGHT * 6),
+        *text_style,
+        text_settings,
+    )
+    .draw(display)
+    .ok();
+
+    {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
+        let _ = display.flush();
+    }
 }
 
 fn render_usb_mode<DI: WriteOnlyDataCommand>(

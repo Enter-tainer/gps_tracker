@@ -160,6 +160,7 @@ mod runtime {
         saadc_p: &mut Peri<'static, peripherals::SAADC>,
         bat_pin: &mut Peri<'static, peripherals::P0_31>,
     ) -> (i16, f32) {
+        let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::BAT_ADC);
         let mut config = Config::default();
         config.resolution = Resolution::_12bit;
         config.oversample = Oversample::Over8x;

@@ -63,7 +63,11 @@ mod v1_imu {
         };
 
         loop {
-            if let Ok(sample) = dev.accel_norm() {
+            let accel_res = {
+                let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                dev.accel_norm()
+            };
+            if let Ok(sample) = accel_res {
                 let event = filter.update(sample.x, sample.y, sample.z);
                 // Publish the level on every sample. The GNSS task re-reads it each
                 // tick, so a single lost edge cannot latch `moving` at true forever.

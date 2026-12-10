@@ -726,6 +726,72 @@ fn test_lis2dw12_mock_and_motion_filter() {
     assert!(!stationary_filter.is_moving());
 }
 
+#[test]
+fn test_motion_filter_hysteresis_and_planar_wake_non_oscillation() {
+    let mut filter = MotionFilter::new();
+    assert_eq!(filter.update(0.0, 0.0, 1.0), MotionEvent::None);
+
+    // Enter stationary state cleanly.
+    let mut stopped = false;
+    for _ in 0..=MotionFilter::STILL_COUNT_THRESHOLD + 2 {
+        if filter.update(0.0, 0.0, 1.0) == MotionEvent::StoppedMoving {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+    assert!(!filter.is_moving());
+
+    // Vibration in the hysteresis deadband (~0.055g RMS, between 0.040g and 0.080g) must not wake.
+    for i in 0..40 {
+        let dz = if i % 2 == 0 { 0.058 } else { -0.058 };
+        let ev = filter.update(0.0, 0.0, 1.0 + dz);
+        assert_eq!(ev, MotionEvent::None, "deadband vibration woke at sample {i}");
+        assert!(!filter.is_moving());
+    }
+
+    // Clear motion (>0.080g) must emit StartedMoving.
+    let mut woke = false;
+    for i in 0..40 {
+        let dz = if i % 2 == 0 { 0.18 } else { -0.18 };
+        if filter.update(0.0, 0.0, 1.0 + dz) == MotionEvent::StartedMoving {
+            woke = true;
+            break;
+        }
+    }
+    assert!(woke);
+    assert!(filter.is_moving());
+
+    // Settle back to stationary.
+    let mut settled = false;
+    for _ in 0..200 {
+        if filter.update(0.0, 0.0, 1.0) == MotionEvent::StoppedMoving {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+    assert!(!filter.is_moving());
+
+    // Wake via sustained planar motion (~0.06g perpendicular to gravity, so planar_ema > 0.032g
+    // while e_ema stays <= 0.080g). Counters must reset on transition so the next sample does
+    // not immediately emit StoppedMoving.
+    let mut planar_woke = false;
+    for i in 0..60 {
+        let dx = if i % 2 == 0 { 0.055 } else { -0.055 };
+        let ev = filter.update(dx, 0.0, 1.0);
+        if ev == MotionEvent::StartedMoving {
+            planar_woke = true;
+            // Immediately feed a still sample and verify no oscillation back to StoppedMoving.
+            let next_ev = filter.update(0.0, 0.0, 1.0);
+            assert_eq!(next_ev, MotionEvent::None);
+            assert!(filter.is_moving());
+            break;
+        }
+    }
+    assert!(planar_woke);
+}
+
 // =========================================================================
 // 6. Chrono Dates, GPZ Stream Decoder, LittleFS (>150 files), GPSL0 Compactor
 // =========================================================================

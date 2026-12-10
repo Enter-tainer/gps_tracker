@@ -19,6 +19,7 @@ mod bmp280;
 mod board;
 mod button;
 mod casic;
+mod diag;
 mod display;
 #[cfg(feature = "findmy")]
 mod findmy;
@@ -98,13 +99,22 @@ bind_interrupts!(struct Irqs {
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
     UARTE0 => gnss::UartInterruptHandler;
     TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
-    SPIM3 => embassy_nrf::spim::InterruptHandler<peripherals::SPI3>;
+    SPI2 => embassy_nrf::spim::InterruptHandler<peripherals::SPI2>;
     SAADC => embassy_nrf::saadc::InterruptHandler;
 });
 
 /// Simulator build (no BLE): the radio-owned interrupts (MPSL's RTC0/TIMER0/RADIO/
 /// EGU0/CLOCK_POWER) are not routed anywhere, because nothing claims them.
-#[cfg(all(feature = "board-v1", not(feature = "ble")))]
+#[cfg(all(feature = "board-v1", not(feature = "ble"), not(feature = "sim")))]
+bind_interrupts!(struct Irqs {
+    RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
+    UARTE0 => gnss::UartInterruptHandler;
+    TWISPI0 => twim::InterruptHandler<peripherals::TWISPI0>;
+    SPI2 => embassy_nrf::spim::InterruptHandler<peripherals::SPI2>;
+    SAADC => embassy_nrf::saadc::InterruptHandler;
+});
+
+#[cfg(all(feature = "board-v1", not(feature = "ble"), feature = "sim"))]
 bind_interrupts!(struct Irqs {
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
     UARTE0 => gnss::UartInterruptHandler;
@@ -146,7 +156,7 @@ const SDC_MEM_SIZE: usize = 7168;
 #[cfg(feature = "board-v1")]
 const SD_SPI_INIT_FREQ: spim::Frequency = spim::Frequency::K250;
 #[cfg(feature = "board-v1")]
-const SD_SPI_RUN_FREQ: spim::Frequency = spim::Frequency::M16;
+const SD_SPI_RUN_FREQ: spim::Frequency = spim::Frequency::M8;
 #[cfg(feature = "board-v1")]
 const USB_BOOT_FLAG: u8 = 0x01;
 
@@ -216,6 +226,95 @@ fn read_usb_power_status() -> (bool, bool) {
     (status.vbusdetect(), status.outputrdy())
 }
 
+#[cfg(not(feature = "sim"))]
+#[cortex_m_rt::exception]
+unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    diag::mark_fault_and_reset(ef.pc(), ef.lr());
+}
+
+#[cfg(not(feature = "sim"))]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn WDT() {
+    core::arch::naked_asm!(
+        "tst lr, #4",
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "b {handler}",
+        handler = sym diag::on_wdt_timeout,
+    );
+}
+
+#[cfg(not(feature = "sim"))]
+#[embassy_executor::task]
+async fn wdt_task(mut handle: embassy_nrf::wdt::WatchdogHandle) -> ! {
+    loop {
+        handle.pet();
+        embassy_time::Timer::after_secs(5).await;
+    }
+}
+
+/// Clear stale POWER/CLOCK interrupts and events left enabled by the Adafruit UF2
+/// Bootloader (notably USBDETECTED/USBREMOVED/USBPWRRDY). `MPSL_IRQ_CLOCK_Handler`
+/// only handles CLOCK bits (0x0B) and never clears POWER events, so any leftover
+/// POWER.INTENSET bit triggers an infinite CLOCK_POWER (IRQ 0, P4) interrupt storm.
+/// Do NOT clear CLOCK.EVENTS_HFCLKSTARTED or EVENTS_LFCLKSTARTED here, since
+/// `embassy_nrf::init` already started LFCLK and MPSL inspects those flags.
+fn clear_bootloader_power_clock_irqs() {
+    #[cfg(not(feature = "sim"))]
+    {
+        let pwr = nrf_pac::POWER;
+        pwr.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
+        pwr.events_pofwarn().write_value(0);
+        pwr.events_sleepenter().write_value(0);
+        pwr.events_sleepexit().write_value(0);
+        pwr.events_usbdetected().write_value(0);
+        pwr.events_usbremoved().write_value(0);
+        pwr.events_usbpwrrdy().write_value(0);
+        let clk = nrf_pac::CLOCK;
+        clk.events_ctto().write_value(0);
+        clk.events_ctstarted().write_value(0);
+        clk.events_ctstopped().write_value(0);
+        interrupt::CLOCK_POWER.unpend();
+    }
+}
+
+/// Explicitly disable USBD peripheral, pull-up, and pending interrupts after UF2
+/// bootloader handoff when running in normal (non-USB-MSC) mode.
+fn disable_usbd_after_bootloader() {
+    nrf_pac::USBD.usbpullup().write(|w| w.set_connect(false));
+    nrf_pac::USBD.enable().write(|w| w.set_enable(false));
+    #[cfg(not(feature = "sim"))]
+    {
+        nrf_pac::USBD.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
+        interrupt::USBD.unpend();
+    }
+}
+
+/// Configure and start the 30s hardware watchdog (with Priority-0 timeout IRQ
+/// capturing PC/LR 61 us before reset), and spawn `wdt_task` to pet every 5s.
+fn start_watchdog(spawner: &Spawner, wdt: embassy_nrf::Peri<'static, peripherals::WDT>) {
+    #[cfg(not(feature = "sim"))]
+    {
+        let mut wdt_cfg = embassy_nrf::wdt::Config::default();
+        wdt_cfg.timeout_ticks = 32_768 * 30;
+        wdt_cfg.action_during_sleep = embassy_nrf::wdt::SleepConfig::Run;
+        wdt_cfg.action_during_debug_halt = embassy_nrf::wdt::HaltConfig::Pause;
+        let (_wdt, [wdt_handle]) = unwrap!(embassy_nrf::wdt::Watchdog::try_new::<_, 1>(
+            wdt, wdt_cfg
+        ));
+        nrf_pac::WDT.events_timeout().write_value(0);
+        interrupt::WDT.set_priority(Priority::P0);
+        unsafe {
+            interrupt::WDT.enable();
+        }
+        spawner.spawn(unwrap!(wdt_task(wdt_handle)));
+    }
+    #[cfg(feature = "sim")]
+    let _ = (spawner, wdt);
+}
+
 #[cfg(feature = "ble")]
 #[embassy_executor::task]
 async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
@@ -242,10 +341,13 @@ async fn usb_power_monitor_task(
         None
     };
 
-    let poll_ms = if usb_only { 50 } else { 200 };
+    let poll_ms = if usb_only { 50 } else { 1000 };
     loop {
         Timer::after_millis(poll_ms).await;
-        let (detected, ready) = read_usb_power_status();
+        let (detected, ready) = {
+            let _diag = diag::DiagScope::enter(diag::USB_MON);
+            read_usb_power_status()
+        };
         if detected != prev_detected {
             USB_CONNECTED.store(detected, Ordering::Release);
             vbus.detected(detected);
@@ -283,10 +385,13 @@ async fn usb_power_monitor_task(
         vbus.ready();
     }
 
-    let poll_ms = if usb_only { 50 } else { 200 };
+    let poll_ms = if usb_only { 50 } else { 1000 };
     loop {
         Timer::after_millis(poll_ms).await;
-        let (detected, ready) = read_usb_power_status();
+        let (detected, ready) = {
+            let _diag = diag::DiagScope::enter(diag::USB_MON);
+            read_usb_power_status()
+        };
         if detected != prev_detected {
             USB_CONNECTED.store(detected, Ordering::Release);
             vbus.detected(detected);
@@ -430,12 +535,30 @@ async fn main(spawner: Spawner) {
     config.time_interrupt_priority = Priority::P2;
 
     let p = embassy_nrf::init(config);
+    diag::init_at_boot();
+    let (prev_diag, prev_reas) = diag::last_boot_diag();
+    let (crash_pc, crash_lr, trace) = diag::last_boot_crash_info();
+    defmt::info!(
+        "Diag boot: prev=0x{:02x} resetreas=0x{:02x} pc=0x{:08x} lr=0x{:08x} trace=[{:02x},{:02x},{:02x},{:02x}]",
+        prev_diag,
+        prev_reas,
+        crash_pc,
+        crash_lr,
+        trace[0],
+        trace[1],
+        trace[2],
+        trace[3],
+    );
+
+    clear_bootloader_power_clock_irqs();
 
     interrupt::RNG.set_priority(Priority::P3);
     interrupt::UARTE0.set_priority(Priority::P3);
     interrupt::TWISPI0.set_priority(Priority::P3);
     interrupt::SAADC.set_priority(Priority::P3);
-    #[cfg(feature = "board-v1")]
+    #[cfg(all(feature = "board-v1", not(feature = "sim")))]
+    interrupt::SPI2.set_priority(Priority::P3);
+    #[cfg(all(feature = "board-v1", feature = "sim"))]
     interrupt::SPIM3.set_priority(Priority::P3);
     #[cfg(feature = "board-v2")]
     {
@@ -494,6 +617,8 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
     let _led = Output::new(board.led, Level::Low, OutputDrive::Standard);
     power::init(board.v3v3_en);
 
+    start_watchdog(&spawner, board.wdt);
+
     if usb_only {
         #[cfg(feature = "ble")]
         drop((board.sdc, board.rng));
@@ -503,7 +628,7 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             sd_spi_config.frequency = SD_SPI_INIT_FREQ;
             sd_spi_config.orc = 0xFF;
             let sd_spi = spim::Spim::new(
-                board.spi3,
+                board.sd_spi,
                 Irqs,
                 board.spi_sck,
                 board.spi_miso,
@@ -518,7 +643,7 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         {
             drop(board.usbd);
             drop((
-                board.spi3,
+                board.sd_spi,
                 board.spi_sck,
                 board.spi_miso,
                 board.spi_mosi,
@@ -547,13 +672,14 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         spawner.spawn(unwrap!(button::usb_only_button_task(button)));
     } else {
         drop(board.usbd);
+        disable_usbd_after_bootloader();
         #[cfg(feature = "i2c-spi")]
         {
             let mut sd_spi_config = spim::Config::default();
             sd_spi_config.frequency = SD_SPI_INIT_FREQ;
             sd_spi_config.orc = 0xFF;
             let sd_spi = spim::Spim::new(
-                board.spi3,
+                board.sd_spi,
                 Irqs,
                 board.spi_sck,
                 board.spi_miso,
@@ -561,13 +687,17 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
                 sd_spi_config.clone(),
             );
             let sd_cs = Output::new(board.spi_cs, Level::High, OutputDrive::Standard);
-            if !storage::init_sd_logger(sd_spi, sd_cs, sd_spi_config, SD_SPI_RUN_FREQ) {
+            let sd_ok = {
+                let _diag = diag::DiagScope::enter(diag::BOOT_SD);
+                storage::init_sd_logger(sd_spi, sd_cs, sd_spi_config, SD_SPI_RUN_FREQ)
+            };
+            if !sd_ok {
                 defmt::warn!("SD logger init failed");
             }
         }
         #[cfg(not(feature = "i2c-spi"))]
         drop((
-            board.spi3,
+            board.sd_spi,
             board.spi_sck,
             board.spi_miso,
             board.spi_mosi,
@@ -575,7 +705,10 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         ));
 
         #[cfg(feature = "ble")]
-        init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
+        {
+            let _diag = diag::AsyncDiagScope::enter(diag::BOOT_BLE);
+            init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
+        }
         // No BLE stack in this build: the RNG peripheral and the SDC/MPSL resource
         // bundles do not exist, so there is nothing to hand over.
         #[cfg(not(feature = "ble"))]
@@ -633,9 +766,7 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
 
 #[cfg(feature = "board-v2")]
 async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
-    // Explicitly disable USBD peripheral & pull-up after UF2 bootloader handoff (design-v2.1 §5.18)
-    nrf_pac::USBD.usbpullup().write(|w| w.set_connect(false));
-    nrf_pac::USBD.enable().write(|w| w.set_enable(false));
+    disable_usbd_after_bootloader();
 
     let mut board = board::Board::new(p);
     board::configure_safe_boot_pins(&mut board);
@@ -643,6 +774,8 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
 
     let _led = Output::new(board.led, Level::Low, OutputDrive::Standard);
     power::init(board.v3v3_sw_en, audit_pins);
+
+    start_watchdog(&spawner, board.wdt);
 
     // Sample V_BAT before LittleFS mount so <2.75V write-lock protects W25Q128 at boot
     battery::sample_boot_battery(&mut board.saadc, &mut board.bat_adc).await;

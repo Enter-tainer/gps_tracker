@@ -57,6 +57,9 @@ pub struct Board {
     pub bat_adc: Peri<'static, peripherals::P0_31>,
     pub saadc: Peri<'static, peripherals::SAADC>,
 
+    // Hardware Watchdog
+    pub wdt: Peri<'static, peripherals::WDT>,
+
     // BLE / MPSL resources. Absent when the `ble` feature is off (simulator build),
     // because MPSL and SDC are not linked in at all.
     #[cfg(feature = "ble")]
@@ -107,6 +110,7 @@ impl Board {
             unused_p0_09: p.P0_09,
             bat_adc: p.P0_31,
             saadc: p.SAADC,
+            wdt: p.WDT,
             #[cfg(feature = "ble")]
             rng: p.RNG,
             #[cfg(feature = "ble")]

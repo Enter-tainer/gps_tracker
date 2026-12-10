@@ -28,6 +28,9 @@ impl MotionFilter {
     pub const STILL_COUNT_THRESHOLD: u16 = 120; // ~6 s at 50 ms
     pub const MOVE_COUNT_THRESHOLD: u16 = 8;
     pub const PLANAR_MOVE_COUNT_THRESHOLD: u16 = 20;
+    pub const STILL_ENTER_THRESHOLD_G: f32 = 0.040;
+    pub const MOVE_EXIT_THRESHOLD_G: f32 = 0.080;
+    pub const PLANAR_MOVE_THRESHOLD_G: f32 = 0.032;
     pub const FREEFALL_THRESHOLD_G: f32 = 0.45;
     pub const FREEFALL_MIN_SAMPLES: u8 = 2;
     pub const FREEFALL_COOLDOWN_SAMPLES: u8 = 40; // ~2 s at 50 ms
@@ -114,34 +117,39 @@ impl MotionFilter {
         self.e_ema = self.e_ema * 0.85 + energy * 0.15;
         self.planar_ema = self.planar_ema * 0.85 + planar * 0.15;
 
-        let active_now = self.e_ema > 0.045;
-        let planar_active = self.planar_ema > 0.032;
-
-        if active_now {
-            self.move_cnt = self.move_cnt.saturating_add(1);
-            self.still_cnt = 0;
+        if self.moving {
+            if self.e_ema < Self::STILL_ENTER_THRESHOLD_G {
+                self.still_cnt = self.still_cnt.saturating_add(1);
+            } else {
+                self.still_cnt = 0;
+            }
+            if self.still_cnt >= Self::STILL_COUNT_THRESHOLD {
+                self.moving = false;
+                self.still_cnt = 0;
+                self.move_cnt = 0;
+                self.planar_move_cnt = 0;
+                return MotionEvent::StoppedMoving;
+            }
         } else {
-            self.move_cnt = 0;
-            self.still_cnt = self.still_cnt.saturating_add(1);
-        }
-
-        if planar_active {
-            self.planar_move_cnt = self.planar_move_cnt.saturating_add(1);
-        } else {
-            self.planar_move_cnt = 0;
-        }
-
-        if !self.moving
-            && (self.move_cnt >= Self::MOVE_COUNT_THRESHOLD
-                || self.planar_move_cnt >= Self::PLANAR_MOVE_COUNT_THRESHOLD)
-        {
-            self.moving = true;
-            return MotionEvent::StartedMoving;
-        }
-
-        if self.moving && self.still_cnt >= Self::STILL_COUNT_THRESHOLD {
-            self.moving = false;
-            return MotionEvent::StoppedMoving;
+            if self.e_ema > Self::MOVE_EXIT_THRESHOLD_G {
+                self.move_cnt = self.move_cnt.saturating_add(1);
+            } else {
+                self.move_cnt = 0;
+            }
+            if self.planar_ema > Self::PLANAR_MOVE_THRESHOLD_G {
+                self.planar_move_cnt = self.planar_move_cnt.saturating_add(1);
+            } else {
+                self.planar_move_cnt = 0;
+            }
+            if self.move_cnt >= Self::MOVE_COUNT_THRESHOLD
+                || self.planar_move_cnt >= Self::PLANAR_MOVE_COUNT_THRESHOLD
+            {
+                self.moving = true;
+                self.still_cnt = 0;
+                self.move_cnt = 0;
+                self.planar_move_cnt = 0;
+                return MotionEvent::StartedMoving;
+            }
         }
 
         MotionEvent::None
