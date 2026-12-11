@@ -72,6 +72,9 @@ pub mod bits {
     pub const WAKE_UP_SINGLE_DOUBLE_TAP: u8 = 0x80;
     pub const WAKE_UP_SLEEP_ON: u8 = 0x40;
 
+    // CTRL6
+    pub const CTRL6_FDS: u8 = 0x08; // High-pass filter path (strips 1g DC gravity for Wake-Up)
+
     // CTRL7
     pub const CTRL7_INTERRUPTS_ENABLE: u8 = 0x20;
 
@@ -172,16 +175,75 @@ impl<I2C: I2c> Lis2dw12<I2C> {
         // FREE_FALL: FF_DUR=6 (~15ms at 400Hz), FF_THS=3 (~312 mg)
         self.write_reg(reg::FREE_FALL, (6 << 3) | 3).await?;
 
-        // Route events to INT1 only (INT2 unused while LIR=1)
+        // Route Double-Tap + Free-fall to INT1 in active mode (do NOT route INT1_WU while
+        // CTRL6.FDS=0 LPF is active for raw 1g XYZ polling, otherwise 1g gravity fires INT1_WU
+        // continuously at 400 Hz; active motion is tracked by 20 Hz MotionFilter polling).
         self.write_reg(
             reg::CTRL4_INT1_PAD_CTRL,
-            bits::INT1_WU | bits::INT1_FF | bits::INT1_TAP,
+            bits::INT1_FF | bits::INT1_TAP,
         )
         .await?;
         self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
         // Master interrupt enable
         self.write_reg(reg::CTRL7, bits::CTRL7_INTERRUPTS_ENABLE)
             .await?;
+        Ok(())
+    }
+
+    /// Ultra-low-power sleep mode: 25 Hz Low-Power Mode 1 (~3.0 uA typ) with `CTRL6.FDS = 1`
+    /// (high-pass filter strips static 1 g gravity from Wake-up while Free-fall still monitors LPF1).
+    ///
+    /// Keeps `CTRL4_INT1_PAD_CTRL = 0x00` initially so HPF settling transients do not assert `INT1`;
+    /// call [`Self::arm_sleep_int1`] after waiting for HPF stabilization (~450 ms at 25 Hz).
+    #[allow(dead_code)]
+    pub async fn configure_sleep_interrupts(&mut self) -> Result<(), I2C::Error> {
+        // Mask INT1 routing before switching ODR/filter path (ST AN5038)
+        self.write_reg(reg::CTRL4_INT1_PAD_CTRL, 0x00).await?;
+        self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
+        self.write_reg(reg::CTRL2, bits::CTRL2_BDU | bits::CTRL2_IF_ADD_INC)
+            .await?;
+        // 25 Hz, LP Mode 1 (12-bit)
+        self.write_reg(
+            reg::CTRL1,
+            bits::ODR_25HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT,
+        )
+        .await?;
+        self.write_reg(reg::CTRL3, bits::CTRL3_LIR).await?;
+        // CTRL6: ±2g full scale + FDS=1 (high-pass filter strips static 1g DC gravity for WU)
+        self.write_reg(reg::CTRL6, bits::CTRL6_FDS).await?;
+        // WAKE_UP_THS: DOUBLE_TAP=0, WK_THS=5 (~156 mg — ignores table/probe micro-vibration)
+        self.write_reg(reg::WAKE_UP_THS, 5).await?;
+        // WAKE_UP_DUR: WAKE_DUR=1 (bit 5 -> 2 consecutive samples = 80 ms @ 25 Hz)
+        self.write_reg(reg::WAKE_UP_DUR, 0x20).await?;
+        // Disable tap recognition axes in sleep
+        self.write_reg(reg::TAP_THS_X, 0x00).await?;
+        self.write_reg(reg::TAP_THS_Y, 0x00).await?;
+        self.write_reg(reg::TAP_THS_Z, 0x00).await?;
+        // FREE_FALL: FF_DUR=3 (~120ms at 25Hz), FF_THS=3 (~312 mg)
+        self.write_reg(reg::FREE_FALL, (3 << 3) | 3).await?;
+        // Master interrupt enable (HPF runs while pad routing stays masked until settled)
+        self.write_reg(reg::CTRL7, bits::CTRL7_INTERRUPTS_ENABLE)
+            .await?;
+        Ok(())
+    }
+
+    /// Clear post-settling interrupt latches and route `Wake-up + Free-fall` to `INT1`.
+    #[allow(dead_code)]
+    pub async fn arm_sleep_int1(&mut self) -> Result<ImuInterrupts, I2C::Error> {
+        let cleared = self.read_interrupt_sources().await?;
+        self.write_reg(reg::CTRL4_INT1_PAD_CTRL, bits::INT1_WU | bits::INT1_FF)
+            .await?;
+        let _ = self.read_interrupt_sources().await?;
+        Ok(cleared)
+    }
+
+    /// Put `LIS2DW12` into full Power-Down (~50 nA) with interrupts disabled.
+    #[allow(dead_code)]
+    pub async fn power_down(&mut self) -> Result<(), I2C::Error> {
+        self.write_reg(reg::CTRL7, 0x00).await?;
+        self.write_reg(reg::CTRL4_INT1_PAD_CTRL, 0x00).await?;
+        self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
+        self.write_reg(reg::CTRL1, 0x00).await?;
         Ok(())
     }
 

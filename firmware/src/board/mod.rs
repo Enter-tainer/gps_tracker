@@ -182,15 +182,48 @@ pub fn release_v2_gps_pins_hi_z(gps: &mut SwGpsPeripherals) {
 }
 
 #[cfg(feature = "board-v2")]
+const TWIM0_POWER_REG: usize = 0x4000_3FFC;
+#[cfg(feature = "board-v2")]
+const TWIM1_POWER_REG: usize = 0x4000_4FFC;
+#[cfg(feature = "board-v2")]
+const SPIM2_POWER_REG: usize = 0x4002_3FFC;
+
+/// Power-cycle an nRF52840 EasyDMA peripheral (`0x...FFC = 0; read; 1`) after disabling it
+/// to clear internal EasyDMA/HFCLK latches (Nordic Errata 89).
+#[cfg(feature = "board-v2")]
+#[inline]
+pub fn power_cycle_easydma_reg(power_reg_addr: usize) {
+    #[cfg(not(feature = "sim"))]
+    unsafe {
+        let reg = power_reg_addr as *mut u32;
+        core::ptr::write_volatile(reg, 0);
+        let _ = core::ptr::read_volatile(reg);
+        core::ptr::write_volatile(reg, 1);
+    }
+    #[cfg(feature = "sim")]
+    let _ = power_reg_addr;
+}
+
+#[cfg(feature = "board-v2")]
+pub fn power_cycle_twim0() {
+    power_cycle_easydma_reg(TWIM0_POWER_REG);
+}
+
+#[cfg(feature = "board-v2")]
 pub fn release_v2_oled_pins_hi_z(oled: &mut SwOledPeripherals) {
+    power_cycle_easydma_reg(TWIM1_POWER_REG);
     set_pin_hi_z(&mut oled.sda);
     set_pin_hi_z(&mut oled.scl);
 }
 
 #[cfg(feature = "board-v2")]
 pub fn release_v2_flash_pins_hi_z(flash: &mut AonFlashPeripherals) {
-    set_pin_hi_z(&mut flash.sck);
-    set_pin_hi_z(&mut flash.mosi);
+    power_cycle_easydma_reg(SPIM2_POWER_REG);
+    // W25Q128JV sits on always-on 3.3V_AON with no external pull-ups/downs on CLK/DI.
+    // Leaving SCK (P0.17) and MOSI (P0.20) Hi-Z lets its CMOS input buffers drift to mid-rail
+    // and leak ~110-160 uA (W25Q128JV DS §9.4 ICC2 requires /CS = VCC and VIN = GND or VCC).
+    set_pin_output_low(&mut flash.sck);
+    set_pin_output_low(&mut flash.mosi);
     set_pin_hi_z(&mut flash.miso);
     set_pin_hi_z(&mut flash.cs); // R10 10kOhm external pull-up holds /CS HIGH
 }

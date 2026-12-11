@@ -17,6 +17,11 @@ name = "w25q128-health"
 path = "src/bin/w25q128_health.rs"
 required-features = ["board-v2", "sim"]
 
+[[bin]]
+name = "power-breakdown"
+path = "src/bin/power_breakdown.rs"
+required-features = ["board-v2", "ble"]
+
 [dependencies]
 # --- Embassy 核心 ---
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }

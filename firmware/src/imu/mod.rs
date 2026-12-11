@@ -3,6 +3,10 @@ pub mod filter;
 pub mod lis2dw12;
 
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "board-v2")]
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+#[cfg(feature = "board-v2")]
+use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 
 use crate::gnss;
@@ -10,9 +14,17 @@ use crate::system_info::SYSTEM_INFO;
 use filter::{MotionEvent, MotionFilter};
 
 static GPS_SLEEPING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "board-v2")]
+static GPS_SLEEP_CHANGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn set_gps_sleeping(sleeping: bool) {
-    GPS_SLEEPING.store(sleeping, Ordering::Relaxed);
+    let prev = GPS_SLEEPING.swap(sleeping, Ordering::AcqRel);
+    #[cfg(feature = "board-v2")]
+    if prev != sleeping {
+        GPS_SLEEP_CHANGE.signal(());
+    }
+    #[cfg(not(feature = "board-v2"))]
+    let _ = prev;
 }
 
 #[cfg(feature = "board-v2")]
@@ -100,7 +112,7 @@ mod v2_imu {
     use crate::board::{self, AonImuPeripherals};
     use crate::display;
     use crate::Irqs;
-    use embassy_futures::select::{select, Either};
+    use embassy_futures::select::{select, select3, Either3};
     use embassy_nrf::gpio::{Input, Pull};
     use embassy_nrf::twim;
     use embassy_time::{Duration, Instant};
@@ -125,6 +137,7 @@ mod v2_imu {
     }
 
     fn park_imu_pins_hi_z(imu_p: &mut AonImuPeripherals) {
+        board::power_cycle_twim0();
         board::set_pin_hi_z(&mut imu_p.sda);
         board::set_pin_hi_z(&mut imu_p.scl);
         board::set_pin_hi_z(&mut imu_p.int1);
@@ -180,119 +193,193 @@ mod v2_imu {
             }
         };
 
-        let twi = twim::Twim::new(
-            imu_p.twi,
-            Irqs,
-            imu_p.sda,
-            imu_p.scl,
-            imu_twim_config(),
-            &mut tx_buf,
-        );
         let mut int1 = Input::new(imu_p.int1, Pull::None);
         let _int2 = imu_p.int2; // Keep INT2 unused & disconnected when LIR=1
 
+        let mut twi_p = imu_p.twi;
+        let mut sda_p = imu_p.sda;
+        let mut scl_p = imu_p.scl;
         let mut filter = MotionFilter::new();
 
-        let mut dev = Lis2dw12::new(twi, addr);
-        let _ = dev.soft_reset().await;
-        Timer::after_millis(5).await;
-        if let Err(e) = dev.configure_low_power_interrupts().await {
-            defmt::warn!("LIS2DW12 init error: {:?}", defmt::Debug2Format(&e));
+        // Initial reset, active interrupt config, and boot temperature read.
+        {
+            let twi = twim::Twim::new(
+                twi_p.reborrow(),
+                Irqs,
+                sda_p.reborrow(),
+                scl_p.reborrow(),
+                imu_twim_config(),
+                &mut tx_buf,
+            );
+            let mut dev = Lis2dw12::new(twi, addr);
+            let _ = dev.soft_reset().await;
+            Timer::after_millis(5).await;
+            if let Err(e) = dev.configure_low_power_interrupts().await {
+                defmt::warn!("LIS2DW12 init error: {:?}", defmt::Debug2Format(&e));
+            }
+            let _ = dev.read_interrupt_sources().await;
+            if let Ok(temp_c) = dev.read_temperature_c().await {
+                let mut info = SYSTEM_INFO.lock().await;
+                info.temperature_c = temp_c;
+            }
         }
-        let _ = dev.read_interrupt_sources().await;
-        if let Ok(temp_c) = dev.read_temperature_c().await {
-            let mut info = SYSTEM_INFO.lock().await;
-            info.temperature_c = temp_c;
-        }
+        board::power_cycle_twim0();
+        board::set_pin_hi_z(&mut sda_p);
+        board::set_pin_hi_z(&mut scl_p);
 
         let mut temp_div: u16 = 0;
-        let mut was_sleeping = false;
-        let mut next_sample_at = Instant::now();
 
         loop {
-            let sleeping = is_gps_sleeping();
-            if sleeping {
-                if !was_sleeping {
-                    // Clear any stale latch once before waiting on INT1.
-                    let _ = dev.read_interrupt_sources().await;
-                    was_sleeping = true;
-                }
-                match select(int1.wait_for_high(), Timer::after_secs(60)).await {
-                    Either::First(_) => {
-                        if let Ok(src) = dev.read_interrupt_sources().await {
-                            if src.freefall {
-                                defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
-                                ble::request_fast_advertising();
-                            }
-                            if src.double_tap {
-                                defmt::info!("LIS2DW12 double-tap -> wake display + GPS sniff");
-                                display::wake_from_imu();
-                                gnss::trigger_user_wake().await;
-                            }
-                            if src.wakeup {
-                                filter.force_moving(true);
-                                gnss::set_motion(true);
-                                let mut info = SYSTEM_INFO.lock().await;
-                                info.is_stationary = false;
-                            }
-                        }
-                        // Cooldown prevents tight busy-loop under continuous vibration or low-batt lock.
-                        Timer::after_millis(250).await;
+            if is_gps_sleeping() {
+                // Switch LIS2DW12 to 25 Hz LP1 (Wake-up + Free-fall, no double-tap) and drop TWIM0
+                // completely + Errata 89 power-cycle so TWIM0 draws 0 uA during sleep.
+                {
+                    let twi = twim::Twim::new(
+                        twi_p.reborrow(),
+                        Irqs,
+                        sda_p.reborrow(),
+                        scl_p.reborrow(),
+                        imu_twim_config(),
+                        &mut tx_buf,
+                    );
+                    let mut dev = Lis2dw12::new(twi, addr);
+                    if let Err(e) = dev.configure_sleep_interrupts().await {
+                        defmt::warn!("LIS2DW12 sleep cfg error: {:?}", defmt::Debug2Format(&e));
                     }
-                    Either::Second(_) => {}
+                    // Wait ~450 ms (> 11 samples at 25 Hz) so the HPF step response settles
+                    // after switching 400 Hz LPF -> 25 Hz HPF, then clear latches and arm INT1.
+                    Timer::after_millis(450).await;
+                    if let Ok(cleared) = dev.arm_sleep_int1().await {
+                        defmt::debug!(
+                            "LIS2DW12 sleep armed: cleared=0x{:02x} int1_high={}",
+                            cleared.raw_all_int_src,
+                            int1.is_high()
+                        );
+                    }
+                }
+                board::power_cycle_twim0();
+                board::set_pin_hi_z(&mut sda_p);
+                board::set_pin_hi_z(&mut scl_p);
+
+                while is_gps_sleeping() {
+                    GPS_SLEEP_CHANGE.reset();
+                    if !is_gps_sleeping() {
+                        break;
+                    }
+                    match select3(
+                        int1.wait_for_high(),
+                        GPS_SLEEP_CHANGE.wait(),
+                        Timer::after_secs(60),
+                    )
+                    .await
+                    {
+                        Either3::First(_) => {
+                            let src_res = {
+                                let twi = twim::Twim::new(
+                                    twi_p.reborrow(),
+                                    Irqs,
+                                    sda_p.reborrow(),
+                                    scl_p.reborrow(),
+                                    imu_twim_config(),
+                                    &mut tx_buf,
+                                );
+                                let mut dev = Lis2dw12::new(twi, addr);
+                                dev.read_interrupt_sources().await
+                            };
+                            board::power_cycle_twim0();
+                            board::set_pin_hi_z(&mut sda_p);
+                            board::set_pin_hi_z(&mut scl_p);
+
+                            if let Ok(src) = src_res {
+                                if src.freefall {
+                                    defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
+                                    ble::request_fast_advertising();
+                                }
+                                if src.wakeup {
+                                    defmt::info!("LIS2DW12 wakeup IRQ -> motion active");
+                                    filter.force_moving(true);
+                                    gnss::set_motion(true);
+                                    let mut info = SYSTEM_INFO.lock().await;
+                                    info.is_stationary = false;
+                                }
+                            }
+                            // Cooldown prevents tight busy-loop under continuous vibration or low-batt lock.
+                            Timer::after_millis(250).await;
+                        }
+                        Either3::Second(()) | Either3::Third(()) => {}
+                    }
                 }
                 continue;
             }
 
-            if was_sleeping {
-                was_sleeping = false;
-                next_sample_at = Instant::now();
-            }
+            // Active GPS session: keep TWIM0 open for 20 Hz polling and run LIS2DW12 at 400 Hz LP1
+            // (Wake-up + Double-tap + Free-fall). Drop & power-cycle TWIM0 as soon as GPS sleeps.
+            {
+                let twi = twim::Twim::new(
+                    twi_p.reborrow(),
+                    Irqs,
+                    sda_p.reborrow(),
+                    scl_p.reborrow(),
+                    imu_twim_config(),
+                    &mut tx_buf,
+                );
+                let mut dev = Lis2dw12::new(twi, addr);
+                if let Err(e) = dev.configure_low_power_interrupts().await {
+                    defmt::warn!("LIS2DW12 active cfg error: {:?}", defmt::Debug2Format(&e));
+                }
+                let _ = dev.read_interrupt_sources().await;
+                let mut next_sample_at = Instant::now();
 
-            if int1.is_high() {
-                if let Ok(src) = dev.read_interrupt_sources().await {
-                    if src.double_tap {
-                        display::wake_from_imu();
-                        gnss::trigger_user_wake().await;
+                while !is_gps_sleeping() {
+                    if int1.is_high() {
+                        if let Ok(src) = dev.read_interrupt_sources().await {
+                            if src.double_tap {
+                                display::wake_from_imu();
+                                gnss::trigger_user_wake().await;
+                            }
+                            if src.freefall {
+                                ble::request_fast_advertising();
+                            }
+                        }
                     }
-                    if src.freefall {
-                        ble::request_fast_advertising();
+
+                    let now = Instant::now();
+                    if now >= next_sample_at {
+                        next_sample_at = now + Duration::from_millis(50);
+                        if let Ok(s) = dev.read_accel_g().await {
+                            let event = filter.update(s.x_g, s.y_g, s.z_g);
+                            gnss::set_motion(filter.is_moving());
+                            match event {
+                                MotionEvent::StartedMoving => {
+                                    let mut info = SYSTEM_INFO.lock().await;
+                                    info.is_stationary = false;
+                                }
+                                MotionEvent::StoppedMoving => {
+                                    let mut info = SYSTEM_INFO.lock().await;
+                                    info.is_stationary = true;
+                                }
+                                MotionEvent::FreefallDetected => {
+                                    ble::request_fast_advertising();
+                                }
+                                MotionEvent::None => {}
+                            }
+                        }
+
+                        temp_div = temp_div.wrapping_add(1);
+                        if temp_div % 200 == 0 {
+                            if let Ok(temp_c) = dev.read_temperature_c().await {
+                                let mut info = SYSTEM_INFO.lock().await;
+                                info.temperature_c = temp_c;
+                            }
+                        }
                     }
+
+                    let _ = select(int1.wait_for_high(), Timer::at(next_sample_at)).await;
                 }
             }
-
-            let now = Instant::now();
-            if now >= next_sample_at {
-                next_sample_at = now + Duration::from_millis(50);
-                if let Ok(s) = dev.read_accel_g().await {
-                    let event = filter.update(s.x_g, s.y_g, s.z_g);
-                    gnss::set_motion(filter.is_moving());
-                    match event {
-                        MotionEvent::StartedMoving => {
-                            let mut info = SYSTEM_INFO.lock().await;
-                            info.is_stationary = false;
-                        }
-                        MotionEvent::StoppedMoving => {
-                            let mut info = SYSTEM_INFO.lock().await;
-                            info.is_stationary = true;
-                        }
-                        MotionEvent::FreefallDetected => {
-                            ble::request_fast_advertising();
-                        }
-                        MotionEvent::None => {}
-                    }
-                }
-
-                temp_div = temp_div.wrapping_add(1);
-                if temp_div % 200 == 0 {
-                    if let Ok(temp_c) = dev.read_temperature_c().await {
-                        let mut info = SYSTEM_INFO.lock().await;
-                        info.temperature_c = temp_c;
-                    }
-                }
-            }
-
-            let _ = select(int1.wait_for_high(), Timer::at(next_sample_at)).await;
+            board::power_cycle_twim0();
+            board::set_pin_hi_z(&mut sda_p);
+            board::set_pin_hi_z(&mut scl_p);
         }
     }
 }

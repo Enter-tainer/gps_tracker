@@ -685,7 +685,30 @@ fn test_lis2dw12_mock_and_motion_filter() {
     let ctrl3 = pollster::block_on(dev.read_reg(reg::CTRL3)).unwrap();
     assert_eq!(ctrl3, bits::CTRL3_LIR);
     let ctrl4 = pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap();
-    assert_eq!(ctrl4, bits::INT1_WU | bits::INT1_FF | bits::INT1_TAP);
+    assert_eq!(ctrl4, bits::INT1_FF | bits::INT1_TAP);
+
+    // Sleep mode must enable CTRL6.FDS (HPF) to strip static 1g gravity from Wake-up
+    // and route WU + FF (no double-tap) at 25 Hz LP1.
+    pollster::block_on(dev.configure_sleep_interrupts()).unwrap();
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL1)).unwrap(),
+        bits::ODR_25HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT
+    );
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL6)).unwrap(),
+        bits::CTRL6_FDS
+    );
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap(),
+        0x00
+    );
+    let _ = pollster::block_on(dev.arm_sleep_int1()).unwrap();
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap(),
+        bits::INT1_WU | bits::INT1_FF
+    );
+    // Restore active mode for remaining mock assertions below
+    pollster::block_on(dev.configure_low_power_interrupts()).unwrap();
     let ctrl5 = pollster::block_on(dev.read_reg(reg::CTRL5_INT2_PAD_CTRL)).unwrap();
     assert_eq!(ctrl5, 0x00);
     let ctrl7 = pollster::block_on(dev.read_reg(reg::CTRL7)).unwrap();
