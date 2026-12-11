@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use bt_hci::cmd::le::LeSetExtAdvEnable;
 use bt_hci::param::{AddrKind, BdAddr};
 use embassy_executor::task;
-use embassy_futures::select::{select3, Either3};
+use embassy_futures::select::{select, select3, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel;
@@ -220,14 +220,22 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
-        let conn = match select3(advertiser.accept(), BLE_RECONFIG_SIGNAL.wait(), deadline_fut).await
-        {
-            Either3::First(Ok(conn)) => conn,
-            Either3::First(Err(err)) => {
+        // Stop advertising BEFORE dropping `advertiser.accept()` on reconfigure/timeout so a
+        // peer connecting during the same millisecond can never be orphaned in `ConnectionManager`
+        // (which permanently leaks the single `peripheral_count(1)` slot with HCI 0x0D).
+        let stop_fut = async {
+            let _ = select(BLE_RECONFIG_SIGNAL.wait(), deadline_fut).await;
+            let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
+            Timer::after_millis(25).await;
+        };
+
+        let conn = match select(advertiser.accept(), stop_fut).await {
+            Either::First(Ok(conn)) => conn,
+            Either::First(Err(err)) => {
                 defmt::warn!("BLE accept error: {:?}", err);
                 continue;
             }
-            Either3::Second(()) | Either3::Third(()) => continue,
+            Either::Second(()) => continue,
         };
 
         defmt::info!("BLE client connected");

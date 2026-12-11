@@ -66,7 +66,7 @@ const SLEEP_POST_ACK_SETTLE_MS: u64 = 50;
 #[cfg(not(feature = "sim"))]
 const SLEEP_RETRY_DELAY_MS: u64 = 100;
 #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-const LC76G_POST_RESET_QUIET_MS: u64 = 50;
+const LC76G_POST_RESET_QUIET_MS: u64 = 250;
 const LC76G_BOOT_WAIT_TIMEOUT_MS: u64 = 1_200;
 
 #[derive(Clone, Copy, Debug)]
@@ -344,23 +344,36 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
             let mut read_buf = [0u8; 128];
 
-            // LC76G(PA): probe target baud (921600) first; if no valid NMEA arrives,
-            // fall back to 115200, configure $PAIR864 + $PAIR513 + reset once, and verify 921600.
+            // LC76G(PA): probe target baud (921600) first with an active $PQTMVERNO ping and a
+            // generous window (Flash EPO loads can delay the first 1 Hz NMEA tick past 600 ms).
+            // Only perform the one-time 115200 -> 921600 upgrade if 115200 actually responds.
             #[cfg(all(not(feature = "sim"), feature = "board-v2", feature = "gps-lc76g-pa"))]
             if proto.caps().uses_pair_cmds {
                 if proto.caps().target_baud != proto.caps().default_baud {
-                    let probe_ok = wait_for_valid_nmea(
+                    let mut probe_ok = wait_for_valid_nmea(
                         &mut uart,
                         &mut line_buf,
                         &mut gsv_tracker,
                         &mut fix_tracker,
-                        600,
+                        450,
                     )
                     .await;
                     if !probe_ok {
+                        uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                        probe_ok = wait_for_valid_nmea(
+                            &mut uart,
+                            &mut line_buf,
+                            &mut gsv_tracker,
+                            &mut fix_tracker,
+                            1_400,
+                        )
+                        .await;
+                    }
+                    if !probe_ok {
                         uart.set_baudrate(proto.caps().default_baud);
                         line_buf.reset();
-                        let _ = wait_for_valid_nmea(
+                        uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                        let alive_115200 = wait_for_valid_nmea(
                             &mut uart,
                             &mut line_buf,
                             &mut gsv_tracker,
@@ -368,50 +381,69 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             LC76G_BOOT_WAIT_TIMEOUT_MS,
                         )
                         .await;
-                        let mut cmd_buf = [0u8; 32];
-                        if let Some(len) =
-                            epo_frame::format_pair864_baud(proto.caps().target_baud, &mut cmd_buf)
-                        {
-                            let ack = agnss_lc76g::send_pair_and_wait_ack(
+                        if alive_115200 {
+                            let mut cmd_buf = [0u8; 32];
+                            if let Some(len) =
+                                epo_frame::format_pair864_baud(proto.caps().target_baud, &mut cmd_buf)
+                            {
+                                let ack = agnss_lc76g::send_pair_and_wait_ack(
+                                    &mut uart,
+                                    &mut line_buf,
+                                    &cmd_buf[..len],
+                                    864,
+                                    350,
+                                )
+                                .await;
+                                defmt::info!(
+                                    "LC76G $PAIR864 baud={} ack={:?}",
+                                    proto.caps().target_baud,
+                                    ack
+                                );
+                            }
+                            if let Some(len) = epo_frame::format_pair513_save_cfg(&mut cmd_buf) {
+                                let ack = agnss_lc76g::send_pair_and_wait_ack(
+                                    &mut uart,
+                                    &mut line_buf,
+                                    &cmd_buf[..len],
+                                    513,
+                                    350,
+                                )
+                                .await;
+                                defmt::info!("LC76G $PAIR513 save cfg ack={:?}", ack);
+                            }
+                            lc76g_pa::pulse_reset_pin(&mut hw.rst_n).await;
+                            Timer::after_millis(LC76G_POST_RESET_QUIET_MS).await;
+                            uart.set_baudrate(proto.caps().target_baud);
+                            line_buf.reset();
+                            let mut upgraded = wait_for_valid_nmea(
                                 &mut uart,
                                 &mut line_buf,
-                                &cmd_buf[..len],
-                                864,
-                                350,
+                                &mut gsv_tracker,
+                                &mut fix_tracker,
+                                600,
                             )
                             .await;
-                            defmt::info!(
-                                "LC76G $PAIR864 baud={} ack={:?}",
-                                proto.caps().target_baud,
-                                ack
-                            );
-                        }
-                        if let Some(len) = epo_frame::format_pair513_save_cfg(&mut cmd_buf) {
-                            let ack = agnss_lc76g::send_pair_and_wait_ack(
-                                &mut uart,
-                                &mut line_buf,
-                                &cmd_buf[..len],
-                                513,
-                                350,
-                            )
-                            .await;
-                            defmt::info!("LC76G $PAIR513 save cfg ack={:?}", ack);
-                        }
-                        lc76g_pa::pulse_reset_pin(&mut hw.rst_n).await;
-                        Timer::after_millis(LC76G_POST_RESET_QUIET_MS).await;
-                        uart.set_baudrate(proto.caps().target_baud);
-                        line_buf.reset();
-                        if !wait_for_valid_nmea(
-                            &mut uart,
-                            &mut line_buf,
-                            &mut gsv_tracker,
-                            &mut fix_tracker,
-                            LC76G_BOOT_WAIT_TIMEOUT_MS,
-                        )
-                        .await
-                        {
-                            defmt::warn!("LC76G 921600 upgrade unconfirmed, falling back to 115200");
-                            uart.set_baudrate(proto.caps().default_baud);
+                            if !upgraded {
+                                uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                                upgraded = wait_for_valid_nmea(
+                                    &mut uart,
+                                    &mut line_buf,
+                                    &mut gsv_tracker,
+                                    &mut fix_tracker,
+                                    LC76G_BOOT_WAIT_TIMEOUT_MS,
+                                )
+                                .await;
+                            }
+                            if !upgraded {
+                                defmt::warn!("LC76G 921600 upgrade unconfirmed, falling back to 115200");
+                                uart.set_baudrate(proto.caps().default_baud);
+                                line_buf.reset();
+                            }
+                        } else {
+                            // Neither baud responded yet; keep target_baud (921600) so an already-
+                            // configured module with a slow boot isn't stranded at 115200.
+                            defmt::warn!("LC76G silent during baud probe; staying at 921600");
+                            uart.set_baudrate(proto.caps().target_baud);
                             line_buf.reset();
                         }
                     }
