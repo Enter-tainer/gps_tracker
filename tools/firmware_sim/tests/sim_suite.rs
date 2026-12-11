@@ -74,12 +74,12 @@ impl Future for HostYieldOnce {
 fn test_board_and_gnss_caps_invariants() {
     assert_eq!(V1_CAPS.revision, BoardRevision::V1);
     assert_eq!(V1_CAPS.lfclk, LfclkMode::InternalRc);
-    assert!(V1_CAPS.reg0_dcdc && !V1_CAPS.reg1_dcdc);
+    assert!(V1_CAPS.reg0_dcdc && V1_CAPS.reg1_dcdc);
     assert!(!V1_CAPS.has_sw_rail_arbitration);
 
     assert_eq!(V2_CAPS.revision, BoardRevision::V2);
     assert_eq!(V2_CAPS.lfclk, LfclkMode::ExternalXtal);
-    assert!(V2_CAPS.reg0_dcdc && !V2_CAPS.reg1_dcdc);
+    assert!(V2_CAPS.reg0_dcdc && V2_CAPS.reg1_dcdc);
     assert!(V2_CAPS.has_sw_rail_arbitration);
     assert_eq!(V2_CAPS.sw_rail_min_off_ms, 1000);
     assert_eq!(V2_CAPS.low_batt_mv, 2800);

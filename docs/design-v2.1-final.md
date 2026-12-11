@@ -98,6 +98,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 **S_gps（追踪记录）**：
 - 常规连续定位 **≈ 12~16mA**：LC76G (PA) ~10mA + MCU 活跃 2~6mA + Flash 写峰值 25mA（占空比低）+ OLED 按需（1500mAh 约 95~120h）。
 - **ALP 模式（`$PAIR732,1*21`）≈ 8~10mA**：LC76G (PA) ~5.5mA + MCU 2~4mA（1500mAh 约 150~180+h）。
+- **两级 DC/DC 均已启用**（2026-12 实机 A/B）：模块上 `NL1 = 3.3µH`（REG0，DCCH↔VDD）+ `NL3 = 15nH` / `NL4 = 10µH`（REG1，DCC↔DEC4，`NC21/NC22` 去耦）。REG1 从 LDO 切到 DC/DC 后，活跃时 MCU 那 2~6mA 可再降约 1~2mA；睡眠 µA 级不受影响。
 
 **首板验收判据**（µA 表）：
 - AON 支路 S_deep **16~18µA** 正常；**≈26µA** ⇒ Flash 停在 ICC1（没进 DPD）；**>300µA** ⇒ 有引脚被驱动低。

@@ -38,10 +38,11 @@ const REG0_DCDC: bool = true;
 
 /// REG1（VDD → core）走 DC-DC 吗？
 ///
-/// 这块板的 DCC 网络上**没有电感**（只有 U1 自己的 B3 焊盘），
-/// 所以 REG1 必须留在 LDO。主固件里那句 `POWER.dcdcen().write(set_dcdcen(true))`
-/// 打开的正是这一级，属于开错对象。
-const REG1_DCDC: bool = false;
+/// 2026-12 修正：nologo.tech ProMicro(S)=SuperMini 模块原理图上 REG1 的 DC/DC 网络是有的 ——
+/// `NL3 = 15nH` + `NL4 = 10uH` 串在 DCC/DEC4 之间，`NC21 = 1uF` / `NC22 = 47nF` 在 DEC4 去耦。
+/// 之前「DCC 网络没有电感、只有 B3 焊盘」的说法来自另一块板（位号也对不上：图上 3.3µH 是 NL1），
+/// 2026-12 实机 A/B 开 REG1 DC-DC 启动正常、可稳定跑 BLE/GPS，因此主固件已改为 `true`。
+const REG1_DCDC: bool = true;
 
 #[entry]
 fn main() -> ! {

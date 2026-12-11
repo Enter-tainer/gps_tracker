@@ -53,7 +53,7 @@ pub const V1_CAPS: BoardCaps = BoardCaps {
     revision: BoardRevision::V1,
     lfclk: LfclkMode::InternalRc,
     reg0_dcdc: true,
-    reg1_dcdc: false,
+    reg1_dcdc: true,
     has_sw_rail_arbitration: false,
     sw_rail_min_off_ms: 0,
     oled_discharge_ms: 0,
@@ -71,7 +71,10 @@ pub const V2_CAPS: BoardCaps = BoardCaps {
     revision: BoardRevision::V2,
     lfclk: LfclkMode::ExternalXtal,
     reg0_dcdc: true,
-    reg1_dcdc: false,
+    // ProMicro (SuperMini) module schematic: NL1 = 3.3uH on DCCH (REG0) and NL3 = 15nH + NL4 = 10uH
+    // in series on the DCC/DEC4 side (REG1) with NC21 = 1uF + NC22 = 47nF on DEC4 -> both DC/DC
+    // networks are populated (the earlier "REG1 has no inductor" note came from a different board).
+    reg1_dcdc: true,
     has_sw_rail_arbitration: true,
     // LC76G HW Design §3.5: VCC must stay < 100 mV for >= 1 s between power cycles
     sw_rail_min_off_ms: 1000,

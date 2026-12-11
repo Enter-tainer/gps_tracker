@@ -567,7 +567,8 @@ async fn main(spawner: Spawner) {
         interrupt::SPI2.set_priority(Priority::P3);
     }
 
-    // ProMicro High-Voltage mode: REG0 has 3.3uH L3 (DCDC ON), REG1 has no inductor (LDO ONLY)
+    // ProMicro High-Voltage mode: REG0 has 3.3uH (NL1, DCCH↔VDD) and REG1 has 15nH + 10uH
+    // (NL3/NL4, DCC↔DEC4) — both DC/DC networks are populated on the module.
     nrf_pac::POWER
         .dcdcen0()
         .write(|w| w.set_dcdcen(BOARD_CAPS.reg0_dcdc));
