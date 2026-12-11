@@ -17,20 +17,25 @@ use super::agnss::{
 };
 use super::epo_codec::EpocV1Decoder;
 use super::epo_frame::{
-    format_pair002_power_on, format_pair003_power_off, format_pair470_query, format_pair472_erase,
-    format_pair590_utc, format_pair600_pos, parse_pair470, verify_pair470_against_sent,
-    EpoConstellation, EpoRunFramer, Pair470Status, DEFAULT_RECORDS_PER_DATA_FRAME,
-    EPO_INTER_FRAME_PACING_US, EPO_RECORD_BYTES, MAX_EPO_BUNDLE_BYTES,
+    build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
+    flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
+    format_pair470_query, format_pair472_erase, format_pair590_utc, format_pair600_pos,
+    parse_pair470, plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record,
+    verify_pair470_against_sent, BinaryAckParser, EpoConstellation, Pair470Status,
+    EPO_RECORD_BYTES, MAX_EPO_BUNDLE_BYTES, MAX_EPO_FRAME_BYTES, MSG_ID_EPO_DATA, MSG_ID_EPO_END,
+    MSG_ID_EPO_START,
 };
 use super::nmea_stream::{parse_pair_ack, NmeaLineBuffer};
 use crate::storage;
 
 const EPO_STAGE_BUF_BYTES: usize = 4096;
 const EPO_READ_CHUNK_BYTES: usize = 30 * EPO_RECORD_BYTES; // 2160 B
-const EPO_STREAM_TIMEOUT_SECS: u64 = 120;
+const EPO_STREAM_TIMEOUT_SECS: u64 = 180;
 const PAIR472_ERASE_TIMEOUT_MS: u64 = 2_000;
 const PAIR470_QUERY_TIMEOUT_MS: u64 = 500;
 const PAIR_CMD_TIMEOUT_MS: u64 = 350;
+const BINARY_CTRL_ACK_TIMEOUT_MS: u64 = 1_000;
+const BINARY_DATA_ACK_TIMEOUT_MS: u64 = 500;
 
 pub(super) trait EpoUart {
     async fn write_all(&mut self, buf: &[u8]);
@@ -75,59 +80,15 @@ impl EpoStageBuf {
 
 struct EpoInjectScratch {
     read_buf: [u8; EPO_READ_CHUNK_BYTES],
-    framer: EpoRunFramer,
+    frame_buf: [u8; MAX_EPO_FRAME_BYTES],
 }
 
 impl EpoInjectScratch {
     const fn new() -> Self {
         Self {
             read_buf: [0u8; EPO_READ_CHUNK_BYTES],
-            framer: EpoRunFramer::new(DEFAULT_RECORDS_PER_DATA_FRAME),
+            frame_buf: [0u8; MAX_EPO_FRAME_BYTES],
         }
-    }
-}
-
-struct EpoOutBatch {
-    buf: [u8; 512],
-    offsets: [usize; 4],
-    lens: [usize; 4],
-    count: usize,
-}
-
-impl EpoOutBatch {
-    const fn new() -> Self {
-        Self {
-            buf: [0u8; 512],
-            offsets: [0; 4],
-            lens: [0; 4],
-            count: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.count = 0;
-    }
-
-    fn push(&mut self, frame: &[u8]) {
-        if self.count >= self.offsets.len() {
-            return;
-        }
-        let start = if self.count == 0 {
-            0
-        } else {
-            self.offsets[self.count - 1] + self.lens[self.count - 1]
-        };
-        if start + frame.len() > self.buf.len() {
-            return;
-        }
-        self.buf[start..start + frame.len()].copy_from_slice(frame);
-        self.offsets[self.count] = start;
-        self.lens[self.count] = frame.len();
-        self.count += 1;
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        (0..self.count).map(|i| &self.buf[self.offsets[i]..self.offsets[i] + self.lens[i]])
     }
 }
 
@@ -621,6 +582,120 @@ pub(super) async fn send_ref_aiding<U: EpoUart>(uart: &mut U, line_buf: &mut Nme
     }
 }
 
+async fn send_binary_frame_and_wait_ack<U: EpoUart>(
+    uart: &mut U,
+    ack_parser: &mut BinaryAckParser,
+    frame: &[u8],
+    expected_cmd_id: u16,
+    timeout_ms: u64,
+) -> Option<u16> {
+    uart.write_all(frame).await;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut rx = [0u8; 64];
+    let mut rx_total = 0u32;
+    let mut tail_sample = [0u8; 16];
+    let mut tail_len = 0usize;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            if rx_total > 0 {
+                defmt::warn!(
+                    "LC76G bin ACK timeout cmd={} rx_bytes={} sample={=[u8]:x}",
+                    expected_cmd_id,
+                    rx_total,
+                    &tail_sample[..tail_len]
+                );
+            }
+            return None;
+        }
+        match select(uart.read(&mut rx), Timer::after(deadline - now)).await {
+            Either::First(Ok(n)) if n > 0 => {
+                rx_total = rx_total.saturating_add(n as u32);
+                let copy = n.min(tail_sample.len());
+                tail_sample[..copy].copy_from_slice(&rx[n - copy..n]);
+                tail_len = copy;
+                for &b in &rx[..n] {
+                    if let Some(ack) = ack_parser.push_byte(b) {
+                        if ack.cmd_id == expected_cmd_id {
+                            return Some(ack.result);
+                        }
+                        defmt::warn!(
+                            "LC76G unexpected bin ACK cmd={} res={} (want {})",
+                            ack.cmd_id,
+                            ack.result,
+                            expected_cmd_id
+                        );
+                    }
+                }
+            }
+            Either::First(Ok(_)) => continue,
+            Either::First(Err(_)) => {
+                ack_parser.reset();
+                continue;
+            }
+            Either::Second(()) => {
+                if rx_total > 0 {
+                    defmt::warn!(
+                        "LC76G bin ACK timeout cmd={} rx_bytes={} sample={=[u8]:x}",
+                        expected_cmd_id,
+                        rx_total,
+                        &tail_sample[..tail_len]
+                    );
+                }
+                return None;
+            }
+        }
+    }
+}
+
+async fn send_binary_frame_with_retry<U: EpoUart>(
+    uart: &mut U,
+    ack_parser: &mut BinaryAckParser,
+    frame: &[u8],
+    expected_cmd_id: u16,
+    timeout_ms: u64,
+) -> Option<u16> {
+    if let Some(res) =
+        send_binary_frame_and_wait_ack(uart, ack_parser, frame, expected_cmd_id, timeout_ms).await
+    {
+        return Some(res);
+    }
+    ack_parser.reset();
+    send_binary_frame_and_wait_ack(uart, ack_parser, frame, expected_cmd_id, timeout_ms).await
+}
+
+async fn query_all_pair470<U: EpoUart>(
+    uart: &mut U,
+    line_buf: &mut NmeaLineBuffer,
+    stage: &str,
+) -> [u16; 4] {
+    let mut readback_sets = [0u16; 4];
+    for sys in EpoConstellation::ALL {
+        let mut status = query_pair470(uart, line_buf, sys, PAIR470_QUERY_TIMEOUT_MS).await;
+        if status.is_none() {
+            status = query_pair470(uart, line_buf, sys, PAIR470_QUERY_TIMEOUT_MS).await;
+        }
+        if let Some(s) = status {
+            readback_sets[sys.index()] = s.set_count;
+            defmt::info!(
+                "LC76G {} $PAIR470 sys={} sets={} fwn={}..lwn={}",
+                stage,
+                s.system_id,
+                s.set_count,
+                s.fwn,
+                s.lwn
+            );
+        } else {
+            defmt::warn!(
+                "LC76G {} $PAIR470 sys={} timeout",
+                stage,
+                sys.pair470_system_id()
+            );
+        }
+    }
+    readback_sets
+}
+
 async fn finish_injection_error(err: u8) {
     storage::epo_remove_staged().await;
     let mut st = LC76G_AGNSS.lock().await;
@@ -657,10 +732,108 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
         return;
     }
 
+    // 0. Pre-scan staged file once to validate records, detect GAL/BDS 0xFE/0xFF headers,
+    //    compute SV bitmasks, and plan per-constellation set caps within LC76G's 232 KiB
+    //    (58-sector) shared Flash EPO budget BEFORE erasing existing Flash EPO.
+    let mut scratch = EPO_INJECT_SCRATCH.lock().await;
+    let mut has_gal_header = false;
+    let mut has_bds_header = false;
+    let mut gal_sv_mask = 0u64;
+    let mut bds_sv_mask = 0u64;
+    let mut avail_sets = [0u16; 4];
+    let mut avail_recs = [0u32; 4];
+    let mut scan_last_hour = [None::<u32>; 4];
+    let mut total_dropped = 0u32;
+    {
+        let mut offset = 0u32;
+        while offset < file_size {
+            let want = (file_size - offset).min(EPO_READ_CHUNK_BYTES as u32) as usize;
+            let Ok(n) = storage::epo_read_chunk(offset, &mut scratch.read_buf[..want]).await else {
+                defmt::warn!("LC76G EPO pre-scan flash read error at {}", offset);
+                drop(scratch);
+                finish_injection_error(AGNSS_ERR_STORAGE).await;
+                return;
+            };
+            if n == 0 || n % EPO_RECORD_BYTES != 0 {
+                defmt::warn!("LC76G EPO pre-scan short/unaligned read {} at {}", n, offset);
+                drop(scratch);
+                finish_injection_error(AGNSS_ERR_STORAGE).await;
+                return;
+            }
+            let rec_count = n / EPO_RECORD_BYTES;
+            for i in 0..rec_count {
+                let rec_off = i * EPO_RECORD_BYTES;
+                let parsed = match validate_epo_record(
+                    &scratch.read_buf[rec_off..rec_off + EPO_RECORD_BYTES],
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        defmt::warn!("LC76G EPO record invalid: {:?}", defmt::Debug2Format(&err));
+                        drop(scratch);
+                        finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
+                        return;
+                    }
+                };
+                match parsed.constellation {
+                    Some(sys) => {
+                        let idx = sys.index();
+                        avail_recs[idx] = avail_recs[idx].saturating_add(1);
+                        if scan_last_hour[idx] != Some(parsed.gps_hour) {
+                            scan_last_hour[idx] = Some(parsed.gps_hour);
+                            avail_sets[idx] = avail_sets[idx].saturating_add(1);
+                        }
+                        if sys == EpoConstellation::Galileo {
+                            if let Some(prn) = svid_to_bitmask_prn(sys, parsed.svid) {
+                                gal_sv_mask |= 1u64 << (prn - 1);
+                            }
+                        } else if sys == EpoConstellation::Bds {
+                            if let Some(prn) = svid_to_bitmask_prn(sys, parsed.svid) {
+                                bds_sv_mask |= 1u64 << (prn - 1);
+                            }
+                        }
+                    }
+                    None if parsed.svid == 254 && parsed.gps_hour < 100_000 => {
+                        has_gal_header = true;
+                    }
+                    None if parsed.svid == 255 => {
+                        has_bds_header = true;
+                    }
+                    None => {
+                        total_dropped = total_dropped.saturating_add(1);
+                    }
+                }
+            }
+            offset += n as u32;
+        }
+    }
+
+    let mut svs_per_set = [0u16; 4];
+    for i in 0..4 {
+        if avail_sets[i] > 0 {
+            svs_per_set[i] = ((avail_recs[i] + avail_sets[i] as u32 - 1) / avail_sets[i] as u32)
+                .min(u16::MAX as u32) as u16;
+        }
+    }
+    let set_caps = plan_flash_epo_set_caps(avail_sets, svs_per_set);
+    let est_sectors = flash_epo_sectors_for(set_caps[0], svs_per_set[0], false)
+        + flash_epo_sectors_for(set_caps[1], svs_per_set[1], false)
+        + flash_epo_sectors_for(set_caps[2], svs_per_set[2], true)
+        + flash_epo_sectors_for(set_caps[3], svs_per_set[3], true);
+    let planned_records: u32 = (0..4)
+        .map(|i| set_caps[i] as u32 * svs_per_set[i] as u32)
+        .sum();
     {
         let mut st = LC76G_AGNSS.lock().await;
-        st.total_records = (file_size / EPO_RECORD_BYTES as u32) as u16;
+        st.total_records = planned_records.min(u16::MAX as u32) as u16;
     }
+    defmt::info!(
+        "LC76G EPO budget: avail={:?} svs={:?} caps={:?} est_sectors={} ({} KiB)",
+        avail_sets,
+        svs_per_set,
+        set_caps,
+        est_sectors,
+        est_sectors * 4
+    );
 
     // 1. Pre-check current Flash EPO status via $PAIR470
     for sys in EpoConstellation::ALL {
@@ -688,88 +861,301 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
                 PAIR472_ERASE_TIMEOUT_MS,
             )
             .await;
+            defmt::info!("LC76G $PAIR472 attempt {} ack={:?}", attempt + 1, ack);
             if ack == Some(0) {
                 erased = true;
                 break;
             }
-            defmt::warn!("LC76G $PAIR472 attempt {} ack={:?}", attempt + 1, ack);
             Timer::after_millis(100).await;
         }
         if !erased {
             defmt::warn!("LC76G $PAIR472 failed; aborting EPO injection");
+            drop(scratch);
             finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
             return;
         }
     }
 
-    // 3. Stream MsgID 1200/1201/1202 binary protocol frames from LittleFS
+    // 3. Stream MsgID 1200/1201/1202 per constellation (G -> R -> E -> C) with 0x03E8 binary ACK
+    //    handshake, matching Quectel LC76G AGNSS Application Note §3.1.2.1 & §6.1.
     let stream_start = Instant::now();
-    let mut scratch = EPO_INJECT_SCRATCH.lock().await;
-    scratch.framer = EpoRunFramer::new(DEFAULT_RECORDS_PER_DATA_FRAME);
-    let mut batch = EpoOutBatch::new();
+    let mut ack_parser = BinaryAckParser::new();
+    let mut sent_sets = [0u16; 4];
+    let mut total_sent = 0u32;
+    let mut total_frames = 0u32;
 
-    let mut offset = 0u32;
-    while offset < file_size {
-        if stream_start.elapsed().as_secs() >= EPO_STREAM_TIMEOUT_SECS {
-            defmt::warn!("LC76G EPO stream timeout at {}/{}", offset, file_size);
-            drop(scratch);
-            finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
-            return;
+    for target_sys in EpoConstellation::ALL {
+        if set_caps[target_sys.index()] == 0 {
+            continue;
+        }
+        let sys_start = Instant::now();
+        let mut sys_started = false;
+        let mut sys_recs = 0u32;
+        let mut sys_nacks = 0u32;
+        let mut sys_last_hour: Option<u32> = None;
+        let mut offset = 0u32;
+
+        while offset < file_size {
+            if stream_start.elapsed().as_secs() >= EPO_STREAM_TIMEOUT_SECS {
+                defmt::warn!(
+                    "LC76G EPO stream timeout on sys={} at {}/{}",
+                    target_sys.pair470_system_id(),
+                    offset,
+                    file_size
+                );
+                drop(scratch);
+                finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
+                return;
+            }
+
+            let want = (file_size - offset).min(EPO_READ_CHUNK_BYTES as u32) as usize;
+            let Ok(n) = storage::epo_read_chunk(offset, &mut scratch.read_buf[..want]).await else {
+                defmt::warn!("LC76G EPO flash read error at {}", offset);
+                drop(scratch);
+                finish_injection_error(AGNSS_ERR_STORAGE).await;
+                return;
+            };
+            if n == 0 || n % EPO_RECORD_BYTES != 0 {
+                defmt::warn!("LC76G EPO short/unaligned read {} at {}", n, offset);
+                drop(scratch);
+                finish_injection_error(AGNSS_ERR_STORAGE).await;
+                return;
+            }
+
+            let rec_count = n / EPO_RECORD_BYTES;
+            for i in 0..rec_count {
+                let rec_off = i * EPO_RECORD_BYTES;
+                let parsed = match validate_epo_record(
+                    &scratch.read_buf[rec_off..rec_off + EPO_RECORD_BYTES],
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        defmt::warn!("LC76G EPO record invalid: {:?}", defmt::Debug2Format(&err));
+                        drop(scratch);
+                        finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
+                        return;
+                    }
+                };
+
+                // Map record to its constellation, preserving Galileo (0xFE) & BDS (0xFF) 72 B SV
+                // bitmask headers per Quectel AGNSS Note §2.2.2.
+                let record_sys = match parsed.constellation {
+                    Some(s) => Some((s, false)),
+                    None if parsed.svid == 254 && parsed.gps_hour < 100_000 => {
+                        Some((EpoConstellation::Galileo, true))
+                    }
+                    None if parsed.svid == 255 => Some((EpoConstellation::Bds, true)),
+                    None => None,
+                };
+
+                let Some((rec_sys, is_header)) = record_sys else {
+                    continue;
+                };
+                if rec_sys != target_sys {
+                    continue;
+                }
+
+                // Cap each constellation at the planned LC76G shared 232 KiB (58-sector) budget.
+                if !is_header {
+                    let idx = target_sys.index();
+                    let is_new_hour = sys_last_hour != Some(parsed.gps_hour);
+                    if is_new_hour && sent_sets[idx] >= set_caps[idx] {
+                        continue;
+                    }
+                }
+
+                if !sys_started {
+                    let Some(len) = encode_start_frame(target_sys, &mut scratch.frame_buf) else {
+                        drop(scratch);
+                        finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
+                        return;
+                    };
+                    ack_parser.reset();
+                    let ack = send_binary_frame_with_retry(
+                        uart,
+                        &mut ack_parser,
+                        &scratch.frame_buf[..len],
+                        MSG_ID_EPO_START,
+                        BINARY_CTRL_ACK_TIMEOUT_MS,
+                    )
+                    .await;
+                    defmt::info!(
+                        "LC76G EPO start sys={} ack={:?}",
+                        target_sys.pair470_system_id(),
+                        ack
+                    );
+                    if ack != Some(0) {
+                        drop(scratch);
+                        finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
+                        return;
+                    }
+                    sys_started = true;
+                    total_frames = total_frames.saturating_add(1);
+
+                    // Per Quectel LC76G AGNSS Note §2.2.2, Galileo (0xFE) and BDS (0xFF) Flash EPO
+                    // streams MUST begin with their 72-byte SV available bitmask header.
+                    let synth_mask = match target_sys {
+                        EpoConstellation::Galileo if !has_gal_header && gal_sv_mask != 0 => {
+                            Some(gal_sv_mask)
+                        }
+                        EpoConstellation::Bds if !has_bds_header && bds_sv_mask != 0 => {
+                            Some(bds_sv_mask)
+                        }
+                        _ => None,
+                    };
+                    if let Some(mask) = synth_mask {
+                        if let Some(hdr_rec) = build_sv_bitmask_header(target_sys, mask) {
+                            let Some(hdr_len) = encode_data_frame(&hdr_rec, &mut scratch.frame_buf)
+                            else {
+                                drop(scratch);
+                                finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
+                                return;
+                            };
+                            let hdr_ack = send_binary_frame_with_retry(
+                                uart,
+                                &mut ack_parser,
+                                &scratch.frame_buf[..hdr_len],
+                                MSG_ID_EPO_DATA,
+                                BINARY_DATA_ACK_TIMEOUT_MS,
+                            )
+                            .await;
+                            defmt::info!(
+                                "LC76G EPO synth header sys={} svs={} mask=0x{:x} ack={:?}",
+                                target_sys.pair470_system_id(),
+                                mask.count_ones(),
+                                mask,
+                                hdr_ack
+                            );
+                            if hdr_ack != Some(0) {
+                                drop(scratch);
+                                finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
+                                return;
+                            }
+                            total_frames = total_frames.saturating_add(1);
+                        }
+                    }
+                }
+
+                let data_len = {
+                    let s = &mut *scratch;
+                    encode_data_frame(
+                        &s.read_buf[rec_off..rec_off + EPO_RECORD_BYTES],
+                        &mut s.frame_buf,
+                    )
+                };
+                let Some(len) = data_len else {
+                    drop(scratch);
+                    finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
+                    return;
+                };
+                let ack = send_binary_frame_with_retry(
+                    uart,
+                    &mut ack_parser,
+                    &scratch.frame_buf[..len],
+                    MSG_ID_EPO_DATA,
+                    BINARY_DATA_ACK_TIMEOUT_MS,
+                )
+                .await;
+                if is_header {
+                    defmt::info!(
+                        "LC76G EPO header sys={} svid={} ack={:?}",
+                        target_sys.pair470_system_id(),
+                        parsed.svid,
+                        ack
+                    );
+                }
+                match ack {
+                    Some(0) => {}
+                    Some(code) => {
+                        sys_nacks = sys_nacks.saturating_add(1);
+                        if sys_nacks <= 3 {
+                            defmt::warn!(
+                                "LC76G EPO data NACK sys={} svid={} code={}",
+                                target_sys.pair470_system_id(),
+                                parsed.svid,
+                                code
+                            );
+                        }
+                    }
+                    None => {
+                        defmt::warn!(
+                            "LC76G EPO data ACK timeout sys={} svid={} sent={} total_sent={}",
+                            target_sys.pair470_system_id(),
+                            parsed.svid,
+                            sys_recs,
+                            total_sent
+                        );
+                        // Best-effort 1202 close + $PAIR470 dump so LC76G leaves binary mode cleanly.
+                        if let Some(end_len) = encode_end_frame(target_sys, &mut scratch.frame_buf) {
+                            let _ = send_binary_frame_and_wait_ack(
+                                uart,
+                                &mut ack_parser,
+                                &scratch.frame_buf[..end_len],
+                                MSG_ID_EPO_END,
+                                300,
+                            )
+                            .await;
+                        }
+                        drop(scratch);
+                        line_buf.reset();
+                        let _ = query_all_pair470(uart, line_buf, "abort").await;
+                        finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
+                        return;
+                    }
+                }
+
+                sys_recs = sys_recs.saturating_add(1);
+                total_sent = total_sent.saturating_add(1);
+                total_frames = total_frames.saturating_add(1);
+                if !is_header && sys_last_hour != Some(parsed.gps_hour) {
+                    sys_last_hour = Some(parsed.gps_hour);
+                    let idx = target_sys.index();
+                    sent_sets[idx] = sent_sets[idx].saturating_add(1);
+                }
+            }
+
+            if sys_started {
+                let mut st = LC76G_AGNSS.lock().await;
+                st.sent_records = total_sent.min(u16::MAX as u32) as u16;
+            }
+            offset += n as u32;
         }
 
-        let want = (file_size - offset).min(EPO_READ_CHUNK_BYTES as u32) as usize;
-        let Ok(n) = storage::epo_read_chunk(offset, &mut scratch.read_buf[..want]).await else {
-            defmt::warn!("LC76G EPO flash read error at {}", offset);
-            drop(scratch);
-            finish_injection_error(AGNSS_ERR_STORAGE).await;
-            return;
-        };
-        if n == 0 || n % EPO_RECORD_BYTES != 0 {
-            defmt::warn!("LC76G EPO short/unaligned read {} at {}", n, offset);
-            drop(scratch);
-            finish_injection_error(AGNSS_ERR_STORAGE).await;
-            return;
-        }
-
-        let rec_count = n / EPO_RECORD_BYTES;
-        for i in 0..rec_count {
-            let rec_off = i * EPO_RECORD_BYTES;
-            let mut rec = [0u8; EPO_RECORD_BYTES];
-            rec.copy_from_slice(&scratch.read_buf[rec_off..rec_off + EPO_RECORD_BYTES]);
-            batch.clear();
-            if let Err(err) = scratch.framer.push_record(&rec, &mut |frame| batch.push(frame)) {
-                defmt::warn!("LC76G EPO record invalid: {:?}", defmt::Debug2Format(&err));
+        if sys_started {
+            let Some(len) = encode_end_frame(target_sys, &mut scratch.frame_buf) else {
                 drop(scratch);
                 finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
                 return;
-            }
-            for frame in batch.iter() {
-                uart.write_all(frame).await;
-                Timer::after_micros(EPO_INTER_FRAME_PACING_US).await;
+            };
+            let ack = send_binary_frame_with_retry(
+                uart,
+                &mut ack_parser,
+                &scratch.frame_buf[..len],
+                MSG_ID_EPO_END,
+                BINARY_CTRL_ACK_TIMEOUT_MS,
+            )
+            .await;
+            total_frames = total_frames.saturating_add(1);
+            defmt::info!(
+                "LC76G EPO end sys={} recs={} sets={} nacks={} ack={:?} in {}ms",
+                target_sys.pair470_system_id(),
+                sys_recs,
+                sent_sets[target_sys.index()],
+                sys_nacks,
+                ack,
+                sys_start.elapsed().as_millis()
+            );
+            if ack != Some(0) {
+                drop(scratch);
+                finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
+                return;
             }
         }
-
-        {
-            let mut st = LC76G_AGNSS.lock().await;
-            st.sent_records = scratch.framer.records_sent.min(u16::MAX as u32) as u16;
-        }
-        offset += n as u32;
     }
-
-    batch.clear();
-    scratch.framer.finish(&mut |frame| batch.push(frame));
-    for frame in batch.iter() {
-        uart.write_all(frame).await;
-        Timer::after_micros(EPO_INTER_FRAME_PACING_US).await;
-    }
-
-    let sent_sets = scratch.framer.sets_per_sys;
-    let total_sent = scratch.framer.records_sent;
-    let total_dropped = scratch.framer.records_dropped;
-    let total_frames = scratch.framer.frames_emitted;
     drop(scratch);
 
-    Timer::after_millis(200).await;
+    Timer::after_millis(100).await;
+    line_buf.reset();
     defmt::info!(
         "LC76G EPO streamed: records={} dropped={} frames={} sets={:?} in {}ms",
         total_sent,
@@ -779,7 +1165,11 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
         stream_start.elapsed().as_millis()
     );
 
-    // 4. Restart GNSS subsystem ($PAIR003 -> $PAIR002) per Quectel AGNSS Note §3.1.3
+    // 4. Closed-loop $PAIR470 readback immediately after 1202 (per Quectel AGNSS Note §3.1.3 & §6.1)
+    let mut readback_sets = query_all_pair470(uart, line_buf, "post-EPO").await;
+    let mut verified = verify_pair470_against_sent(&sent_sets, &readback_sets);
+
+    // 5. Restart GNSS subsystem ($PAIR003 -> $PAIR002) per Quectel AGNSS Note §3.1.3
     let mut restart_cmd = [0u8; 32];
     if let Some(len) = format_pair003_power_off(&mut restart_cmd) {
         let _ = send_pair_and_wait_ack(uart, line_buf, &restart_cmd[..len], 3, 500).await;
@@ -790,32 +1180,16 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
         Timer::after_millis(300).await;
     }
 
-    // 5. Re-send reference time & position ($PAIR590 / $PAIR600)
+    // 6. Re-send reference time & position ($PAIR590 / $PAIR600)
     send_ref_aiding(uart, line_buf).await;
 
-    // 6. Closed-loop $PAIR470 readback across GPS / GLONASS / Galileo / BDS
-    let mut readback_sets = [0u16; 4];
-    for sys in EpoConstellation::ALL {
-        let mut status = query_pair470(uart, line_buf, sys, PAIR470_QUERY_TIMEOUT_MS).await;
-        if status.is_none() {
-            status = query_pair470(uart, line_buf, sys, PAIR470_QUERY_TIMEOUT_MS).await;
-        }
-        if let Some(s) = status {
-            readback_sets[sys.index()] = s.set_count;
-            defmt::info!(
-                "LC76G post-EPO $PAIR470 sys={} sets={} fwn={}..lwn={}",
-                s.system_id,
-                s.set_count,
-                s.fwn,
-                s.lwn
-            );
-        } else {
-            defmt::warn!("LC76G post-EPO $PAIR470 sys={} timeout", sys.pair470_system_id());
-        }
+    // Fallback: if immediate pre-restart $PAIR470 didn't pass, re-check once after restart.
+    if !verified {
+        readback_sets = query_all_pair470(uart, line_buf, "post-restart").await;
+        verified = verify_pair470_against_sent(&sent_sets, &readback_sets);
     }
 
     storage::epo_remove_staged().await;
-    let verified = verify_pair470_against_sent(&sent_sets, &readback_sets);
 
     let mut st = LC76G_AGNSS.lock().await;
     st.injecting = false;

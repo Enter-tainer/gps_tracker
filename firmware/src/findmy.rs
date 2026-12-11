@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
+use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::{Mutex as CsMutex, raw::CriticalSectionRawMutex};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
@@ -35,6 +36,14 @@ use crate::system_info::SYSTEM_INFO;
 
 /// Key rotation interval in seconds (15 minutes).
 const KEY_ROTATION_SECS: u64 = 900;
+
+/// Maximum plausible counter offset from provisioned epoch (~10 years of 15-min slots).
+/// Guards against corrupt/uninitialized GNSS RTC dates (e.g. LC76G's 2080-01-06 sentinel)
+/// triggering multi-million-iteration SHA-256 loops.
+const MAX_FINDMY_COUNTER: u32 = 365 * 10 * 96;
+
+/// Yield to the Embassy executor every N KDF steps so multi-day catch-ups never starve BLE/WDT.
+const KDF_YIELD_INTERVAL: u32 = 64;
 
 /// Enable/disable Find My advertising at runtime.
 static FINDMY_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -164,14 +173,20 @@ impl KdfOutput {
 
 /// Advance symmetric key from `start_sk` at `start_counter` to `target_counter`.
 ///
+/// Yields periodically so large catch-ups never starve BLE, GNSS, or the hardware WDT.
 /// Returns the SK at `target_counter`. If `target_counter == start_counter`,
 /// returns `start_sk` unchanged.
-fn advance_sk(start_sk: &[u8; 32], start_counter: u32, target_counter: u32) -> [u8; 32] {
+async fn advance_sk(start_sk: &[u8; 32], start_counter: u32, target_counter: u32) -> [u8; 32] {
     let mut sk = [0u8; 32];
     sk.copy_from_slice(start_sk);
+    let mut steps = 0u32;
     for _ in start_counter..target_counter {
         let derived = kdf(&sk, b"update", 32);
         sk.copy_from_slice(&derived.as_slice()[..32]);
+        steps += 1;
+        if steps % KDF_YIELD_INTERVAL == 0 {
+            yield_now().await;
+        }
     }
     sk
 }
@@ -180,8 +195,8 @@ fn advance_sk(start_sk: &[u8; 32], start_counter: u32, target_counter: u32) -> [
 ///
 /// Uses SK cache when available for incremental advancement.
 /// Falls back to iterating from SK₀ when cache is invalid.
-fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) -> DerivedKey {
-    let _diag = crate::diag::DiagScope::enter(crate::diag::FM_KDF);
+async fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) -> DerivedKey {
+    let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::FM_KDF);
     // Step 1: Snapshot cache under short critical section, then run SHA-256 loop
     // OUTSIDE the critical section so MPSL/SOFTDEVICE/RTC/SPI interrupts aren't masked.
     let (base_sk, base_counter) = SK_CACHE.lock(|cell| {
@@ -193,11 +208,11 @@ fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) -> Der
         }
     });
 
-    let sk = advance_sk(&base_sk, base_counter, counter);
+    let sk = advance_sk(&base_sk, base_counter, counter).await;
 
     SK_CACHE.lock(|cell| {
         let mut cache = cell.borrow_mut();
-        if !cache.valid || cache.counter <= counter {
+        if !cache.valid || cache.counter <= counter || cache.counter > MAX_FINDMY_COUNTER {
             cache.sk = sk;
             cache.counter = counter;
             cache.valid = true;
@@ -357,7 +372,11 @@ fn counter_from_unix(unix_ts: u64) -> Option<u32> {
     }
     let epoch_slot = epoch / KEY_ROTATION_SECS;
     let now_slot = unix_ts / KEY_ROTATION_SECS;
-    Some((now_slot - epoch_slot) as u32)
+    let diff = now_slot - epoch_slot;
+    if diff > MAX_FINDMY_COUNTER as u64 {
+        return None;
+    }
+    Some(diff as u32)
 }
 
 /// Seconds remaining until next absolute 15-minute slot boundary.
@@ -392,6 +411,15 @@ async fn load_sk_cache_from_sd() {
         let mut sk = [0u8; 32];
         sk.copy_from_slice(&buf[..32]);
         let counter = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+        if counter > MAX_FINDMY_COUNTER {
+            defmt::warn!(
+                "FindMy: discarding corrupt SK cache counter={} (> {})",
+                counter,
+                MAX_FINDMY_COUNTER
+            );
+            storage::delete_findmy_sk_cache().await;
+            return;
+        }
         SK_CACHE.lock(|cell| {
             let mut cache = cell.borrow_mut();
             cache.sk = sk;
@@ -499,7 +527,7 @@ async fn adv_data_for_unix(unix_ts: u64) -> Option<([u8; 31], [u8; 6], u32)> {
         let keys = cell.borrow();
         (keys.private_key, keys.symmetric_key)
     });
-    let derived = derive_key_at(&pk, &sk, counter);
+    let derived = derive_key_at(&pk, &sk, counter).await;
     let status = battery_to_status(battery_percent().await);
     let payload = build_adv_payload(&derived.public_key_x, status);
     let addr = build_ble_address(&derived.public_key_x);

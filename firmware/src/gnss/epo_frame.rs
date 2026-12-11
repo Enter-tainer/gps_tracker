@@ -13,13 +13,15 @@ pub const EPO_FRAME_TAIL: [u8; 2] = [0xAA, 0x44];
 /// 2 preamble + 2 MsgID + 2 Length + 1 XOR checksum + 2 tail.
 pub const EPO_FRAME_OVERHEAD: usize = 9;
 
+pub const MSG_ID_BINARY_ACK: u16 = 1000; // 0x03E8
 pub const MSG_ID_EPO_START: u16 = 1200; // 0x04B0
 pub const MSG_ID_EPO_DATA: u16 = 1201; // 0x04B1
 pub const MSG_ID_EPO_END: u16 = 1202; // 0x04B2
 
 /// LC76G binary RX buffer is 512 B; 6 * 72 B = 432 B payload -> 441 B frame.
 pub const MAX_RECORDS_PER_DATA_FRAME: usize = 6;
-/// Spec-canonical 1 record/frame (81 B); easily tunable during P2 hardware validation.
+/// Spec-canonical 1 record/frame (81 B); retained for `firmware_sim` framing tests.
+#[allow(dead_code)]
 pub const DEFAULT_RECORDS_PER_DATA_FRAME: usize = 1;
 pub const MAX_EPO_FRAME_BYTES: usize =
     EPO_FRAME_OVERHEAD + MAX_RECORDS_PER_DATA_FRAME * EPO_RECORD_BYTES;
@@ -30,8 +32,12 @@ pub const MAX_EPO_BUNDLE_BYTES: u32 = 368_640;
 /// GPS 14d (56), GLONASS 14d (56), Galileo 7d (28), BDS 3d (12).
 pub const FLASH_EPO_MAX_SETS: [u16; 4] = [56, 56, 28, 12];
 
-/// TECH-115 pacing budget at 921600 baud (no HW flow control):
-/// 81 B/frame + 200 us inter-frame gap ~= 75 KB/s (~4.6 s for 314 KB).
+/// Measured LC76G-PA shared internal Flash EPO partition limit is ~62 * 4 KiB sectors (248 KiB);
+/// keep a 4-sector (16 KiB) margin so 4-constellation uploads never trigger receiver reboot.
+pub const FLASH_EPO_MAX_TOTAL_SECTORS: u16 = 58;
+
+/// Legacy pacing budget constant retained for host reference/tests (live injection is ACK-paced).
+#[allow(dead_code)]
 pub const EPO_INTER_FRAME_PACING_US: u64 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,12 +191,185 @@ pub fn encode_data_frame(records_bytes: &[u8], out: &mut [u8]) -> Option<usize> 
     encode_frame(MSG_ID_EPO_DATA, records_bytes, out)
 }
 
+/// Convert a Galileo or BDS EPO record SVID byte to its 1-based PRN bit position
+/// per Quectel LC76G AGNSS Application Note V1.0 Table 4.
+#[inline]
+pub const fn svid_to_bitmask_prn(sys: EpoConstellation, svid: u8) -> Option<u8> {
+    match sys {
+        EpoConstellation::Galileo if svid >= 101 && svid <= 136 => Some(svid - 100),
+        EpoConstellation::Bds if svid >= 201 && svid <= 254 => Some(svid - 200),
+        EpoConstellation::Bds if svid >= 190 && svid <= 198 => Some((svid - 190) + 55),
+        _ => None,
+    }
+}
+
+/// Synthesize a 72-byte Galileo (`0xFE`) or BDS (`0xFF`) SV available bitmask header record
+/// per Quectel LC76G AGNSS Application Note V1.0 §2.2.2 (Figures 4 & 5).
+///
+/// Bit `prn - 1` in `sv_mask` marks PRN availability (`1..=36` for Galileo, `1..=63` for BDS):
+/// low 32 bits populate `W1` (bytes `4..8` LE) and high 32 bits populate `W4` (bytes `16..20` LE).
+pub fn build_sv_bitmask_header(
+    sys: EpoConstellation,
+    sv_mask: u64,
+) -> Option<[u8; EPO_RECORD_BYTES]> {
+    let svid: u8 = match sys {
+        EpoConstellation::Galileo => 0xFE,
+        EpoConstellation::Bds => 0xFF,
+        _ => return None,
+    };
+    let mut rec = [0u8; EPO_RECORD_BYTES];
+    let w0: u32 = (svid as u32) << 24;
+    let w1: u32 = (sv_mask & 0xFFFF_FFFF) as u32;
+    let w4: u32 = (sv_mask >> 32) as u32;
+    let w17: u32 = w0 ^ w1 ^ w4;
+    rec[0..4].copy_from_slice(&w0.to_le_bytes());
+    rec[4..8].copy_from_slice(&w1.to_le_bytes());
+    rec[16..20].copy_from_slice(&w4.to_le_bytes());
+    rec[68..72].copy_from_slice(&w17.to_le_bytes());
+    Some(rec)
+}
+
+/// Parsed LC76G binary protocol ACK frame (`MsgID = 1000 / 0x03E8`, payload = 4 bytes):
+/// `04 24 | E8 03 | 04 00 | cmd_id(2 LE) | result(2 LE) | XOR(1) | AA 44`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryAck {
+    pub cmd_id: u16,
+    pub result: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinAckState {
+    Sync0,
+    Sync1,
+    Header(u8),
+    Payload { len: u8, idx: u8 },
+    Checksum,
+    Tail0,
+    Tail1,
+}
+
+/// Zero-heap byte-by-byte parser for LC76G binary ACK frames (`0x03E8`),
+/// tolerant of interleaved NMEA ASCII sentences on the same UART stream.
+pub struct BinaryAckParser {
+    state: BinAckState,
+    header: [u8; 4],
+    payload: [u8; 16],
+    payload_len: u8,
+    xor: u8,
+}
+
+impl BinaryAckParser {
+    pub const fn new() -> Self {
+        Self {
+            state: BinAckState::Sync0,
+            header: [0; 4],
+            payload: [0; 16],
+            payload_len: 0,
+            xor: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = BinAckState::Sync0;
+        self.payload_len = 0;
+        self.xor = 0;
+    }
+
+    #[inline]
+    fn resync_with(&mut self, b: u8) {
+        self.state = if b == EPO_FRAME_PREAMBLE[0] {
+            BinAckState::Sync1
+        } else {
+            BinAckState::Sync0
+        };
+    }
+
+    pub fn push_byte(&mut self, b: u8) -> Option<BinaryAck> {
+        match self.state {
+            BinAckState::Sync0 => {
+                if b == EPO_FRAME_PREAMBLE[0] {
+                    self.state = BinAckState::Sync1;
+                }
+            }
+            BinAckState::Sync1 => {
+                if b == EPO_FRAME_PREAMBLE[1] {
+                    self.xor = 0;
+                    self.state = BinAckState::Header(0);
+                } else if b != EPO_FRAME_PREAMBLE[0] {
+                    self.state = BinAckState::Sync0;
+                }
+            }
+            BinAckState::Header(idx) => {
+                self.header[idx as usize] = b;
+                self.xor ^= b;
+                if idx < 3 {
+                    self.state = BinAckState::Header(idx + 1);
+                } else {
+                    let len = u16::from_le_bytes([self.header[2], self.header[3]]);
+                    if len as usize > self.payload.len() {
+                        self.resync_with(b);
+                    } else if len == 0 {
+                        self.payload_len = 0;
+                        self.state = BinAckState::Checksum;
+                    } else {
+                        self.payload_len = len as u8;
+                        self.state = BinAckState::Payload {
+                            len: len as u8,
+                            idx: 0,
+                        };
+                    }
+                }
+            }
+            BinAckState::Payload { len, idx } => {
+                self.payload[idx as usize] = b;
+                self.xor ^= b;
+                if idx + 1 < len {
+                    self.state = BinAckState::Payload { len, idx: idx + 1 };
+                } else {
+                    self.state = BinAckState::Checksum;
+                }
+            }
+            BinAckState::Checksum => {
+                if b == self.xor {
+                    self.state = BinAckState::Tail0;
+                } else {
+                    self.resync_with(b);
+                }
+            }
+            BinAckState::Tail0 => {
+                if b == EPO_FRAME_TAIL[0] {
+                    self.state = BinAckState::Tail1;
+                } else {
+                    self.resync_with(b);
+                }
+            }
+            BinAckState::Tail1 => {
+                if b == EPO_FRAME_TAIL[1] {
+                    self.state = BinAckState::Sync0;
+                    let msg_id = u16::from_le_bytes([self.header[0], self.header[1]]);
+                    if msg_id == MSG_ID_BINARY_ACK && self.payload_len == 4 {
+                        return Some(BinaryAck {
+                            cmd_id: u16::from_le_bytes([self.payload[0], self.payload[1]]),
+                            result: u16::from_le_bytes([self.payload[2], self.payload[3]]),
+                        });
+                    }
+                } else {
+                    self.resync_with(b);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Streaming O(1)-RAM state machine converting raw vendor 72 B EPO records into
 /// `(1200 start, N * 1201 data, 1202 end)` binary protocol frame sequences grouped
-/// by `(constellation, gps_hour)` run.
+/// per constellation (per Quectel LC76G AGNSS Note §3.1.2.1).
+#[allow(dead_code)]
 pub struct EpoRunFramer {
     records_per_frame: usize,
-    active_run: Option<(EpoConstellation, u32)>,
+    active_sys: Option<EpoConstellation>,
+    last_hour_per_sys: [Option<u32>; 4],
     batch: [u8; MAX_RECORDS_PER_DATA_FRAME * EPO_RECORD_BYTES],
     batch_count: usize,
     frame_buf: [u8; MAX_EPO_FRAME_BYTES],
@@ -200,6 +379,7 @@ pub struct EpoRunFramer {
     pub sets_per_sys: [u16; 4],
 }
 
+#[allow(dead_code)]
 impl EpoRunFramer {
     pub const fn new(records_per_frame: usize) -> Self {
         let clamped = if records_per_frame < 1 {
@@ -211,7 +391,8 @@ impl EpoRunFramer {
         };
         Self {
             records_per_frame: clamped,
-            active_run: None,
+            active_sys: None,
+            last_hour_per_sys: [None; 4],
             batch: [0u8; MAX_RECORDS_PER_DATA_FRAME * EPO_RECORD_BYTES],
             batch_count: 0,
             frame_buf: [0u8; MAX_EPO_FRAME_BYTES],
@@ -248,8 +429,8 @@ impl EpoRunFramer {
         }
     }
 
-    /// Validate and ingest one 72-byte EPO record, emitting frames as runs start, fill, or switch.
-    /// Returns `Ok(true)` if accepted into a constellation run, `Ok(false)` if skipped (SVID 0/254/255).
+    /// Validate and ingest one 72-byte EPO record, emitting frames as constellations start, fill, or switch.
+    /// Returns `Ok(true)` if accepted into a constellation session, `Ok(false)` if skipped (SVID 0/254/255).
     pub fn push_record(
         &mut self,
         rec: &[u8],
@@ -261,15 +442,18 @@ impl EpoRunFramer {
             return Ok(false);
         };
 
-        let next_run = (sys, parsed.gps_hour);
-        if self.active_run != Some(next_run) {
+        if self.active_sys != Some(sys) {
             self.flush_batch(emit);
-            if let Some((prev_sys, _)) = self.active_run {
+            if let Some(prev_sys) = self.active_sys {
                 self.emit_control(MSG_ID_EPO_END, prev_sys, emit);
             }
             self.emit_control(MSG_ID_EPO_START, sys, emit);
-            self.active_run = Some(next_run);
-            let idx = sys.index();
+            self.active_sys = Some(sys);
+        }
+
+        let idx = sys.index();
+        if self.last_hour_per_sys[idx] != Some(parsed.gps_hour) {
+            self.last_hour_per_sys[idx] = Some(parsed.gps_hour);
             self.sets_per_sys[idx] = self.sets_per_sys[idx].saturating_add(1);
         }
 
@@ -285,10 +469,10 @@ impl EpoRunFramer {
         Ok(true)
     }
 
-    /// Flush any buffered `1201` records and close the active run with `1202`.
+    /// Flush any buffered `1201` records and close the active constellation session with `1202`.
     pub fn finish(&mut self, emit: &mut impl FnMut(&[u8])) {
         self.flush_batch(emit);
-        if let Some((sys, _)) = self.active_run.take() {
+        if let Some(sys) = self.active_sys.take() {
             self.emit_control(MSG_ID_EPO_END, sys, emit);
         }
     }
@@ -504,6 +688,47 @@ pub fn parse_pair470(raw: &[u8]) -> Option<Pair470Status> {
         lcwn,
         lctow,
     })
+}
+
+/// Estimate 4 KiB Flash sectors occupied by one constellation's EPO stream on LC76G.
+#[inline]
+pub const fn flash_epo_sectors_for(sets: u16, svs_per_set: u16, has_header: bool) -> u16 {
+    if sets == 0 || svs_per_set == 0 {
+        return 0;
+    }
+    let recs = (sets as u32) * (svs_per_set as u32) + if has_header { 1 } else { 0 };
+    let bytes = recs * (EPO_RECORD_BYTES as u32);
+    ((bytes + 4095) / 4096) as u16
+}
+
+/// Compute per-constellation Flash EPO set caps that satisfy both per-constellation retention
+/// caps (`[56, 56, 28, 12]`) and LC76G's shared 4 KiB sector budget (`<= 58` sectors / 232 KiB).
+pub fn plan_flash_epo_set_caps(avail_sets: [u16; 4], svs_per_set: [u16; 4]) -> [u16; 4] {
+    let mut caps = [0u16; 4];
+    for i in 0..4 {
+        caps[i] = avail_sets[i].min(FLASH_EPO_MAX_SETS[i]);
+    }
+    let total_sectors = |c: &[u16; 4]| -> u16 {
+        flash_epo_sectors_for(c[0], svs_per_set[0], false)
+            + flash_epo_sectors_for(c[1], svs_per_set[1], false)
+            + flash_epo_sectors_for(c[2], svs_per_set[2], true)
+            + flash_epo_sectors_for(c[3], svs_per_set[3], true)
+    };
+    while total_sectors(&caps) > FLASH_EPO_MAX_TOTAL_SECTORS && (caps[0] > 4 || caps[1] > 4) {
+        if caps[0] >= caps[1] && caps[0] > 4 {
+            caps[0] -= 1;
+        } else if caps[1] > 4 {
+            caps[1] -= 1;
+        }
+    }
+    while total_sectors(&caps) > FLASH_EPO_MAX_TOTAL_SECTORS && (caps[2] > 4 || caps[3] > 4) {
+        if caps[2] >= caps[3] && caps[2] > 4 {
+            caps[2] -= 1;
+        } else if caps[3] > 4 {
+            caps[3] -= 1;
+        }
+    }
+    caps
 }
 
 /// Closed-loop check comparing `$PAIR470` set counts against sent 6-hour sets,

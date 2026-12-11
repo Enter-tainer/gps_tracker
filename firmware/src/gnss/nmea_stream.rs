@@ -359,7 +359,12 @@ impl FixTracker {
             .last_rmc_ms
             .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
             .unwrap_or(false);
-        let has_valid_year = self.fix_date.map(|d| d.year() >= 2025).unwrap_or(false);
+        // Reject pre-2025 dates AND LC76G's cold-start uninitialized RTC sentinel
+        // `060180` (GPS epoch 1980-01-06 parsed by `nmea` as 2080-01-06).
+        let has_valid_year = self
+            .fix_date
+            .map(|d| (2025..=2075).contains(&d.year()))
+            .unwrap_or(false);
         rmc_fresh && self.fix_time.is_some() && has_valid_year
     }
 

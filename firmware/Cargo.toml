@@ -12,6 +12,11 @@ name = "ble-dual-adv-test"
 path = "src/bin/ble_dual_adv_test.rs"
 required-features = ["ble"]
 
+[[bin]]
+name = "w25q128-health"
+path = "src/bin/w25q128_health.rs"
+required-features = ["board-v2", "sim"]
+
 [dependencies]
 # --- Embassy 核心 ---
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
@@ -34,7 +39,9 @@ trouble-host = { version = "0.8.0", default-features = false, features = [
     "derive",
     "extended-advertising",
     "default-packet-pool-mtu-251",
-    "default-packet-pool-size-16",
+    "default-packet-pool-size-64",
+    "l2cap-rx-queue-size-64",
+    "l2cap-tx-queue-size-16",
     "connection-params-update",
 ], optional = true }
 bt-hci = { version = "0.10", features = ["uuid", "defmt"], optional = true }

@@ -649,6 +649,19 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             now_ms,
                         );
 
+                        #[cfg(not(feature = "sim"))]
+                        if !fix_ok && fix_tracker.satellites >= 4 && (now_ms / 1000) % 5 == 0 {
+                            defmt::debug!(
+                                "GPS fix gate: sats={} hdop={} epe={:?} gga_ok={} rmc_ok={} dt_ok={}",
+                                fix_tracker.satellites,
+                                fix_tracker.hdop,
+                                fresh_epe_2d,
+                                fix_tracker.gga_fix_valid,
+                                fix_tracker.rmc_active,
+                                fix_tracker.has_fresh_datetime(now_ms)
+                            );
+                        }
+
                         if fix_ok && fix_ts > 0 {
                             #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
                             agnss_lc76g::update_ref_from_fix(fix_ts, lat, lon, alt, now_ms).await;

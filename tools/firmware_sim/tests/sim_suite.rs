@@ -21,11 +21,13 @@ use firmware_sim::gnss::epo_codec::{
     EPOC_MAGIC, EPOC_MAX_BLOCK_RECORDS, EPOC_VERSION,
 };
 use firmware_sim::gnss::epo_frame::{
-    encode_data_frame, encode_end_frame, encode_start_frame, format_pair002_power_on,
-    format_pair003_power_off, format_pair470_query, format_pair472_erase, format_pair511_save_nav,
-    format_pair513_save_cfg, format_pair590_utc, format_pair600_pos, format_pair864_baud,
-    parse_pair470, validate_epo_record, verify_pair470_against_sent, EpoConstellation,
-    EpoRecordError, EpoRunFramer, EPO_RECORD_BYTES,
+    build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
+    flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
+    format_pair470_query, format_pair472_erase, format_pair511_save_nav, format_pair513_save_cfg,
+    format_pair590_utc, format_pair600_pos, format_pair864_baud, parse_pair470,
+    plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
+    BinaryAck, BinaryAckParser, EpoConstellation, EpoRecordError, EpoRunFramer, EPO_RECORD_BYTES,
+    FLASH_EPO_MAX_TOTAL_SECTORS,
 };
 use firmware_sim::gnss::nmea_stream::{
     format_nmea_command, is_fix_quality_good, parse_pair_ack, parse_pqtmepe,
@@ -248,6 +250,11 @@ fn test_fix_tracker_datetime_valid_without_fix() {
     let rmc_old = format_nmea_command(b"GNRMC,123519.00,V,,,,,,,010122,,,N", &mut line).unwrap();
     fx.feed_line(&line[..rmc_old], 7_000);
     assert!(!fx.has_fresh_datetime(7_500));
+
+    // LC76G cold-boot uninitialized RTC sentinel `060180` (parsed as 2080-01-06) MUST stay invalid
+    let rmc_2080 = format_nmea_command(b"GNRMC,000005.00,V,,,,,,,060180,,,N", &mut line).unwrap();
+    fx.feed_line(&line[..rmc_2080], 8_000);
+    assert!(!fx.has_fresh_datetime(8_500));
 }
 
 // =========================================================================
@@ -1921,6 +1928,129 @@ fn test_lc76g_epo_run_framer_multi_constellation() {
     assert_eq!(frames6.len(), 12);
     assert_eq!(u16::from_le_bytes([frames6[1][4], frames6[1][5]]), 144);
     assert_eq!(u16::from_le_bytes([frames6[7][4], frames6[7][5]]), 216);
+
+    // Multi-hour records within the same constellation MUST stay inside one 1200..1202 session
+    let multi_hr_gps = [
+        make_epo_record(1, 411_264, 1),
+        make_epo_record(2, 411_264, 2),
+        make_epo_record(1, 411_270, 3),
+        make_epo_record(2, 411_270, 4),
+    ];
+    let mut framer_mh = EpoRunFramer::new(1);
+    let mut frames_mh: Vec<Vec<u8>> = Vec::new();
+    for rec in &multi_hr_gps {
+        framer_mh
+            .push_record(rec, &mut |f| frames_mh.push(f.to_vec()))
+            .unwrap();
+    }
+    framer_mh.finish(&mut |f| frames_mh.push(f.to_vec()));
+    assert_eq!(framer_mh.sets_per_sys, [2, 0, 0, 0]);
+    assert_eq!(frames_mh.len(), 6); // 1x1200 + 4x1201 + 1x1202
+    assert_eq!(u16::from_le_bytes([frames_mh[0][2], frames_mh[0][3]]), 1200);
+    assert_eq!(u16::from_le_bytes([frames_mh[5][2], frames_mh[5][3]]), 1202);
+}
+
+#[test]
+fn test_lc76g_binary_ack_parser_spec_vectors_and_nmea_noise() {
+    // Exact ACK vectors from Quectel LC76G AGNSS Application Note V1.0 §6.1 (p.39-40)
+    let ack_1200: [u8; 13] = [
+        0x04, 0x24, 0xE8, 0x03, 0x04, 0x00, 0xB0, 0x04, 0x00, 0x00, 0x5B, 0xAA, 0x44,
+    ];
+    let ack_1201: [u8; 13] = [
+        0x04, 0x24, 0xE8, 0x03, 0x04, 0x00, 0xB1, 0x04, 0x00, 0x00, 0x5A, 0xAA, 0x44,
+    ];
+    let ack_1202: [u8; 13] = [
+        0x04, 0x24, 0xE8, 0x03, 0x04, 0x00, 0xB2, 0x04, 0x00, 0x00, 0x59, 0xAA, 0x44,
+    ];
+    let mut bad_cs = ack_1201;
+    bad_cs[10] ^= 0xFF;
+
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"$GNGGA,000001.00,,,,,0,00,99.99,,,,,,*56\r\n");
+    wire.push(0x04); // stray preamble byte before real frame
+    wire.extend_from_slice(&ack_1200);
+    wire.extend_from_slice(&bad_cs); // corrupted frame must be skipped
+    wire.extend_from_slice(b"$GNRMC,000001.00,V,,,,,,,060180,,,N*6A\r\n");
+    wire.extend_from_slice(&ack_1201);
+    wire.extend_from_slice(&ack_1202);
+
+    let mut parser = BinaryAckParser::new();
+    let mut got = Vec::new();
+    for b in wire {
+        if let Some(ack) = parser.push_byte(b) {
+            got.push(ack);
+        }
+    }
+    assert_eq!(
+        got,
+        vec![
+            BinaryAck { cmd_id: 1200, result: 0 },
+            BinaryAck { cmd_id: 1201, result: 0 },
+            BinaryAck { cmd_id: 1202, result: 0 },
+        ]
+    );
+}
+
+#[test]
+fn test_lc76g_sv_bitmask_header_matches_quectel_figures_4_and_5() {
+    // Quectel LC76G AGNSS Application Note V1.0 §2.2.2 Figure 4 (Galileo)
+    let gal_prns: &[u8] = &[
+        1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 19, 21, 24, 25, 26, 27, 30, 31, 33, 36,
+    ];
+    let mut gal_mask = 0u64;
+    for &prn in gal_prns {
+        let bit = svid_to_bitmask_prn(EpoConstellation::Galileo, 100 + prn).unwrap();
+        assert_eq!(bit, prn);
+        gal_mask |= 1u64 << (bit - 1);
+    }
+    let gal_hdr = build_sv_bitmask_header(EpoConstellation::Galileo, gal_mask).unwrap();
+    assert_eq!(gal_hdr[3], 0xFE);
+    assert_eq!(&gal_hdr[4..8], &[0xDF, 0x5D, 0x94, 0x67]);
+    assert_eq!(&gal_hdr[16..20], &[0x09, 0x00, 0x00, 0x00]);
+    assert_eq!(validate_epo_record(&gal_hdr).unwrap().svid, 0xFE);
+
+    // Quectel LC76G AGNSS Application Note V1.0 §2.2.2 Figure 5 (BDS)
+    let mut bds_mask = 0u64;
+    for prn in (1u8..=14)
+        .chain(19..=30)
+        .chain(32..=46)
+    {
+        let bit = svid_to_bitmask_prn(EpoConstellation::Bds, 200 + prn).unwrap();
+        assert_eq!(bit, prn);
+        bds_mask |= 1u64 << (bit - 1);
+    }
+    let bds_hdr = build_sv_bitmask_header(EpoConstellation::Bds, bds_mask).unwrap();
+    assert_eq!(bds_hdr[3], 0xFF);
+    assert_eq!(&bds_hdr[4..8], &[0xFF, 0x3F, 0xFC, 0xBF]);
+    assert_eq!(&bds_hdr[16..20], &[0xFF, 0x3F, 0x00, 0x00]);
+    assert_eq!(validate_epo_record(&bds_hdr).unwrap().svid, 0xFF);
+    assert_eq!(svid_to_bitmask_prn(EpoConstellation::Bds, 190), Some(55));
+    assert_eq!(svid_to_bitmask_prn(EpoConstellation::Bds, 198), Some(63));
+}
+
+#[test]
+fn test_lc76g_flash_epo_sector_budget_planner() {
+    // 3-day full 4-constellation fits easily without trimming
+    assert_eq!(
+        plan_flash_epo_set_caps([12, 12, 12, 12], [32, 24, 23, 35]),
+        [12, 12, 12, 12]
+    );
+    // 14-day GPS+GLONASS-only fits full 56/56 sets (32 + 24 = 56 <= 58 sectors)
+    assert_eq!(
+        plan_flash_epo_set_caps([60, 60, 0, 0], [32, 24, 0, 0]),
+        [56, 56, 0, 0]
+    );
+    // 14-day full 4-constellation trims GPS+GLO evenly so total sectors stay <= 58 (232 KiB)
+    let caps = plan_flash_epo_set_caps([60, 60, 28, 12], [32, 24, 23, 35]);
+    assert_eq!(caps[2], 28);
+    assert_eq!(caps[3], 12);
+    assert!(caps[0].abs_diff(caps[1]) <= 1);
+    assert!(caps[0] >= 36 && caps[1] >= 36);
+    let total = flash_epo_sectors_for(caps[0], 32, false)
+        + flash_epo_sectors_for(caps[1], 24, false)
+        + flash_epo_sectors_for(caps[2], 23, true)
+        + flash_epo_sectors_for(caps[3], 35, true);
+    assert!(total <= FLASH_EPO_MAX_TOTAL_SECTORS);
 }
 
 #[test]
