@@ -301,9 +301,10 @@ fn start_watchdog(spawner: &Spawner, wdt: embassy_nrf::Peri<'static, peripherals
         wdt_cfg.timeout_ticks = 32_768 * 30;
         wdt_cfg.action_during_sleep = embassy_nrf::wdt::SleepConfig::Run;
         wdt_cfg.action_during_debug_halt = embassy_nrf::wdt::HaltConfig::Pause;
-        let (_wdt, [wdt_handle]) = unwrap!(embassy_nrf::wdt::Watchdog::try_new::<_, 1>(
+        let (mut wdt_drv, [wdt_handle]) = unwrap!(embassy_nrf::wdt::Watchdog::try_new::<_, 1>(
             wdt, wdt_cfg
         ));
+        wdt_drv.enable_interrupt();
         nrf_pac::WDT.events_timeout().write_value(0);
         interrupt::WDT.set_priority(Priority::P0);
         unsafe {

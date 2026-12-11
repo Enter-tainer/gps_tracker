@@ -52,7 +52,7 @@ critical-section = "1.2"
 cortex-m = { version = "0.7", features = ["inline-asm"] }
 cortex-m-rt = "0.7"
 defmt = "1.0"         # 高效日志库
-defmt-rtt = "1.1"     # 通过调试器传输日志
+defmt-rtt = { version = "1.1", features = ["disable-blocking-mode"] } # 永远不阻塞，避免调试器断开/强杀后卡死在临界区触发 WDT
 panic-probe = { version = "1.0", features = ["print-defmt"] } # Panic 时通过调试器打印
 
 # --- 你的硬件驱动 ---
