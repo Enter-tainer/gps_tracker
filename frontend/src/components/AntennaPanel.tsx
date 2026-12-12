@@ -232,9 +232,13 @@ export function AntennaPanel({ bleService, isConnected, logger }: AntennaPanelPr
   }
 
   if (!supported) {
+    const reason = bleService?.getNmeaStreamError();
     return (
       <Card className="p-4 text-sm text-muted-foreground">
-        当前固件不支持 NMEA 透传（没有诊断服务），需要更新固件后才能测天线。
+        <div>当前固件不支持 NMEA 透传（没有诊断服务），需要更新固件后才能测天线。</div>
+        {reason ? (
+          <div className="mt-1 text-xs text-red-500">原因：{reason}</div>
+        ) : null}
       </Card>
     );
   }

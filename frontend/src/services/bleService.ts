@@ -98,6 +98,7 @@ export function createBleService(logger: Logger) {
   let rxCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
   let diagCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
   let diagSupported: boolean | null = null;
+  let diagError: string | null = null;
   let diagLineBuffer = "";
   const nmeaStreamListeners = new Set<(line: string) => void>();
   let isConnected = false;
@@ -142,10 +143,13 @@ export function createBleService(logger: Logger) {
       logger.log("Requesting Bluetooth device...");
 
       bleDevice = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [CONSTANTS.BLE.UART_SERVICE_UUID] }],
-        // Chrome only lets the page touch services declared at request time.
-        // Without this the diagnostic service is rejected with a SecurityError
-        // and looks like an old firmware without the tap.
+        // Bluefy (iOS) only hands out services listed in `filters`, so the
+        // diagnostic service is listed there as a second filter. Filters are
+        // OR-ed and the tracker advertises the NUS UUID.
+        filters: [
+          { services: [CONSTANTS.BLE.UART_SERVICE_UUID] },
+          { services: [CONSTANTS.BLE.DIAG_SERVICE_UUID] }
+        ],
         optionalServices: [CONSTANTS.BLE.DIAG_SERVICE_UUID]
       });
 
@@ -189,7 +193,8 @@ export function createBleService(logger: Logger) {
         diagSupported = false;
         diagCharacteristic = null;
         const message = error instanceof Error ? error.message : String(error);
-        logger.log(`NMEA diagnostic stream not supported (${message}).`);
+        diagError = message;
+        logger.log(`NMEA diagnostic stream unavailable (${message}).`);
       }
 
       const gatt = server as BluetoothRemoteGATTServer & { mtu?: number };
@@ -1610,6 +1615,11 @@ export function createBleService(logger: Logger) {
     return diagSupported === true;
   }
 
+  /** Why the diagnostic service could not be used (for the panel's message). */
+  function getNmeaStreamError() {
+    return diagError;
+  }
+
   /** Subscribe to raw NMEA sentences from the opt-in tap. */
   function onNmeaStream(listener: (line: string) => void) {
     nmeaStreamListeners.add(listener);
@@ -1693,6 +1703,7 @@ export function createBleService(logger: Logger) {
     readFindMyKeys,
     getFindMyStatus,
     hasNmeaStream,
+    getNmeaStreamError,
     onNmeaStream,
     enableNmeaStream,
     disableNmeaStream

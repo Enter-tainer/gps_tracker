@@ -151,6 +151,7 @@ export function createMockBleService(
   };
 
   const hasNmeaStream = () => withNmea;
+  const getNmeaStreamError = () => (withNmea ? null : "mock old firmware has no diagnostic service");
 
   const onNmeaStream = (listener: (line: string) => void) => {
     listeners.add(listener);
@@ -262,6 +263,7 @@ export function createMockBleService(
     readFindMyKeys,
     getFindMyStatus,
     hasNmeaStream,
+    getNmeaStreamError,
     onNmeaStream,
     enableNmeaStream,
     disableNmeaStream
