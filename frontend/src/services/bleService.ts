@@ -303,8 +303,10 @@ export function createBleService(logger: Logger) {
     }
 
     const payloadLen = value.getUint16(0, true);
-    // Tagged NMEA tap frame on the NUS `tx`: `[0x0001][0x01]` + raw line.
-    if (payloadLen === 1 && dataArray.length > 3 && dataArray[2] === 0x01) {
+    // Tagged NMEA tap frame on the NUS `tx`: `[0x0001][0x7F]` + raw line.
+    // No command response has the one-byte payload `0x7F` (they carry 0/1/2),
+    // and the frame only arrives after the host opened the tap (`0x12`).
+    if (payloadLen === 1 && dataArray.length > 3 && dataArray[2] === 0x7f) {
       const line = new TextDecoder().decode(dataArray.subarray(3)).replace(/\r?\n$/, "");
       if (line.startsWith("$")) {
         for (const listener of nmeaStreamListeners) listener(line);

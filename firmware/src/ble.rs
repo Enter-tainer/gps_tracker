@@ -319,9 +319,12 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                     // Also stream on the NUS `tx` characteristic: iOS/Bluefy
                     // hands out only the services declared in the request, so the
                     // dedicated diagnostic characteristic is not reachable there.
-                    // Frame: `[0x01, 0x00][0x01]` + raw NMEA line.
+                    // Frame: `[0x01, 0x00][0x7F]` + raw NMEA line. The one
+                    // byte payload `0x7F` is a marker no command response
+                    // uses (they carry 0/1/2), and the frame only appears
+                    // after the host asks for the tap (`CMD_NMEA_STREAM`).
                     let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-                    if chunk.extend_from_slice(&[0x01, 0x00, 0x01]).is_err() {
+                    if chunk.extend_from_slice(&[0x01, 0x00, 0x7F]).is_err() {
                         break;
                     }
                     if chunk.extend_from_slice(&frame[..len]).is_err() {
