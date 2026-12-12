@@ -118,6 +118,10 @@ host-test = []
 # single-core implementation takes over. Pair `sim` with `--no-default-features`
 # (i.e. without `ble`): two implementations of the same symbols would collide.
 sim = ["embassy-nrf/reset-pin-as-gpio", "cortex-m/critical-section-single-core"]
+# Standalone diagnostic bins (`src/bin/*.rs`) build without `ble`, so nothing provides
+# the `critical-section` implementation that `nrf-mpsl` normally links. This feature is
+# `sim` minus the reset-pin behaviour, for building a diagnostic bin on real hardware.
+diag-single-core = ["cortex-m/critical-section-single-core"]
 extended_addressing = ["usbd-storage?/extended_addressing"]
 
 [profile.release]

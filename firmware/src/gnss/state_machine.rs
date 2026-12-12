@@ -46,6 +46,9 @@ pub struct SmCore {
     pub phase_elapsed_s: u32,
     pub stillness_elapsed_s: u32,
     pub fix_lost_elapsed_s: u32,
+    /// Consecutive seconds without a tracked satellite. Sky-visible seconds reset it,
+    /// so the acquisition budget only counts time when the sky is actually empty.
+    pub no_signal_elapsed_s: u32,
     pub consecutive_failed_acquires: u16,
 
     /// Index into `caps.backoff_schedule_s` (`[20, 40, 60]`): 0 -> 20s, 1 -> 40s, 2 -> 60s (capped).
@@ -60,7 +63,6 @@ pub struct SmCore {
 
 pub const STILLNESS_SLEEP_SECS: u32 = 60;
 pub const TRACKING_FIX_LOSS_DEBOUNCE_SECS: u32 = 2;
-pub const REACQUIRE_TIMEOUT_SECS: u32 = 30;
 pub const STILLNESS_VEHICLE_SPEED_KMH: f32 = 5.0;
 
 impl SmCore {
@@ -74,6 +76,7 @@ impl SmCore {
             phase_elapsed_s: 0,
             stillness_elapsed_s: 0,
             fix_lost_elapsed_s: 0,
+            no_signal_elapsed_s: 0,
             consecutive_failed_acquires: 0,
             backoff_stage: 0,
             sleep_sniff_countdown_s: None,
@@ -200,6 +203,7 @@ impl SmCore {
             SmState::S1Acquiring
         };
         self.phase_elapsed_s = 0;
+        self.no_signal_elapsed_s = 0;
         self.sleep_sniff_countdown_s = None;
         self.indoor_backoff_active = from_backoff;
         self.fix_valid = false;
@@ -226,6 +230,7 @@ impl SmCore {
     fn enter_sleep(&mut self, reason: SleepReason, schedule_backoff: bool) -> SmAction {
         self.state = SmState::S2Sleep;
         self.phase_elapsed_s = 0;
+        self.no_signal_elapsed_s = 0;
         self.fix_valid = false;
         let next = if schedule_backoff && (self.moving || self.keep_alive_s > 0) {
             let s = self.advance_backoff();
@@ -241,6 +246,20 @@ impl SmCore {
         }
     }
 
+    /// Retire from a search that is not going to produce a fix.
+    ///
+    /// A still device sleeps until motion or a BLE wake (`next_sniff_in_s: None`);
+    /// a moving one keeps the periodic sniff backoff so an indoor walk-through
+    /// still retries, just at the capped 20/40/60 s cadence.
+    fn enter_no_fix_sleep(&mut self, moving_reason: SleepReason) -> SmAction {
+        let reason = if self.moving {
+            moving_reason
+        } else {
+            SleepReason::Stillness
+        };
+        self.enter_sleep(reason, true)
+    }
+
     /// Advance 1 second. Callers supply latest fix validity, average speed, and GSV sky check.
     #[allow(dead_code)]
     pub fn tick_1s(
@@ -249,15 +268,20 @@ impl SmCore {
         avg_speed_kmh: f32,
         gsv_saw_sky: bool,
     ) -> SmAction {
-        self.tick_1s_ex(has_valid_fix, avg_speed_kmh, gsv_saw_sky, false)
+        self.tick_1s_ex(has_valid_fix, avg_speed_kmh, gsv_saw_sky, gsv_saw_sky, false)
     }
 
     /// Advance 1 second, optionally guarding against sleep transitions during active AGNSS upload.
+    ///
+    /// `saw_sky` decides the short sniff promotion; `saw_signal` decides whether the
+    /// acquisition budget advances. They are the same measurement with their own
+    /// thresholds, so the window can be tuned without moving the sniff gate.
     pub fn tick_1s_ex(
         &mut self,
         has_valid_fix: bool,
         avg_speed_kmh: f32,
         gsv_saw_sky: bool,
+        saw_signal: bool,
         agnss_active: bool,
     ) -> SmAction {
         self.fix_valid = has_valid_fix;
@@ -284,6 +308,15 @@ impl SmCore {
         }
 
         let keep_awake = self.keep_alive_s > 0 || agnss_active;
+
+        // Acquisition budget: only seconds the receiver saw *no* satellite count
+        // toward giving up. Seconds with sky visible leave the budget untouched, so a
+        // fix that is still converging is never cut off mid-convergence.
+        if saw_signal {
+            self.no_signal_elapsed_s = 0;
+        } else {
+            self.no_signal_elapsed_s = self.no_signal_elapsed_s.saturating_add(1);
+        }
 
         match self.state {
             SmState::S2Sleep => {
@@ -314,14 +347,13 @@ impl SmCore {
                 if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
                     return self.enter_sleep(SleepReason::Stillness, false);
                 }
-                if self.phase_elapsed_s >= 1 {
-                    self.state = if self.caps.gsv_sniff_enabled {
-                        SmState::S1Sniffing
-                    } else {
-                        SmState::S1Acquiring
-                    };
-                    self.phase_elapsed_s = 0;
-                }
+                self.phase_elapsed_s = 0;
+                self.no_signal_elapsed_s = 0;
+                self.state = if self.caps.gsv_sniff_enabled {
+                    SmState::S1Sniffing
+                } else {
+                    SmState::S1Acquiring
+                };
                 SmAction::None
             }
 
@@ -341,6 +373,7 @@ impl SmCore {
                     // Sky visible or keep-alive/AGNSS active: promote to full acquisition window
                     self.state = SmState::S1Acquiring;
                     self.phase_elapsed_s = 0;
+                    self.no_signal_elapsed_s = 0;
                     return SmAction::None;
                 }
                 if self.caps.gsv_sniff_enabled
@@ -362,14 +395,17 @@ impl SmCore {
                     self.phase_elapsed_s = 0;
                     return SmAction::None;
                 }
-                if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
-                    return self.enter_sleep(SleepReason::Stillness, false);
-                }
                 self.phase_elapsed_s += 1;
-                if !keep_awake && self.phase_elapsed_s >= self.caps.acquire_window_s {
+                // Give up when the sky stayed empty for the whole budget, or when the
+                // hard ceiling is reached even though satellites were visible (a window
+                // with three weak satellites that never converges).
+                if !keep_awake
+                    && (self.no_signal_elapsed_s >= self.caps.acquire_no_signal_s
+                        || self.phase_elapsed_s >= self.caps.acquire_hard_cap_s)
+                {
                     self.consecutive_failed_acquires =
                         self.consecutive_failed_acquires.saturating_add(1);
-                    return self.enter_sleep(SleepReason::AcquireTimeout, true);
+                    return self.enter_no_fix_sleep(SleepReason::AcquireTimeout);
                 }
                 SmAction::None
             }
@@ -383,6 +419,7 @@ impl SmCore {
                     if self.fix_lost_elapsed_s >= TRACKING_FIX_LOSS_DEBOUNCE_SECS {
                         self.state = SmState::S4Reacquire;
                         self.phase_elapsed_s = 0;
+                        self.no_signal_elapsed_s = 0;
                     }
                     return SmAction::None;
                 }
@@ -399,16 +436,15 @@ impl SmCore {
                     self.phase_elapsed_s = 0;
                     return SmAction::None;
                 }
-                if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
-                    return self.enter_sleep(SleepReason::Stillness, false);
-                }
                 if keep_awake {
                     // Stay acquiring instead of sleeping while keep-alive or AGNSS is active
                     return SmAction::None;
                 }
-                self.fix_lost_elapsed_s += 1;
-                if self.fix_lost_elapsed_s >= REACQUIRE_TIMEOUT_SECS {
-                    return self.enter_sleep(SleepReason::ReacquireTimeout, true);
+                self.phase_elapsed_s += 1;
+                if self.no_signal_elapsed_s >= self.caps.reacquire_no_signal_s
+                    || self.phase_elapsed_s >= self.caps.reacquire_hard_cap_s
+                {
+                    return self.enter_no_fix_sleep(SleepReason::ReacquireTimeout);
                 }
                 SmAction::None
             }

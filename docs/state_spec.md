@@ -74,11 +74,12 @@
 | 加速度静止阈值                            | `ACCEL_STILL_THRESHOLD`                  | 0.1          | g       | 低于此加速度值认为设备可能处于静止状态。                             |
 | 持续静止确认时长                          | `T_STILLNESS_CONFIRM_DURATION`           | 60           | 秒      | 加速度持续低于静止阈值此有时长后，确认为设备进入持续静止状态。         |
 | GPS速度判断车辆阈值                       | `GPS_SPEED_VEHICLE_THRESHOLD`            | 5            | km/h    | `S4_ANALYZING_STILLNESS`状态下，用于判断是否为交通工具短暂停留的GPS速度阈值。 |
-| GPS高速运动阈值                           | `GPS_HIGH_SPEED_THRESHOLD`               | 20           | km/h    | 平均速度超过此阈值时，忽略HDOP检查，只要求卫星数 > 4。               |
+| GPS高速运动阈值                           | `GPS_HIGH_SPEED_THRESHOLD`               | 20           | km/h    | 平均速度超过此阈值时，忽略HDOP/EPE检查，只要求卫星数 > 4 且GGA/RMC有效。 |
 | S4分析静止状态GPS查询超时                 | `T_GPS_QUERY_TIMEOUT_FOR_STILLNESS`      | 5            | 秒      | 在`S4`状态下，等待获取GPS当前速度和状态的超时时间。                    |
-| GPS冷/温启动搜星定位超时                  | `T_GPS_COLD_START_FIX_TIMEOUT`           | 90           | 秒      | 从GPS关闭状态启动后，尝试获取首次定位的最大允许时间。                  |
-| GPS重捕获定位超时                         | `T_GPS_REACQUIRE_FIX_TIMEOUT`            | 30           | 秒      | 在已有定位后信号丢失，尝试重新获取定位的最大允许时间。                 |
-| 有效定位最小HDOP                          | `MIN_HDOP_FOR_VALID_FIX`                 | 2.0          | (float) | HDOP值小于此值才认为是一次有效的定位（低速场景）。                   |
+| 搜星无信号预算                            | `T_ACQUIRE_NO_SIGNAL`                    | 60           | 秒      | 连续这么多秒**完全没有卫星信号**才放弃本轮搜星；看到星的秒数不计入。    |
+| 搜星硬上限                                | `T_ACQUIRE_HARD_CAP`                     | 300          | 秒      | 无论是否看到星，本轮搜星最多持续这么久。兜住"能收到几颗弱星但永远定不上"的场景，避免一直耗电。 |
+| 重捕获无信号预算 / 硬上限                 | `T_REACQUIRE_NO_SIGNAL` / `T_REACQUIRE_HARD_CAP` | 30 / 120 | 秒 | 已有定位后信号丢失，用同一套两个预算重新搜星，数字更短。              |
+| 有效定位最小HDOP                          | `MIN_HDOP_FOR_VALID_FIX`                 | 2.0          | (float) | HDOP值小于此值才认为是一次有效的定位（低速场景）。                    |
 | GPS连续搜星失败次数阈值                   | `MAX_CONSECUTIVE_FIX_FAILURES`           | 16            | 次      | 连续搜星失败达到此次数后，可能采取特殊操作（如GPS模块重启）。            |
 | 加速度数据采样/处理频率                   | (非直接状态机定时器，但为前提)             | 20         | Hz      | 加速度传感器采样数据的频率，用于及时检测运动和静止。                   |
 | AGNSS单条消息发送超时                     | `T_AGNSS_MESSAGE_SEND_TIMEOUT`           | 5            | 秒      | 发送单条AGNSS消息并等待ACK的超时时间。                              |
@@ -139,7 +140,9 @@
     4.  (如果从S2进入) 清零 `Consecutive_Fix_Failures_Counter` (或在首次进入S1时清零)。
 *   **事件处理**:
     *   **事件**: `E1.1_GPS_Fix_Acquired`
-        *   **条件**: 从GPS模块接收到数据，且数据满足有效定位标准 (e.g., `gps.location.isValid()`, `gps.time.isValid()`, `gps.hdop.value() <= MIN_HDOP_FOR_VALID_FIX`)。
+        *   **条件**: 从GPS模块接收到数据，且数据满足有效定位标准：GGA与RMC在5秒内都有效、时间可信，并且满足以下之一：
+            *   **低速场景**（平均速度 ≤ `GPS_HIGH_SPEED_THRESHOLD`）：`HDOP ≤ MIN_HDOP_FOR_VALID_FIX`，或接收机能给出EPE时 `EPE_2D ≤ 20 m`；
+            *   **高速场景**（平均速度 > `GPS_HIGH_SPEED_THRESHOLD`）：不再检查HDOP/EPE，只要求卫星数 ≥ 4。
         *   **动作**:
             1.  停止 `Fix_Attempt_Timer`。
             2.  记录/处理获取到的GPS定位信息 (例如：更新系统时间、经纬度等)。
@@ -147,21 +150,21 @@
             4.  启动 `Active_Sampling_Timer` (使用 `T_ACTIVE_SAMPLING_INTERVAL` 作为时长)。
             5.  清除 `Stillness_Confirm_Timer` (如果意外残留)。
         *   **下一状态**: `S3_TRACKING_FIXED`
-    *   **事件**: `E1.2_Fix_Attempt_Timer_Expired` (`Fix_Attempt_Timer` 超时)
+    *   **事件**: `E1.2_Search_Budget_Expired`（搜星预算耗尽）
+        *   **条件**: 连续 `T_ACQUIRE_NO_SIGNAL` 秒**完全没有任何卫星信号**，**或**本轮搜星已达 `T_ACQUIRE_HARD_CAP` 秒（即使一直能看到星）。
         *   **动作**:
             1.  增加 `Consecutive_Fix_Failures_Counter`。
             2.  **如果** `Consecutive_Fix_Failures_Counter >= MAX_CONSECUTIVE_FIX_FAILURES`:
                 *   (可选) 执行GPS模块重启命令 (e.g., `PCAS10,1` 热启动，或更强的冷启动命令)。
                 *   重置 `Consecutive_Fix_Failures_Counter` 为 0。
-            3.  Power OFF GPS模块。
+            3.  Power OFF GPS模块。静止时进入不自醒的休眠（等运动/唤醒命令）；运动中按 20 → 40 → 60 秒退避自己醒来重试。
         *   **下一状态**: `S2_IDLE_GPS_OFF`
     *   **事件**: `E1.3_Motion_Detected_During_Search` (加速度瞬时值 `> ACCEL_STILL_THRESHOLD`)
         *   **动作**: (通常情况下) 无特殊动作，继续当前搜星过程。搜星过程不应被短期运动打断。
-            *   (可选高级策略): 如果认为运动意味着环境变化有利于搜星，可以考虑重置 `Fix_Attempt_Timer`，但这可能增加功耗。本规范默认不重置。
         *   **下一状态**: `S1_GPS_SEARCHING_FIX` (保持当前状态)
     *   **事件**: `E1.4_Significant_Stillness_During_Search`
-        *   **条件**: 在搜星期间，加速度持续低于 `ACCEL_STILL_THRESHOLD` 达到一个预设较短时长 (例如 `T_STILLNESS_CONFIRM_DURATION / 2`，以避免在明显无望搜星的静止场景下（如深层室内）空耗电)。这是一个可选的优化。
-        *   **动作**: (如果启用此优化)
+        *   **条件**: 在搜星期间，**连续 `T_ACQUIRE_NO_SIGNAL` 秒没有任何卫星信号**，且设备处于静止（加速度持续低于 `ACCEL_STILL_THRESHOLD`）。用"有没有信号"而不是单纯"静止"来判断，是为了让靠窗静止、正在缓慢收敛的场景也能搜到上限为止；只要能看到星，静止也不会提前断电。
+        *   **动作**:
             1.  停止 `Fix_Attempt_Timer`。
             2.  Power OFF GPS模块。
         *   **下一状态**: `S2_IDLE_GPS_OFF`
