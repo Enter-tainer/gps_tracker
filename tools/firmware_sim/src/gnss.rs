@@ -15,6 +15,9 @@ pub mod caps;
 #[path = "../../../firmware/src/gnss/nmea_stream.rs"]
 pub mod nmea_stream;
 
+#[path = "../../../firmware/src/gnss/nmea_tap.rs"]
+pub mod nmea_tap;
+
 #[path = "../../../firmware/src/gnss/driver.rs"]
 pub mod driver;
 

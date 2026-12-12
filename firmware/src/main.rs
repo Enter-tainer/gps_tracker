@@ -25,6 +25,7 @@ mod display;
 mod findmy;
 mod gnss;
 mod imu;
+mod nmea_tap_link;
 mod power;
 mod protocol;
 mod storage;
@@ -726,6 +727,14 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             ppi_ch9: board.ppi_ch9,
             ppi_group1: board.ppi_group1,
         };
+        // Simulator-only stand-in for the host's `CMD_NMEA_STREAM` request: the
+        // emulator has no BLE link, so the harness arms the tap at boot instead.
+        #[cfg(feature = "sim-nmea-tap")]
+        gnss::set_nmea_tap(
+            gnss::nmea_tap::TAP_MASK_DEFAULT,
+            gnss::nmea_tap::TAP_DEFAULT_SECONDS,
+        )
+        .await;
         spawner.spawn(unwrap!(gnss::gnss_task(gps_hw)));
         spawner.spawn(unwrap!(battery::battery_task(
             board.saadc,
@@ -803,6 +812,12 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
     spawner.spawn(unwrap!(battery::battery_task(board.saadc, board.bat_adc)));
     spawner.spawn(unwrap!(imu::imu_task(board.imu)));
     spawner.spawn(unwrap!(display::display_task(board.oled)));
+    #[cfg(feature = "sim-nmea-tap")]
+    gnss::set_nmea_tap(
+        gnss::nmea_tap::TAP_MASK_DEFAULT,
+        gnss::nmea_tap::TAP_DEFAULT_SECONDS,
+    )
+    .await;
     spawner.spawn(unwrap!(gnss::gnss_task(board.gps)));
     spawner.spawn(unwrap!(storage::compaction_task()));
 

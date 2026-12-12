@@ -8,6 +8,7 @@ use crate::bmp280;
 #[cfg(feature = "findmy")]
 use crate::findmy;
 use crate::gnss as gps;
+use crate::gnss::nmea_tap;
 #[cfg(feature = "gps-l76k")]
 use crate::gnss::AgnssMessage;
 use crate::gnss::AGNSS_INFO_SERIALIZED_LEN;
@@ -34,6 +35,7 @@ const CMD_GET_FINDMY_STATUS: u8 = 0x0E;
 const CMD_OPEN_FILE_COMPRESSED: u8 = 0x0F;
 const CMD_GET_AGNSS_INFO: u8 = 0x10;
 const CMD_READ_WINDOW: u8 = 0x11;
+const CMD_NMEA_STREAM: u8 = 0x12;
 
 const MAX_CMD_PAYLOAD: usize = 570;
 const MAX_RESPONSE_PAYLOAD: usize = 256;
@@ -242,6 +244,7 @@ impl FileTransferProtocol {
                     CMD_GET_FINDMY_STATUS => self.handle_get_findmy_status().await,
                     CMD_OPEN_FILE_COMPRESSED => self.handle_open_file_compressed(payload).await,
                     CMD_GET_AGNSS_INFO => self.handle_get_agnss_info().await,
+                    CMD_NMEA_STREAM => self.handle_nmea_stream(payload).await,
                     _ => Some(self.encode_empty_response()),
                 };
 
@@ -712,6 +715,35 @@ impl FileTransferProtocol {
         };
         gps::set_gps_keep_alive(duration_minutes).await;
         Some(self.encode_empty_response())
+    }
+
+    /// `CMD_NMEA_STREAM` (`0x12`): opt-in raw NMEA passthrough for antenna
+    /// diagnostics. Off by default — nothing is forwarded and the receiver keeps
+    /// its normal sleep schedule until a host asks for a window.
+    ///
+    /// Request: `[on:1B][mask:1B][seconds:2B LE]` (shorter forms take defaults).
+    /// Response: `[accepted:1B][mask:1B]`; `accepted = 0` means the receiver
+    /// task's command queue was full, so the host should retry.
+    async fn handle_nmea_stream(&mut self, payload: &[u8]) -> Option<usize> {
+        let Some(req) = nmea_tap::parse_request(payload) else {
+            self.response[2] = 0;
+            self.response[3] = 0;
+            return Some(self.encode_response(2));
+        };
+        if req.on {
+            let accepted = gps::set_nmea_tap(req.mask, req.seconds).await;
+            self.response[2] = u8::from(accepted);
+            self.response[3] = if accepted {
+                nmea_tap::normalize_mask(req.mask)
+            } else {
+                0
+            };
+        } else {
+            gps::clear_nmea_tap().await;
+            self.response[2] = 1;
+            self.response[3] = 0;
+        }
+        Some(self.encode_response(2))
     }
 
     #[cfg(feature = "findmy")]

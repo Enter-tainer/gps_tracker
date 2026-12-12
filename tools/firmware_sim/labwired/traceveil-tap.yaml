@@ -1,0 +1,9 @@
+# Board-v1 wiring for the NMEA tap gate: nothing is attached to the board.
+#
+# The tap gate only looks at the GNSS UART, which `uart_injections` feeds into
+# UARTE0 directly. No `neo6m-gps` device (it would consume the RX bytes before
+# the guest sees them) and no microSD (the gate inspects no card, and a missing
+# image makes `embedded-sdmmc` retry for ~15 virtual seconds before the GNSS task
+# is even spawned).
+name: "traceveil-tap"
+chip: "chips/nrf52840-traceveil.yaml"

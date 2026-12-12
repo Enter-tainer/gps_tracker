@@ -140,8 +140,11 @@ def gsv(used: int, snr: int = 0) -> str:
     else:
         s = [30 + used * 5, 28 + used * 5, 26 + used * 5, 24 + used * 5]
     body = (
-        f"GPGSV,1,1,{used:02d},01,000,{s[0]},02,090,{s[1]},"
-        f"03,180,{s[2]},04,270,{s[3]}"
+        f"GPGSV,1,1,{used:02d},"
+        f"01,000,070,{s[0]},"
+        f"02,045,068,{s[1]},"
+        f"03,060,066,{s[2]},"
+        f"04,075,064,{s[3]}"
     )
     return nmea(body)
 

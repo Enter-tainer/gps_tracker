@@ -1,4 +1,4 @@
-﻿import { CONSTANTS, ENTRY_TYPE } from "../constants";
+import { CONSTANTS, ENTRY_TYPE } from "../constants";
 import { bytesToHex } from "../utils/helpers";
 import type {
   AgnssInfo,
@@ -61,6 +61,16 @@ type FindMyStatusPromise = {
   reject: (error: Error) => void;
 };
 
+export type NmeaStreamResponse = {
+  accepted: boolean;
+  mask: number;
+};
+
+type NmeaStreamPromise = {
+  resolve: (result: NmeaStreamResponse) => void;
+  reject: (error: Error) => void;
+};
+
 type PromiseMap = {
   listDir: ListDirPromise | null;
   openFile: OpenFilePromise | null;
@@ -78,6 +88,7 @@ type PromiseMap = {
   readFindMyKeys: FindMyKeysPromise | null;
   getFindMyStatus: FindMyStatusPromise | null;
   getAgnssInfo: { resolve: (info: AgnssInfo) => void; reject: (error: Error) => void } | null;
+  nmeaStream: NmeaStreamPromise | null;
 };
 
 export function createBleService(logger: Logger) {
@@ -85,6 +96,10 @@ export function createBleService(logger: Logger) {
   let uartService: BluetoothRemoteGATTService | null = null;
   let txCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
   let rxCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
+  let diagCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
+  let diagSupported: boolean | null = null;
+  let diagLineBuffer = "";
+  const nmeaStreamListeners = new Set<(line: string) => void>();
   let isConnected = false;
   let mtuSize: number = CONSTANTS.DEFAULT_MTU_SIZE;
 
@@ -108,7 +123,8 @@ export function createBleService(logger: Logger) {
     writeFindMyKeys: null,
     readFindMyKeys: null,
     getFindMyStatus: null,
-    getAgnssInfo: null
+    getAgnssInfo: null,
+    nmeaStream: null
   };
   let suppressNextChunkLogs = false;
 
@@ -126,7 +142,11 @@ export function createBleService(logger: Logger) {
       logger.log("Requesting Bluetooth device...");
 
       bleDevice = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [CONSTANTS.BLE.UART_SERVICE_UUID] }]
+        filters: [{ services: [CONSTANTS.BLE.UART_SERVICE_UUID] }],
+        // Chrome only lets the page touch services declared at request time.
+        // Without this the diagnostic service is rejected with a SecurityError
+        // and looks like an old firmware without the tap.
+        optionalServices: [CONSTANTS.BLE.DIAG_SERVICE_UUID]
       });
 
       logger.log(`Connecting to ${bleDevice.name || `ID: ${bleDevice.id}`}...`);
@@ -152,6 +172,25 @@ export function createBleService(logger: Logger) {
       await rxCharacteristic.startNotifications();
       rxCharacteristic.addEventListener("characteristicvaluechanged", handleRxData);
       logger.log("Notifications started.");
+
+      // Opt-in NMEA tap: a separate notify characteristic, so the command /
+      // response demux above is untouched. Old firmware simply has no such
+      // service and the antenna panel stays hidden.
+      try {
+        const diagService = await server.getPrimaryService(CONSTANTS.BLE.DIAG_SERVICE_UUID);
+        diagCharacteristic = await diagService.getCharacteristic(
+          CONSTANTS.BLE.DIAG_TX_CHARACTERISTIC_UUID
+        );
+        await diagCharacteristic.startNotifications();
+        diagCharacteristic.addEventListener("characteristicvaluechanged", handleDiagData);
+        diagSupported = true;
+        logger.log("NMEA diagnostic stream available.");
+      } catch (error) {
+        diagSupported = false;
+        diagCharacteristic = null;
+        const message = error instanceof Error ? error.message : String(error);
+        logger.log(`NMEA diagnostic stream not supported (${message}).`);
+      }
 
       const gatt = server as BluetoothRemoteGATTServer & { mtu?: number };
       mtuSize = gatt.mtu ?? 247;
@@ -196,6 +235,9 @@ export function createBleService(logger: Logger) {
     readWindowSupported = null;
     rxCharacteristic = null;
     txCharacteristic = null;
+    diagCharacteristic = null;
+    diagSupported = null;
+    diagLineBuffer = "";
     uartService = null;
     bleDevice = null;
 
@@ -274,6 +316,18 @@ export function createBleService(logger: Logger) {
         currentPromises.getSysInfo.reject(message);
       }
       currentPromises.getSysInfo = null;
+      return;
+    }
+
+    if (currentPromises.nmeaStream && payloadLen === 2) {
+      const promise = currentPromises.nmeaStream;
+      currentPromises.nmeaStream = null;
+      const accepted = payload.getUint8(0) === 1;
+      const mask = payload.getUint8(1);
+      if (!accepted) {
+        logger.log("NMEA stream request was refused by the device.");
+      }
+      promise.resolve({ accepted, mask });
       return;
     }
 
@@ -1531,6 +1585,89 @@ export function createBleService(logger: Logger) {
     });
   }
 
+  function handleDiagData(event: Event) {
+    const target = event.target as BluetoothRemoteGATTCharacteristic;
+    const value = target.value;
+    if (!value) return;
+    diagLineBuffer += new TextDecoder().decode(
+      new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    );
+    let newline = diagLineBuffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = diagLineBuffer.slice(0, newline).replace(/\r$/, "");
+      diagLineBuffer = diagLineBuffer.slice(newline + 1);
+      if (line.startsWith("$")) {
+        for (const listener of nmeaStreamListeners) listener(line);
+      }
+      newline = diagLineBuffer.indexOf("\n");
+    }
+    // A malformed stream must not grow this buffer without bound.
+    if (diagLineBuffer.length > 512) diagLineBuffer = "";
+  }
+
+  /** `true` when the connected firmware exposes the NMEA diagnostic service. */
+  function hasNmeaStream() {
+    return diagSupported === true;
+  }
+
+  /** Subscribe to raw NMEA sentences from the opt-in tap. */
+  function onNmeaStream(listener: (line: string) => void) {
+    nmeaStreamListeners.add(listener);
+    return () => {
+      nmeaStreamListeners.delete(listener);
+    };
+  }
+
+  function sendNmeaStreamCommand(payload: Uint8Array) {
+    return new Promise<NmeaStreamResponse>((resolve, reject) => {
+      const timeoutId = setTimeout(() => {
+        if (currentPromises.nmeaStream) {
+          currentPromises.nmeaStream = null;
+          reject(new Error("Timeout waiting for NMEA_STREAM response"));
+        }
+      }, 5000);
+      currentPromises.nmeaStream = {
+        resolve: (result) => {
+          clearTimeout(timeoutId);
+          resolve(result);
+        },
+        reject: (error) => {
+          clearTimeout(timeoutId);
+          reject(error);
+        }
+      };
+      const buffer = new ArrayBuffer(3 + payload.length);
+      const view = new DataView(buffer);
+      view.setUint8(0, CONSTANTS.CMD_ID.NMEA_STREAM);
+      view.setUint16(1, payload.length, true);
+      new Uint8Array(buffer, 3).set(payload);
+      sendBleData(buffer, true).catch((error) => {
+        clearTimeout(timeoutId);
+        currentPromises.nmeaStream = null;
+        reject(error as Error);
+      });
+    });
+  }
+
+  /** Open the tap for `seconds` with a sentence `mask` (GSV=1, GGA=2, RMC=4, GSA=8). */
+  async function enableNmeaStream(mask: number, seconds: number) {
+    if (!diagCharacteristic) {
+      throw new Error("NMEA stream is not supported by this device");
+    }
+    const payload = new Uint8Array(4);
+    payload[0] = 1;
+    payload[1] = mask & 0x0f;
+    payload[2] = seconds & 0xff;
+    payload[3] = (seconds >> 8) & 0xff;
+    return sendNmeaStreamCommand(payload);
+  }
+
+  /** Close the tap now (the window also closes on its own). */
+  async function disableNmeaStream() {
+    if (!diagCharacteristic) return;
+    await sendNmeaStreamCommand(new Uint8Array([0]));
+  }
+
   return {
     connect,
     disconnect,
@@ -1554,7 +1691,11 @@ export function createBleService(logger: Logger) {
     setGpsKeepAlive,
     writeFindMyKeys,
     readFindMyKeys,
-    getFindMyStatus
+    getFindMyStatus,
+    hasNmeaStream,
+    onNmeaStream,
+    enableNmeaStream,
+    disableNmeaStream
   };
 }
 
