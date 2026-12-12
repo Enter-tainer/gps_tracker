@@ -47,6 +47,11 @@ pub struct GnssCaps {
     /// Same two budgets for reacquisition after a previously good fix was lost.
     pub reacquire_no_signal_s: u32,
     pub reacquire_hard_cap_s: u32,
+    /// Continuous tracking seconds required before Adaptive Low Power (ALP, `$PAIR732,1`)
+    /// is enabled. ALP duty-cycles the fix engine for ~5.5 mA instead of ~10 mA, but it
+    /// slows convergence and (per Quectel's Low Power note) drops SBAS, so it must not be
+    /// on while the receiver is still acquiring. `0` disables the deferred policy.
+    pub alp_after_track_s: u32,
     /// Capped sleep backoff schedule (seconds) when indoor/unfixed while moving: 20 -> 40 -> 60 -> 60...
     pub backoff_schedule_s: [u32; 3],
 }
@@ -70,6 +75,7 @@ pub const LC76G_PA_CAPS: GnssCaps = GnssCaps {
     acquire_min_snr_db: 22,
     reacquire_no_signal_s: 30,
     reacquire_hard_cap_s: 120,
+    alp_after_track_s: 30,
     backoff_schedule_s: [20, 40, 60],
 };
 
@@ -92,6 +98,7 @@ pub const L76K_CAPS: GnssCaps = GnssCaps {
     acquire_min_snr_db: 22,
     reacquire_no_signal_s: 30,
     reacquire_hard_cap_s: 120,
+    alp_after_track_s: 30,
     backoff_schedule_s: [20, 40, 60],
 };
 

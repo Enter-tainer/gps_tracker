@@ -22,6 +22,14 @@ name = "power-breakdown"
 path = "src/bin/power_breakdown.rs"
 required-features = ["board-v2", "ble"]
 
+# LC76G PAIR ack probe. It reuses `safe_uarte` (which is `#[cfg(not(feature = "sim"))]`)
+# and needs a `critical-section` provider that `nrf-mpsl` would otherwise supply, hence
+# `diag-single-core` — that also keeps it out of the simulator builds.
+[[bin]]
+name = "gnss-nv-save"
+path = "src/bin/gnss_nv_save.rs"
+required-features = ["board-v2", "gps-lc76g-pa", "diag-single-core"]
+
 [dependencies]
 # --- Embassy 核心 ---
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
