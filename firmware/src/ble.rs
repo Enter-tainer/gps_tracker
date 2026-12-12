@@ -348,11 +348,23 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                 max_event_length: Duration::from_secs(0),
                 supervision_timeout: Duration::from_secs(4),
             };
-            let _ = with_timeout(
-                Duration::from_millis(500),
-                raw_conn.update_connection_params(stack, &conn_params),
-            )
-            .await;
+            // A rejected update (e.g. `Transaction Collision` right after connect)
+            // leaves the link on the default supervision timeout, which is no
+            // timeout at all: a peer that went away without a clean disconnect
+            // then holds the single connection slot forever and the device never
+            // advertises again. Retry until the timeout is really applied.
+            for _ in 0..5 {
+                if with_timeout(
+                    Duration::from_millis(500),
+                    raw_conn.update_connection_params(stack, &conn_params),
+                )
+                .await
+                .is_ok()
+                {
+                    break;
+                }
+                Timer::after_millis(200).await;
+            }
             core::future::pending::<()>().await
         };
 
