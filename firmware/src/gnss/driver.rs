@@ -8,7 +8,7 @@ pub trait GnssProtocol {
 
     /// Commands emitted right after UART wakes up (into caller's slice of small byte buffers).
     /// Returns number of commands written (each ended with `\r\n`).
-    fn build_init_commands(&self, out: &mut [[u8; 64]; 6], lens: &mut [usize; 6]) -> usize;
+    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize;
 
     /// If non-empty, send before entering sleep to persist RTC RAM (e.g. EASY/EPOC) to flash.
     fn build_nv_save_cmd(&self, _out: &mut [u8; 64]) -> Option<usize> {
@@ -43,21 +43,29 @@ impl GnssProtocol for Lc76gPaProtocol {
         &LC76G_PA_CAPS
     }
 
-    fn build_init_commands(&self, out: &mut [[u8; 64]; 6], lens: &mut [usize; 6]) -> usize {
-        // 1. Enable $PQTMEPE v2 horizontal/vertical error output every epoch
-        let n0 = format_nmea_command(b"PQTMCFGMSGRATE,W,PQTMEPE,1,2", &mut out[0]).unwrap_or(0);
-        // 2-4. Disable unused default NMEA sentences (GLL=1, GSA=2, VTG=5) to cut UART burst/buffer load
-        let n1 = format_nmea_command(b"PAIR062,1,0", &mut out[1]).unwrap_or(0);
-        let n2 = format_nmea_command(b"PAIR062,2,0", &mut out[2]).unwrap_or(0);
-        let n3 = format_nmea_command(b"PAIR062,5,0", &mut out[3]).unwrap_or(0);
-        // 5. Enable Adaptive Low Power (ALP) duty-cycling in 1Hz Normal mode; EASY 3-day prediction is on by default
-        let n4 = format_nmea_command(b"PAIR732,1", &mut out[4]).unwrap_or(0);
+    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize {
+        // 1. Multi-GNSS: GPS + GLONASS + Galileo + BDS (QZSS/NavIC off). The
+        // LC76G boots on GPS+GLONASS+Galileo only; BDS must be enabled
+        // explicitly or the receiver never reports BDS satellites (no $GBGSV).
+        let n0 = format_nmea_command(b"PAIR066,1,1,1,1,0,0", &mut out[0]).unwrap_or(0);
+        // 2. Persist the constellation selection to the module's internal flash.
+        let n1 = format_nmea_command(b"PAIR513", &mut out[1]).unwrap_or(0);
+        // 3. Enable $PQTMEPE v2 horizontal/vertical error output every epoch
+        let n2 = format_nmea_command(b"PQTMCFGMSGRATE,W,PQTMEPE,1,2", &mut out[2]).unwrap_or(0);
+        // 4-6. Disable unused default NMEA sentences (GLL=1, GSA=2, VTG=5) to cut UART burst/buffer load
+        let n3 = format_nmea_command(b"PAIR062,1,0", &mut out[3]).unwrap_or(0);
+        let n4 = format_nmea_command(b"PAIR062,2,0", &mut out[4]).unwrap_or(0);
+        let n5 = format_nmea_command(b"PAIR062,5,0", &mut out[5]).unwrap_or(0);
+        // 7. Enable Adaptive Low Power (ALP) duty-cycling in 1Hz Normal mode; EASY 3-day prediction is on by default
+        let n6 = format_nmea_command(b"PAIR732,1", &mut out[6]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
         lens[2] = n2;
         lens[3] = n3;
         lens[4] = n4;
-        5
+        lens[5] = n5;
+        lens[6] = n6;
+        7
     }
 
     fn build_nv_save_cmd(&self, out: &mut [u8; 64]) -> Option<usize> {
@@ -87,7 +95,7 @@ impl GnssProtocol for L76kProtocol {
         &L76K_CAPS
     }
 
-    fn build_init_commands(&self, out: &mut [[u8; 64]; 6], lens: &mut [usize; 6]) -> usize {
+    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize {
         // Switch baud to 115200 is handled at startup before calling NMEA init;
         // configure proven 14-field $PCAS03 (GGA=1, GSV=1 for 8s sky sniffer, RMC=1, GSA=0),
         // GPS+BDS+GLONASS ($PCAS04,7), and 1 Hz default fix rate ($PCAS02,1000).
