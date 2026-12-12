@@ -59,6 +59,10 @@ pub struct SmCore {
     pub indoor_backoff_active: bool,
     pub fix_valid: bool,
     pub avg_speed_kmh: f32,
+    /// Continuous seconds spent in `S3Tracking` with a valid fix on a still device.
+    /// Adaptive Low Power is only allowed past `caps.alp_after_track_s` of these, so it
+    /// can never slow down the acquisition or a reacquisition.
+    pub stable_track_s: u32,
 }
 
 pub const STILLNESS_SLEEP_SECS: u32 = 60;
@@ -83,6 +87,7 @@ impl SmCore {
             indoor_backoff_active: false,
             fix_valid: false,
             avg_speed_kmh: 0.0,
+            stable_track_s: 0,
         }
     }
 
@@ -94,6 +99,16 @@ impl SmCore {
     /// by the IMU; the caller re-samples it every tick.
     pub fn is_moving(&self) -> bool {
         self.moving
+    }
+
+    /// Whether Adaptive Low Power (`$PAIR732,1`) should be on right now.
+    ///
+    /// ALP duty-cycles the fix engine (~5.5 mA instead of ~10 mA) but it slows
+    /// convergence and drops SBAS, so it is only allowed once the receiver has been
+    /// tracking a stable, still fix for `caps.alp_after_track_s` seconds. Search
+    /// (S1) and reacquisition (S4) always run at full rate.
+    pub fn alp_desired(&self) -> bool {
+        self.caps.alp_after_track_s > 0 && self.stable_track_s >= self.caps.alp_after_track_s
     }
 
     /// Update motion flag from IMU. Rising edge while in `S2Sleep` wakes immediately (unless low-battery locked).
@@ -231,6 +246,7 @@ impl SmCore {
         self.state = SmState::S2Sleep;
         self.phase_elapsed_s = 0;
         self.no_signal_elapsed_s = 0;
+        self.stable_track_s = 0;
         self.fix_valid = false;
         let next = if schedule_backoff && (self.moving || self.keep_alive_s > 0) {
             let s = self.advance_backoff();
@@ -341,6 +357,7 @@ impl SmCore {
                     self.consecutive_failed_acquires = 0;
                     self.state = SmState::S3Tracking;
                     self.phase_elapsed_s = 0;
+                    self.stable_track_s = 0;
                     return SmAction::None;
                 }
                 self.phase_elapsed_s += 1;
@@ -363,6 +380,7 @@ impl SmCore {
                     self.consecutive_failed_acquires = 0;
                     self.state = SmState::S3Tracking;
                     self.phase_elapsed_s = 0;
+                    self.stable_track_s = 0;
                     return SmAction::None;
                 }
                 if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
@@ -393,6 +411,7 @@ impl SmCore {
                     self.consecutive_failed_acquires = 0;
                     self.state = SmState::S3Tracking;
                     self.phase_elapsed_s = 0;
+                    self.stable_track_s = 0;
                     return SmAction::None;
                 }
                 self.phase_elapsed_s += 1;
@@ -420,11 +439,19 @@ impl SmCore {
                         self.state = SmState::S4Reacquire;
                         self.phase_elapsed_s = 0;
                         self.no_signal_elapsed_s = 0;
+                        self.stable_track_s = 0;
                     }
                     return SmAction::None;
                 }
                 self.fix_lost_elapsed_s = 0;
                 self.phase_elapsed_s += 1;
+                // Adaptive Low Power may only engage while the device is actually
+                // tracking a stable, still fix; see `alp_desired`.
+                if !self.moving && avg_speed_kmh <= STILLNESS_VEHICLE_SPEED_KMH {
+                    self.stable_track_s = self.stable_track_s.saturating_add(1);
+                } else {
+                    self.stable_track_s = 0;
+                }
                 SmAction::None
             }
 
@@ -434,6 +461,7 @@ impl SmCore {
                     self.backoff_stage = 0;
                     self.state = SmState::S3Tracking;
                     self.phase_elapsed_s = 0;
+                    self.stable_track_s = 0;
                     return SmAction::None;
                 }
                 if keep_awake {
