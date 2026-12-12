@@ -37,6 +37,14 @@ function cn0Color(cn0: number): string {
   return "#ef4444";
 }
 
+/** Constellation of a satellite, including the NMEA PRN ranges the receivers
+ * report under the GPS talker: QZSS is PRN 193-200 and GLONASS 65-96 there. */
+function constellationOf(talker: string, prn: number): string {
+  if (prn >= 193 && prn <= 200) return "GQ";
+  if (prn >= 65 && prn <= 96) return "GL";
+  return talker;
+}
+
 /** `$xxGSV,<total>,<num>,<inview>,<prn>,<elev>,<az>,<cn0>,...` */
 function parseGsv(line: string): { talker: string; sats: Sat[] } | null {
   const body = line.replace(/^\$/, "").split("*")[0];
@@ -53,7 +61,7 @@ function parseGsv(line: string): { talker: string; sats: Sat[] } | null {
     if (!Number.isFinite(prn) || prn <= 0) continue;
     if (!Number.isFinite(cn0) || cn0 <= 0) continue;
     sats.push({
-      talker,
+      talker: constellationOf(talker, prn),
       prn,
       elevation: Number.isFinite(elevation) ? elevation : 0,
       azimuth: Number.isFinite(azimuth) ? azimuth : 0,
