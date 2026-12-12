@@ -44,20 +44,22 @@ impl GnssProtocol for Lc76gPaProtocol {
     }
 
     fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize {
-        // 1. Multi-GNSS: GPS + GLONASS + Galileo + BDS (QZSS/NavIC off). The
-        // LC76G boots on GPS+GLONASS+Galileo only; BDS must be enabled
-        // explicitly or the receiver never reports BDS satellites (no $GBGSV).
-        let n0 = format_nmea_command(b"PAIR066,1,1,1,1,0,0", &mut out[0]).unwrap_or(0);
-        // 2. Persist the constellation selection to the module's internal flash.
-        let n1 = format_nmea_command(b"PAIR513", &mut out[1]).unwrap_or(0);
-        // 3. Enable $PQTMEPE v2 horizontal/vertical error output every epoch
-        let n2 = format_nmea_command(b"PQTMCFGMSGRATE,W,PQTMEPE,1,2", &mut out[2]).unwrap_or(0);
-        // 4-6. Disable unused default NMEA sentences (GLL=1, GSA=2, VTG=5) to cut UART burst/buffer load
-        let n3 = format_nmea_command(b"PAIR062,1,0", &mut out[3]).unwrap_or(0);
-        let n4 = format_nmea_command(b"PAIR062,2,0", &mut out[4]).unwrap_or(0);
-        let n5 = format_nmea_command(b"PAIR062,5,0", &mut out[5]).unwrap_or(0);
-        // 7. Enable Adaptive Low Power (ALP) duty-cycling in 1Hz Normal mode; EASY 3-day prediction is on by default
-        let n6 = format_nmea_command(b"PAIR732,1", &mut out[6]).unwrap_or(0);
+        // LC76G Protocol Spec V1.2 §2.4.15: `$PAIR066` sets the GNSS search
+        // mode and **reboots the module**. Everything else has to be configured
+        // and saved *before* it, or the reboot drops those commands.
+        // 1. Enable $PQTMEPE v2 horizontal/vertical error output every epoch
+        let n0 = format_nmea_command(b"PQTMCFGMSGRATE,W,PQTMEPE,1,2", &mut out[0]).unwrap_or(0);
+        // 2-4. Disable unused default NMEA sentences (GLL=1, GSA=2, VTG=5) to cut UART burst/buffer load
+        let n1 = format_nmea_command(b"PAIR062,1,0", &mut out[1]).unwrap_or(0);
+        let n2 = format_nmea_command(b"PAIR062,2,0", &mut out[2]).unwrap_or(0);
+        let n3 = format_nmea_command(b"PAIR062,5,0", &mut out[3]).unwrap_or(0);
+        // 5. Enable Adaptive Low Power (ALP) duty-cycling in 1Hz Normal mode; EASY 3-day prediction is on by default
+        let n4 = format_nmea_command(b"PAIR732,1", &mut out[4]).unwrap_or(0);
+        // 6. Persist the configuration to the module's internal flash.
+        let n5 = format_nmea_command(b"PAIR513", &mut out[5]).unwrap_or(0);
+        // 7. Multi-GNSS set LAST: GPS + GLONASS + Galileo + BDS (QZSS/NavIC
+        // off). `$PAIR066` reboots the module, so it must come after the save.
+        let n6 = format_nmea_command(b"PAIR066,1,1,1,1,0,0", &mut out[6]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
         lens[2] = n2;
