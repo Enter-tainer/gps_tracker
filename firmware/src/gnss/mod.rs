@@ -707,8 +707,16 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         let (strong_sats, max_snr) =
                             gsv_tracker.count_strong(proto.caps().gsv_min_snr_db, now_ms);
                         let saw_sky = strong_sats >= proto.caps().gsv_min_strong_sats as usize;
+                        // Acquisition-window signal: the same GSV measurement with its own
+                        // (independently tunable) bar, so "keep searching" can be relaxed
+                        // without also relaxing the 8 s indoor sniff.
+                        let (signal_sats, _) =
+                            gsv_tracker.count_strong(proto.caps().acquire_min_snr_db, now_ms);
+                        let saw_signal =
+                            signal_sats >= proto.caps().acquire_min_strong_sats as usize;
 
-                        let action = sm.tick_1s_ex(fix_ok, avg_spd, saw_sky, agnss_active);
+                        let action =
+                            sm.tick_1s_ex(fix_ok, avg_spd, saw_sky, saw_signal, agnss_active);
                         sync_system_info(&fix_tracker, &sm, agnss_active, fix_ok, avg_spd, now_ms)
                             .await;
 
@@ -970,11 +978,18 @@ async fn wait_proto_ack(
                 for &b in &buf[..n] {
                     if let Some(line) = line_buf.push_byte(b) {
                         if let Some(code) = classify(line) {
-                            return if code == 0 {
-                                SleepAckOutcome::Ok
-                            } else {
-                                SleepAckOutcome::Rejected(code)
-                            };
+                            // Spec V1.2 §2.4.1: 1 = "Command is being processed. Please
+                            // wait for the result." — not a failure. `$PAIR511` answers
+                            // 1 and then 0 a couple of milliseconds later (measured on
+                            // LC76GPANR12A06S), so keep waiting inside this deadline
+                            // for the terminal code instead of reporting "rejected".
+                            if code != 1 {
+                                return if code == 0 {
+                                    SleepAckOutcome::Ok
+                                } else {
+                                    SleepAckOutcome::Rejected(code)
+                                };
+                            }
                         }
                     }
                 }
@@ -1031,12 +1046,26 @@ fn compute_fix_metrics(
     fresh_epe_2d_m: Option<f32>,
     now_ms: u64,
 ) -> (bool, f32, u32, f64, f64, f32) {
-    let fix_valid = fix.is_fresh_fix_ok(now_ms, fresh_epe_2d_m);
-    if fix_valid {
-        if let Some(knots) = fix.speed_knots {
-            speed_avg.push(knots * 1.852);
+    // Feed the rolling average from every usable RMC, *not* only when the fix already
+    // passed the gate: the high-speed relaxation needs motion evidence precisely while
+    // the gate is still rejecting, otherwise it could never engage. `speed_knots` is
+    // only `Some` while RMC reports an active fix, so this cannot pick up garbage from
+    // an invalid RMC; implausible magnitudes are dropped separately.
+    if let Some(knots) = fix.speed_knots {
+        let kmh = knots * 1.852;
+        if kmh.is_finite() && (0.0..=nmea_stream::MAX_PLAUSIBLE_SPEED_KMH).contains(&kmh) {
+            speed_avg.push(kmh);
         }
     }
+    let avg_spd = speed_avg.average_kmh();
+    // A half-empty window right after a wake must not relax the gate on one sample.
+    let trusted_spd = if speed_avg.sample_count() >= nmea_stream::MIN_SPEED_SAMPLES_FOR_RELAX {
+        avg_spd
+    } else {
+        0.0
+    };
+
+    let fix_valid = fix.is_fresh_fix_ok(now_ms, fresh_epe_2d_m, trusted_spd);
 
     let mut unix_ts: u32 = 0;
     if fix.has_fresh_datetime(now_ms) {

@@ -220,9 +220,9 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     .unwrap();
     fx.feed_line(&line[..gsa_l], 2_100);
     assert!((fx.hdop - 1.10).abs() < 0.01);
-    assert!(fx.is_fresh_fix_ok(2_200, Some(3.0)));
-    assert!(fx.is_fresh_fix_ok(6_000, Some(3.0)));
-    assert!(!fx.is_fresh_fix_ok(7_500, Some(3.0)));
+    assert!(fx.is_fresh_fix_ok(2_200, Some(3.0), 0.0));
+    assert!(fx.is_fresh_fix_ok(6_000, Some(3.0), 0.0));
+    assert!(!fx.is_fresh_fix_ok(7_500, Some(3.0), 0.0));
 
     let mut spd = SpeedAverage::new();
     spd.push(24.0);
@@ -240,7 +240,7 @@ fn test_fix_tracker_datetime_valid_without_fix() {
     fx.feed_line(&line[..rmc_v], 1_000);
     assert!(!fx.rmc_active);
     assert!(fx.has_fresh_datetime(1_500));
-    assert!(!fx.is_fresh_fix_ok(1_500, None));
+    assert!(!fx.is_fresh_fix_ok(1_500, None, 0.0));
     assert!(fx.has_fresh_datetime(5_500));
 
     // Stale (> 5000 ms) clears datetime validity
@@ -341,7 +341,7 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let epe = parse_pqtmepe(b"$PQTMEPE,2,1.000,1.000,1.000,1.414,1.732*52\r\n").unwrap();
     lc_fix.feed_line(rmc, 1_000);
     lc_fix.feed_line(gga, 1_000);
-    assert!(lc_fix.is_fresh_fix_ok(1_500, Some(epe.epe_2d_m)));
+    assert!(lc_fix.is_fresh_fix_ok(1_500, Some(epe.epe_2d_m), 0.0));
     assert_eq!(lc_fix.satellites, 36);
 
     let mut gsv_line = [0u8; 96];
@@ -475,14 +475,18 @@ fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
     );
     assert_eq!(sm.state, SmState::S2Sleep);
 
-    // Without a valid fix, high avg_speed_kmh does NOT prevent stillness counting
+    // Without a valid fix a still device keeps searching while the sky is visible and
+    // only retires at the hard cap; it then sleeps until motion instead of taking the
+    // 20/40/60 sniff backoff.
     assert_eq!(
         sm.on_user_wake(),
         SmAction::PowerOnGps {
             warm_restart: false
         }
     );
-    for _ in 0..59 {
+    assert_eq!(sm.tick_1s(false, 60.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Acquiring);
+    for _ in 0..(L76K_CAPS.acquire_hard_cap_s - 1) {
         assert_eq!(sm.tick_1s(false, 60.0, true), SmAction::None);
     }
     assert_eq!(
@@ -584,14 +588,15 @@ fn test_gnss_tracking_debounces_single_second_fix_blip() {
     assert_eq!(sm.state, SmState::S3Tracking);
     assert_eq!(sm.fix_lost_elapsed_s, 0);
 
-    // Two consecutive invalid seconds enter S4Reacquire, then 28 more hit ReacquireTimeout at 30 s total
+    // Two consecutive invalid seconds enter S4Reacquire. With sky still visible the
+    // reacquisition keeps running (a tunnel exit regains the fix) until the hard cap.
     assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
     assert_eq!(sm.state, SmState::S3Tracking);
     assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
     assert_eq!(sm.state, SmState::S4Reacquire);
     assert_eq!(sm.fix_lost_elapsed_s, 2);
 
-    for _ in 0..27 {
+    for _ in 0..(L76K_CAPS.reacquire_hard_cap_s - 1) {
         assert_eq!(sm.tick_1s(false, 10.0, true), SmAction::None);
     }
     assert_eq!(
@@ -601,6 +606,139 @@ fn test_gnss_tracking_debounces_single_second_fix_blip() {
             next_sniff_in_s: Some(20),
         }
     );
+
+    // Empty sky after a lost fix still retires after the shorter no-signal budget.
+    let mut dark = SmCore::new(&L76K_CAPS);
+    assert_eq!(dark.tick_1s(true, 10.0, true), SmAction::None);
+    assert_eq!(dark.state, SmState::S3Tracking);
+    assert_eq!(dark.tick_1s(false, 10.0, false), SmAction::None);
+    assert_eq!(dark.tick_1s(false, 10.0, false), SmAction::None);
+    assert_eq!(dark.state, SmState::S4Reacquire);
+    for _ in 0..(L76K_CAPS.reacquire_no_signal_s - 1) {
+        assert_eq!(dark.tick_1s(false, 10.0, false), SmAction::None);
+    }
+    assert_eq!(
+        dark.tick_1s(false, 10.0, false),
+        SmAction::PowerOffGps {
+            reason: SleepReason::ReacquireTimeout,
+            next_sniff_in_s: Some(20),
+        }
+    );
+}
+
+#[test]
+fn test_gnss_visible_sky_keeps_searching_until_fix() {
+    // Regression: the acquisition window used to be wall-clock only, so a receiver
+    // that was still converging (lots of satellites, HDOP fine, accuracy estimate
+    // still short of the bar) got powered down mid-convergence and never reached
+    // S3Tracking. Visible sky has to keep it awake up to the hard cap.
+    let mut sm = SmCore::new(&LC76G_PA_CAPS);
+    // S0Boot hands over to the sniff on the first tick; visible sky then promotes.
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Sniffing);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Acquiring);
+
+    for _ in 0..LC76G_PA_CAPS.acquire_no_signal_s {
+        assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+        assert_eq!(sm.state, SmState::S1Acquiring);
+    }
+    assert_eq!(sm.tick_1s(true, 4.5, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+}
+
+#[test]
+fn test_gnss_empty_sky_sleeps_after_no_signal_budget() {
+    // The indoor / underground path is unchanged: seeing sky long enough to enter full
+    // acquisition and then losing it gives up after the no-signal budget, not the cap.
+    let mut sm = SmCore::new(&LC76G_PA_CAPS);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Sniffing);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Acquiring);
+
+    for _ in 0..(LC76G_PA_CAPS.acquire_no_signal_s - 1) {
+        assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 0.0, false),
+        SmAction::PowerOffGps {
+            reason: SleepReason::AcquireTimeout,
+            next_sniff_in_s: Some(20),
+        }
+    );
+}
+
+#[test]
+fn test_gnss_visible_sky_without_fix_hits_hard_cap() {
+    // Three weak satellites through a window never converge. The hard cap has to
+    // retire the receiver, and a still device sleeps until motion (no backoff).
+    let mut sm = SmCore::new(&LC76G_PA_CAPS);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Sniffing);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S1Acquiring);
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+
+    for _ in 0..(LC76G_PA_CAPS.acquire_hard_cap_s - 1) {
+        assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    }
+    assert_eq!(
+        sm.tick_1s(false, 0.0, true),
+        SmAction::PowerOffGps {
+            reason: SleepReason::Stillness,
+            next_sniff_in_s: None,
+        }
+    );
+}
+
+#[test]
+fn test_gnss_high_speed_relaxes_fix_quality() {
+    // `GPS_HIGH_SPEED_THRESHOLD`: above 20 km/h only the satellite count matters.
+    // A moving filter's lag error grows with speed, and tens of metres do not change
+    // which road the device is on, so the stationary tightness bound must not apply.
+    let mut fx = FixTracker::new();
+    let mut buf = [0u8; 128];
+    let n = format_nmea_command(
+        b"GNRMC,040143.000,A,3149.334166,N,11706.941670,E,32.400,0.00,010526,,,D,V",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,06,5.0,61.496,M,-0.335,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+
+    // HDOP 5.0 is far outside the stationary bar, but 60 km/h with 6 satellites passes.
+    assert!(fx.is_fresh_fix_ok(1_500, None, 60.0));
+    // The very same epoch at walking pace keeps the HDOP gate.
+    assert!(!fx.is_fresh_fix_ok(1_500, None, 5.0));
+    // A poor accuracy estimate is ignored at speed too.
+    assert!(fx.is_fresh_fix_ok(1_500, Some(40.0), 60.0));
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(40.0), 5.0));
+
+    // Three satellites are never a fix, even at speed.
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,03,5.0,61.496,M,-0.335,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+    assert!(!fx.is_fresh_fix_ok(1_500, None, 60.0));
+
+    // The rolling average drops implausible samples and needs a filled window.
+    let mut avg = SpeedAverage::new();
+    assert_eq!(avg.sample_count(), 0);
+    avg.push(60.0);
+    assert_eq!(avg.sample_count(), 1);
+    for _ in 0..3 {
+        avg.push(60.0);
+    }
+    assert_eq!(avg.sample_count(), 4);
+    assert!((avg.average_kmh() - 60.0).abs() < 0.01);
 }
 
 // =========================================================================

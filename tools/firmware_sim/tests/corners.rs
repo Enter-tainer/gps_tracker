@@ -298,16 +298,16 @@ fn fix_tracker_weak_sky_and_invalid_fix() {
     tracker.feed_line(&rmc_inactive, 1_000);
     assert!(!tracker.gga_fix_valid);
     assert!(!tracker.rmc_active);
-    assert!(!tracker.is_fresh_fix_ok(1_500, None));
+    assert!(!tracker.is_fresh_fix_ok(1_500, None, 0.0));
 
     // A valid pair fixes the position.
     let gga = sentence("GPGGA,120000.00,3054.4440,N,10100.0000,E,1,08,1.0,3600.0,M,0.0,M,,");
     let rmc = sentence("GPRMC,120000.00,A,3054.4440,N,10100.0000,E,0.0,0.0,150526,,,A");
     tracker.feed_line(&gga, 2_000);
     tracker.feed_line(&rmc, 2_000);
-    assert!(tracker.is_fresh_fix_ok(2_500, None));
+    assert!(tracker.is_fresh_fix_ok(2_500, None, 0.0));
     // Stale data (GGA/RMC older than the freshness window) is not a fix.
-    assert!(!tracker.is_fresh_fix_ok(2_500 + 20_000, None));
+    assert!(!tracker.is_fresh_fix_ok(2_500 + 20_000, None, 0.0));
 
     // A weak sky never counts as strong satellites for the sniff.
     let mut gsv = GsvSnrTracker::new();

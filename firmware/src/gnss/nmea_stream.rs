@@ -10,9 +10,24 @@ use nmea::ParseResult;
 pub const NMEA_MAX_LEN: usize = 128;
 pub const MIN_HDOP_FOR_VALID_FIX: f32 = 2.0;
 pub const MAX_HDOP_WITH_EPE_M: f32 = 3.5;
-pub const MAX_EPE_2D_FOR_VALID_FIX_M: f32 = 15.0;
+/// Largest receiver-reported 2D position error still accepted as a fix. Measured on
+/// LC76GPANR12A06S indoors: 13-15 satellites at HDOP 0.9 still carry a 45-100 m
+/// error estimate, while an open-sky fix converges below 20 m over a few minutes.
+pub const MAX_EPE_2D_FOR_VALID_FIX_M: f32 = 20.0;
 pub const GSV_STALE_TIMEOUT_MS: u64 = 3_500;
 pub const FIX_STALE_TIMEOUT_MS: u64 = 5_000;
+
+/// Above this rolling average ground speed the gate stops demanding a tight
+/// HDOP/EPE. A vehicle in motion is on a road, where tens of metres do not change
+/// which road it is on, and a moving filter carries a lag error that grows with
+/// speed — so a stationary tightness bound would reject perfectly usable highway
+/// fixes. GGA/RMC validity and the 4-satellite minimum still apply.
+pub const HIGH_SPEED_RELAX_KMH: f32 = 20.0;
+/// Ground speeds above this are treated as garbage (cold-start RMC) and dropped.
+pub const MAX_PLAUSIBLE_SPEED_KMH: f32 = 250.0;
+/// Filled samples required before the rolling average may relax the gate, so one
+/// bogus speed sample right after a wake-up cannot unlock it.
+pub const MIN_SPEED_SAMPLES_FOR_RELAX: usize = 4;
 
 #[inline]
 pub fn nmea_xor_checksum(payload: &[u8]) -> u8 {
@@ -368,16 +383,29 @@ impl FixTracker {
         rmc_fresh && self.fix_time.is_some() && has_valid_year
     }
 
-    pub fn is_fresh_fix_ok(&self, now_ms: u64, epe_2d_m: Option<f32>) -> bool {
+    pub fn is_fresh_fix_ok(
+        &self,
+        now_ms: u64,
+        epe_2d_m: Option<f32>,
+        avg_speed_kmh: f32,
+    ) -> bool {
         let gga_fresh = self
             .last_gga_ms
             .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
             .unwrap_or(false);
-        gga_fresh
+        let usable = gga_fresh
             && self.has_fresh_datetime(now_ms)
             && self.gga_fix_valid
-            && self.rmc_active
-            && is_fix_quality_good(true, self.hdop, self.satellites, epe_2d_m)
+            && self.rmc_active;
+        if !usable {
+            return false;
+        }
+        // High-speed relaxation (state_spec `GPS_HIGH_SPEED_THRESHOLD`): only the
+        // satellite count matters once the device is clearly driving.
+        if avg_speed_kmh > HIGH_SPEED_RELAX_KMH {
+            return self.satellites >= 4;
+        }
+        is_fix_quality_good(true, self.hdop, self.satellites, epe_2d_m)
     }
 }
 
@@ -511,6 +539,11 @@ impl SpeedAverage {
         }
         let sum: f32 = self.samples[..self.count].iter().sum();
         sum / self.count as f32
+    }
+
+    /// Number of filled samples (0..=8) in the rolling window.
+    pub fn sample_count(&self) -> usize {
+        self.count
     }
 
     pub fn clear(&mut self) {
