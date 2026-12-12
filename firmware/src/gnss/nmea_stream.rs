@@ -14,6 +14,13 @@ pub const MAX_HDOP_WITH_EPE_M: f32 = 3.5;
 /// LC76GPANR12A06S indoors: 13-15 satellites at HDOP 0.9 still carry a 45-100 m
 /// error estimate, while an open-sky fix converges below 20 m over a few minutes.
 pub const MAX_EPE_2D_FOR_VALID_FIX_M: f32 = 20.0;
+/// Looser limits for *keeping* a fix that is already being tracked. The accuracy
+/// estimate wanders, and a single threshold makes S3 flap against S4 on alternate
+/// seconds; hysteresis keeps the fix across a normal excursion but still requires the
+/// strict budget above to acquire it again after a real loss.
+pub const MIN_HDOP_TO_HOLD_FIX: f32 = 3.0;
+pub const MAX_HDOP_TO_HOLD_FIX: f32 = 4.5;
+pub const MAX_EPE_2D_TO_HOLD_FIX_M: f32 = 30.0;
 pub const GSV_STALE_TIMEOUT_MS: u64 = 3_500;
 pub const FIX_STALE_TIMEOUT_MS: u64 = 5_000;
 
@@ -383,11 +390,19 @@ impl FixTracker {
         rmc_fresh && self.fix_time.is_some() && has_valid_year
     }
 
+    /// Is this epoch a usable fix?
+    ///
+    /// `hold_fix` separates the two decisions the same thresholds used to conflate:
+    /// *acquiring* a fix and *keeping* one. Both are applied inside
+    /// `is_fix_quality_good`, this only picks the budget. Re-entering after a loss is
+    /// always judged by the strict acquisition budget, so a fix that degraded has to
+    /// genuinely recover before it is trusted again.
     pub fn is_fresh_fix_ok(
         &self,
         now_ms: u64,
         epe_2d_m: Option<f32>,
         avg_speed_kmh: f32,
+        hold_fix: bool,
     ) -> bool {
         let gga_fresh = self
             .last_gga_ms
@@ -405,24 +420,80 @@ impl FixTracker {
         if avg_speed_kmh > HIGH_SPEED_RELAX_KMH {
             return self.satellites >= 4;
         }
-        is_fix_quality_good(true, self.hdop, self.satellites, epe_2d_m)
+        let budget = if hold_fix {
+            FIX_BUDGET_HOLD
+        } else {
+            FIX_BUDGET_ACQUIRE
+        };
+        fix_quality_within(
+            true,
+            self.hdop,
+            self.satellites,
+            epe_2d_m,
+            budget.hdop_no_epe,
+            budget.hdop_with_epe,
+            budget.max_epe_2d_m,
+        )
     }
 }
 
-/// Evaluate fix quality using HDOP + optional fresh `$PQTMEPE` horizontal accuracy (LC76G).
-pub fn is_fix_quality_good(has_pos: bool, hdop: f32, sats: u8, epe_2d_m: Option<f32>) -> bool {
+/// One set of accuracy limits: the HDOP bound with and without a fresh `$PQTMEPE`,
+/// plus the largest 2D accuracy estimate accepted.
+#[derive(Clone, Copy)]
+struct FixBudget {
+    hdop_no_epe: f32,
+    hdop_with_epe: f32,
+    max_epe_2d_m: f32,
+}
+
+/// Strict budget used to *acquire* a fix.
+const FIX_BUDGET_ACQUIRE: FixBudget = FixBudget {
+    hdop_no_epe: MIN_HDOP_FOR_VALID_FIX,
+    hdop_with_epe: MAX_HDOP_WITH_EPE_M,
+    max_epe_2d_m: MAX_EPE_2D_FOR_VALID_FIX_M,
+};
+
+/// Looser budget used to *keep* a fix already being tracked. Without this hysteresis
+/// an estimate wandering around the acquisition line (14.8 -> 15.2 -> 14.9 ...) drops
+/// S3 -> S4 and back on alternate seconds: every drop resets the track log, the state
+/// machine phase and Adaptive Low Power, and the UI flaps between Fixed and Searching.
+const FIX_BUDGET_HOLD: FixBudget = FixBudget {
+    hdop_no_epe: MIN_HDOP_TO_HOLD_FIX,
+    hdop_with_epe: MAX_HDOP_TO_HOLD_FIX,
+    max_epe_2d_m: MAX_EPE_2D_TO_HOLD_FIX_M,
+};
+
+fn fix_quality_within(
+    has_pos: bool,
+    hdop: f32,
+    sats: u8,
+    epe_2d_m: Option<f32>,
+    hdop_no_epe: f32,
+    hdop_with_epe: f32,
+    max_epe_2d_m: f32,
+) -> bool {
     if !has_pos || sats < 4 || !hdop.is_finite() || hdop <= 0.0 {
         return false;
     }
     match epe_2d_m {
         Some(epe) => {
-            epe.is_finite()
-                && epe >= 0.0
-                && epe <= MAX_EPE_2D_FOR_VALID_FIX_M
-                && hdop <= MAX_HDOP_WITH_EPE_M
+            epe.is_finite() && epe >= 0.0 && epe <= max_epe_2d_m && hdop <= hdop_with_epe
         }
-        None => hdop <= MIN_HDOP_FOR_VALID_FIX,
+        None => hdop <= hdop_no_epe,
     }
+}
+
+/// Evaluate fix quality using HDOP + optional fresh `$PQTMEPE` horizontal accuracy (LC76G).
+pub fn is_fix_quality_good(has_pos: bool, hdop: f32, sats: u8, epe_2d_m: Option<f32>) -> bool {
+    fix_quality_within(
+        has_pos,
+        hdop,
+        sats,
+        epe_2d_m,
+        FIX_BUDGET_ACQUIRE.hdop_no_epe,
+        FIX_BUDGET_ACQUIRE.hdop_with_epe,
+        FIX_BUDGET_ACQUIRE.max_epe_2d_m,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

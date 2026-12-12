@@ -681,6 +681,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             &mut speed_avg,
                             fresh_epe_2d,
                             now_ms,
+                            sm.state == SmState::S3Tracking,
                         );
 
                         #[cfg(not(feature = "sim"))]
@@ -1071,6 +1072,7 @@ fn compute_fix_metrics(
     speed_avg: &mut SpeedAverage,
     fresh_epe_2d_m: Option<f32>,
     now_ms: u64,
+    hold_fix: bool,
 ) -> (bool, f32, u32, f64, f64, f32) {
     // Feed the rolling average from every usable RMC, *not* only when the fix already
     // passed the gate: the high-speed relaxation needs motion evidence precisely while
@@ -1091,7 +1093,7 @@ fn compute_fix_metrics(
         0.0
     };
 
-    let fix_valid = fix.is_fresh_fix_ok(now_ms, fresh_epe_2d_m, trusted_spd);
+    let fix_valid = fix.is_fresh_fix_ok(now_ms, fresh_epe_2d_m, trusted_spd, hold_fix);
 
     let mut unix_ts: u32 = 0;
     if fix.has_fresh_datetime(now_ms) {

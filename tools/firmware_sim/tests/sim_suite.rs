@@ -220,9 +220,9 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     .unwrap();
     fx.feed_line(&line[..gsa_l], 2_100);
     assert!((fx.hdop - 1.10).abs() < 0.01);
-    assert!(fx.is_fresh_fix_ok(2_200, Some(3.0), 0.0));
-    assert!(fx.is_fresh_fix_ok(6_000, Some(3.0), 0.0));
-    assert!(!fx.is_fresh_fix_ok(7_500, Some(3.0), 0.0));
+    assert!(fx.is_fresh_fix_ok(2_200, Some(3.0), 0.0, false));
+    assert!(fx.is_fresh_fix_ok(6_000, Some(3.0), 0.0, false));
+    assert!(!fx.is_fresh_fix_ok(7_500, Some(3.0), 0.0, false));
 
     let mut spd = SpeedAverage::new();
     spd.push(24.0);
@@ -240,7 +240,7 @@ fn test_fix_tracker_datetime_valid_without_fix() {
     fx.feed_line(&line[..rmc_v], 1_000);
     assert!(!fx.rmc_active);
     assert!(fx.has_fresh_datetime(1_500));
-    assert!(!fx.is_fresh_fix_ok(1_500, None, 0.0));
+    assert!(!fx.is_fresh_fix_ok(1_500, None, 0.0, false));
     assert!(fx.has_fresh_datetime(5_500));
 
     // Stale (> 5000 ms) clears datetime validity
@@ -341,7 +341,7 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let epe = parse_pqtmepe(b"$PQTMEPE,2,1.000,1.000,1.000,1.414,1.732*52\r\n").unwrap();
     lc_fix.feed_line(rmc, 1_000);
     lc_fix.feed_line(gga, 1_000);
-    assert!(lc_fix.is_fresh_fix_ok(1_500, Some(epe.epe_2d_m), 0.0));
+    assert!(lc_fix.is_fresh_fix_ok(1_500, Some(epe.epe_2d_m), 0.0, false));
     assert_eq!(lc_fix.satellites, 36);
 
     let mut gsv_line = [0u8; 96];
@@ -753,12 +753,12 @@ fn test_gnss_high_speed_relaxes_fix_quality() {
     fx.feed_line(&buf[..n], 1_000);
 
     // HDOP 5.0 is far outside the stationary bar, but 60 km/h with 6 satellites passes.
-    assert!(fx.is_fresh_fix_ok(1_500, None, 60.0));
+    assert!(fx.is_fresh_fix_ok(1_500, None, 60.0, false));
     // The very same epoch at walking pace keeps the HDOP gate.
-    assert!(!fx.is_fresh_fix_ok(1_500, None, 5.0));
+    assert!(!fx.is_fresh_fix_ok(1_500, None, 5.0, false));
     // A poor accuracy estimate is ignored at speed too.
-    assert!(fx.is_fresh_fix_ok(1_500, Some(40.0), 60.0));
-    assert!(!fx.is_fresh_fix_ok(1_500, Some(40.0), 5.0));
+    assert!(fx.is_fresh_fix_ok(1_500, Some(40.0), 60.0, false));
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(40.0), 5.0, false));
 
     // Three satellites are never a fix, even at speed.
     let n = format_nmea_command(
@@ -767,7 +767,7 @@ fn test_gnss_high_speed_relaxes_fix_quality() {
     )
     .unwrap();
     fx.feed_line(&buf[..n], 1_000);
-    assert!(!fx.is_fresh_fix_ok(1_500, None, 60.0));
+    assert!(!fx.is_fresh_fix_ok(1_500, None, 60.0, false));
 
     // The rolling average drops implausible samples and needs a filled window.
     let mut avg = SpeedAverage::new();
@@ -779,6 +779,48 @@ fn test_gnss_high_speed_relaxes_fix_quality() {
     }
     assert_eq!(avg.sample_count(), 4);
     assert!((avg.average_kmh() - 60.0).abs() < 0.01);
+}
+
+#[test]
+fn test_gnss_fix_hysteresis_holds_a_wandering_estimate() {
+    // Acquiring a fix uses the strict budget, keeping one uses a looser budget. With a
+    // single threshold an estimate wandering around the line (19 -> 21 -> 19 metres)
+    // drops S3 -> S4 -> S3 on alternate seconds, and every drop resets the track log,
+    // the state machine phase and Adaptive Low Power.
+    let mut fx = FixTracker::new();
+    let mut buf = [0u8; 128];
+    let n = format_nmea_command(
+        b"GNRMC,040143.000,A,3149.334166,N,11706.941670,E,0.01,0.00,010526,,,D,V",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,12,1.0,10.0,M,0.0,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+
+    // Strict budget: 19 m is a fix, 21 m is not.
+    assert!(fx.is_fresh_fix_ok(1_500, Some(19.0), 0.0, false));
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(21.0), 0.0, false));
+    // Holding: 21 m and 28 m keep the fix that is already tracked...
+    assert!(fx.is_fresh_fix_ok(1_500, Some(21.0), 0.0, true));
+    assert!(fx.is_fresh_fix_ok(1_500, Some(28.0), 0.0, true));
+    // ...but a real degradation drops it, and re-acquiring is strict again.
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(35.0), 0.0, true));
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(21.0), 0.0, false));
+
+    // Same hysteresis on HDOP when the module stops reporting an estimate.
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,12,2.5,10.0,M,0.0,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 2_000);
+    assert!(!fx.is_fresh_fix_ok(2_500, None, 0.0, false));
+    assert!(fx.is_fresh_fix_ok(2_500, None, 0.0, true));
 }
 
 // =========================================================================
