@@ -491,8 +491,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
             }
 
             // Send chip-specific wake init commands ($PQTMCFGMSGRATE/$PAIR062/$PAIR732 or $PCAS03/04/02)
-            let mut init_cmds = [[0u8; 64]; 6];
-            let mut init_lens = [0usize; 6];
+            let mut init_cmds = [[0u8; 64]; 8];
+            let mut init_lens = [0usize; 8];
             let count = proto.build_init_commands(&mut init_cmds, &mut init_lens);
             for i in 0..count {
                 if init_lens[i] > 0 {
