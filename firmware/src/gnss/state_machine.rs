@@ -42,6 +42,11 @@ pub struct SmCore {
     pub moving: bool,
     pub keep_alive_s: u32,
     pub low_batt_locked: bool,
+    /// Diagnostic NMEA tap is armed (`CMD_NMEA_STREAM`): counts as "keep awake"
+    /// exactly like `keep_alive_s`, but is owned by its own window so turning the
+    /// tap off cannot shorten a user keep-alive. The GNSS task refreshes it from
+    /// the tap's own expiry on every tick.
+    pub tap_awake: bool,
 
     pub phase_elapsed_s: u32,
     pub stillness_elapsed_s: u32,
@@ -73,6 +78,7 @@ impl SmCore {
             moving: true,
             keep_alive_s: 0,
             low_batt_locked: false,
+            tap_awake: false,
             phase_elapsed_s: 0,
             stillness_elapsed_s: 0,
             fix_lost_elapsed_s: 0,
@@ -138,6 +144,31 @@ impl SmCore {
         }
     }
 
+    /// Diagnostic NMEA tap armed: hold the receiver awake for its window.
+    ///
+    /// Wakes from `S2Sleep` immediately, like a user wake, so the host sees the
+    /// receiver's own sentences from the first second of the measurement.
+    pub fn on_tap_wake(&mut self) -> SmAction {
+        self.tap_awake = true;
+        if self.low_batt_locked {
+            return SmAction::None;
+        }
+        self.backoff_stage = 0;
+        self.sleep_sniff_countdown_s = None;
+        self.stillness_elapsed_s = 0;
+        if self.state == SmState::S2Sleep {
+            self.wake_into_sniff(false)
+        } else {
+            SmAction::None
+        }
+    }
+
+    /// Tap window closed: the receiver falls back to its normal sleep schedule
+    /// (a user keep-alive running alongside it is left untouched).
+    pub fn on_tap_off(&mut self) {
+        self.tap_awake = false;
+    }
+
     pub fn on_low_battery_lock(&mut self, locked: bool) -> SmAction {
         self.low_batt_locked = locked;
         if locked && self.state != SmState::S2Sleep {
@@ -150,7 +181,7 @@ impl SmCore {
             }
         } else if !locked
             && self.state == SmState::S2Sleep
-            && (self.moving || self.keep_alive_s > 0)
+            && (self.moving || self.keep_alive_s > 0 || self.tap_awake)
         {
             // Battery recovered above 3.05V: wake right away if moving or keep-alive active
             self.backoff_stage = 0;
@@ -184,7 +215,7 @@ impl SmCore {
         }
         if let Some(rem) = self.sleep_sniff_countdown_s {
             if elapsed_s >= rem {
-                if self.moving || self.keep_alive_s > 0 {
+                if self.moving || self.keep_alive_s > 0 || self.tap_awake {
                     return self.wake_into_sniff(true);
                 } else {
                     self.sleep_sniff_countdown_s = None;
@@ -232,7 +263,7 @@ impl SmCore {
         self.phase_elapsed_s = 0;
         self.no_signal_elapsed_s = 0;
         self.fix_valid = false;
-        let next = if schedule_backoff && (self.moving || self.keep_alive_s > 0) {
+        let next = if schedule_backoff && (self.moving || self.keep_alive_s > 0 || self.tap_awake) {
             let s = self.advance_backoff();
             self.sleep_sniff_countdown_s = Some(s);
             Some(s)
@@ -301,13 +332,13 @@ impl SmCore {
         // Stillness tracking (ignored while keep_alive_s > 0, agnss_active,
         // or moving in a smooth vehicle with a valid fix > 5 km/h)
         let vehicle_moving = has_valid_fix && avg_speed_kmh > STILLNESS_VEHICLE_SPEED_KMH;
-        if !self.moving && !vehicle_moving && self.keep_alive_s == 0 && !agnss_active {
+        if !self.moving && !vehicle_moving && self.keep_alive_s == 0 && !agnss_active && !self.tap_awake {
             self.stillness_elapsed_s = self.stillness_elapsed_s.saturating_add(1);
         } else {
             self.stillness_elapsed_s = 0;
         }
 
-        let keep_awake = self.keep_alive_s > 0 || agnss_active;
+        let keep_awake = self.keep_alive_s > 0 || agnss_active || self.tap_awake;
 
         // Acquisition budget: only seconds the receiver saw *no* satellite count
         // toward giving up. Seconds with sky visible leave the budget untouched, so a

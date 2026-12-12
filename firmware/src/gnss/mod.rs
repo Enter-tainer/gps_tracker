@@ -14,6 +14,7 @@ pub mod safe_uarte;
 #[cfg(feature = "sim")]
 pub mod sim_uart;
 pub mod nmea_stream;
+pub mod nmea_tap;
 pub mod state_machine;
 
 #[cfg(not(feature = "sim"))]
@@ -76,6 +77,9 @@ enum GnssCmd {
     KeepAliveSecs(u32),
     LowBattLock(bool),
     AgnssPending,
+    /// Diagnostic NMEA tap: arm for `seconds` with `mask` (`CMD_NMEA_STREAM`).
+    TapOn { mask: u8, seconds: u16 },
+    TapOff,
 }
 
 static GNSS_CMD_CHANNEL: Channel<CriticalSectionRawMutex, GnssCmd, 8> = Channel::new();
@@ -110,6 +114,22 @@ pub async fn set_gps_keep_alive(duration_minutes: u16) {
 
 pub async fn get_keep_alive_remaining_s() -> u16 {
     KEEP_ALIVE_REMAINING_S.load(Ordering::Relaxed)
+}
+
+/// Arm the opt-in NMEA tap (`CMD_NMEA_STREAM`). Returns `false` when the
+/// receiver task's command queue is full, so the host can retry.
+///
+/// This is the only way the tap turns on: nothing is forwarded until a host asks
+/// for it, and the window closes on its own after `seconds`.
+pub async fn set_nmea_tap(mask: u8, seconds: u16) -> bool {
+    GNSS_CMD_CHANNEL
+        .try_send(GnssCmd::TapOn { mask, seconds })
+        .is_ok()
+}
+
+/// Close the opt-in NMEA tap immediately (`CMD_NMEA_STREAM` with `on = 0`).
+pub async fn clear_nmea_tap() {
+    let _ = GNSS_CMD_CHANNEL.try_send(GnssCmd::TapOff);
 }
 
 /// Publish the IMU motion classification (`true` = moving, `false` = still).
@@ -556,6 +576,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 }
 
                                 if let Some(line) = line_buf.push_byte(b) {
+                                    // Opt-in diagnostic tap: one branch when off, one
+                                    // bounded copy when on. Never awaits here.
+                                    crate::nmea_tap_link::offer(line, now_ms);
                                     #[cfg(feature = "sim")]
                                     defmt::info!(
                                         "sim line: len={} first={:02x}",
@@ -673,6 +696,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         // Motion is a level: refresh it once per tick so a lost
                         // edge notification cannot keep `stillness_elapsed_s` at 0.
                         apply_motion_level(&mut sm).await;
+                        // The tap window is time-based, not tick-counted: re-read it
+                        // so the receiver falls back to its normal sleep schedule
+                        // the second the window closes.
+                        sm.tap_awake = crate::nmea_tap_link::is_on(now_ms);
 
                         let (fix_ok, avg_spd, fix_ts, lat, lon, alt) = compute_fix_metrics(
                             &fix_tracker,
@@ -741,6 +768,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 reason,
                                 next_sniff_in_s,
                             } => {
+                                // A sleeping receiver has nothing to stream: close the
+                                // tap instead of resuming it silently on the next wake.
+                                crate::nmea_tap_link::disable();
+                                sm.on_tap_off();
                                 defmt::info!(
                                     "GPS sleeping: reason={:?}, next_sniff={:?}s, max_snr={}, strong_sats={}",
                                     defmt::Debug2Format(&reason),
@@ -1036,6 +1067,22 @@ async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
         }
         GnssCmd::AgnssPending => {
             let _ = sm.on_agnss_wake();
+        }
+        GnssCmd::TapOn { mask, seconds } => {
+            let now_ms = Instant::now().as_millis();
+            let mask = crate::nmea_tap_link::enable(mask, seconds, now_ms);
+            if sm.low_batt_locked {
+                crate::nmea_tap_link::disable();
+                defmt::warn!("NMEA tap refused: low battery lock");
+                return;
+            }
+            let _ = sm.on_tap_wake();
+            defmt::info!("NMEA tap ON mask=0x{:02X} window={}s", mask, seconds);
+        }
+        GnssCmd::TapOff => {
+            crate::nmea_tap_link::disable();
+            sm.on_tap_off();
+            defmt::info!("NMEA tap OFF");
         }
     }
 }

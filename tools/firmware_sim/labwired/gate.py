@@ -34,7 +34,7 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--labwired", default=os.environ.get("LABWIRED_BIN", "labwired"))
+    ap.add_argument("--labwired", default=os.environ.get("LABWIRED_BIN", "labwired-patched"))
     default_defmt = shutil.which("defmt-print") or str(
         Path.home() / ".cargo" / "bin" / ("defmt-print.exe" if os.name == "nt" else "defmt-print")
     )
@@ -55,8 +55,8 @@ def main() -> int:
     if not args.skip_build:
         env = dict(os.environ, CARGO_TARGET_DIR="target-sim")
         built = run(
-            ["cargo", "build", "--release", "--no-default-features",
-             "--features", "board-v1,gps-l76k,i2c-spi,sim"],
+            ["cargo", "build", "--release", "--bin", "gps-tracker-firmware",
+             "--no-default-features", "--features", "board-v1,gps-l76k,i2c-spi,sim"],
             cwd=FIRMWARE, env=env, capture_output=True, text=True,
         )
         if built.returncode != 0:

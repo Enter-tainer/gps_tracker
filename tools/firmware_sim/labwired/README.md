@@ -370,3 +370,36 @@ leap day / u32 max) that decides the daily GPZ file name.
 
 
 
+
+## NMEA tap gate (`tap_gate.py`)
+
+The opt-in NMEA passthrough (`CMD_NMEA_STREAM`, `0x12`) has its own gate:
+
+    python tools/firmware_sim/labwired/tap_gate.py
+
+It builds two simulator images and runs the same 20 s 1 Hz replay on each,
+extended to 100 virtual seconds so a still receiver has time to sleep:
+
+| build | what must happen |
+|---|---|
+| `...sim` (shipped) | **zero** `nmea tap:` lines, the device still reaches `S3Tracking`, and it sleeps after the track ends |
+| `...sim-nmea-tap` | every injected `$GPGSV` and `$GPGGA` is forwarded intact with its C/N0, and the tap's 120 s window keeps the receiver awake past the point the off build sleeps |
+
+`sim-nmea-tap` is an emulator-only stand-in for the host's BLE request (the
+emulator has no BLE link); the tap filter, `NmeaLineBuffer` framing and the
+state machine are the production code. Board v1 and v2 both run the same
+`gnss_task`, so the gate covers both; the host suite
+(`tools/firmware_sim/tests/nmea_tap_e2e.rs`) covers the per-constellation
+sentence sets of the L76K and the LC76G-PA and the state-machine wake lease.
+
+The gate uses `traceveil-tap.yaml` (board v1, nothing attached): the microSD is
+irrelevant for the tap, and a missing card image makes `embedded-sdmmc` retry for
+~15 virtual seconds before the GNSS task is even spawned.
+
+**Prerequisite**: the patched LabWired build (see "Known blocker: RTC1 alarms"
+and "Emulator patches"). With the stock 0.26.0 binary the executor parks after
+boot and neither the RTC1 tick nor the UART RX wakes it, so the replay never
+reaches the GNSS task. The patched source checkout lives at
+`%TEMP%\labwired-src`; run `build_patched_labwired.ps1` to rebuild it and
+install the result as `~/.local/bin/labwired-patched.exe` (the gate looks that
+name up on `PATH`; `--labwired` or `LABWIRED_BIN` overrides it).

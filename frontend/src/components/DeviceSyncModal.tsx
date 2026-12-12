@@ -27,6 +27,8 @@ import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
 import { compressEpoToEpocV1 } from "../modules/agnss/EpoCodec.ts";
 import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
 import { createBleService } from "../services/bleService.ts";
+import { createMockBleService } from "../services/mockBleService.ts";
+import { AntennaPanel } from "./AntennaPanel.tsx";
 import {
   cloneFogPack,
   rebuildGlobalFogInBrowser,
@@ -72,7 +74,7 @@ type DeviceSyncModalProps = {
   onFogRebuilt?: (pack: FogPackData, regions?: VisitedRegion[]) => void;
 };
 
-type ModalTab = "upload" | "ble" | "findmy" | "logs";
+type ModalTab = "upload" | "ble" | "antenna" | "findmy" | "logs";
 type DisplayEntry = FileEntry & { isParent?: boolean };
 
 const gpsStateLabels = [
@@ -243,16 +245,27 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   );
 
   useEffect(() => {
+    const useMock =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mockBle") === "1";
+    const mockOld =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mockBle") === "old";
     const supported =
-      typeof navigator !== "undefined" &&
-      "bluetooth" in navigator &&
-      !!(navigator as Navigator & { bluetooth?: unknown }).bluetooth;
+      useMock ||
+      mockOld ||
+      (typeof navigator !== "undefined" &&
+        "bluetooth" in navigator &&
+        !!(navigator as Navigator & { bluetooth?: unknown }).bluetooth);
     setIsBluetoothSupported(supported);
     if (!supported) {
       setStatusMessage("Web Bluetooth is not supported in this browser.");
     }
 
-    const bleService = createBleService(logger);
+    const bleService =
+      useMock || mockOld
+        ? createMockBleService(logger, { nmea: useMock })
+        : createBleService(logger);
     bleService.onConnectionChanged((connected, name) => {
       setIsConnected(connected);
       setDeviceName(name ?? null);
@@ -1067,6 +1080,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             {(
               [
                 ["ble", "蓝牙设备 & 存储", Bluetooth],
+                ["antenna", "天线诊断", Satellite],
                 ...(staticMode
                   ? []
                   : ([["upload", "轨迹上传入库", Upload]] as const)),
@@ -1489,6 +1503,14 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                 );
               })()}
             </div>
+          )}
+
+          {activeTab === "antenna" && (
+            <AntennaPanel
+              bleService={bleServiceRef.current}
+              isConnected={isConnected}
+              logger={logger}
+            />
           )}
 
           {activeTab === "findmy" && (
