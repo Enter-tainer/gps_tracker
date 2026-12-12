@@ -57,9 +57,11 @@ impl GnssProtocol for Lc76gPaProtocol {
         let n4 = format_nmea_command(b"PAIR732,1", &mut out[4]).unwrap_or(0);
         // 6. Persist the configuration to the module's internal flash.
         let n5 = format_nmea_command(b"PAIR513", &mut out[5]).unwrap_or(0);
-        // 7. Multi-GNSS set LAST: GPS + GLONASS + Galileo + BDS (QZSS/NavIC
-        // off). `$PAIR066` reboots the module, so it must come after the save.
-        let n6 = format_nmea_command(b"PAIR066,1,1,1,1,0,0", &mut out[6]).unwrap_or(0);
+        // 7. Multi-GNSS set LAST: GPS + GLONASS + Galileo + BDS + QZSS
+        // (the 6th `PAIR066` field is Reserved and must stay 0; there is no
+        // NavIC field — the LC76G does not track NavIC).
+        // `$PAIR066` reboots the module, so it must come after the save.
+        let n6 = format_nmea_command(b"PAIR066,1,1,1,1,1,0", &mut out[6]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
         lens[2] = n2;
