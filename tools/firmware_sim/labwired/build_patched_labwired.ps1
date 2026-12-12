@@ -1,55 +1,70 @@
-# Build a patched LabWired CLI
+# Build the patched LabWired CLI used by the emulator gates.
 #
-# The stock v0.26.0 release cannot host this firmware: two nRF52840 model bugs make
-# the run stall (see README "Emulator patches"). This script clones the upstream
-# source once, applies `patches/labwired-nrf52840-cpu-rtc-uart.patch`, and builds a
-# CLI whose `target/debug/labwired` is the one the harness runs against.
+# The stock 0.26.0 release stalls in two places (see README "Known blocker:
+# RTC1 alarms" and "Emulator patches"):
+#   1. the nRF52 RTC model re-arms its alarm on every MMIO write, so the
+#      scheduler stops delivering alarms after a few seconds;
+#   2. the nRF52 UARTE model never pulses RXDRDY through PPI, so the buffered
+#      driver stops reading bytes.
+# Both are captured in `patches/labwired-nrf52840-rtc-uart.patch`.
 #
-#   pwsh tools/firmware_sim/labwired/build_patched_labwired.ps1
+# Usage:
+#   powershell -File build_patched_labwired.ps1
+#   powershell -File build_patched_labwired.ps1 -Source C:\path\to\labwired-src
 #
+# The source tree is looked up in $env:LABWIRED_SRC, then a few known locations.
+# The result is copied to $env:LABWIRED_BIN (or ~/.local/bin/labwired-patched.exe)
+# and printed.
+
 param(
-    [string]$Work = "$env:TEMP\labwired-src",
-    [switch]$Rebuild
+    [string]$Source = $env:LABWIRED_SRC,
+    [string]$Out = $env:LABWIRED_BIN
 )
 
 $ErrorActionPreference = "Stop"
-$patch = Join-Path $PSScriptRoot "patches/labwired-nrf52840-cpu-rtc-uart.patch"
 
-if (-not (Test-Path (Join-Path $Work ".git"))) {
-    git clone --depth 1 --filter=blob:none --no-checkout https://github.com/w1ne/labwired-core $Work
-    Push-Location $Work
-    git sparse-checkout init --cone
-    git sparse-checkout set crates configs docs examples tools
-    git checkout
-    Pop-Location
-} else {
-    Push-Location $Work
-    git sparse-checkout set crates configs docs examples tools | Out-Null
-    git checkout | Out-Null
-    Pop-Location
+if (-not $Source) {
+    $candidates = @(
+        (Join-Path $env:TEMP "labwired-src"),
+        (Join-Path $env:LOCALAPPDATA "Temp\labwired-src"),
+        (Join-Path $HOME "labwired-src"),
+        (Join-Path $HOME "code\labwired")
+    )
+    $Source = $candidates | Where-Object { Test-Path (Join-Path $_ "Cargo.toml") } | Select-Object -First 1
 }
 
-Push-Location $Work
+if (-not $Source -or -not (Test-Path (Join-Path $Source "Cargo.toml"))) {
+    Write-Error "LabWired source tree not found. Pass -Source <path> or set LABWIRED_SRC."
+    exit 1
+}
+
+if (-not $Out) {
+    $Out = Join-Path $HOME ".local\bin\labwired-patched.exe"
+}
+
+Write-Host "Building $Source (release) ..."
+Push-Location $Source
 try {
-    $clean = (& git status --porcelain -- crates/core/src/peripherals/nrf52/rtc.rs) -join ""
-    if ($clean -and -not $Rebuild) {
-        Write-Host "patch already applied (pass -Rebuild only after 'git checkout -- .')"
-    } else {
-        & git checkout -- .
-        & git apply --check $patch
-        & git apply $patch
-        Write-Host "applied $patch"
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "cargo build failed in $Source"
+        exit 1
     }
-    $env:CARGO_TARGET_DIR = Join-Path $Work "target"
-    & cargo build -p labwired-cli
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-    $bin = Join-Path $Work "target/debug/labwired.exe"
-    Write-Host ""
-    Write-Host "patched CLI: $bin"
-    Write-Host "run the harness with:"
-    Write-Host "  `$lw = `"$bin`""
-    Write-Host "  & `$lw test --script tools/firmware_sim/labwired/track-4s.yaml --rtt --output-dir tools/firmware_sim/labwired/out --no-uart-stdout"
 } finally {
     Pop-Location
 }
 
+$built = Join-Path $Source "target\release\labwired.exe"
+if (-not (Test-Path $built)) {
+    $built = Join-Path $Source "target\release\labwired"
+}
+if (-not (Test-Path $built)) {
+    Write-Error "Built binary not found under $Source\target\release"
+    exit 1
+}
+
+New-Item -ItemType Directory -Force -Path (Split-Path $Out) | Out-Null
+Copy-Item -Force $built $Out
+Write-Host "Patched CLI: $Out"
+Write-Host "Use it with: python tools/firmware_sim/labwired/tap_gate.py --labwired `"$Out`""
+exit 0

@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use bt_hci::cmd::le::LeSetExtAdvEnable;
 use bt_hci::param::{AddrKind, BdAddr};
 use embassy_executor::task;
-use embassy_futures::select::{select, select3, Either};
+use embassy_futures::select::{select, select4, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel;
@@ -60,9 +60,23 @@ pub(crate) struct NusService {
     tx: Vec<u8, MAX_GATT_PAYLOAD>,
 }
 
+/// Diagnostic service for the opt-in NMEA tap (`CMD_NMEA_STREAM`).
+///
+/// A dedicated notify characteristic, not the NUS `tx` channel: the existing
+/// command/response demux has no message type tag and routes a notification by
+/// whichever request is pending, so a device-initiated stream there would be
+/// dropped or misread. Old firmware has no such service, so a host that cannot
+/// find it simply hides the antenna panel.
+#[gatt_service(uuid = "6e400020-b5a3-f393-e0a9-e50e24dcca9e")]
+pub(crate) struct GpsDiagService {
+    #[characteristic(uuid = "6e400021-b5a3-f393-e0a9-e50e24dcca9e", notify)]
+    tx: Vec<u8, MAX_GATT_PAYLOAD>,
+}
+
 #[gatt_server]
 pub(crate) struct Server {
     nus: NusService,
+    diag: GpsDiagService,
 }
 
 pub fn init_server() -> Server<'static> {
@@ -252,6 +266,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             let mut protocol = PROTOCOL.lock().await;
             protocol.reset();
         }
+        crate::nmea_tap_link::disable();
         crate::storage::reset_transfer_state().await;
 
         let gatt_fut = async {
@@ -294,6 +309,24 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
+        // Opt-in NMEA tap: parks on a signal while the tap is off, so an unused
+        // diagnostic costs nothing. One notification per sentence, raw text.
+        let tap_fut = async {
+            let mut frame = [0u8; crate::gnss::nmea_tap::TAP_FRAME_MAX];
+            loop {
+                crate::nmea_tap_link::wait().await;
+                while let Some(len) = crate::nmea_tap_link::pop_into(&mut frame) {
+                    if ble_send_diag(&gatt_conn, server, &frame[..len])
+                        .await
+                        .is_err()
+                    {
+                        defmt::warn!("NMEA tap notify failed; dropping the rest of the window");
+                        break;
+                    }
+                }
+            }
+        };
+
         let link_opt_fut = async {
             Timer::after_millis(600).await;
             let raw_conn = gatt_conn.raw();
@@ -323,7 +356,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             core::future::pending::<()>().await
         };
 
-        let _ = select3(gatt_fut, rx_fut, link_opt_fut).await;
+        let _ = select4(gatt_fut, rx_fut, tap_fut, link_opt_fut).await;
+        // A tap window belongs to the connection that opened it: closing the link
+        // must stop the stream and let the receiver sleep again.
+        crate::nmea_tap_link::disable();
         crate::storage::reset_transfer_state().await;
         fast_deadline = Some(Instant::now() + Duration::from_secs(FAST_ADV_TRIGGER_SECS));
     }
@@ -413,6 +449,32 @@ async fn ble_send_single_notify(
         return Err(());
     }
     notify_with_backpressure(gatt_conn, server, &chunk).await
+}
+
+/// One NMEA tap frame (`sentence + \r\n`) on the diagnostic characteristic.
+async fn ble_send_diag(
+    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
+    frame: &[u8],
+) -> Result<(), ()> {
+    if frame.len() > MAX_GATT_PAYLOAD {
+        return Err(());
+    }
+    let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+    if chunk.extend_from_slice(frame).is_err() {
+        return Err(());
+    }
+    match crate::ble_tx::notify_with_backpressure(async || {
+        server.diag.tx.notify(gatt_conn, &chunk, false).await
+    })
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            defmt::warn!("NMEA tap notify failed: {:?}", err);
+            Err(())
+        }
+    }
 }
 
 async fn ble_send(
