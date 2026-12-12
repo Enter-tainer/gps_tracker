@@ -316,7 +316,18 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             loop {
                 crate::nmea_tap_link::wait().await;
                 while let Some(len) = crate::nmea_tap_link::pop_into(&mut frame) {
-                    if ble_send_diag(&gatt_conn, server, &frame[..len])
+                    // Also stream on the NUS `tx` characteristic: iOS/Bluefy
+                    // hands out only the services declared in the request, so the
+                    // dedicated diagnostic characteristic is not reachable there.
+                    // Frame: `[0x01, 0x00][0x01]` + raw NMEA line.
+                    let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+                    if chunk.extend_from_slice(&[0x01, 0x00, 0x01]).is_err() {
+                        break;
+                    }
+                    if chunk.extend_from_slice(&frame[..len]).is_err() {
+                        break;
+                    }
+                    if notify_with_backpressure(&gatt_conn, server, &chunk)
                         .await
                         .is_err()
                     {
@@ -451,32 +462,6 @@ async fn ble_send_single_notify(
     notify_with_backpressure(gatt_conn, server, &chunk).await
 }
 
-/// One NMEA tap frame (`sentence + \r\n`) on the diagnostic characteristic.
-async fn ble_send_diag(
-    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
-    server: &Server<'_>,
-    frame: &[u8],
-) -> Result<(), ()> {
-    if frame.len() > MAX_GATT_PAYLOAD {
-        return Err(());
-    }
-    let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-    if chunk.extend_from_slice(frame).is_err() {
-        return Err(());
-    }
-    match crate::ble_tx::notify_with_backpressure(async || {
-        server.diag.tx.notify(gatt_conn, &chunk, false).await
-    })
-    .await
-    {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            defmt::warn!("NMEA tap notify failed: {:?}", err);
-            Err(())
-        }
-    }
-}
-
 async fn ble_send(
     gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
     server: &Server<'_>,
@@ -501,3 +486,4 @@ async fn ble_send(
         offset += chunk_len;
     }
 }
+

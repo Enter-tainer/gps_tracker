@@ -303,6 +303,14 @@ export function createBleService(logger: Logger) {
     }
 
     const payloadLen = value.getUint16(0, true);
+    // Tagged NMEA tap frame on the NUS `tx`: `[0x0001][0x01]` + raw line.
+    if (payloadLen === 1 && dataArray.length > 3 && dataArray[2] === 0x01) {
+      const line = new TextDecoder().decode(dataArray.subarray(3)).replace(/\r?\n$/, "");
+      if (line.startsWith("$")) {
+        for (const listener of nmeaStreamListeners) listener(line);
+      }
+      return;
+    }
     if (2 + payloadLen > value.byteLength) {
       logger.error(`RX payload length ${payloadLen} exceeds packet size.`);
       return;
@@ -1610,12 +1618,16 @@ export function createBleService(logger: Logger) {
     if (diagLineBuffer.length > 512) diagLineBuffer = "";
   }
 
-  /** `true` when the connected firmware exposes the NMEA diagnostic service. */
+  /** `true` while the device link can stream raw NMEA.
+   *
+   * The tap goes out on the NUS `tx` characteristic (tagged frame), so any
+   * browser that can talk to the tracker can receive it.
+   */
   function hasNmeaStream() {
-    return diagSupported === true;
+    return isConnected;
   }
 
-  /** Why the diagnostic service could not be used (for the panel's message). */
+  /** Why the diagnostic service could not be used (kept for compatibility). */
   function getNmeaStreamError() {
     return diagError;
   }
