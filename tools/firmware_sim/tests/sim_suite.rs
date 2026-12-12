@@ -303,15 +303,19 @@ fn test_rail_core_arbitration_and_off_time() {
 #[test]
 fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let lc = Lc76gPaProtocol;
-    let mut cmds = [[0u8; 64]; 6];
-    let mut cmd_lens = [0usize; 6];
+    let mut cmds = [[0u8; 64]; 8];
+    let mut cmd_lens = [0usize; 8];
     let cmd_count = lc.build_init_commands(&mut cmds, &mut cmd_lens);
-    assert_eq!(cmd_count, 5);
+    assert_eq!(cmd_count, 7);
+    // Config + save first; `$PAIR066` (search mode) reboots the module and
+    // has to be the last command (LC76G Protocol Spec V1.2 §2.4.15).
     assert_eq!(&cmds[0][..cmd_lens[0]], b"$PQTMCFGMSGRATE,W,PQTMEPE,1,2*1D\r\n");
     assert_eq!(&cmds[1][..cmd_lens[1]], b"$PAIR062,1,0*3F\r\n");
     assert_eq!(&cmds[2][..cmd_lens[2]], b"$PAIR062,2,0*3C\r\n");
     assert_eq!(&cmds[3][..cmd_lens[3]], b"$PAIR062,5,0*3B\r\n");
     assert_eq!(&cmds[4][..cmd_lens[4]], b"$PAIR732,1*21\r\n");
+    assert_eq!(&cmds[5][..cmd_lens[5]], b"$PAIR513*3D\r\n");
+    assert_eq!(&cmds[6][..cmd_lens[6]], b"$PAIR066,1,1,1,1,1,0*3B\r\n");
 
     let mut buf = [0u8; 64];
     let nv_len = lc.build_nv_save_cmd(&mut buf).unwrap();
