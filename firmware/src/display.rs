@@ -415,9 +415,13 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
             }
 
             if !init_ok {
-                defmt::warn!("OLED init failed on TWISPI1 (unpopulated?); releasing RailLease::Oled");
+                defmt::warn!("OLED init failed on TWISPI1 (unpopulated?); backing off 5 s");
                 want_on = false;
                 show_logo_on_wake = false;
+                // Back off before the outer loop re-acquires the rail: an absent or
+                // failing panel used to retry every 50 ms, flooding the RTT buffer
+                // and burning CPU. A real panel still comes up on the next attempt.
+                Timer::after_secs(5).await;
             } else {
                 let mut display_on = true;
                 let mut last_activity = Instant::now();
