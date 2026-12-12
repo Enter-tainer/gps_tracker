@@ -311,7 +311,7 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     assert_eq!(&cmds[1][..cmd_lens[1]], b"$PAIR062,1,0*3F\r\n");
     assert_eq!(&cmds[2][..cmd_lens[2]], b"$PAIR062,2,0*3C\r\n");
     assert_eq!(&cmds[3][..cmd_lens[3]], b"$PAIR062,5,0*3B\r\n");
-    assert_eq!(&cmds[4][..cmd_lens[4]], b"$PAIR732,1*21\r\n");
+    assert_eq!(&cmds[4][..cmd_lens[4]], b"$PAIR732,0*20\r\n");
 
     let mut buf = [0u8; 64];
     let nv_len = lc.build_nv_save_cmd(&mut buf).unwrap();
@@ -445,6 +445,46 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     assert_eq!(sm.state, SmState::S1Acquiring);
     sm.tick_1s(true, 4.5, true);
     assert_eq!(sm.state, SmState::S3Tracking);
+}
+
+#[test]
+fn test_gnss_alp_only_after_stable_still_tracking() {
+    // Adaptive Low Power duty-cycles the fix engine (~5.5 mA instead of ~10 mA) but
+    // slows convergence and drops SBAS, so it must never be on while acquiring or
+    // reacquiring. It engages only after a stable fix on a still device.
+    let mut sm = SmCore::new(&LC76G_PA_CAPS);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    for _ in 0..LC76G_PA_CAPS.acquire_no_signal_s {
+        assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+        assert!(!sm.alp_desired(), "ALP must stay off while acquiring");
+    }
+
+    // A fix on a still device: ALP still waits for the stable-tracking window.
+    assert_eq!(sm.on_motion_change(false), SmAction::None);
+    assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S3Tracking);
+    for _ in 1..LC76G_PA_CAPS.alp_after_track_s {
+        assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+        assert!(!sm.alp_desired());
+    }
+    assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    assert!(sm.alp_desired());
+    assert_eq!(sm.stable_track_s, LC76G_PA_CAPS.alp_after_track_s);
+
+    // Losing the fix drops ALP again before the reacquisition window starts.
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
+    assert_eq!(sm.state, SmState::S4Reacquire);
+    assert!(!sm.alp_desired());
+
+    // A moving fix never engages it, however long it lasts.
+    let mut vehicle = SmCore::new(&LC76G_PA_CAPS);
+    assert_eq!(vehicle.tick_1s(true, 60.0, true), SmAction::None);
+    for _ in 0..(LC76G_PA_CAPS.alp_after_track_s * 2) {
+        assert_eq!(vehicle.tick_1s(true, 60.0, true), SmAction::None);
+        assert!(!vehicle.alp_desired());
+    }
+    assert_eq!(vehicle.state, SmState::S3Tracking);
 }
 
 #[test]

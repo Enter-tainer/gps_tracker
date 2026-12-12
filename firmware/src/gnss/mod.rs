@@ -297,6 +297,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
         let mut gsv_tracker = GsvSnrTracker::new();
         let mut line_buf = NmeaLineBuffer::new();
         let mut last_epe: Option<(PqtmEpe, Instant)> = None;
+        // Mirrors the module's ALP state; the init commands leave it OFF.
+        let mut alp_on = false;
 
         {
             #[cfg(not(feature = "sim"))]
@@ -717,6 +719,30 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
                         let action =
                             sm.tick_1s_ex(fix_ok, avg_spd, saw_sky, saw_signal, agnss_active);
+
+                        // Adaptive Low Power stays off while acquiring and is switched on
+                        // only after a stable fix (see `SmCore::alp_desired`). The
+                        // setting is not kept in flash, so every wake starts from the
+                        // `$PAIR732,0` sent with the init commands.
+                        let want_alp = sm.alp_desired();
+                        if want_alp != alp_on {
+                            let mut alp_cmd = [0u8; 32];
+                            let body: &[u8] = if want_alp {
+                                b"PAIR732,1"
+                            } else {
+                                b"PAIR732,0"
+                            };
+                            if let Some(len) = nmea_stream::format_nmea_command(body, &mut alp_cmd) {
+                                uart.write_all(&alp_cmd[..len]).await;
+                            }
+                            alp_on = want_alp;
+                            defmt::info!(
+                                "GPS ALP={} (stable_track={}s)",
+                                want_alp,
+                                sm.stable_track_s
+                            );
+                        }
+
                         sync_system_info(&fix_tracker, &sm, agnss_active, fix_ok, avg_spd, now_ms)
                             .await;
 

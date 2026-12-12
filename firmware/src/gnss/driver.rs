@@ -50,8 +50,12 @@ impl GnssProtocol for Lc76gPaProtocol {
         let n1 = format_nmea_command(b"PAIR062,1,0", &mut out[1]).unwrap_or(0);
         let n2 = format_nmea_command(b"PAIR062,2,0", &mut out[2]).unwrap_or(0);
         let n3 = format_nmea_command(b"PAIR062,5,0", &mut out[3]).unwrap_or(0);
-        // 5. Enable Adaptive Low Power (ALP) duty-cycling in 1Hz Normal mode; EASY 3-day prediction is on by default
-        let n4 = format_nmea_command(b"PAIR732,1", &mut out[4]).unwrap_or(0);
+        // 5. Adaptive Low Power (ALP) OFF while acquiring. ALP duty-cycles the fix
+        //    engine (~5.5 mA instead of ~10 mA) but it slows convergence and drops
+        //    SBAS, so the GNSS task turns it back on only after a stable fix
+        //    (see `SmCore::alp_desired`). The setting is not kept in flash, so it is
+        //    re-issued on every wake.
+        let n4 = format_nmea_command(b"PAIR732,0", &mut out[4]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
         lens[2] = n2;
