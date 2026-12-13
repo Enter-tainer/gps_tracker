@@ -13,8 +13,8 @@ pub mod power_core;
 #[path = "../../../firmware/src/battery.rs"]
 pub mod battery;
 
-#[path = "../../../firmware/src/ble_read_window.rs"]
-pub mod ble_read_window;
+#[path = "../../../firmware/src/ble_mux.rs"]
+pub mod ble_mux;
 
 #[path = "../../../firmware/src/casic.rs"]
 pub mod casic;

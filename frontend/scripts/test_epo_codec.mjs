@@ -176,83 +176,125 @@ test("LZ4 overlapping match and EPOC corruption detection", () => {
   assert.throws(() => decompressEpocV1(truncated));
 });
 
-test("bleService negotiates 5-byte compressed pipelined mode and falls back on 4-byte response", async () => {
-  for (const supportCompression of [true, false]) {
-    const rxListeners = [];
-    let lastFlags = -1;
-    let connected = true;
-
-    const txChar = {
-      async writeValueWithoutResponse(data) {
-        const bytes = new Uint8Array(data);
-        if (bytes[0] === 0x07) {
-          lastFlags = bytes[4];
-          queueMicrotask(() => {
-            if (!connected) return;
-            const inner = supportCompression ? new Uint8Array([0, 18, 232, 0, 1]) : new Uint8Array([0, 18, 232, 0]);
-            const env = new Uint8Array(2 + inner.length);
-            env[0] = inner.length;
-            env[1] = 0;
-            env.set(inner, 2);
-            const ev = { target: { value: new DataView(env.buffer) } };
-            for (const fn of rxListeners) fn(ev);
-          });
-        }
-      }
-    };
-    const rxChar = {
-      async startNotifications() {},
-      addEventListener(name, fn) {
-        if (name === "characteristicvaluechanged") rxListeners.push(fn);
-      }
-    };
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: {
-        bluetooth: {
-          async requestDevice() {
-            return {
-              name: "MGT GPS Tracker",
-              addEventListener() {},
-              gatt: {
-                connected: true,
-                disconnect() {
-                  connected = false;
-                },
-                async connect() {
-                  return this;
-                },
-                async getPrimaryService() {
-                  return {
-                    async getCharacteristic(uuid) {
-                      return uuid.startsWith("6e400002") ? txChar : rxChar;
-                    }
-                  };
-                }
-              }
-            };
-          }
-        }
-      }
-    });
-
-    const ble = createBleService({ log() {}, success() {}, error() {} });
-    await ble.connect();
-    const res = await ble.startAgnssWrite({
-      profileCode: 0,
-      totalBytes: 72 * 10,
-      pipelined: true,
-      compressed: true
-    });
-    assert.equal(lastFlags, 0x0c); // PIPELINED (0x04) | COMPRESSED (0x08)
-    assert.deepEqual(res, {
-      pipelined: true,
-      compressed: supportCompression,
-      maxWindowChunks: 18,
-      maxChunkBytes: 232
-    });
-    ble.disconnect();
+test("bleService uploads EPOC v1 compressed payload over Mux v2 CH_BULK_UP", async () => {
+  const recs = [];
+  for (let i = 0; i < 32; i++) {
+    recs.push(makeRecord((i % 8) + 1, 411_000 + Math.floor(i / 8) * 6, (w) => 0x1000_0000 + w * 17 + i));
   }
+  const raw = concatRecords(recs);
+  const compressed = compressEpoToEpocV1(raw);
+
+  const rxListeners = [];
+  const receivedChunks = [];
+  let startFlags = -1;
+  let connected = true;
+
+  const emit = (bytes) => {
+    queueMicrotask(() => {
+      if (!connected) return;
+      const ev = { target: { value: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) } };
+      for (const fn of rxListeners) fn(ev);
+    });
+  };
+
+  const txChar = {
+    async writeValueWithoutResponse(data) {
+      const b = new Uint8Array(data);
+      const ch = b[0] >> 4;
+      const op = b[1];
+      const seq = b[2];
+      const payload = b.subarray(3);
+
+      if (ch === 0 && op === 0x01) {
+        // OP_HELLO -> CAP_EPOC_V1 (1 << 2)
+        const rsp = new Uint8Array(12);
+        const dv = new DataView(rsp.buffer);
+        rsp[0] = (0 << 4) | 0x08;
+        rsp[1] = 0x01;
+        rsp[2] = seq;
+        dv.setUint8(3, 2);
+        dv.setUint16(4, 247, true);
+        dv.setUint16(6, 244, true);
+        dv.setUint32(8, 0x3f, true);
+        emit(rsp);
+      } else if (ch === 0 && op === 0x02) {
+        // OP_SET_TELEMETRY
+        emit(new Uint8Array([(0 << 4) | 0x08, 0x02, seq, payload[0], payload[1], 0]));
+      } else if (ch === 2 && op === 0x01) {
+        // UP_START
+        startFlags = payload[1];
+        const rsp = new Uint8Array(10);
+        const dv = new DataView(rsp.buffer);
+        rsp[0] = (2 << 4) | 0x08;
+        rsp[1] = 0x01;
+        rsp[2] = seq;
+        dv.setUint32(3, 8192, true);
+        dv.setUint16(7, 232, true);
+        dv.setUint8(9, 1);
+        emit(rsp);
+      } else if (ch === 2 && op === 0x02) {
+        // UP_DATA
+        receivedChunks.push(payload.subarray(4).slice());
+      } else if (ch === 2 && op === 0x04) {
+        // UP_FINISH
+        emit(new Uint8Array([(2 << 4) | 0x08, 0x04, seq]));
+      }
+    }
+  };
+  const rxChar = {
+    async startNotifications() {},
+    addEventListener(name, fn) {
+      if (name === "characteristicvaluechanged") rxListeners.push(fn);
+    }
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      bluetooth: {
+        async requestDevice() {
+          return {
+            name: "MGT GPS Tracker",
+            addEventListener() {},
+            gatt: {
+              connected: true,
+              disconnect() {
+                connected = false;
+              },
+              async connect() {
+                return this;
+              },
+              async getPrimaryService() {
+                return {
+                  async getCharacteristic(uuid) {
+                    return uuid.startsWith("6e400002") ? txChar : rxChar;
+                  }
+                };
+              }
+            }
+          };
+        }
+      }
+    }
+  });
+
+  const ble = createBleService({ log() {}, success() {}, error() {} });
+  await ble.connect();
+  await ble.uploadAgnssStream({
+    profileCode: 0,
+    totalBytes: raw.byteLength,
+    compressed: true,
+    payload: compressed
+  });
+  assert.equal(startFlags & 0x04, 0x04); // UP_FLAG_COMPRESSED
+  const totalWire = receivedChunks.reduce((a, c) => a + c.byteLength, 0);
+  const wire = new Uint8Array(totalWire);
+  let p = 0;
+  for (const c of receivedChunks) {
+    wire.set(c, p);
+    p += c.byteLength;
+  }
+  assert.deepEqual(decompressEpocV1(wire), raw);
+  ble.disconnect();
 });
 
 test("live /api/epo compression benchmark & lossless verification (when cached locally)", () => {

@@ -26,6 +26,7 @@ import { useLogger } from "../hooks/useLogger.ts";
 import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
 import { compressEpoToEpocV1 } from "../modules/agnss/EpoCodec.ts";
 import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
+import { CAP_EPOC_V1 } from "../services/bleMux.ts";
 import { createBleService } from "../services/bleService.ts";
 import { createMockBleService } from "../services/mockBleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
@@ -279,6 +280,10 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         setCurrentPath("/");
       }
     });
+    const unsubscribeSysInfo = bleService.onSysInfo((info) => {
+      setSysInfo(info);
+      setSysInfoError(null);
+    });
     bleServiceRef.current = bleService;
 
     fileServiceRef.current = createFileService(bleService, logger, {
@@ -286,6 +291,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     });
 
     return () => {
+      unsubscribeSysInfo();
       if (bleService.isConnected()) {
         bleService.disconnect();
       }
@@ -562,97 +568,46 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天全星座" : "14天满配"})...`);
         const prepared = await prepareLc76gEpoUpload(epoProfile);
         const rawTotalBytes = prepared.payload.byteLength;
-
-        setAgnssStatus(
-          `准备写入 ${(rawTotalBytes / 1024).toFixed(1)} KB (${prepared.recordCount} 条)...`
-        );
-        const startRes = await bleService.startAgnssWrite({
-          profileCode: prepared.profileCode,
-          totalBytes: rawTotalBytes,
-          pipelined: true,
-          compressed: true,
-          refUtcSec: Math.floor(Date.now() / 1000),
-          refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
-          refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
-          refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined
-        });
+        const useCompressed = (bleService.getCapabilities() & CAP_EPOC_V1) !== 0;
 
         let uploadPayload = prepared.payload;
-        if (startRes.compressed) {
+        if (useCompressed) {
           uploadPayload = compressEpoToEpocV1(prepared.payload);
           const pctRatio = ((uploadPayload.byteLength / rawTotalBytes) * 100).toFixed(1);
           logger.log(
             `EPOC v1 lossless compression: ${(rawTotalBytes / 1024).toFixed(1)} KB -> ${(uploadPayload.byteLength / 1024).toFixed(1)} KB (${pctRatio}%)`
           );
         }
-        const totalBytes = uploadPayload.byteLength;
 
-        const mtuMaxChunk = Math.max(16, bleService.getMtuSize() - 8);
-        const maxChunkSize = Math.min(startRes.pipelined ? startRes.maxChunkBytes : 216, mtuMaxChunk);
-        const maxWindowChunks = startRes.pipelined ? Math.max(1, startRes.maxWindowChunks) : 1;
-        const windowTargetBytes = maxWindowChunks >= 36 ? 8192 : 4096;
         const startedAt = performance.now();
-        let offset = 0;
-
-        if (!startRes.pipelined || maxWindowChunks <= 1) {
-          let chunkIdx = 0;
-          while (offset < totalBytes) {
-            const end = Math.min(offset + maxChunkSize, totalBytes);
-            await bleService.writeAgnssChunk(uploadPayload.subarray(offset, end), true);
-            offset = end;
-            chunkIdx += 1;
-            if (chunkIdx % 20 === 0 || offset === totalBytes) {
-              const pct = Math.round((offset / totalBytes) * 100);
-              const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
-              const kbps = (offset / 1024 / elapsedS).toFixed(1);
-              setAgnssStatus(
-                `BLE 上传 ${(offset / 1024).toFixed(1)}/${(totalBytes / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
-              );
-            }
-          }
-        } else {
-          while (offset < totalBytes) {
-            const slices: Uint8Array[] = [];
-            let windowBytes = 0;
-            while (
-              slices.length < maxWindowChunks &&
-              offset + windowBytes < totalBytes &&
-              windowBytes < windowTargetBytes
-            ) {
-              const remainingInWindow = windowTargetBytes - windowBytes;
-              const remainingTotal = totalBytes - (offset + windowBytes);
-              const sliceLen = Math.min(maxChunkSize, remainingInWindow, remainingTotal);
-              const sliceStart = offset + windowBytes;
-              slices.push(uploadPayload.subarray(sliceStart, sliceStart + sliceLen));
-              windowBytes += sliceLen;
-            }
-
-            for (let i = 0; i < slices.length - 1; i++) {
-              await bleService.writeAgnssChunkNoAck(slices[i], true);
-            }
-            const ack = await bleService.writeAgnssChunk(slices[slices.length - 1], true);
-            offset += windowBytes;
-            if (ack.receivedBytes !== undefined && ack.receivedBytes !== offset) {
-              throw new Error(
-                `BLE 流水线校验失败: 设备已收 ${ack.receivedBytes} B，预期 ${offset} B`
-              );
-            }
-
-            const pct = Math.round((offset / totalBytes) * 100);
-            const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
-            const kbps = (offset / 1024 / elapsedS).toFixed(1);
+        let lastUiMs = 0;
+        await bleService.uploadAgnssStream({
+          profileCode: prepared.profileCode,
+          totalBytes: rawTotalBytes,
+          compressed: useCompressed,
+          refUtcSec: Math.floor(Date.now() / 1000),
+          refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
+          refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
+          refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined,
+          payload: uploadPayload,
+          onProgress: (sentBytes, wireTotal) => {
+            const now = performance.now();
+            if (sentBytes < wireTotal && now - lastUiMs < 120) return;
+            lastUiMs = now;
+            const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
+            const elapsedS = Math.max(0.05, (now - startedAt) / 1000);
+            const kbps = (sentBytes / 1024 / elapsedS).toFixed(1);
             setAgnssStatus(
-              `BLE 上传${startRes.compressed ? "(EPOC压缩)" : ""} ${(offset / 1024).toFixed(1)}/${(totalBytes / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
+              `BLE 上传${useCompressed ? "(EPOC压缩)" : ""} ${(sentBytes / 1024).toFixed(1)}/${(wireTotal / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
             );
           }
-        }
-        const elapsedS = Math.max(0.1, (performance.now() - startedAt) / 1000);
+        });
+        const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
         logger.log(
-          `LC76G EPO BLE upload complete (${startRes.pipelined ? `pipelined ${maxWindowChunks}x${maxChunkSize}B` : `stop-and-wait ${maxChunkSize}B`}${startRes.compressed ? ", EPOC v1" : ""}): ${(totalBytes / 1024).toFixed(1)} KB wire in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
+          `LC76G EPO BLE upload complete (${useCompressed ? "EPOC v1" : "raw"}): ${(uploadPayload.byteLength / 1024).toFixed(1)} KB wire in ${elapsedS.toFixed(2)} s (${(uploadPayload.byteLength / 1024 / elapsedS).toFixed(1)} KB/s)`
         );
 
-        setAgnssStatus("提交暂存并唤醒 LC76G 写入 Flash...");
-        await bleService.endAgnssWrite();
+        setAgnssStatus("已提交，唤醒 LC76G 写入 Flash...");
 
         const pollDeadline = Date.now() + 90_000;
         let latest: AgnssInfo | null = null;
@@ -677,7 +632,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         } else if (latest?.state === CONSTANTS.AGNSS_STATE.FAILED) {
           throw new Error(`LC76G Flash EPO 注入失败 (err=${latest.lastError})`);
         } else {
-          setAgnssStatus("已下发至设备，请稍后点击查询状态确认 $PAIR470 校验结果");
+          setAgnssStatus("已下发至设备，请稍后确认 $PAIR470 校验结果");
           logger.log("LC76G EPO upload finished; injection still in progress.");
         }
       } else {
@@ -694,63 +649,20 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         }
 
         const totalBytes = casicMessages.reduce((acc, m) => acc + m.byteLength, 0);
-        const startRes = await bleService.startAgnssWrite({
+        const startedAt = performance.now();
+        await bleService.uploadAgnssStream({
           profileCode: 0,
           totalBytes,
-          pipelined: true
+          payload: casicMessages,
+          onProgress: (sentBytes, wireTotal) => {
+            const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
+            setAgnssStatus(`Sending CASIC AGNSS (${pct}%)...`);
+          }
         });
-        const maxChunkSize = Math.max(
-          16,
-          Math.min(startRes.pipelined ? startRes.maxChunkBytes : 128, bleService.getMtuSize() - 8)
+        const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
+        logger.log(
+          `CASIC AGNSS upload complete: ${casicMessages.length} msgs (${totalBytes} B) in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
         );
-        const canPipeline =
-          startRes.pipelined &&
-          startRes.maxWindowChunks > 1 &&
-          casicMessages.every((m) => m.byteLength <= maxChunkSize);
-        const startedAt = performance.now();
-
-        if (canPipeline) {
-          const maxWindowChunks = startRes.maxWindowChunks;
-          let sentBytes = 0;
-          let idx = 0;
-          while (idx < casicMessages.length) {
-            const winEnd = Math.min(idx + maxWindowChunks, casicMessages.length);
-            for (let j = idx; j < winEnd - 1; j++) {
-              await bleService.writeAgnssChunkNoAck(casicMessages[j], true);
-              sentBytes += casicMessages[j].byteLength;
-            }
-            const lastMsg = casicMessages[winEnd - 1];
-            const ack = await bleService.writeAgnssChunk(lastMsg, true);
-            sentBytes += lastMsg.byteLength;
-            if (ack.receivedBytes !== undefined && ack.receivedBytes !== sentBytes) {
-              throw new Error(
-                `CASIC AGNSS pipeline mismatch: device received ${ack.receivedBytes} B, expected ${sentBytes} B`
-              );
-            }
-            idx = winEnd;
-            setAgnssStatus(`Sending ${idx}/${casicMessages.length}...`);
-          }
-          const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
-          logger.log(
-            `CASIC AGNSS pipelined (${maxWindowChunks}-msg windows): ${casicMessages.length} msgs (${totalBytes} B) in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
-          );
-        } else {
-          for (let i = 0; i < casicMessages.length; i++) {
-            const chunkData = casicMessages[i];
-            setAgnssStatus(`Sending ${i + 1}/${casicMessages.length}...`);
-            let offset = 0;
-            while (offset < chunkData.length) {
-              const slice = chunkData.slice(
-                offset,
-                Math.min(offset + maxChunkSize, chunkData.length)
-              );
-              await bleService.writeAgnssChunk(slice);
-              offset += slice.length;
-              await new Promise((r) => setTimeout(r, 50));
-            }
-          }
-        }
-        await bleService.endAgnssWrite();
         setAgnssStatus("AGNSS transfer completed.");
         logger.success("AGNSS transfer completed.");
       }
@@ -1075,12 +987,12 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         </div>
 
         {/* Tabs */}
-        <div className="border-b border-border bg-muted/30 px-5 py-2">
-          <div className="inline-flex items-center rounded-md bg-muted p-1">
+        <div className="overflow-x-auto border-b border-border bg-muted/30 px-3 py-2 sm:px-5">
+          <div className="inline-flex min-w-max items-center rounded-md bg-muted p-1">
             {(
               [
                 ["ble", "蓝牙设备 & 存储", Bluetooth],
-                ["antenna", "天线诊断", Satellite],
+                ["antenna", "GNSS 仪表盘", Satellite],
                 ...(staticMode
                   ? []
                   : ([["upload", "轨迹上传入库", Upload]] as const)),
@@ -1092,7 +1004,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
-                className={`inline-flex items-center gap-1.5 rounded-sm px-3 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 text-xs font-medium transition-colors sm:px-3 sm:py-1 ${
                   activeTab === id
                     ? "bg-background text-foreground shadow-sm"
                     : "text-muted-foreground hover:text-foreground"
@@ -1106,7 +1018,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 scrollbar-thin">
+        <div className="flex-1 overflow-y-auto p-3 scrollbar-thin sm:p-5">
           {activeTab === "upload" && (
             <div className="space-y-4">
               <div
@@ -1383,15 +1295,27 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     <FolderOpen className="h-4 w-4 text-sky-600" />
                     <span>设备文件系统 ({currentPath})</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => listDirectory(currentPath)}
-                    disabled={!isConnected || anyFileBusy}
-                    className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent disabled:opacity-40"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    {isListing ? "刷新中..." : "刷新目录"}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {activeFileAction && (
+                      <button
+                        type="button"
+                        onClick={() => void fileServiceRef.current?.abortDownload()}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20"
+                      >
+                        <X className="h-3 w-3" />
+                        取消传输
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => listDirectory(currentPath)}
+                      disabled={!isConnected || anyFileBusy}
+                      className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent disabled:opacity-40"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      {isListing ? "刷新中..." : "刷新目录"}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="max-h-60 space-y-1.5 overflow-y-auto scrollbar-thin">
@@ -1509,6 +1433,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             <AntennaPanel
               bleService={bleServiceRef.current}
               isConnected={isConnected}
+              sysInfo={sysInfo}
               logger={logger}
             />
           )}

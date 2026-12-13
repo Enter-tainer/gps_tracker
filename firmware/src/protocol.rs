@@ -1,7 +1,26 @@
+//! Traceveil BLE Protocol v2 command & bulk-upload handler.
+//!
+//! Operates on framed Mux v2 packets (`ble_mux`) over the single NUS GATT channel:
+//! - `CH_RPC`: request/response with `seq` correlation and automatic fragmentation
+//! - `CH_BULK_UP`: sliding-credit AGNSS / EPO upload (`UP_START`, `UP_DATA`, `UP_CREDIT`, `UP_FINISH`, `UP_ABORT`)
+//!
+//! `CH_BULK_DOWN` (file downloads) and `CH_TELEM` (SysInfo & NMEA push) are driven
+//! concurrently by dedicated tasks in `ble.rs` so bulk transfers never block RPC.
+
+#![allow(dead_code)]
+
+use core::ops::AsyncFnMut;
+
 use crate::battery;
-use crate::ble_read_window::{
-    encode_read_window_frame, parse_read_window_request, ReadWindowRequest,
-    READ_WINDOW_FLAG_DONE, READ_WINDOW_FLAG_ERROR,
+use crate::ble_mux::{
+    self, encode_err_frame, encode_frame, pack_dir_entry, parse_telemetry_req, parse_up_data,
+    parse_up_start, FrameHeader, CAP_GPSL0_DL, CAP_NMEA_TAP, CH_BULK_UP, CH_RPC, ERR_BUSY,
+    ERR_INTERNAL, ERR_INVALID_ARG, ERR_LOW_BATTERY, ERR_NOT_FOUND, ERR_OFFSET_MISMATCH,
+    ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE, FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN,
+    OP_DELETE_FILE, OP_GET_AGNSS_INFO, OP_GET_FINDMY_STATUS, OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE,
+    OP_GPS_WAKEUP, OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS, OP_SET_TELEMETRY,
+    OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT, UP_DATA, UP_FINISH,
+    UP_FRAME_OVERHEAD, UP_START,
 };
 #[cfg(feature = "board-v1")]
 use crate::bmp280;
@@ -13,127 +32,125 @@ use crate::gnss::nmea_tap;
 use crate::gnss::AgnssMessage;
 use crate::gnss::AGNSS_INFO_SERIALIZED_LEN;
 use crate::storage;
-use crate::system_info::{SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN, serialize_system_info};
+use crate::system_info::{serialize_system_info, SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN};
 
-const CMD_LIST_DIR: u8 = 0x01;
-const CMD_OPEN_FILE: u8 = 0x02;
-const CMD_READ_CHUNK: u8 = 0x03;
-const CMD_CLOSE_FILE: u8 = 0x04;
-const CMD_DELETE_FILE: u8 = 0x05;
-const CMD_GET_SYS_INFO: u8 = 0x06;
-const CMD_START_AGNSS_WRITE: u8 = 0x07;
-const CMD_WRITE_AGNSS_CHUNK: u8 = 0x08;
-const CMD_END_AGNSS_WRITE: u8 = 0x09;
-const CMD_GPS_WAKEUP: u8 = 0x0A;
-const CMD_GPS_KEEP_ALIVE: u8 = 0x0B;
-#[cfg(feature = "findmy")]
-const CMD_WRITE_FINDMY_KEYS: u8 = 0x0C;
-#[cfg(feature = "findmy")]
-const CMD_READ_FINDMY_KEYS: u8 = 0x0D;
-#[cfg(feature = "findmy")]
-const CMD_GET_FINDMY_STATUS: u8 = 0x0E;
-const CMD_OPEN_FILE_COMPRESSED: u8 = 0x0F;
-const CMD_GET_AGNSS_INFO: u8 = 0x10;
-const CMD_READ_WINDOW: u8 = 0x11;
-const CMD_NMEA_STREAM: u8 = 0x12;
-
-const MAX_CMD_PAYLOAD: usize = 570;
-const MAX_RESPONSE_PAYLOAD: usize = 256;
-const MAX_RESPONSE_LEN: usize = 2 + MAX_RESPONSE_PAYLOAD;
-/// Fit `2B header + 2B actual_len + data` within a single 244 B GATT notification (`ATT_MTU = 247`).
-const READ_CHUNK_MAX_DATA: usize = 240;
-const LIST_DIR_RESPONSE_MAX: usize = 128;
 #[cfg(feature = "gps-l76k")]
 const MAX_AGNSS_MESSAGES: usize = 70;
 #[cfg(feature = "gps-l76k")]
-const CASIC_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 32;
-#[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-const AGNSS_FLAG_PIPELINED: u8 = 0x04;
-#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-const AGNSS_FLAG_COMPRESSED: u8 = 0x08;
-#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-const AGNSS_CAP_EPOC_V1: u8 = 0x01;
-#[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-const AGNSS_CHUNK_FLAG_NO_ACK: u16 = 0x8000;
-#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-const AGNSS_PIPELINE_MAX_WINDOW_CHUNKS: u8 = 36;
-#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-const AGNSS_PIPELINE_MAX_CHUNK_BYTES: u16 = 232;
+const CASIC_INIT_CREDIT_BYTES: u32 = 4096;
+#[cfg(feature = "gps-l76k")]
+const CASIC_REFILL_THRESHOLD_BYTES: u32 = 2048;
 
-#[allow(dead_code)]
-pub enum ProtocolAction {
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const LC76G_INIT_CREDIT_BYTES: u32 = 8192;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const LC76G_REFILL_THRESHOLD_BYTES: u32 = 4096;
+#[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+const LC76G_MAX_CHUNK_BYTES: usize = 232;
+
+/// Side-effect returned to `ble.rs` after handling an RPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcEffect {
     None,
-    Respond(usize),
-    StreamReadWindow(ReadWindowRequest),
+    /// Update periodic SysInfo push interval (deciseconds; `0` = off).
+    SetSysInfoIntervalDs(u8),
 }
 
-#[derive(Clone, Copy)]
-enum CommandState {
-    WaitCmdId,
-    WaitPayloadLenLsb,
-    WaitPayloadLenMsb,
-    WaitPayload,
-    DrainOversize { remaining: u16 },
-    ProcessCommand,
+/// Device capability bitmask advertised in `OP_HELLO`.
+pub const fn device_capabilities() -> u32 {
+    let mut caps = CAP_NMEA_TAP | CAP_GPSL0_DL;
+    #[cfg(feature = "board-v2")]
+    {
+        caps |= ble_mux::CAP_BOARD_V2;
+    }
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    {
+        caps |= ble_mux::CAP_LC76G_EPO | ble_mux::CAP_EPOC_V1;
+    }
+    #[cfg(feature = "findmy")]
+    {
+        caps |= ble_mux::CAP_FINDMY;
+    }
+    caps
 }
 
-pub struct FileTransferProtocol {
-    cmd_state: CommandState,
-    cmd_id: u8,
-    payload_len: u16,
-    bytes_read: u16,
-    buffer: [u8; MAX_CMD_PAYLOAD],
-    response: [u8; MAX_RESPONSE_LEN],
+/// Snapshot current `SystemInfo` (V2, 63 bytes) from RAM without waking peripherals.
+pub async fn snapshot_sys_info(out: &mut [u8; SYSTEM_INFO_SERIALIZED_LEN]) -> usize {
+    let mut info = { *SYSTEM_INFO.lock().await };
+    info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
+    info.battery_percent = battery::estimate_battery_level(info.battery_voltage * 1000.0) as u8;
+    #[cfg(feature = "board-v1")]
+    {
+        let bmp = bmp280::BMP280_DATA.lock().await;
+        if bmp.ok {
+            info.temperature_c = bmp.temperature_c;
+            info.pressure_pa = bmp.pressure_pa;
+        } else {
+            info.temperature_c = f32::NAN;
+            info.pressure_pa = f32::NAN;
+        }
+    }
+    #[cfg(not(feature = "board-v1"))]
+    {
+        info.pressure_pa = f32::NAN;
+    }
+    serialize_system_info(&info, out)
+}
+
+#[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+fn map_agnss_err(err_code: u8) -> u8 {
+    match err_code {
+        1 => ERR_STORAGE,
+        2 => ERR_INVALID_ARG,
+        3 => ERR_LOW_BATTERY,
+        6 => ERR_BUSY,
+        _ => ERR_INTERNAL,
+    }
+}
+
+pub struct ProtocolState {
+    up_active: bool,
+    up_xfer_id: u8,
+    up_expected_offset: u32,
+    up_total_bytes: u32,
+    up_unacked_bytes: u32,
+    up_err: Option<u8>,
     #[cfg(feature = "gps-l76k")]
     agnss_messages: [AgnssMessage; MAX_AGNSS_MESSAGES],
     #[cfg(feature = "gps-l76k")]
-    agnss_received_bytes: u32,
     agnss_len: usize,
-    agnss_write_in_progress: bool,
-    #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-    agnss_pipelined: bool,
-    #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-    agnss_pipelined_err: Option<u8>,
 }
 
-impl FileTransferProtocol {
+impl ProtocolState {
     pub const fn new() -> Self {
         Self {
-            cmd_state: CommandState::WaitCmdId,
-            cmd_id: 0,
-            payload_len: 0,
-            bytes_read: 0,
-            buffer: [0; MAX_CMD_PAYLOAD],
-            response: [0; MAX_RESPONSE_LEN],
+            up_active: false,
+            up_xfer_id: 0,
+            up_expected_offset: 0,
+            up_total_bytes: 0,
+            up_unacked_bytes: 0,
+            up_err: None,
             #[cfg(feature = "gps-l76k")]
             agnss_messages: [AgnssMessage::empty(); MAX_AGNSS_MESSAGES],
             #[cfg(feature = "gps-l76k")]
-            agnss_received_bytes: 0,
             agnss_len: 0,
-            agnss_write_in_progress: false,
-            #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-            agnss_pipelined: false,
-            #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-            agnss_pipelined_err: None,
         }
     }
 
-    pub fn response(&self, len: usize) -> &[u8] {
-        &self.response[..len]
+    pub fn is_upload_active(&self) -> bool {
+        self.up_active
     }
 
     pub fn reset(&mut self) {
-        self.reset_state();
-        self.agnss_len = 0;
-        self.agnss_write_in_progress = false;
+        self.up_active = false;
+        self.up_xfer_id = 0;
+        self.up_expected_offset = 0;
+        self.up_total_bytes = 0;
+        self.up_unacked_bytes = 0;
+        self.up_err = None;
         #[cfg(feature = "gps-l76k")]
         {
-            self.agnss_received_bytes = 0;
-        }
-        #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-        {
-            self.agnss_pipelined = false;
-            self.agnss_pipelined_err = None;
+            self.agnss_len = 0;
         }
         #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
         {
@@ -141,681 +158,604 @@ impl FileTransferProtocol {
         }
     }
 
-    pub async fn push_byte(&mut self, byte: u8) -> ProtocolAction {
-        match self.cmd_state {
-            CommandState::WaitCmdId => {
-                self.cmd_id = byte;
-                self.cmd_state = CommandState::WaitPayloadLenLsb;
+    /// Handle one complete (reassembled) `CH_RPC` request and emit 1+ response frames.
+    pub async fn handle_rpc<E>(
+        &mut self,
+        hdr: FrameHeader,
+        payload: &[u8],
+        att_mtu: u16,
+        max_payload: usize,
+        mut emit: E,
+    ) -> RpcEffect
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        let mut effect = RpcEffect::None;
+        match hdr.op {
+            OP_HELLO => {
+                let mut buf = [0u8; 9];
+                buf[0] = PROTO_VERSION;
+                buf[1..3].copy_from_slice(&att_mtu.to_le_bytes());
+                buf[3..5].copy_from_slice(&(max_payload as u16).to_le_bytes());
+                buf[5..9].copy_from_slice(&device_capabilities().to_le_bytes());
+                emit_rpc_payload(hdr.op, hdr.seq, &buf, max_payload, &mut emit).await;
             }
-            CommandState::WaitPayloadLenLsb => {
-                self.payload_len = byte as u16;
-                self.cmd_state = CommandState::WaitPayloadLenMsb;
+            OP_SET_TELEMETRY => {
+                let Some(req) = parse_telemetry_req(payload) else {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    return RpcEffect::None;
+                };
+                let eff_mask = nmea_tap::sanitize_mask(req.nmea_mask);
+                let ok = gps::set_nmea_tap(eff_mask, req.nmea_wake_s).await;
+                if !ok {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_BUSY, &mut emit).await;
+                    return RpcEffect::None;
+                }
+                let wake_active = u8::from(eff_mask != 0 && req.nmea_wake_s > 0);
+                let rsp = [req.sysinfo_interval_ds, eff_mask, wake_active];
+                emit_rpc_payload(hdr.op, hdr.seq, &rsp, max_payload, &mut emit).await;
+                effect = RpcEffect::SetSysInfoIntervalDs(req.sysinfo_interval_ds);
             }
-            CommandState::WaitPayloadLenMsb => {
-                self.payload_len |= (byte as u16) << 8;
-                if self.payload_len as usize > MAX_CMD_PAYLOAD {
-                    defmt::warn!("BLE cmd 0x{:02X} oversize len={}, draining", self.cmd_id, self.payload_len);
-                    self.cmd_state = CommandState::DrainOversize {
-                        remaining: self.payload_len,
-                    };
-                    return ProtocolAction::None;
-                }
-                if self.payload_len == 0 {
-                    self.cmd_state = CommandState::ProcessCommand;
-                    return self.handle_command().await;
-                }
-                self.bytes_read = 0;
-                self.cmd_state = CommandState::WaitPayload;
+            OP_GET_SYS_INFO => {
+                let mut buf = [0u8; SYSTEM_INFO_SERIALIZED_LEN];
+                let len = snapshot_sys_info(&mut buf).await;
+                emit_rpc_payload(hdr.op, hdr.seq, &buf[..len], max_payload, &mut emit).await;
             }
-            CommandState::WaitPayload => {
-                if (self.bytes_read as usize) < self.buffer.len() {
-                    self.buffer[self.bytes_read as usize] = byte;
-                }
-                self.bytes_read = self.bytes_read.saturating_add(1);
-                if self.bytes_read == self.payload_len {
-                    self.cmd_state = CommandState::ProcessCommand;
-                    return self.handle_command().await;
-                }
+            OP_LIST_DIR => {
+                let path = parse_path_bytes(payload);
+                self.handle_list_dir(hdr.seq, path, max_payload, &mut emit)
+                    .await;
             }
-            CommandState::DrainOversize { remaining } => {
-                let next = remaining.saturating_sub(1);
-                if next == 0 {
-                    self.reset_state();
+            OP_DELETE_FILE => {
+                let path = parse_path_bytes(payload);
+                if path.is_empty() || path == b"/" {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                } else if storage::delete_file(path).await {
+                    emit_rpc_payload(hdr.op, hdr.seq, &[], max_payload, &mut emit).await;
                 } else {
-                    self.cmd_state = CommandState::DrainOversize { remaining: next };
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_STORAGE, &mut emit).await;
                 }
             }
-            CommandState::ProcessCommand => {
-                self.reset_state();
+            OP_GPS_WAKEUP => {
+                gps::trigger_gps_wakeup().await;
+                emit_rpc_payload(hdr.op, hdr.seq, &[], max_payload, &mut emit).await;
             }
-        }
-        ProtocolAction::None
-    }
-
-    fn reset_state(&mut self) {
-        self.cmd_state = CommandState::WaitCmdId;
-        self.cmd_id = 0;
-        self.payload_len = 0;
-        self.bytes_read = 0;
-    }
-
-    async fn handle_command(&mut self) -> ProtocolAction {
-        let payload_len = self.payload_len as usize;
-        // Copy payload to a separate buffer so we can pass it to &mut self methods
-        // without conflicting borrows on self.buffer.
-        let mut payload_buf = [0u8; MAX_CMD_PAYLOAD];
-        if payload_len > 0 {
-            payload_buf[..payload_len].copy_from_slice(&self.buffer[..payload_len]);
-        }
-        let payload = &payload_buf[..payload_len];
-
-        let action = match self.cmd_id {
-            CMD_READ_WINDOW => {
-                if let Some(req) = parse_read_window_request(payload) {
-                    ProtocolAction::StreamReadWindow(req)
+            OP_GPS_KEEP_ALIVE => {
+                if payload.len() < 2 {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
                 } else {
-                    let len = encode_read_window_frame(
-                        0,
-                        READ_WINDOW_FLAG_DONE | READ_WINDOW_FLAG_ERROR,
-                        &[],
-                        &mut self.response,
-                    );
-                    ProtocolAction::Respond(len)
+                    let minutes = u16::from_le_bytes([payload[0], payload[1]]);
+                    gps::set_gps_keep_alive(minutes).await;
+                    emit_rpc_payload(hdr.op, hdr.seq, &[], max_payload, &mut emit).await;
                 }
+            }
+            OP_GET_AGNSS_INFO => {
+                let snap = gps::get_agnss_info_snapshot().await;
+                let mut buf = [0u8; AGNSS_INFO_SERIALIZED_LEN];
+                let len = snap.serialize(&mut buf);
+                emit_rpc_payload(hdr.op, hdr.seq, &buf[..len], max_payload, &mut emit).await;
+            }
+            #[cfg(feature = "findmy")]
+            OP_WRITE_FINDMY_KEYS => {
+                if payload.len() != storage::FINDMY_KEY_SIZE {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                } else {
+                    let mut keys = [0u8; storage::FINDMY_KEY_SIZE];
+                    keys.copy_from_slice(payload);
+                    if !storage::write_findmy_keys(&keys).await {
+                        emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_STORAGE, &mut emit).await;
+                    } else {
+                        let mut pk = [0u8; 28];
+                        let mut sk = [0u8; 32];
+                        pk.copy_from_slice(&keys[..28]);
+                        sk.copy_from_slice(&keys[28..60]);
+                        let epoch = u64::from_le_bytes([
+                            keys[60], keys[61], keys[62], keys[63], keys[64], keys[65], keys[66],
+                            keys[67],
+                        ]);
+                        findmy::invalidate_sk_cache().await;
+                        findmy::init(&pk, &sk, epoch);
+                        findmy::set_enabled(true);
+                        emit_rpc_payload(hdr.op, hdr.seq, &[], max_payload, &mut emit).await;
+                    }
+                }
+            }
+            #[cfg(feature = "findmy")]
+            OP_READ_FINDMY_KEYS => {
+                if let Some(keys) = storage::read_findmy_keys().await {
+                    emit_rpc_payload(hdr.op, hdr.seq, &keys, max_payload, &mut emit).await;
+                } else {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_NOT_FOUND, &mut emit).await;
+                }
+            }
+            #[cfg(feature = "findmy")]
+            OP_GET_FINDMY_STATUS => {
+                let enabled = u8::from(findmy::is_enabled());
+                emit_rpc_payload(hdr.op, hdr.seq, &[enabled], max_payload, &mut emit).await;
+            }
+            #[cfg(not(feature = "findmy"))]
+            OP_WRITE_FINDMY_KEYS | OP_READ_FINDMY_KEYS | OP_GET_FINDMY_STATUS => {
+                emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_UNSUPPORTED, &mut emit).await;
             }
             _ => {
-                let response_len = match self.cmd_id {
-                    CMD_LIST_DIR => self.handle_list_dir(payload).await,
-                    CMD_OPEN_FILE => self.handle_open_file(payload).await,
-                    CMD_READ_CHUNK => self.handle_read_chunk(payload).await,
-                    CMD_CLOSE_FILE => Some(self.encode_empty_response()),
-                    CMD_DELETE_FILE => Some(self.encode_empty_response()),
-                    CMD_GET_SYS_INFO => self.handle_get_sys_info().await,
-                    CMD_START_AGNSS_WRITE => self.handle_start_agnss_write(payload).await,
-                    CMD_WRITE_AGNSS_CHUNK => self.handle_write_agnss_chunk(payload).await,
-                    CMD_END_AGNSS_WRITE => self.handle_end_agnss_write().await,
-                    CMD_GPS_WAKEUP => self.handle_gps_wakeup().await,
-                    CMD_GPS_KEEP_ALIVE => self.handle_gps_keep_alive(payload).await,
-                    #[cfg(feature = "findmy")]
-                    CMD_WRITE_FINDMY_KEYS => self.handle_write_findmy_keys(payload).await,
-                    #[cfg(feature = "findmy")]
-                    CMD_READ_FINDMY_KEYS => self.handle_read_findmy_keys().await,
-                    #[cfg(feature = "findmy")]
-                    CMD_GET_FINDMY_STATUS => self.handle_get_findmy_status().await,
-                    CMD_OPEN_FILE_COMPRESSED => self.handle_open_file_compressed(payload).await,
-                    CMD_GET_AGNSS_INFO => self.handle_get_agnss_info().await,
-                    CMD_NMEA_STREAM => self.handle_nmea_stream(payload).await,
-                    _ => Some(self.encode_empty_response()),
-                };
-
-                if self.cmd_id == CMD_CLOSE_FILE {
-                    let _ = storage::close_file().await;
-                } else if self.cmd_id == CMD_DELETE_FILE {
-                    let path = extract_path(payload);
-                    let _ = storage::delete_file(path).await;
-                }
-
-                match response_len {
-                    Some(len) => ProtocolAction::Respond(len),
-                    None => ProtocolAction::None,
-                }
-            }
-        };
-
-        self.reset_state();
-        action
-    }
-
-    async fn handle_list_dir(&mut self, payload: &[u8]) -> Option<usize> {
-        let path = extract_path(payload);
-
-        match storage::list_dir_next(path).await {
-            storage::ListDirOutcome::Entry {
-                is_dir,
-                name,
-                name_len,
-                size,
-            } => {
-                let mut cursor = 0usize;
-                self.response[2] = 0x01;
-                cursor += 1;
-                self.response[2 + cursor] = if is_dir { 0x01 } else { 0x00 };
-                cursor += 1;
-                let max_name_len = LIST_DIR_RESPONSE_MAX
-                    .saturating_sub(3)
-                    .saturating_sub(if is_dir { 0 } else { 4 });
-                let safe_name_len = core::cmp::min(name_len, max_name_len);
-                self.response[2 + cursor] = safe_name_len as u8;
-                cursor += 1;
-                if safe_name_len > 0 {
-                    self.response[2 + cursor..2 + cursor + safe_name_len]
-                        .copy_from_slice(&name[..safe_name_len]);
-                    cursor += safe_name_len;
-                }
-                if !is_dir {
-                    self.response[2 + cursor..2 + cursor + 4].copy_from_slice(&size.to_le_bytes());
-                    cursor += 4;
-                }
-                Some(self.encode_response(cursor))
-            }
-            storage::ListDirOutcome::Done => {
-                self.response[2] = 0x00;
-                Some(self.encode_response(1))
-            }
-            storage::ListDirOutcome::Error => Some(self.encode_empty_response()),
-        }
-    }
-
-    async fn handle_open_file(&mut self, payload: &[u8]) -> Option<usize> {
-        let path = extract_path(payload);
-
-        let Some(size) = storage::open_file(path).await else {
-            return Some(self.encode_empty_response());
-        };
-        self.response[2..6].copy_from_slice(&size.to_le_bytes());
-        Some(self.encode_response(4))
-    }
-
-    async fn handle_open_file_compressed(&mut self, payload: &[u8]) -> Option<usize> {
-        let path = extract_path(payload);
-
-        let Some(size) = storage::open_file_compressed(path).await else {
-            return Some(self.encode_empty_response());
-        };
-        self.response[2..6].copy_from_slice(&size.to_le_bytes());
-        Some(self.encode_response(4))
-    }
-
-    async fn handle_read_chunk(&mut self, payload: &[u8]) -> Option<usize> {
-        if payload.len() < 6 {
-            self.response[2] = 0;
-            self.response[3] = 0;
-            return Some(self.encode_response(2));
-        }
-
-        let mut offset_bytes = [0u8; 4];
-        offset_bytes.copy_from_slice(&payload[0..4]);
-        let offset = u32::from_le_bytes(offset_bytes);
-
-        let mut size_bytes = [0u8; 2];
-        size_bytes.copy_from_slice(&payload[4..6]);
-        let mut bytes_to_read = u16::from_le_bytes(size_bytes) as usize;
-        bytes_to_read = core::cmp::min(bytes_to_read, READ_CHUNK_MAX_DATA);
-
-        let actual = match storage::read_file(offset, &mut self.response[4..4 + bytes_to_read]).await
-        {
-            Ok(n) => n,
-            Err(_) => 0,
-        };
-
-        let actual_u16 = actual as u16;
-        self.response[2..4].copy_from_slice(&actual_u16.to_le_bytes());
-        Some(self.encode_response(2 + actual))
-    }
-
-    async fn handle_get_sys_info(&mut self) -> Option<usize> {
-        let mut info = { *SYSTEM_INFO.lock().await };
-        info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
-        info.battery_percent = battery::estimate_battery_level(info.battery_voltage * 1000.0) as u8;
-        #[cfg(feature = "board-v1")]
-        {
-            let bmp = bmp280::BMP280_DATA.lock().await;
-            if bmp.ok {
-                info.temperature_c = bmp.temperature_c;
-                info.pressure_pa = bmp.pressure_pa;
-            } else {
-                info.temperature_c = f32::NAN;
-                info.pressure_pa = f32::NAN;
+                emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_UNSUPPORTED, &mut emit).await;
             }
         }
-        #[cfg(not(feature = "board-v1"))]
-        {
-            // v2.1 has no barometer (temperature_c comes from LIS2DW12 internal sensor in SYSTEM_INFO)
-            info.pressure_pa = f32::NAN;
+        effect
+    }
+
+    async fn handle_list_dir<E>(&mut self, seq: u8, path: &[u8], max_payload: usize, emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        let payload_cap = max_payload
+            .saturating_sub(MUX_HDR_LEN)
+            .min(ble_mux::MAX_MUX_PAYLOAD);
+        let mut frame_buf = [0u8; MAX_GATT_PAYLOAD];
+        let mut payload_buf = [0u8; ble_mux::MAX_MUX_PAYLOAD];
+        let mut cursor = 0usize;
+
+        loop {
+            match storage::list_dir_next(path).await {
+                storage::ListDirOutcome::Entry {
+                    is_dir,
+                    name,
+                    name_len,
+                    size,
+                } => {
+                    let safe_len = name_len.min(name.len());
+                    let entry_slice = &name[..safe_len];
+                    // If this entry doesn't fit in the current packet, flush the packet with FLAG_MORE first.
+                    let entry_needed = 2 + safe_len.min(255) + if is_dir { 0 } else { 4 };
+                    if cursor > 0 && cursor + entry_needed > payload_cap {
+                        if let Some(n) = encode_frame(
+                            FrameHeader::new(CH_RPC, FLAG_RESP | FLAG_MORE, OP_LIST_DIR, seq),
+                            &payload_buf[..cursor],
+                            &mut frame_buf,
+                        ) {
+                            emit(&frame_buf[..n]).await;
+                        }
+                        cursor = 0;
+                    }
+                    if let Some(written) =
+                        pack_dir_entry(is_dir, entry_slice, size, &mut payload_buf[cursor..payload_cap])
+                    {
+                        cursor += written;
+                    }
+                }
+                storage::ListDirOutcome::Done => {
+                    if let Some(n) = encode_frame(
+                        FrameHeader::new(CH_RPC, FLAG_RESP, OP_LIST_DIR, seq),
+                        &payload_buf[..cursor],
+                        &mut frame_buf,
+                    ) {
+                        emit(&frame_buf[..n]).await;
+                    }
+                    return;
+                }
+                storage::ListDirOutcome::Error => {
+                    emit_err(CH_RPC, FLAG_RESP, OP_LIST_DIR, seq, ERR_STORAGE, emit).await;
+                    return;
+                }
+            }
         }
-        let mut payload = [0u8; SYSTEM_INFO_SERIALIZED_LEN];
-        let payload_len = serialize_system_info(&info, &mut payload);
-        self.response[2..2 + payload_len].copy_from_slice(&payload[..payload_len]);
-        Some(self.encode_response(payload_len))
     }
 
-    async fn handle_get_agnss_info(&mut self) -> Option<usize> {
-        let snap = gps::get_agnss_info_snapshot().await;
-        let mut payload = [0u8; AGNSS_INFO_SERIALIZED_LEN];
-        let payload_len = snap.serialize(&mut payload);
-        self.response[2..2 + payload_len].copy_from_slice(&payload[..payload_len]);
-        Some(self.encode_response(payload_len))
-    }
-
-    #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-    fn encode_agnss_error(&mut self, err_code: u8) -> Option<usize> {
-        self.response[2] = err_code;
-        Some(self.encode_response(1))
-    }
-
-    #[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
-    fn finish_agnss_chunk_error(&mut self, no_ack: bool, err_code: u8) -> Option<usize> {
-        self.agnss_write_in_progress = false;
-        if no_ack {
-            self.agnss_pipelined_err = Some(err_code);
-            None
-        } else {
-            self.encode_agnss_error(err_code)
+    /// Handle one `CH_BULK_UP` frame (`UP_START`, `UP_DATA`, `UP_FINISH`, `UP_ABORT`).
+    pub async fn handle_bulk_up<E>(
+        &mut self,
+        hdr: FrameHeader,
+        payload: &[u8],
+        max_payload: usize,
+        mut emit: E,
+    ) where
+        E: AsyncFnMut(&[u8]),
+    {
+        match hdr.op {
+            UP_START => {
+                self.handle_up_start(hdr.seq, payload, max_payload, &mut emit)
+                    .await;
+            }
+            UP_DATA => {
+                self.handle_up_data(hdr.seq, payload, &mut emit).await;
+            }
+            UP_FINISH => {
+                self.handle_up_finish(hdr.seq, &mut emit).await;
+            }
+            UP_ABORT => {
+                self.reset();
+                emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_ABORT, hdr.seq, &[], &mut emit).await;
+            }
+            _ => {
+                emit_err(
+                    CH_BULK_UP,
+                    FLAG_RESP,
+                    hdr.op,
+                    hdr.seq,
+                    ERR_UNSUPPORTED,
+                    &mut emit,
+                )
+                .await;
+            }
         }
     }
 
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-    async fn handle_start_agnss_write(&mut self, payload: &[u8]) -> Option<usize> {
-        self.agnss_pipelined = false;
-        self.agnss_pipelined_err = None;
-        let (profile, want_pipelined, want_compressed, total_bytes, ref_utc, ref_pos) =
-            if payload.is_empty() {
-                (0u8, false, false, 0u32, None, None)
-            } else if payload.len() >= 26 {
-                let profile = payload[0];
-                let flags = payload[1];
-                let want_pipelined = (flags & AGNSS_FLAG_PIPELINED) != 0;
-                let want_compressed = (flags & AGNSS_FLAG_COMPRESSED) != 0;
-                let total_bytes =
-                    u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
-                let ref_utc = if (flags & 0x01) != 0 {
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&payload[6..14]);
-                    Some(u64::from_le_bytes(b))
-                } else {
-                    None
-                };
-                let ref_pos = if (flags & 0x02) != 0 {
-                    let lat = i32::from_le_bytes([payload[14], payload[15], payload[16], payload[17]]);
-                    let lon = i32::from_le_bytes([payload[18], payload[19], payload[20], payload[21]]);
-                    let alt = i32::from_le_bytes([payload[22], payload[23], payload[24], payload[25]]);
-                    Some((lat, lon, alt))
-                } else {
-                    None
-                };
-                (profile, want_pipelined, want_compressed, total_bytes, ref_utc, ref_pos)
-            } else {
-                return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-            };
-
-        if want_compressed && !want_pipelined {
-            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-        }
-
-        self.agnss_len = 0;
-        match gps::agnss_lc76g::begin_upload(profile, total_bytes, want_compressed, ref_utc, ref_pos)
-            .await
+    async fn handle_up_start<E>(
+        &mut self,
+        xfer_id: u8,
+        payload: &[u8],
+        max_payload: usize,
+        emit: &mut E,
+    ) where
+        E: AsyncFnMut(&[u8]),
+    {
+        self.reset();
+        let Some(req) = parse_up_start(payload) else {
+            emit_err(
+                CH_BULK_UP,
+                FLAG_RESP,
+                UP_START,
+                xfer_id,
+                ERR_INVALID_ARG,
+                emit,
+            )
+            .await;
+            return;
+        };
+        let want_compressed = (req.flags & ble_mux::UP_FLAG_COMPRESSED) != 0;
+        match gps::agnss_lc76g::begin_upload(
+            req.profile,
+            req.total_bytes,
+            want_compressed,
+            req.ref_utc,
+            req.ref_pos,
+        )
+        .await
         {
             Ok(()) => {
-                self.agnss_write_in_progress = true;
-                if want_pipelined {
-                    self.agnss_pipelined = true;
-                    let max_chunk = AGNSS_PIPELINE_MAX_CHUNK_BYTES.to_le_bytes();
-                    self.response[2] = 0x00;
-                    self.response[3] = AGNSS_PIPELINE_MAX_WINDOW_CHUNKS;
-                    self.response[4] = max_chunk[0];
-                    self.response[5] = max_chunk[1];
-                    if want_compressed {
-                        self.response[6] = AGNSS_CAP_EPOC_V1;
-                        Some(self.encode_response(5))
-                    } else {
-                        Some(self.encode_response(4))
-                    }
-                } else {
-                    Some(self.encode_empty_response())
+                self.up_active = true;
+                self.up_xfer_id = xfer_id;
+                self.up_expected_offset = 0;
+                self.up_total_bytes = req.total_bytes;
+                self.up_unacked_bytes = 0;
+                self.up_err = None;
+                let max_chunk = max_payload
+                    .saturating_sub(UP_FRAME_OVERHEAD)
+                    .min(LC76G_MAX_CHUNK_BYTES)
+                    .max(16) as u16;
+                let mut rsp = [0u8; 7];
+                rsp[0..4].copy_from_slice(&LC76G_INIT_CREDIT_BYTES.to_le_bytes());
+                rsp[4..6].copy_from_slice(&max_chunk.to_le_bytes());
+                rsp[6] = u8::from(want_compressed);
+                emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_START, xfer_id, &rsp, emit).await;
+            }
+            Err(err_code) => {
+                emit_err(
+                    CH_BULK_UP,
+                    FLAG_RESP,
+                    UP_START,
+                    xfer_id,
+                    map_agnss_err(err_code),
+                    emit,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[cfg(feature = "gps-l76k")]
+    async fn handle_up_start<E>(
+        &mut self,
+        xfer_id: u8,
+        payload: &[u8],
+        max_payload: usize,
+        emit: &mut E,
+    ) where
+        E: AsyncFnMut(&[u8]),
+    {
+        self.reset();
+        let Some(req) = parse_up_start(payload) else {
+            emit_err(
+                CH_BULK_UP,
+                FLAG_RESP,
+                UP_START,
+                xfer_id,
+                ERR_INVALID_ARG,
+                emit,
+            )
+            .await;
+            return;
+        };
+        self.up_active = true;
+        self.up_xfer_id = xfer_id;
+        self.up_expected_offset = 0;
+        self.up_total_bytes = req.total_bytes;
+        self.up_unacked_bytes = 0;
+        self.up_err = None;
+        self.agnss_len = 0;
+        let max_chunk = max_payload
+            .saturating_sub(UP_FRAME_OVERHEAD)
+            .min(gps::MAX_AGNSS_MESSAGE_SIZE)
+            .max(16) as u16;
+        let mut rsp = [0u8; 7];
+        rsp[0..4].copy_from_slice(&CASIC_INIT_CREDIT_BYTES.to_le_bytes());
+        rsp[4..6].copy_from_slice(&max_chunk.to_le_bytes());
+        rsp[6] = 0;
+        emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_START, xfer_id, &rsp, emit).await;
+    }
+
+    #[cfg(all(
+        not(feature = "gps-l76k"),
+        not(all(feature = "board-v2", feature = "gps-lc76g-pa"))
+    ))]
+    async fn handle_up_start<E>(
+        &mut self,
+        xfer_id: u8,
+        _payload: &[u8],
+        _max_payload: usize,
+        emit: &mut E,
+    ) where
+        E: AsyncFnMut(&[u8]),
+    {
+        emit_err(
+            CH_BULK_UP,
+            FLAG_RESP,
+            UP_START,
+            xfer_id,
+            ERR_UNSUPPORTED,
+            emit,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+    async fn handle_up_data<E>(&mut self, xfer_id: u8, payload: &[u8], emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        if !self.up_active || self.up_xfer_id != xfer_id {
+            return;
+        }
+        if self.up_err.is_some() {
+            return;
+        }
+        let Some((offset, chunk)) = parse_up_data(payload) else {
+            self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
+            return;
+        };
+        if chunk.is_empty() {
+            self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
+            return;
+        }
+        if offset != self.up_expected_offset {
+            self.latch_up_err(xfer_id, ERR_OFFSET_MISMATCH, emit).await;
+            return;
+        }
+        match gps::agnss_lc76g::write_upload_chunk(chunk).await {
+            Ok(_received) => {
+                let n = chunk.len() as u32;
+                self.up_expected_offset = self.up_expected_offset.saturating_add(n);
+                self.up_unacked_bytes = self.up_unacked_bytes.saturating_add(n);
+                if self.up_unacked_bytes >= LC76G_REFILL_THRESHOLD_BYTES {
+                    let grant = self.up_unacked_bytes;
+                    self.up_unacked_bytes = 0;
+                    emit_up_credit(xfer_id, self.up_expected_offset, grant, emit).await;
                 }
             }
             Err(err_code) => {
-                self.agnss_write_in_progress = false;
-                self.encode_agnss_error(err_code)
+                self.latch_up_err(xfer_id, map_agnss_err(err_code), emit)
+                    .await;
             }
         }
     }
 
     #[cfg(feature = "gps-l76k")]
-    async fn handle_start_agnss_write(&mut self, payload: &[u8]) -> Option<usize> {
-        self.agnss_len = 0;
-        self.agnss_received_bytes = 0;
-        self.agnss_pipelined = false;
-        self.agnss_pipelined_err = None;
-        self.agnss_write_in_progress = true;
-
-        let want_pipelined = payload.len() >= 26 && (payload[1] & AGNSS_FLAG_PIPELINED) != 0;
-        if want_pipelined {
-            self.agnss_pipelined = true;
-            let max_chunk = (gps::MAX_AGNSS_MESSAGE_SIZE as u16).to_le_bytes();
-            self.response[2] = 0x00;
-            self.response[3] = CASIC_PIPELINE_MAX_WINDOW_CHUNKS;
-            self.response[4] = max_chunk[0];
-            self.response[5] = max_chunk[1];
-            defmt::info!(
-                "CASIC AGNSS write start (pipelined: win={}, maxChunk={})",
-                CASIC_PIPELINE_MAX_WINDOW_CHUNKS,
-                gps::MAX_AGNSS_MESSAGE_SIZE
-            );
-            Some(self.encode_response(4))
-        } else {
-            defmt::info!("AGNSS write start");
-            Some(self.encode_empty_response())
+    async fn handle_up_data<E>(&mut self, xfer_id: u8, payload: &[u8], emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        if !self.up_active || self.up_xfer_id != xfer_id {
+            return;
         }
-    }
-
-    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
-    async fn handle_start_agnss_write(&mut self, _payload: &[u8]) -> Option<usize> {
-        self.agnss_len = 0;
-        self.agnss_write_in_progress = true;
-        defmt::info!("AGNSS write start");
-        Some(self.encode_empty_response())
-    }
-
-    #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-    async fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
-        if payload.len() < 2 {
-            let err_code = self
-                .agnss_pipelined_err
-                .take()
-                .unwrap_or(gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-            self.agnss_write_in_progress = false;
-            return self.encode_agnss_error(err_code);
+        if self.up_err.is_some() {
+            return;
         }
-        let raw_size = u16::from_le_bytes([payload[0], payload[1]]);
-        let no_ack = self.agnss_pipelined && (raw_size & AGNSS_CHUNK_FLAG_NO_ACK) != 0;
-        let chunk_size = if self.agnss_pipelined {
-            (raw_size & !AGNSS_CHUNK_FLAG_NO_ACK) as usize
-        } else {
-            raw_size as usize
+        let Some((offset, chunk)) = parse_up_data(payload) else {
+            self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
+            return;
         };
-
-        if let Some(err_code) = self.agnss_pipelined_err {
-            if no_ack {
-                return None;
-            }
-            self.agnss_pipelined_err = None;
-            return self.encode_agnss_error(err_code);
-        }
-        if !self.agnss_write_in_progress {
-            return self.finish_agnss_chunk_error(no_ack, gps::agnss::AGNSS_ERR_BUSY);
-        }
-        if chunk_size == 0 || chunk_size > payload.len().saturating_sub(2) {
-            return self.finish_agnss_chunk_error(no_ack, gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-        }
-
-        match gps::agnss_lc76g::write_upload_chunk(&payload[2..2 + chunk_size]).await {
-            Ok(received_bytes) => {
-                if no_ack {
-                    None
-                } else if self.agnss_pipelined {
-                    self.response[2] = 0x00;
-                    self.response[3..7].copy_from_slice(&received_bytes.to_le_bytes());
-                    Some(self.encode_response(5))
-                } else {
-                    Some(self.encode_empty_response())
-                }
-            }
-            Err(err_code) => self.finish_agnss_chunk_error(no_ack, err_code),
-        }
-    }
-
-    #[cfg(feature = "gps-l76k")]
-    async fn handle_write_agnss_chunk(&mut self, payload: &[u8]) -> Option<usize> {
-        if let Some(err_code) = self.agnss_pipelined_err {
-            let no_ack = self.agnss_pipelined
-                && payload.len() >= 2
-                && (u16::from_le_bytes([payload[0], payload[1]]) & AGNSS_CHUNK_FLAG_NO_ACK) != 0;
-            if no_ack {
-                return None;
-            }
-            self.agnss_pipelined_err = None;
-            return self.encode_agnss_error(err_code);
-        }
-
-        if payload.len() < 2 {
-            defmt::warn!("AGNSS write chunk ignored: payload too short");
-            if self.agnss_pipelined {
-                return self.finish_agnss_chunk_error(false, gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-            }
-            return Some(self.encode_empty_response());
-        }
-
-        let raw_size = u16::from_le_bytes([payload[0], payload[1]]);
-        let no_ack = self.agnss_pipelined && (raw_size & AGNSS_CHUNK_FLAG_NO_ACK) != 0;
-        let chunk_size = if self.agnss_pipelined {
-            (raw_size & !AGNSS_CHUNK_FLAG_NO_ACK) as usize
-        } else {
-            raw_size as usize
-        };
-
-        if !self.agnss_write_in_progress {
-            defmt::warn!("AGNSS write chunk ignored: not in progress");
-            if self.agnss_pipelined {
-                return self.finish_agnss_chunk_error(no_ack, gps::agnss::AGNSS_ERR_BUSY);
-            }
-            return Some(self.encode_empty_response());
-        }
-        if chunk_size == 0
-            || chunk_size > payload.len().saturating_sub(2)
-            || chunk_size > gps::MAX_AGNSS_MESSAGE_SIZE
+        if chunk.is_empty()
+            || chunk.len() > gps::MAX_AGNSS_MESSAGE_SIZE
             || self.agnss_len >= self.agnss_messages.len()
         {
-            defmt::warn!(
-                "AGNSS write chunk rejected: size {} payload {} count {}",
-                chunk_size,
-                payload.len(),
-                self.agnss_len
-            );
-            if self.agnss_pipelined {
-                return self.finish_agnss_chunk_error(no_ack, gps::agnss::AGNSS_ERR_INVALID_FORMAT);
-            }
-            return Some(self.encode_empty_response());
+            self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
+            return;
         }
-
+        if offset != self.up_expected_offset {
+            self.latch_up_err(xfer_id, ERR_OFFSET_MISMATCH, emit).await;
+            return;
+        }
         let slot = &mut self.agnss_messages[self.agnss_len];
-        slot.len = chunk_size;
-        slot.data[..chunk_size].copy_from_slice(&payload[2..2 + chunk_size]);
+        slot.len = chunk.len();
+        slot.data[..chunk.len()].copy_from_slice(chunk);
         self.agnss_len += 1;
-        self.agnss_received_bytes = self.agnss_received_bytes.saturating_add(chunk_size as u32);
-        defmt::debug!(
-            "AGNSS chunk stored: {} bytes (count {}/{})",
-            chunk_size,
-            self.agnss_len,
-            self.agnss_messages.len()
-        );
-
-        if no_ack {
-            None
-        } else if self.agnss_pipelined {
-            self.response[2] = 0x00;
-            self.response[3..7].copy_from_slice(&self.agnss_received_bytes.to_le_bytes());
-            Some(self.encode_response(5))
-        } else {
-            Some(self.encode_empty_response())
+        let n = chunk.len() as u32;
+        self.up_expected_offset = self.up_expected_offset.saturating_add(n);
+        self.up_unacked_bytes = self.up_unacked_bytes.saturating_add(n);
+        if self.up_unacked_bytes >= CASIC_REFILL_THRESHOLD_BYTES
+            || (self.up_total_bytes > 0 && self.up_expected_offset >= self.up_total_bytes)
+        {
+            let grant = self.up_unacked_bytes;
+            self.up_unacked_bytes = 0;
+            emit_up_credit(xfer_id, self.up_expected_offset, grant, emit).await;
         }
     }
 
-    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
-    async fn handle_write_agnss_chunk(&mut self, _payload: &[u8]) -> Option<usize> {
-        Some(self.encode_empty_response())
+    #[cfg(all(
+        not(feature = "gps-l76k"),
+        not(all(feature = "board-v2", feature = "gps-lc76g-pa"))
+    ))]
+    async fn handle_up_data<E>(&mut self, _xfer_id: u8, _payload: &[u8], _emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
     }
 
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
-    async fn handle_end_agnss_write(&mut self) -> Option<usize> {
-        if let Some(err_code) = self.agnss_pipelined_err.take() {
-            self.agnss_write_in_progress = false;
-            self.agnss_pipelined = false;
-            return self.encode_agnss_error(err_code);
+    async fn handle_up_finish<E>(&mut self, xfer_id: u8, emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        if !self.up_active || self.up_xfer_id != xfer_id {
+            emit_err(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, ERR_BUSY, emit).await;
+            return;
         }
-        if !self.agnss_write_in_progress {
-            self.agnss_pipelined = false;
-            return self.encode_agnss_error(gps::agnss::AGNSS_ERR_BUSY);
+        if let Some(err) = self.up_err.take() {
+            self.up_active = false;
+            emit_err(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, err, emit).await;
+            return;
         }
-        self.agnss_write_in_progress = false;
-        self.agnss_pipelined = false;
+        self.up_active = false;
         match gps::agnss_lc76g::finish_upload().await {
-            Ok(()) => Some(self.encode_empty_response()),
-            Err(err_code) => self.encode_agnss_error(err_code),
+            Ok(()) => {
+                emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, &[], emit).await;
+            }
+            Err(err_code) => {
+                emit_err(
+                    CH_BULK_UP,
+                    FLAG_RESP,
+                    UP_FINISH,
+                    xfer_id,
+                    map_agnss_err(err_code),
+                    emit,
+                )
+                .await;
+            }
         }
     }
 
     #[cfg(feature = "gps-l76k")]
-    async fn handle_end_agnss_write(&mut self) -> Option<usize> {
-        if let Some(err_code) = self.agnss_pipelined_err.take() {
-            self.agnss_write_in_progress = false;
-            self.agnss_pipelined = false;
-            self.agnss_received_bytes = 0;
-            return self.encode_agnss_error(err_code);
+    async fn handle_up_finish<E>(&mut self, xfer_id: u8, emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        if !self.up_active || self.up_xfer_id != xfer_id {
+            emit_err(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, ERR_BUSY, emit).await;
+            return;
         }
-        if !self.agnss_write_in_progress {
-            self.agnss_pipelined = false;
-            defmt::warn!("AGNSS write end ignored: not in progress");
-            return Some(self.encode_empty_response());
+        if let Some(err) = self.up_err.take() {
+            self.up_active = false;
+            emit_err(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, err, emit).await;
+            return;
         }
-        self.agnss_write_in_progress = false;
-        self.agnss_pipelined = false;
-        self.agnss_received_bytes = 0;
-
+        self.up_active = false;
         let mut ready: [&[u8]; MAX_AGNSS_MESSAGES] = [&[]; MAX_AGNSS_MESSAGES];
         let count = self.agnss_len.min(MAX_AGNSS_MESSAGES);
         for (i, msg) in self.agnss_messages.iter().take(count).enumerate() {
             ready[i] = &msg.data[..msg.len];
         }
-
-        defmt::info!("AGNSS write end: {} messages", count);
-        match gps::set_agnss_message_queue(&ready[..count]).await {
-            Ok(()) => {
-                defmt::info!("AGNSS queue set");
-            }
-            Err(err) => {
-                let err_tag = match err {
-                    gps::AgnssQueueError::TooManyMessages => "TooManyMessages",
-                    gps::AgnssQueueError::MessageTooLarge => "MessageTooLarge",
-                };
-                defmt::warn!("AGNSS queue set failed: {}", err_tag);
-            }
-        }
-        Some(self.encode_empty_response())
+        let _ = gps::set_agnss_message_queue(&ready[..count]).await;
+        emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, &[], emit).await;
     }
 
-    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
-    async fn handle_end_agnss_write(&mut self) -> Option<usize> {
-        self.agnss_write_in_progress = false;
-        let _ = gps::set_agnss_message_queue(&[]).await;
-        Some(self.encode_empty_response())
+    #[cfg(all(
+        not(feature = "gps-l76k"),
+        not(all(feature = "board-v2", feature = "gps-lc76g-pa"))
+    ))]
+    async fn handle_up_finish<E>(&mut self, xfer_id: u8, emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        self.up_active = false;
+        emit_err(
+            CH_BULK_UP,
+            FLAG_RESP,
+            UP_FINISH,
+            xfer_id,
+            ERR_UNSUPPORTED,
+            emit,
+        )
+        .await;
     }
 
-    async fn handle_gps_wakeup(&mut self) -> Option<usize> {
-        gps::trigger_gps_wakeup().await;
-        Some(self.encode_empty_response())
-    }
-
-    async fn handle_gps_keep_alive(&mut self, payload: &[u8]) -> Option<usize> {
-        let duration_minutes = if payload.len() >= 2 {
-            u16::from_le_bytes([payload[0], payload[1]])
-        } else {
-            0
-        };
-        gps::set_gps_keep_alive(duration_minutes).await;
-        Some(self.encode_empty_response())
-    }
-
-    /// `CMD_NMEA_STREAM` (`0x12`): opt-in raw NMEA passthrough for antenna
-    /// diagnostics. Off by default — nothing is forwarded and the receiver keeps
-    /// its normal sleep schedule until a host asks for a window.
-    ///
-    /// Request: `[on:1B][mask:1B][seconds:2B LE]` (shorter forms take defaults).
-    /// Response: `[accepted:1B][mask:1B]`; `accepted = 0` means the receiver
-    /// task's command queue was full, so the host should retry.
-    async fn handle_nmea_stream(&mut self, payload: &[u8]) -> Option<usize> {
-        let Some(req) = nmea_tap::parse_request(payload) else {
-            self.response[2] = 0;
-            self.response[3] = 0;
-            return Some(self.encode_response(2));
-        };
-        if req.on {
-            let accepted = gps::set_nmea_tap(req.mask, req.seconds).await;
-            self.response[2] = u8::from(accepted);
-            self.response[3] = if accepted {
-                nmea_tap::normalize_mask(req.mask)
-            } else {
-                0
-            };
-        } else {
-            gps::clear_nmea_tap().await;
-            self.response[2] = 1;
-            self.response[3] = 0;
-        }
-        Some(self.encode_response(2))
-    }
-
-    #[cfg(feature = "findmy")]
-    async fn handle_write_findmy_keys(&mut self, payload: &[u8]) -> Option<usize> {
-        if payload.len() != storage::FINDMY_KEY_SIZE {
-            defmt::warn!(
-                "WRITE_FINDMY_KEYS: bad size {} (expected {})",
-                payload.len(),
-                storage::FINDMY_KEY_SIZE
-            );
-            return Some(self.encode_empty_response());
-        }
-        let mut keys = [0u8; storage::FINDMY_KEY_SIZE];
-        keys.copy_from_slice(payload);
-        if !storage::write_findmy_keys(&keys).await {
-            defmt::warn!("WRITE_FINDMY_KEYS: SD write failed");
-            return Some(self.encode_empty_response());
-        }
-        // Activate immediately.
-        let mut pk = [0u8; 28];
-        let mut sk = [0u8; 32];
-        pk.copy_from_slice(&keys[..28]);
-        sk.copy_from_slice(&keys[28..60]);
-        let epoch = u64::from_le_bytes({
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&keys[60..68]);
-            b
-        });
-        findmy::invalidate_sk_cache().await;
-        findmy::init(&pk, &sk, epoch);
-        findmy::set_enabled(true);
-        defmt::info!("WRITE_FINDMY_KEYS: OK, epoch={}", epoch);
-        self.response[2] = 0x01; // success flag
-        Some(self.encode_response(1))
-    }
-
-    #[cfg(feature = "findmy")]
-    async fn handle_read_findmy_keys(&mut self) -> Option<usize> {
-        let Some(keys) = storage::read_findmy_keys().await else {
-            defmt::info!("READ_FINDMY_KEYS: no keys on SD");
-            return Some(self.encode_empty_response());
-        };
-        self.response[2..2 + storage::FINDMY_KEY_SIZE].copy_from_slice(&keys);
-        Some(self.encode_response(storage::FINDMY_KEY_SIZE))
-    }
-
-    #[cfg(feature = "findmy")]
-    async fn handle_get_findmy_status(&mut self) -> Option<usize> {
-        // Response: [enabled: 1B]
-        self.response[2] = if findmy::is_enabled() { 0x01 } else { 0x00 };
-        Some(self.encode_response(1))
-    }
-
-    fn encode_response(&mut self, payload_len: usize) -> usize {
-        let payload_len = core::cmp::min(payload_len, MAX_RESPONSE_PAYLOAD);
-        let len_bytes = (payload_len as u16).to_le_bytes();
-        self.response[0] = len_bytes[0];
-        self.response[1] = len_bytes[1];
-        2 + payload_len
-    }
-
-    fn encode_empty_response(&mut self) -> usize {
-        self.response[0] = 0;
-        self.response[1] = 0;
-        2
+    async fn latch_up_err<E>(&mut self, xfer_id: u8, err: u8, emit: &mut E)
+    where
+        E: AsyncFnMut(&[u8]),
+    {
+        self.up_err = Some(err);
+        emit_err(CH_BULK_UP, 0, UP_CREDIT, xfer_id, err, emit).await;
     }
 }
 
-fn extract_path(payload: &[u8]) -> &[u8] {
-    let Some((&raw_len, rest)) = payload.split_first() else {
-        return &[];
-    };
-    let path_len = core::cmp::min(raw_len as usize, rest.len());
-    &rest[..path_len]
+fn parse_path_bytes(payload: &[u8]) -> &[u8] {
+    if payload.is_empty() {
+        b"/"
+    } else {
+        payload
+    }
+}
+
+async fn emit_rpc_payload<E>(op: u8, seq: u8, data: &[u8], max_payload: usize, emit: &mut E)
+where
+    E: AsyncFnMut(&[u8]),
+{
+    let chunk_cap = max_payload
+        .saturating_sub(MUX_HDR_LEN)
+        .min(ble_mux::MAX_MUX_PAYLOAD)
+        .max(1);
+    let mut frame = [0u8; MAX_GATT_PAYLOAD];
+    if data.is_empty() {
+        if let Some(n) = encode_frame(FrameHeader::new(CH_RPC, FLAG_RESP, op, seq), &[], &mut frame) {
+            emit(&frame[..n]).await;
+        }
+        return;
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + chunk_cap).min(data.len());
+        let flags = if end < data.len() {
+            FLAG_RESP | FLAG_MORE
+        } else {
+            FLAG_RESP
+        };
+        if let Some(n) = encode_frame(
+            FrameHeader::new(CH_RPC, flags, op, seq),
+            &data[offset..end],
+            &mut frame,
+        ) {
+            emit(&frame[..n]).await;
+        }
+        offset = end;
+    }
+}
+
+async fn emit_ctrl<E>(ch: u8, flags: u8, op: u8, seq: u8, payload: &[u8], emit: &mut E)
+where
+    E: AsyncFnMut(&[u8]),
+{
+    let mut frame = [0u8; MAX_GATT_PAYLOAD];
+    if let Some(n) = encode_frame(FrameHeader::new(ch, flags, op, seq), payload, &mut frame) {
+        emit(&frame[..n]).await;
+    }
+}
+
+async fn emit_err<E>(ch: u8, extra_flags: u8, op: u8, seq: u8, err: u8, emit: &mut E)
+where
+    E: AsyncFnMut(&[u8]),
+{
+    let mut frame = [0u8; MAX_GATT_PAYLOAD];
+    if let Some(n) = encode_err_frame(ch, extra_flags, op, seq, err, &mut frame) {
+        emit(&frame[..n]).await;
+    }
+}
+
+async fn emit_up_credit<E>(xfer_id: u8, acked_offset: u32, add_credit: u32, emit: &mut E)
+where
+    E: AsyncFnMut(&[u8]),
+{
+    let mut payload = [0u8; 8];
+    payload[0..4].copy_from_slice(&acked_offset.to_le_bytes());
+    payload[4..8].copy_from_slice(&add_credit.to_le_bytes());
+    emit_ctrl(CH_BULK_UP, 0, UP_CREDIT, xfer_id, &payload, emit).await;
 }

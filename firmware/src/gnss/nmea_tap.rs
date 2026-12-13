@@ -1,16 +1,17 @@
-//! Opt-in NMEA passthrough ("tap") for antenna / C/N0 diagnostics.
+//! NMEA passthrough ("tap") for live antenna / C/N0 diagnostics over BLE Mux v2.
 //!
-//! The tap is OFF until a host enables it over BLE (`CMD_NMEA_STREAM`, `0x12`).
-//! While it is off nothing is copied, queued or signalled: the diagnostic costs
-//! neither CPU nor receiver power, and the receiver keeps its normal sleep
-//! schedule. Enabling it holds the receiver awake for exactly the requested
-//! window, then the tap expires on its own.
-//!
-//! The host gets the raw NMEA text unchanged, one sentence per BLE notification
-//! on the diagnostic characteristic, so it can parse whatever it needs (C/N0,
-//! elevation, azimuth) without the firmware growing a second NMEA parser.
+//! Two operating modes, configured via `CH_RPC / OP_SET_TELEMETRY`:
+//! - **Passive (`wake_seconds == 0`)**: forwards selected NMEA sentences while a
+//!   BLE host is connected and the GNSS receiver is *already* awake. Never wakes
+//!   the receiver or prevents stillness sleep (costs <0.1 mA on BLE).
+//! - **Active (`wake_seconds > 0`)**: wakes the GNSS receiver and holds a
+//!   time-boxed `tap_awake` lease (clamped to `1..=600` s). When the wake lease
+//!   expires, the receiver falls back to its normal sleep schedule while passive
+//!   forwarding stays armed until the host disables it or disconnects.
 //!
 //! Pure `#![no_std]` module shared directly with `tools/firmware_sim`.
+
+#![allow(dead_code)]
 
 /// Forward `$xxGSV` (per-satellite C/N0, elevation, azimuth).
 pub const TAP_MASK_GSV: u8 = 0x01;
@@ -20,66 +21,42 @@ pub const TAP_MASK_GGA: u8 = 0x02;
 pub const TAP_MASK_RMC: u8 = 0x04;
 /// Forward `$xxGSA` (DOP / active satellite set).
 pub const TAP_MASK_GSA: u8 = 0x08;
+/// Forward `$PQTMEPE` (Quectel LC76G real-time N/E/D/2D/3D estimated position error in meters).
+pub const TAP_MASK_PQTMEPE: u8 = 0x10;
 /// Every sentence the tap knows about.
-pub const TAP_MASK_ALL: u8 = TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_GSA;
-/// What the antenna panel needs: the sky view plus the fix accuracy.
-pub const TAP_MASK_DEFAULT: u8 = TAP_MASK_GSV | TAP_MASK_GGA;
-/// Hard ceiling on one window, so a forgotten stream cannot hold the receiver on.
+pub const TAP_MASK_ALL: u8 =
+    TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_GSA | TAP_MASK_PQTMEPE;
+/// What the GNSS dashboard uses by default: sky view + fix/accuracy + speed/drift + EPE.
+pub const TAP_MASK_DEFAULT: u8 =
+    TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_PQTMEPE;
+/// Hard ceiling on one active wake window, so a forgotten wake cannot hold the receiver on.
 pub const TAP_MAX_SECONDS: u16 = 600;
-/// Window used when the host does not ask for one.
+/// Default active wake window when the user clicks "Wake & Measure".
 pub const TAP_DEFAULT_SECONDS: u16 = 120;
 /// Longest sentence kept; `nmea_stream::NMEA_MAX_LEN` is also 128.
 pub const TAP_MAX_LINE: usize = 128;
 /// Sentences buffered ahead of the BLE drain before the oldest one is dropped.
 pub const TAP_QUEUE_DEPTH: usize = 32;
-/// One frame on the wire: the sentence plus `\r\n` so a serial dump stays readable.
+/// One line on the wire: the sentence plus `\r\n`.
 pub const TAP_FRAME_MAX: usize = TAP_MAX_LINE + 2;
 
-/// `CMD_NMEA_STREAM` request decoded from the BLE payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TapRequest {
-    pub on: bool,
-    pub mask: u8,
-    pub seconds: u16,
-}
-
-/// Decode `[on:1B][mask:1B][seconds:2B LE]`.
-///
-/// Shorter payloads are accepted with defaults: a lone `[1]` starts the default
-/// window, `[1, mask]` keeps the default length. Only an empty payload is
-/// rejected, so a malformed request can never turn the tap on by accident.
-pub fn parse_request(payload: &[u8]) -> Option<TapRequest> {
-    let on = *payload.first()? != 0;
-    let mask = normalize_mask(payload.get(1).copied().unwrap_or(TAP_MASK_DEFAULT));
-    let seconds = match (payload.get(2), payload.get(3)) {
-        (Some(lo), Some(hi)) => u16::from_le_bytes([*lo, *hi]),
-        _ => TAP_DEFAULT_SECONDS,
-    };
-    Some(TapRequest {
-        on,
-        mask,
-        seconds: seconds.clamp(1, TAP_MAX_SECONDS),
-    })
-}
-
-/// Keep only the sentence bits; an unknown or empty mask falls back to the
-/// default so "on" never means "nothing".
-pub fn normalize_mask(mask: u8) -> u8 {
-    let known = mask & TAP_MASK_ALL;
-    if known == 0 {
-        TAP_MASK_DEFAULT
-    } else {
-        known
-    }
+/// Keep only the known sentence bits. Returns `0` when no known bits are set.
+#[inline]
+pub const fn sanitize_mask(mask: u8) -> u8 {
+    mask & TAP_MASK_ALL
 }
 
 /// `true` when `line` is one of the selected sentence kinds.
 ///
-/// `line` is exactly what `NmeaLineBuffer` emits: `$<talker><sentence>,...`
-/// with no `\r\n`. Unknown sentences (`$PQTMEPE`, `$GPTXT`, ...) never match,
-/// which is what keeps the stream small.
+/// `line` is what `NmeaLineBuffer` emits: `$<talker><sentence>,...` without `\r\n`.
 pub fn line_matches(line: &[u8], mask: u8) -> bool {
-    if line.len() < 7 || line[0] != b'$' || line[6] != b',' {
+    if line.len() < 7 || line[0] != b'$' {
+        return false;
+    }
+    if line.starts_with(b"$PQTMEPE,") {
+        return mask & TAP_MASK_PQTMEPE != 0;
+    }
+    if line[6] != b',' {
         return false;
     }
     let kind = match &line[3..6] {
@@ -92,14 +69,12 @@ pub fn line_matches(line: &[u8], mask: u8) -> bool {
     mask & kind != 0
 }
 
-/// Tap state plus the sentence queue drained by the BLE task.
-///
-/// One instance lives in `nmea_tap_link`; the queue exists only there, so the
-/// GNSS read loop can enqueue without ever awaiting the BLE link.
+/// Tap state plus bounded sentence ring queue drained by the BLE TX arbitrator.
 pub struct NmeaTap {
+    enabled: bool,
     mask: u8,
-    /// `0` = off. Otherwise the instant the window closes.
-    expires_ms: u64,
+    /// `0` = passive mode (never holds GPS awake). Non-zero = active wake lease deadline.
+    wake_expires_ms: u64,
     forwarded: u32,
     dropped: u32,
     lines: [[u8; TAP_MAX_LINE]; TAP_QUEUE_DEPTH],
@@ -111,8 +86,9 @@ pub struct NmeaTap {
 impl NmeaTap {
     pub const fn new() -> Self {
         Self {
+            enabled: false,
             mask: 0,
-            expires_ms: 0,
+            wake_expires_ms: 0,
             forwarded: 0,
             dropped: 0,
             lines: [[0u8; TAP_MAX_LINE]; TAP_QUEUE_DEPTH],
@@ -122,44 +98,68 @@ impl NmeaTap {
         }
     }
 
-    /// `true` while an unexpired window is armed.
-    pub fn is_on(&self, now_ms: u64) -> bool {
-        self.expires_ms != 0 && now_ms < self.expires_ms
+    /// `true` when forwarding is armed (either passive or active).
+    #[inline]
+    pub fn is_forwarding(&self) -> bool {
+        self.enabled && self.mask != 0
     }
 
-    /// Arm a window and return the mask that is actually in effect.
-    pub fn enable(&mut self, mask: u8, seconds: u16, now_ms: u64) -> u8 {
-        let mask = normalize_mask(mask);
-        let seconds = seconds.clamp(1, TAP_MAX_SECONDS);
-        self.mask = mask;
-        self.expires_ms = now_ms.saturating_add((seconds as u64) * 1000);
-        self.forwarded = 0;
-        self.dropped = 0;
-        self.head = 0;
-        self.len = 0;
-        mask
+    /// `true` while an unexpired active GPS wake lease is held.
+    #[inline]
+    pub fn is_wake_active(&self, now_ms: u64) -> bool {
+        self.enabled && self.wake_expires_ms != 0 && now_ms < self.wake_expires_ms
     }
 
+    /// Configure forwarding mask and optional active wake window (`0` = passive).
+    /// Returns `(effective_mask, wake_active)`.
+    pub fn configure(&mut self, mask: u8, wake_seconds: u16, now_ms: u64) -> (u8, bool) {
+        let clean = sanitize_mask(mask);
+        if clean == 0 {
+            self.disable();
+            return (0, false);
+        }
+        let was_enabled = self.enabled;
+        self.enabled = true;
+        self.mask = clean;
+        if !was_enabled {
+            self.forwarded = 0;
+            self.dropped = 0;
+            self.head = 0;
+            self.len = 0;
+        }
+        if wake_seconds > 0 {
+            let clamped = wake_seconds.clamp(1, TAP_MAX_SECONDS);
+            self.wake_expires_ms = now_ms.saturating_add((clamped as u64) * 1000);
+            (clean, true)
+        } else {
+            self.wake_expires_ms = 0;
+            (clean, false)
+        }
+    }
+
+    /// Cancel only the active GPS wake lease (e.g. on low-battery sleep), keeping
+    /// passive forwarding armed if the BLE host is still subscribed.
+    pub fn clear_wake_lease(&mut self) {
+        self.wake_expires_ms = 0;
+    }
+
+    /// Fully disable forwarding and clear queue & wake lease (on BLE disconnect or mask=0).
     pub fn disable(&mut self) {
+        self.enabled = false;
         self.mask = 0;
-        self.expires_ms = 0;
+        self.wake_expires_ms = 0;
         self.head = 0;
         self.len = 0;
     }
 
-    /// `true` when the tap is on and `line` is a selected sentence.
-    pub fn accepts(&self, line: &[u8], now_ms: u64) -> bool {
-        self.is_on(now_ms) && line_matches(line, self.mask)
+    /// `true` when forwarding is armed and `line` matches the selected mask.
+    pub fn accepts(&self, line: &[u8]) -> bool {
+        self.is_forwarding() && line_matches(line, self.mask)
     }
 
-    /// Queue one sentence. Returns `false` when the tap is off, the sentence is
-    /// not selected, or it is longer than a frame can carry.
-    ///
-    /// A full queue drops its oldest entry and keeps the newest: a live sky view
-    /// is more useful than a stale backlog, and a stalled BLE link must never
-    /// grow memory or block the GNSS read loop.
-    pub fn offer(&mut self, line: &[u8], now_ms: u64) -> bool {
-        if !self.accepts(line, now_ms) {
+    /// Queue one sentence. Drops oldest entry on overflow so BLE backpressure never blocks UART.
+    pub fn offer(&mut self, line: &[u8]) -> bool {
+        if !self.accepts(line) {
             return false;
         }
         if line.len() > TAP_MAX_LINE {
@@ -179,7 +179,7 @@ impl NmeaTap {
         true
     }
 
-    /// Copy the oldest queued sentence plus `\r\n` into `out` and return its length.
+    /// Pop the oldest queued sentence plus `\r\n` into `out` and return its length.
     pub fn pop_into(&mut self, out: &mut [u8; TAP_FRAME_MAX]) -> Option<usize> {
         if self.len == 0 {
             return None;
@@ -198,7 +198,13 @@ impl NmeaTap {
         Some(len + 2)
     }
 
-    /// `(forwarded, dropped)` for the current window.
+    /// Drop any queued sentences without disabling forwarding (used while bulk transfer runs).
+    pub fn clear_queue(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// `(forwarded, dropped)` counters.
     pub fn counters(&self) -> (u32, u32) {
         (self.forwarded, self.dropped)
     }

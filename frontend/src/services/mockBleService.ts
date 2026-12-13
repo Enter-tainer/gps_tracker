@@ -1,25 +1,20 @@
 /**
- * Browser mock of the device's BLE link, used by the antenna-panel E2E run.
- *
- * Web Bluetooth needs a real adapter and a user gesture, so an automated browser
- * cannot pair with the tracker. This mock answers the same API surface as
- * `createBleService` and emits a synthetic `$xxGSV` stream when the tap is
- * enabled: the panel's request, parsing, rolling window and rendering are the
- * production code, only the radio is replaced.
- *
- * It is only created when the page is loaded with `?mockBle=1`.
+ * Browser mock of the device's BLE Mux v2 link (`?mockBle=1`).
  */
 
+import { CONSTANTS } from "../constants";
 import type { Logger } from "../hooks/useLogger";
-import type { ReadWindowResult } from "./bleReadWindow";
+import { CAP_GPSL0_DL, CAP_NMEA_TAP } from "./bleMux";
 import type { createBleService } from "./bleService";
 import type {
   AgnssInfo,
+  BulkDownloadOptions,
+  BulkDownloadResult,
+  BulkUploadOptions,
   FileEntry,
-  StartAgnssWriteOptions,
-  StartAgnssWriteResult,
   SysInfo,
-  WriteAgnssChunkResult
+  TelemetryConfig,
+  TelemetryStatus
 } from "../types/ble";
 
 type BleService = ReturnType<typeof createBleService>;
@@ -29,23 +24,29 @@ type MockSat = {
   prn: number;
   elevation: number;
   azimuth: number;
-  cn0: number;
+  /** `null` simulates a visible satellite blocked by a building/body. */
+  cn0: number | null;
+  signalId: string;
+  inUse: boolean;
 };
 
-/** A realistic multi-constellation sky: 14 satellites, 5 constellations. */
 const SKY: MockSat[] = [
-  { talker: "GP", prn: 2, elevation: 67, azimuth: 229, cn0: 45 },
-  { talker: "GP", prn: 5, elevation: 41, azimuth: 192, cn0: 41 },
-  { talker: "GP", prn: 12, elevation: 23, azimuth: 318, cn0: 34 },
-  { talker: "GP", prn: 25, elevation: 14, azimuth: 76, cn0: 29 },
-  { talker: "GP", prn: 29, elevation: 8, azimuth: 140, cn0: 24 },
-  { talker: "GL", prn: 65, elevation: 54, azimuth: 120, cn0: 39 },
-  { talker: "GL", prn: 72, elevation: 31, azimuth: 300, cn0: 33 },
-  { talker: "GA", prn: 11, elevation: 61, azimuth: 30, cn0: 42 },
-  { talker: "GA", prn: 19, elevation: 18, azimuth: 150, cn0: 27 },
-  { talker: "GB", prn: 30, elevation: 74, azimuth: 259, cn0: 46 },
-  { talker: "GB", prn: 38, elevation: 26, azimuth: 100, cn0: 31 },
-  { talker: "GQ", prn: 193, elevation: 48, azimuth: 180, cn0: 36 }
+  { talker: "GP", prn: 2, elevation: 67, azimuth: 229, cn0: 45, signalId: "1", inUse: true },
+  { talker: "GP", prn: 5, elevation: 41, azimuth: 192, cn0: 41, signalId: "1", inUse: true },
+  { talker: "GP", prn: 12, elevation: 23, azimuth: 318, cn0: 34, signalId: "1", inUse: true },
+  { talker: "GP", prn: 25, elevation: 14, azimuth: 76, cn0: 29, signalId: "1", inUse: false },
+  { talker: "GP", prn: 29, elevation: 8, azimuth: 140, cn0: null, signalId: "1", inUse: false },
+  { talker: "GP", prn: 50, elevation: 52, azimuth: 168, cn0: 32, signalId: "1", inUse: false },
+  { talker: "GL", prn: 65, elevation: 54, azimuth: 120, cn0: 39, signalId: "1", inUse: true },
+  { talker: "GL", prn: 72, elevation: 31, azimuth: 300, cn0: 33, signalId: "1", inUse: true },
+  { talker: "GL", prn: 81, elevation: 16, azimuth: 350, cn0: null, signalId: "1", inUse: false },
+  { talker: "GA", prn: 11, elevation: 61, azimuth: 30, cn0: 42, signalId: "7", inUse: true },
+  { talker: "GA", prn: 19, elevation: 18, azimuth: 150, cn0: 27, signalId: "7", inUse: false },
+  { talker: "GB", prn: 30, elevation: 74, azimuth: 259, cn0: 46, signalId: "1", inUse: true },
+  { talker: "GB", prn: 38, elevation: 26, azimuth: 100, cn0: 35, signalId: "1", inUse: true },
+  { talker: "GB", prn: 44, elevation: 11, azimuth: 25, cn0: null, signalId: "1", inUse: false },
+  { talker: "GQ", prn: 193, elevation: 48, azimuth: 180, cn0: 38, signalId: "1", inUse: true },
+  { talker: "GQ", prn: 195, elevation: 71, azimuth: 55, cn0: 43, signalId: "1", inUse: true }
 ];
 
 function nmea(body: string): string {
@@ -72,8 +73,9 @@ function gsvLines(epoch: number): string[] {
           String(sat.prn).padStart(2, "0"),
           String(sat.elevation).padStart(2, "0"),
           String(sat.azimuth).padStart(3, "0"),
-          String(Math.max(0, sat.cn0 + wobble)).padStart(2, "0")
-        ])
+          sat.cn0 === null ? "" : String(Math.max(10, sat.cn0 + wobble)).padStart(2, "0")
+        ]),
+        chunk[0]?.signalId ?? "1"
       ].join(",");
       lines.push(nmea(body));
     }
@@ -81,7 +83,22 @@ function gsvLines(epoch: number): string[] {
   return lines;
 }
 
-const SYS_INFO: SysInfo = {
+function formatNmeaLatLon(lat: number, lon: number): [string, string, string, string] {
+  const latAbs = Math.abs(lat);
+  const latDeg = Math.floor(latAbs);
+  const latMin = (latAbs - latDeg) * 60;
+  const lonAbs = Math.abs(lon);
+  const lonDeg = Math.floor(lonAbs);
+  const lonMin = (lonAbs - lonDeg) * 60;
+  return [
+    `${String(latDeg).padStart(2, "0")}${latMin.toFixed(4).padStart(7, "0")}`,
+    lat >= 0 ? "N" : "S",
+    `${String(lonDeg).padStart(3, "0")}${lonMin.toFixed(4).padStart(7, "0")}`,
+    lon >= 0 ? "E" : "W"
+  ];
+}
+
+const BASE_SYS_INFO: SysInfo = {
   latitude: 30.9074,
   longitude: 101.0,
   altitude: 3600,
@@ -91,7 +108,7 @@ const SYS_INFO: SysInfo = {
   course: 0,
   year: 2026,
   month: 12,
-  day: 12,
+  day: 13,
   hour: 12,
   minute: 0,
   second: 0,
@@ -120,150 +137,160 @@ const AGNSS_INFO: AgnssInfo = {
 
 export function createMockBleService(
   logger: Logger,
-  options: { nmea?: boolean } = {}
+  options: { nmea?: boolean; sleeping?: boolean } = {}
 ): BleService {
-  const withNmea = options.nmea !== false;
-  let connected = true;
-  let connectionCallback: ((connected: boolean, name?: string) => void) | null = null;
-  const listeners = new Set<(line: string) => void>();
-  let timer: number | null = null;
+  const nmeaSupported = options.nmea ?? true;
+  let connected = false;
+  let gpsAwake = !(options.sleeping ?? false);
+  let onConnChanged: ((c: boolean, name?: string) => void) | null = null;
+  const sysInfoListeners = new Set<(info: SysInfo) => void>();
+  const nmeaListeners = new Set<(line: string) => void>();
+
+  let telemTimer: ReturnType<typeof setInterval> | null = null;
+  let nmeaMask: number = CONSTANTS.NMEA_MASK.DEFAULT;
   let epoch = 0;
-  let streamSeconds = 0;
 
-  const stopTimer = () => {
-    if (timer !== null) {
-      window.clearInterval(timer);
-      timer = null;
+  function stopTimers() {
+    if (telemTimer !== null) {
+      clearInterval(telemTimer);
+      telemTimer = null;
     }
-  };
+  }
 
-  const connect = async () => {
-    connected = true;
-    connectionCallback?.(true, "Mock Tracker");
-    logger.log("[mock] 已连接模拟设备");
-    return true;
-  };
-
-  const disconnect = () => {
-    stopTimer();
-    connected = false;
-    connectionCallback?.(false);
-  };
-
-  const hasNmeaStream = () => withNmea;
-
-  const onNmeaStream = (listener: (line: string) => void) => {
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  };
-
-  const enableNmeaStream = async (mask: number, seconds: number) => {
-    if (!withNmea) {
-      throw new Error("NMEA stream is not supported by this device");
-    }
-    stopTimer();
-    epoch = 0;
-    streamSeconds = seconds;
-    logger.log(`[mock] NMEA 流开启：mask=0x${mask.toString(16)} ${seconds}s`);
-    await new Promise((resolve) => window.setTimeout(resolve, 150));
-    timer = window.setInterval(() => {
+  function startTimers(intervalMs: number) {
+    stopTimers();
+    if (intervalMs <= 0) return;
+    telemTimer = setInterval(() => {
+      if (!connected) return;
       epoch += 1;
-      if (epoch > streamSeconds) {
-        stopTimer();
-        return;
-      }
-      for (const line of gsvLines(epoch)) {
-        for (const listener of listeners) listener(line);
-      }
-      if (mask & 0x02) {
-        const gga = nmea("GPGGA,120000.00,3054.4440,N,10100.0000,E,1,12,0.8,3600.0,M,0.0,M,,");
-        for (const listener of listeners) listener(gga);
-      }
-    }, 1000);
-    return { accepted: true, mask };
-  };
+      const snap: SysInfo = {
+        ...BASE_SYS_INFO,
+        second: epoch % 60,
+        gpsState: gpsAwake ? 3 : 2,
+        satellites: gpsAwake ? 12 : 0
+      };
+      for (const l of sysInfoListeners) l(snap);
+      if (nmeaSupported && gpsAwake && nmeaMask !== 0) {
+        // Gentle realistic static drift (~1.5m radius) + converging EPE.
+        const lat = BASE_SYS_INFO.latitude + Math.sin(epoch * 0.37) * 0.000014 + Math.cos(epoch * 0.13) * 0.000007;
+        const lon = BASE_SYS_INFO.longitude + Math.cos(epoch * 0.29) * 0.000018;
+        const [latStr, ns, lonStr, ew] = formatNmeaLatLon(lat, lon);
+        const hh = String(Math.floor((epoch / 3600) % 24)).padStart(2, "0");
+        const mm = String(Math.floor((epoch / 60) % 60)).padStart(2, "0");
+        const ss = String(epoch % 60).padStart(2, "0");
+        const utc = `${hh}${mm}${ss}.000`;
 
-  const disableNmeaStream = async () => {
-    stopTimer();
-    logger.log("[mock] NMEA 流关闭");
-  };
+        if ((nmeaMask & 0x01) !== 0) {
+          for (const line of gsvLines(epoch)) {
+            for (const l of nmeaListeners) l(line);
+          }
+        }
+        if ((nmeaMask & 0x02) !== 0) {
+          const hdop = (0.65 + Math.max(0, 1.2 - epoch * 0.08) + Math.sin(epoch * 0.2) * 0.05).toFixed(2);
+          const alt = (3600.4 + Math.sin(epoch * 0.25) * 0.6).toFixed(1);
+          const line = nmea(`GNGGA,${utc},${latStr},${ns},${lonStr},${ew},2,11,${hdop},${alt},M,-12.4,M,,`);
+          for (const l of nmeaListeners) l(line);
+        }
+        if ((nmeaMask & 0x04) !== 0) {
+          const spd = (0.12 + Math.abs(Math.sin(epoch * 0.4)) * 0.25).toFixed(2);
+          const cog = ((epoch * 7) % 360).toFixed(1);
+          const line = nmea(`GNRMC,${utc},A,${latStr},${ns},${lonStr},${ew},${spd},${cog},131226,,,D`);
+          for (const l of nmeaListeners) l(line);
+        }
+        if ((nmeaMask & 0x08) !== 0) {
+          const active = SKY.filter((s) => s.inUse && s.talker === "GP").map((s) => String(s.prn).padStart(2, "0"));
+          while (active.length < 12) active.push("");
+          const line = nmea(`GNGSA,A,3,${active.join(",")},1.35,0.72,1.14,1`);
+          for (const l of nmeaListeners) l(line);
+        }
+        if ((nmeaMask & 0x10) !== 0) {
+          const baseErr = Math.max(1.8, 18.0 * Math.exp(-epoch / 10)) + Math.abs(Math.sin(epoch * 0.3)) * 0.4;
+          const eN = (baseErr * 0.72).toFixed(2);
+          const eE = (baseErr * 0.69).toFixed(2);
+          const eD = (baseErr * 1.35).toFixed(2);
+          const e2d = baseErr.toFixed(2);
+          const e3d = (baseErr * 1.68).toFixed(2);
+          const line = nmea(`PQTMEPE,2,${eN},${eE},${eD},${e2d},${e3d}`);
+          for (const l of nmeaListeners) l(line);
+        }
+      }
+    }, intervalMs);
+  }
 
-  const listDirectory = async (
-    _path: string,
-    onEntry?: (name: string, type: number, size: number | null, entryPath: string) => void
-  ): Promise<FileEntry[]> => {
-    const entries: FileEntry[] = [
-      { name: "2026", type: 1, size: null, path: "/2026" },
-      { name: "mock.gpz", type: 0, size: 4096, path: "/mock.gpz" }
-    ];
-    entries.forEach((entry) => onEntry?.(entry.name, entry.type, entry.size, entry.path));
-    return entries;
-  };
-
-  const openFile = async (filePath: string) => ({ filePath, fileSize: 4096 });
-  const openFileCompressed = async (filePath: string) => ({ filePath, fileSize: 4096 });
-  const readFileChunk = async (_offset: number, bytesToRead: number) => ({
-    actualBytesRead: 0,
-    data: new Uint8Array(bytesToRead)
-  });
-  const readFileWindow = async (): Promise<ReadWindowResult> => ({
-    supported: false,
-    bytesRead: 0,
-    data: new Uint8Array(0),
-    eof: false
-  });
-  const closeFile = async () => undefined;
-  const deleteFile = async () => undefined;
-  const getSysInfo = async () => SYS_INFO;
-  const getAgnssInfo = async () => AGNSS_INFO;
-  const triggerGpsWakeup = async () => undefined;
-  const setGpsKeepAlive = async (_minutes: number) => undefined;
-  const startAgnssWrite = async (
-    _options?: StartAgnssWriteOptions
-  ): Promise<StartAgnssWriteResult> => ({
-    pipelined: false,
-    compressed: false,
-    maxWindowChunks: 0,
-    maxChunkBytes: 0
-  });
-  const writeAgnssChunk = async (_chunk: Uint8Array): Promise<WriteAgnssChunkResult> => ({});
-  const writeAgnssChunkNoAck = async (_chunk: Uint8Array): Promise<void> => undefined;
-  const endAgnssWrite = async () => undefined;
-  const writeFindMyKeys = async (_keys: Uint8Array) => ({ success: true });
-  const readFindMyKeys = async () => ({ success: false });
-  const getFindMyStatus = async () => ({ enabled: false });
+  const caps = CAP_GPSL0_DL | (nmeaSupported ? CAP_NMEA_TAP : 0);
 
   return {
-    connect,
-    disconnect,
+    async connect() {
+      connected = true;
+      logger.log("Connected to mock tracker (Mux v2).");
+      startTimers(1000);
+      onConnChanged?.(true, "MGT GPS Tracker (mock)");
+      return true;
+    },
+    disconnect() {
+      stopTimers();
+      connected = false;
+      onConnChanged?.(false);
+    },
     isConnected: () => connected,
     getMtuSize: () => 247,
-    onConnectionChanged: (callback) => {
-      connectionCallback = callback;
+    getCapabilities: () => caps,
+    hasNmeaStream: () => connected && nmeaSupported,
+    onConnectionChanged(cb) {
+      onConnChanged = cb;
     },
-    getSysInfo,
-    getAgnssInfo,
-    listDirectory,
-    openFile,
-    openFileCompressed,
-    readFileChunk,
-    readFileWindow,
-    closeFile,
-    deleteFile,
-    startAgnssWrite,
-    writeAgnssChunk,
-    writeAgnssChunkNoAck,
-    endAgnssWrite,
-    triggerGpsWakeup,
-    setGpsKeepAlive,
-    writeFindMyKeys,
-    readFindMyKeys,
-    getFindMyStatus,
-    hasNmeaStream,
-    onNmeaStream,
-    enableNmeaStream,
-    disableNmeaStream
+    onSysInfo(listener) {
+      sysInfoListeners.add(listener);
+      return () => {
+        sysInfoListeners.delete(listener);
+      };
+    },
+    onNmeaStream(listener) {
+      nmeaListeners.add(listener);
+      return () => {
+        nmeaListeners.delete(listener);
+      };
+    },
+    async setTelemetry(cfg: TelemetryConfig): Promise<TelemetryStatus> {
+      nmeaMask = cfg.nmeaMask;
+      if (cfg.nmeaWakeS > 0 && nmeaMask !== 0) {
+        gpsAwake = true;
+      }
+      startTimers(cfg.sysinfoIntervalDs > 0 ? cfg.sysinfoIntervalDs * 100 : 0);
+      return {
+        sysinfoIntervalDs: cfg.sysinfoIntervalDs,
+        nmeaMask,
+        wakeActive: cfg.nmeaWakeS > 0 && nmeaMask !== 0
+      };
+    },
+    async getSysInfo() {
+      return { ...BASE_SYS_INFO, gpsState: gpsAwake ? 3 : 2 };
+    },
+    async getAgnssInfo() {
+      return AGNSS_INFO;
+    },
+    async listDirectory(_path, _onEntry, onEmpty): Promise<FileEntry[]> {
+      onEmpty?.();
+      return [];
+    },
+    async deleteFile() {},
+    async downloadFileStream(_path, _opts?: BulkDownloadOptions): Promise<BulkDownloadResult> {
+      return { totalSize: 0, data: new Uint8Array(0) };
+    },
+    async abortDownload() {},
+    async uploadAgnssStream(_opts: BulkUploadOptions) {},
+    async triggerGpsWakeup() {
+      gpsAwake = true;
+    },
+    async setGpsKeepAlive() {},
+    async writeFindMyKeys() {
+      return { success: true };
+    },
+    async readFindMyKeys() {
+      return { success: false };
+    },
+    async getFindMyStatus() {
+      return { enabled: false };
+    }
   };
 }

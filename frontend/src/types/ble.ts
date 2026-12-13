@@ -51,26 +51,50 @@ export type AgnssInfo = {
   };
 };
 
-export type StartAgnssWriteOptions = {
+export type HelloInfo = {
+  protoVersion: number;
+  attMtu: number;
+  maxPayload: number;
+  capabilities: number;
+};
+
+export type TelemetryConfig = {
+  /** SysInfo push period in deciseconds (10 = 1.0s, 0 = off). */
+  sysinfoIntervalDs: number;
+  /** NMEA sentence mask (GSV=1, GGA=2, RMC=4, GSA=8; 0 = off). */
+  nmeaMask: number;
+  /** Active GPS wake lease in seconds (0 = passive mode, never wakes GPS). */
+  nmeaWakeS: number;
+};
+
+export type TelemetryStatus = {
+  sysinfoIntervalDs: number;
+  nmeaMask: number;
+  wakeActive: boolean;
+};
+
+export type BulkDownloadOptions = {
+  preferCompressed?: boolean;
+  startOffset?: number;
+  initialCreditBytes?: number;
+  onMeta?: (totalSize: number, actualFlags: number) => void;
+  onProgress?: (receivedBytes: number, totalSize: number) => void;
+};
+
+export type BulkDownloadResult = {
+  totalSize: number;
+  data: Uint8Array;
+};
+
+export type BulkUploadOptions = {
   profileCode: number;
   totalBytes: number;
-  pipelined?: boolean;
   compressed?: boolean;
   refUtcSec?: number;
   refLat?: number;
   refLon?: number;
   refAltM?: number;
+  /** Discrete chunks (e.g. CASIC messages) OR a raw contiguous buffer (LC76G EPO). */
+  payload: Uint8Array | Uint8Array[];
+  onProgress?: (sentBytes: number, totalBytes: number) => void;
 };
-
-export type StartAgnssWriteResult = {
-  pipelined: boolean;
-  compressed: boolean;
-  maxWindowChunks: number;
-  maxChunkBytes: number;
-};
-
-export type WriteAgnssChunkResult = {
-  receivedBytes?: number;
-};
-
-
