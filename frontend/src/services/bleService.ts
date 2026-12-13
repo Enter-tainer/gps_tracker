@@ -1,226 +1,620 @@
-import { CONSTANTS, ENTRY_TYPE } from "../constants";
-import { bytesToHex } from "../utils/helpers";
+import { CONSTANTS } from "../constants";
+import type { Logger } from "../hooks/useLogger";
 import type {
   AgnssInfo,
+  BulkDownloadOptions,
+  BulkDownloadResult,
+  BulkUploadOptions,
   FileEntry,
-  StartAgnssWriteOptions,
-  StartAgnssWriteResult,
+  HelloInfo,
   SysInfo,
-  WriteAgnssChunkResult
+  TelemetryConfig,
+  TelemetryStatus
 } from "../types/ble";
-import type { Logger } from "../hooks/useLogger";
 import {
-  createReadWindowAssembler,
-  encodeReadWindowCommand,
-  parseReadWindowFrame,
-  type ReadWindowAssembler,
-  type ReadWindowResult
-} from "./bleReadWindow";
+  CAP_NMEA_TAP,
+  CH_BULK_DOWN,
+  CH_BULK_UP,
+  CH_RPC,
+  CH_TELEM,
+  DEFAULT_DOWN_CREDIT_BYTES,
+  DOWN_ABORT,
+  DOWN_CREDIT,
+  DOWN_CREDIT_REFILL_THRESHOLD,
+  DOWN_DATA,
+  DOWN_OPEN,
+  ERR_ABORTED,
+  FLAG_ERR,
+  FLAG_FIN,
+  FLAG_MORE,
+  FLAG_RESP,
+  MAX_GATT_PAYLOAD,
+  OP_DELETE_FILE,
+  OP_GET_AGNSS_INFO,
+  OP_GET_FINDMY_STATUS,
+  OP_GET_SYS_INFO,
+  OP_GPS_KEEP_ALIVE,
+  OP_GPS_WAKEUP,
+  OP_HELLO,
+  OP_LIST_DIR,
+  OP_READ_FINDMY_KEYS,
+  OP_SET_TELEMETRY,
+  OP_WRITE_FINDMY_KEYS,
+  PROTO_VERSION,
+  TELEM_NMEA,
+  TELEM_SYS_INFO,
+  UP_ABORT,
+  UP_CREDIT,
+  UP_DATA,
+  UP_FINISH,
+  UP_START,
+  concatChunks,
+  decodeFrame,
+  encodeDownCreditPayload,
+  encodeDownOpenPayload,
+  encodeFrame,
+  encodeRpcFrames,
+  encodeTelemetryPayload,
+  encodeUpDataPayload,
+  encodeUpStartPayload,
+  errorCodeName,
+  parseAgnssInfoPayload,
+  parseDirEntries,
+  parseDownDataPayload,
+  parseDownOpenResp,
+  parseHelloPayload,
+  parseSysInfoPayload,
+  parseTelemetryStatus,
+  parseUpCreditPayload,
+  parseUpStartResp,
+  type DecodedFrame
+} from "./bleMux";
 
 type ConnectionChangedCallback = (isConnected: boolean, deviceName?: string) => void;
 
-type ListDirPromise = {
-  resolve: (entries: FileEntry[]) => void;
-  reject: (error: Error) => void;
-  path: string;
-  onEntry?: (name: string, type: number, size: number | null, entryPath: string) => void;
-  onEmpty?: () => void;
+type PendingRpc = {
+  op: number;
+  fragments: Uint8Array[];
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (payload: Uint8Array) => void;
+  reject: (err: Error) => void;
 };
 
-type OpenFilePromise = {
-  resolve: (result: { filePath: string; fileSize: number }) => void;
-  reject: (error: Error) => void;
-  filePath: string;
-};
-
-type ReadChunkPromise = {
-  resolve: (result: { actualBytesRead: number; data: Uint8Array }) => void;
-  reject: (error: Error) => void;
-};
-
-type ReadWindowPromise = {
-  assembler: ReadWindowAssembler;
+type ActiveDownload = {
+  xferId: number;
+  expectedOffset: number;
+  totalSize: number;
+  opened: boolean;
+  bytesSinceCredit: number;
+  chunks: Uint8Array[];
+  onMeta?: (totalSize: number, actualFlags: number) => void;
+  onProgress?: (receivedBytes: number, totalSize: number) => void;
+  watchdog: ReturnType<typeof setTimeout> | null;
   resetWatchdog: () => void;
-  onPacketProgress?: (windowReceivedBytes: number) => void;
-  resolve: (result: ReadWindowResult) => void;
-  reject: (error: Error) => void;
+  resolveOpen?: (meta: { totalSize: number; actualFlags: number }) => void;
+  rejectOpen?: (err: Error) => void;
+  resolveDone: (res: BulkDownloadResult) => void;
+  rejectDone: (err: Error) => void;
+  abortPromise?: { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> };
 };
 
-type VoidPromise = {
-  resolve: (value?: void) => void;
-  reject: (error: Error) => void;
-};
-
-type FindMyKeysPromise = {
-  resolve: (result: { success: boolean; keys?: Uint8Array }) => void;
-  reject: (error: Error) => void;
-};
-
-type FindMyStatusPromise = {
-  resolve: (result: { enabled: boolean }) => void;
-  reject: (error: Error) => void;
-};
-
-export type NmeaStreamResponse = {
-  accepted: boolean;
-  mask: number;
-};
-
-type NmeaStreamPromise = {
-  resolve: (result: NmeaStreamResponse) => void;
-  reject: (error: Error) => void;
-};
-
-type PromiseMap = {
-  listDir: ListDirPromise | null;
-  openFile: OpenFilePromise | null;
-  readChunk: ReadChunkPromise | null;
-  readWindow: ReadWindowPromise | null;
-  closeFile: VoidPromise | null;
-  deleteFile: VoidPromise | null;
-  getSysInfo: { resolve: (info: SysInfo) => void; reject: (error: Error) => void } | null;
-  startAgnssWrite: { resolve: (result: StartAgnssWriteResult) => void; reject: (error: Error) => void } | null;
-  writeAgnssChunk: { resolve: (result: WriteAgnssChunkResult) => void; reject: (error: Error) => void } | null;
-  endAgnssWrite: VoidPromise | null;
-  gpsWakeup: VoidPromise | null;
-  gpsKeepAlive: VoidPromise | null;
-  writeFindMyKeys: FindMyKeysPromise | null;
-  readFindMyKeys: FindMyKeysPromise | null;
-  getFindMyStatus: FindMyStatusPromise | null;
-  getAgnssInfo: { resolve: (info: AgnssInfo) => void; reject: (error: Error) => void } | null;
-  nmeaStream: NmeaStreamPromise | null;
+type ActiveUpload = {
+  xferId: number;
+  credit: number;
+  ackedOffset: number;
+  error: Error | null;
+  waiters: Array<() => void>;
+  startPromise?: {
+    resolve: (res: { initialCredit: number; maxChunkBytes: number; compressed: boolean }) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  finishPromise?: {
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  abortPromise?: {
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
 };
 
 export function createBleService(logger: Logger) {
   let bleDevice: BluetoothDevice | null = null;
-  let uartService: BluetoothRemoteGATTService | null = null;
   let txCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
   let rxCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
-  let diagCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
-  let diagSupported: boolean | null = null;
-  let diagLineBuffer = "";
-  const nmeaStreamListeners = new Set<(line: string) => void>();
   let isConnected = false;
+
   let mtuSize: number = CONSTANTS.DEFAULT_MTU_SIZE;
+  let maxPayload: number = 20;
+  let capabilities = 0;
 
-  let listDirEntries: FileEntry[] = [];
   let connectionChangedCallback: ConnectionChangedCallback | null = null;
-  let readWindowSupported: boolean | null = null;
+  const sysInfoListeners = new Set<(info: SysInfo) => void>();
+  const nmeaListeners = new Set<(line: string) => void>();
 
-  const currentPromises: PromiseMap = {
-    listDir: null,
-    openFile: null,
-    readChunk: null,
-    readWindow: null,
-    closeFile: null,
-    deleteFile: null,
-    getSysInfo: null,
-    startAgnssWrite: null,
-    writeAgnssChunk: null,
-    endAgnssWrite: null,
-    gpsWakeup: null,
-    gpsKeepAlive: null,
-    writeFindMyKeys: null,
-    readFindMyKeys: null,
-    getFindMyStatus: null,
-    getAgnssInfo: null,
-    nmeaStream: null
+  // Monotonic non-zero sequence / transfer IDs (1..=255).
+  let nextRpcSeq = 1;
+  let nextXferId = 1;
+  const allocSeq = () => {
+    const s = nextRpcSeq;
+    nextRpcSeq = (nextRpcSeq % 255) + 1;
+    return s;
   };
-  let suppressNextChunkLogs = false;
+  const allocXferId = () => {
+    const id = nextXferId;
+    nextXferId = (nextXferId % 255) + 1;
+    return id;
+  };
 
-  async function connect() {
+  // Thin GATT write serializer: guards ONLY raw writeValueWithoutResponse (<1 ms),
+  // NEVER held while awaiting device replies -> impossible to re-entrant deadlock.
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const pendingRpc = new Map<number, PendingRpc>();
+  let activeDownload: ActiveDownload | null = null;
+  let activeUpload: ActiveUpload | null = null;
+
+  let telemSysInfoFrags: Uint8Array[] = [];
+  let nmeaLineBuffer = "";
+
+  function rawWrite(bytes: Uint8Array): Promise<void> {
+    if (!txCharacteristic || !isConnected) {
+      return Promise.reject(new Error("Not connected"));
+    }
+    const ch = txCharacteristic;
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const p = writeChain.then(async () => {
+      if (!isConnected || txCharacteristic !== ch) {
+        throw new Error("Disconnected during write");
+      }
+      if ("writeValueWithoutResponse" in ch && typeof ch.writeValueWithoutResponse === "function") {
+        await ch.writeValueWithoutResponse(buf);
+      } else {
+        await ch.writeValue(buf);
+      }
+    });
+    writeChain = p.catch(() => {});
+    return p;
+  }
+
+  function resetAllState(reason: string) {
+    isConnected = false;
+    txCharacteristic = null;
+    rxCharacteristic = null;
+    bleDevice = null;
+    mtuSize = CONSTANTS.DEFAULT_MTU_SIZE;
+    maxPayload = 20;
+    capabilities = 0;
+    telemSysInfoFrags = [];
+    nmeaLineBuffer = "";
+    writeChain = Promise.resolve();
+
+    const err = new Error(reason);
+    for (const [, p] of pendingRpc) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    pendingRpc.clear();
+
+    if (activeDownload) {
+      const dl = activeDownload;
+      activeDownload = null;
+      if (dl.watchdog) clearTimeout(dl.watchdog);
+      dl.rejectOpen?.(err);
+      dl.rejectDone(err);
+      if (dl.abortPromise) {
+        clearTimeout(dl.abortPromise.timer);
+        dl.abortPromise.reject(err);
+      }
+    }
+
+    if (activeUpload) {
+      const up = activeUpload;
+      activeUpload = null;
+      up.error = err;
+      for (const w of up.waiters) w();
+      up.waiters = [];
+      if (up.startPromise) {
+        clearTimeout(up.startPromise.timer);
+        up.startPromise.reject(err);
+      }
+      if (up.finishPromise) {
+        clearTimeout(up.finishPromise.timer);
+        up.finishPromise.reject(err);
+      }
+      if (up.abortPromise) {
+        clearTimeout(up.abortPromise.timer);
+        up.abortPromise.reject(err);
+      }
+    }
+  }
+
+  function onDisconnected() {
+    logger.log("Device disconnected.");
+    resetAllState("Device disconnected");
+    connectionChangedCallback?.(false);
+  }
+
+  function handleNotify(event: Event) {
+    const target = event.target as BluetoothRemoteGATTCharacteristic;
+    const value = target.value;
+    if (!value) return;
+
+    const frame = decodeFrame(value);
+    if (!frame) return;
+
+    switch (frame.ch) {
+      case CH_TELEM:
+        handleTelemFrame(frame);
+        break;
+      case CH_RPC:
+        handleRpcFrame(frame);
+        break;
+      case CH_BULK_DOWN:
+        handleBulkDownFrame(frame);
+        break;
+      case CH_BULK_UP:
+        handleBulkUpFrame(frame);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function handleTelemFrame(frame: DecodedFrame) {
+    if (frame.op === TELEM_SYS_INFO) {
+      telemSysInfoFrags.push(frame.payload);
+      if ((frame.flags & FLAG_MORE) !== 0) {
+        if (telemSysInfoFrags.length > 16) telemSysInfoFrags = [];
+        return;
+      }
+      const full = concatChunks(telemSysInfoFrags);
+      telemSysInfoFrags = [];
+      try {
+        const info = parseSysInfoPayload(full);
+        for (const listener of sysInfoListeners) listener(info);
+      } catch (e) {
+        logger.error(`Malformed TELEM_SYS_INFO: ${e}`);
+      }
+      return;
+    }
+
+    if (frame.op === TELEM_NMEA) {
+      nmeaLineBuffer += new TextDecoder().decode(frame.payload);
+      let nl = nmeaLineBuffer.indexOf("\n");
+      while (nl >= 0) {
+        const line = nmeaLineBuffer.slice(0, nl).replace(/\r$/, "");
+        nmeaLineBuffer = nmeaLineBuffer.slice(nl + 1);
+        if (line.startsWith("$")) {
+          for (const listener of nmeaListeners) listener(line);
+        }
+        nl = nmeaLineBuffer.indexOf("\n");
+      }
+      if (nmeaLineBuffer.length > 512) {
+        nmeaLineBuffer = "";
+      }
+    }
+  }
+
+  function handleRpcFrame(frame: DecodedFrame) {
+    const pending = pendingRpc.get(frame.seq);
+    if (!pending) return;
+
+    if ((frame.flags & FLAG_ERR) !== 0) {
+      pendingRpc.delete(frame.seq);
+      clearTimeout(pending.timer);
+      const code = frame.payload.byteLength > 0 ? frame.payload[0] : 0;
+      const err = new Error(`RPC 0x${frame.op.toString(16)} failed: ${errorCodeName(code)}`) as Error & {
+        code?: number;
+      };
+      err.code = code;
+      pending.reject(err);
+      return;
+    }
+
+    pending.fragments.push(frame.payload);
+    if ((frame.flags & FLAG_MORE) !== 0) {
+      return;
+    }
+    pendingRpc.delete(frame.seq);
+    clearTimeout(pending.timer);
+    pending.resolve(concatChunks(pending.fragments));
+  }
+
+  function handleBulkDownFrame(frame: DecodedFrame) {
+    const dl = activeDownload;
+    if (!dl || frame.seq !== dl.xferId) return;
+
+    if (frame.op === DOWN_OPEN && (frame.flags & FLAG_RESP) !== 0) {
+      dl.resetWatchdog();
+      if ((frame.flags & FLAG_ERR) !== 0) {
+        const code = frame.payload.byteLength > 0 ? frame.payload[0] : 0;
+        const err = new Error(`DOWN_OPEN failed: ${errorCodeName(code)}`);
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        dl.rejectOpen?.(err);
+        dl.rejectDone(err);
+        return;
+      }
+      try {
+        const meta = parseDownOpenResp(frame.payload);
+        dl.totalSize = meta.totalSize;
+        dl.opened = true;
+        dl.onMeta?.(meta.totalSize, meta.actualFlags);
+        dl.resolveOpen?.(meta);
+        dl.resolveOpen = undefined;
+        dl.rejectOpen = undefined;
+      } catch (e) {
+        const err = e instanceof Error ? e : new Error(String(e));
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        dl.rejectOpen?.(err);
+        dl.rejectDone(err);
+      }
+      return;
+    }
+
+    if (frame.op === DOWN_ABORT && (frame.flags & FLAG_RESP) !== 0) {
+      activeDownload = null;
+      if (dl.watchdog) clearTimeout(dl.watchdog);
+      if (dl.abortPromise) {
+        clearTimeout(dl.abortPromise.timer);
+        dl.abortPromise.resolve();
+      }
+      const abortErr = new Error("Download aborted") as Error & { code?: number };
+      abortErr.code = ERR_ABORTED;
+      dl.rejectOpen?.(abortErr);
+      dl.rejectDone(abortErr);
+      return;
+    }
+
+    if (frame.op === DOWN_DATA) {
+      dl.resetWatchdog();
+      if ((frame.flags & FLAG_ERR) !== 0) {
+        const code = frame.payload.byteLength > 0 ? frame.payload[0] : 0;
+        const err = new Error(`DOWN_DATA error: ${errorCodeName(code)}`);
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        dl.rejectDone(err);
+        return;
+      }
+
+      const parsed = parseDownDataPayload(frame.payload);
+      if (!parsed) {
+        const err = new Error("Malformed DOWN_DATA frame");
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        dl.rejectDone(err);
+        return;
+      }
+
+      if (parsed.offset !== dl.expectedOffset) {
+        const err = new Error(
+          `DOWN_DATA offset mismatch: expected ${dl.expectedOffset}, got ${parsed.offset}`
+        );
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        void rawWrite(encodeFrame(CH_BULK_DOWN, 0, DOWN_ABORT, dl.xferId));
+        dl.rejectDone(err);
+        return;
+      }
+
+      if (parsed.data.byteLength > 0) {
+        dl.chunks.push(parsed.data);
+        dl.expectedOffset += parsed.data.byteLength;
+        dl.bytesSinceCredit += parsed.data.byteLength;
+        dl.onProgress?.(dl.expectedOffset, dl.totalSize);
+      }
+
+      const isFin = (frame.flags & FLAG_FIN) !== 0;
+      if (isFin) {
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        dl.resolveDone({
+          totalSize: dl.totalSize,
+          data: concatChunks(dl.chunks)
+        });
+        return;
+      }
+
+      if (dl.bytesSinceCredit >= DOWN_CREDIT_REFILL_THRESHOLD) {
+        const grant = dl.bytesSinceCredit;
+        dl.bytesSinceCredit = 0;
+        void rawWrite(
+          encodeFrame(CH_BULK_DOWN, 0, DOWN_CREDIT, dl.xferId, encodeDownCreditPayload(grant))
+        );
+      }
+    }
+  }
+
+  function handleBulkUpFrame(frame: DecodedFrame) {
+    const up = activeUpload;
+    if (!up || frame.seq !== up.xferId) return;
+
+    const wakeAll = () => {
+      const list = up.waiters;
+      up.waiters = [];
+      for (const w of list) w();
+    };
+
+    if (frame.op === UP_START && (frame.flags & FLAG_RESP) !== 0 && up.startPromise) {
+      const sp = up.startPromise;
+      up.startPromise = undefined;
+      clearTimeout(sp.timer);
+      if ((frame.flags & FLAG_ERR) !== 0) {
+        const code = frame.payload.byteLength > 0 ? frame.payload[0] : 0;
+        const err = new Error(`UP_START failed: ${errorCodeName(code)}`);
+        activeUpload = null;
+        sp.reject(err);
+        return;
+      }
+      try {
+        const meta = parseUpStartResp(frame.payload);
+        up.credit = meta.initialCredit;
+        sp.resolve(meta);
+      } catch (e) {
+        activeUpload = null;
+        sp.reject(e instanceof Error ? e : new Error(String(e)));
+      }
+      return;
+    }
+
+    if (frame.op === UP_CREDIT) {
+      if ((frame.flags & FLAG_ERR) !== 0) {
+        const code = frame.payload.byteLength > 0 ? frame.payload[0] : 0;
+        up.error = new Error(`UP_DATA error: ${errorCodeName(code)}`);
+        wakeAll();
+        return;
+      }
+      const parsed = parseUpCreditPayload(frame.payload);
+      if (parsed) {
+        up.ackedOffset = parsed.ackedOffset;
+        up.credit += parsed.addCredit;
+        wakeAll();
+      }
+      return;
+    }
+
+    if (frame.op === UP_FINISH && (frame.flags & FLAG_RESP) !== 0 && up.finishPromise) {
+      const fp = up.finishPromise;
+      up.finishPromise = undefined;
+      clearTimeout(fp.timer);
+      activeUpload = null;
+      if ((frame.flags & FLAG_ERR) !== 0) {
+        const code = frame.payload.byteLength > 0 ? frame.payload[0] : 0;
+        fp.reject(new Error(`UP_FINISH failed: ${errorCodeName(code)}`));
+      } else {
+        fp.resolve();
+      }
+      return;
+    }
+
+    if (frame.op === UP_ABORT && (frame.flags & FLAG_RESP) !== 0 && up.abortPromise) {
+      const ap = up.abortPromise;
+      up.abortPromise = undefined;
+      clearTimeout(ap.timer);
+      activeUpload = null;
+      up.error = new Error("Upload aborted");
+      wakeAll();
+      ap.resolve();
+    }
+  }
+
+  async function rpc(op: number, payload: Uint8Array = new Uint8Array(0), timeoutMs = 5000): Promise<Uint8Array> {
+    if (!isConnected) {
+      throw new Error("Not connected");
+    }
+    const seq = allocSeq();
+    const frames = encodeRpcFrames(op, seq, payload, maxPayload);
+
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pendingRpc.delete(seq)) {
+          reject(new Error(`RPC 0x${op.toString(16)} timed out`));
+        }
+      }, timeoutMs);
+
+      pendingRpc.set(seq, { op, fragments: [], timer, resolve, reject });
+
+      void (async () => {
+        try {
+          for (const frame of frames) {
+            await rawWrite(frame);
+          }
+        } catch (err) {
+          if (pendingRpc.delete(seq)) {
+            clearTimeout(timer);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
+      })();
+    });
+  }
+
+  async function hello(): Promise<HelloInfo> {
+    const rsp = await rpc(OP_HELLO, new Uint8Array([PROTO_VERSION]), 5000);
+    const info = parseHelloPayload(rsp);
+    mtuSize = info.attMtu;
+    maxPayload = Math.max(20, Math.min(info.maxPayload, MAX_GATT_PAYLOAD));
+    capabilities = info.capabilities;
+    return info;
+  }
+
+  async function setTelemetry(cfg: TelemetryConfig): Promise<TelemetryStatus> {
+    const rsp = await rpc(OP_SET_TELEMETRY, encodeTelemetryPayload(cfg), 5000);
+    return parseTelemetryStatus(rsp);
+  }
+
+  async function connect(): Promise<boolean> {
     if (isConnected) {
       logger.error("Already connected to a device");
       return false;
     }
-
     if (!navigator.bluetooth) {
       throw new Error("Web Bluetooth API is not available in this browser.");
     }
 
     try {
       logger.log("Requesting Bluetooth device...");
-
       bleDevice = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [CONSTANTS.BLE.UART_SERVICE_UUID] }],
-        // Chrome only lets the page touch services declared at request time.
-        // Without this the diagnostic service is rejected with a SecurityError
-        // and looks like an old firmware without the tap.
-        optionalServices: [CONSTANTS.BLE.DIAG_SERVICE_UUID]
+        filters: [{ services: [CONSTANTS.BLE.UART_SERVICE_UUID] }]
       });
 
       logger.log(`Connecting to ${bleDevice.name || `ID: ${bleDevice.id}`}...`);
-
       const server = await bleDevice.gatt?.connect();
       if (!server) {
         throw new Error("Failed to connect to GATT server.");
       }
 
-      uartService = await server.getPrimaryService(CONSTANTS.BLE.UART_SERVICE_UUID);
-      logger.log("UART Service obtained.");
-
+      const uartService = await server.getPrimaryService(CONSTANTS.BLE.UART_SERVICE_UUID);
       txCharacteristic = await uartService.getCharacteristic(
         CONSTANTS.BLE.UART_TX_CHARACTERISTIC_UUID
       );
-      logger.log("TX Characteristic obtained.");
-
       rxCharacteristic = await uartService.getCharacteristic(
         CONSTANTS.BLE.UART_RX_CHARACTERISTIC_UUID
       );
-      logger.log("RX Characteristic obtained.");
 
       await rxCharacteristic.startNotifications();
-      rxCharacteristic.addEventListener("characteristicvaluechanged", handleRxData);
-      logger.log("Notifications started.");
-
-      // Opt-in NMEA tap: a separate notify characteristic, so the command /
-      // response demux above is untouched. Old firmware simply has no such
-      // service and the antenna panel stays hidden.
-      try {
-        const diagService = await server.getPrimaryService(CONSTANTS.BLE.DIAG_SERVICE_UUID);
-        diagCharacteristic = await diagService.getCharacteristic(
-          CONSTANTS.BLE.DIAG_TX_CHARACTERISTIC_UUID
-        );
-        await diagCharacteristic.startNotifications();
-        diagCharacteristic.addEventListener("characteristicvaluechanged", handleDiagData);
-        diagSupported = true;
-        logger.log("NMEA diagnostic stream available.");
-      } catch (error) {
-        diagSupported = false;
-        diagCharacteristic = null;
-        const message = error instanceof Error ? error.message : String(error);
-        logger.log(`NMEA diagnostic stream not supported (${message}).`);
-      }
-
-      const gatt = server as BluetoothRemoteGATTServer & { mtu?: number };
-      mtuSize = gatt.mtu ?? 247;
-      logger.log(`Assumed/Reported MTU: ${mtuSize} bytes.`);
+      rxCharacteristic.addEventListener("characteristicvaluechanged", handleNotify);
 
       isConnected = true;
-      readWindowSupported = null;
-
       bleDevice.addEventListener("gattserverdisconnected", onDisconnected);
 
-      if (connectionChangedCallback) {
-        connectionChangedCallback(true, bleDevice.name || bleDevice.id);
+      const info = await hello();
+      logger.log(
+        `Mux v${info.protoVersion} ready · ATT_MTU=${info.attMtu} (maxPayload=${info.maxPayload}B) · caps=0x${info.capabilities.toString(16)}`
+      );
+
+      // Default telemetry: 1.0s live SysInfo push + passive NMEA forwarding (never wakes GPS).
+      try {
+        await setTelemetry({
+          sysinfoIntervalDs: 10,
+          nmeaMask: CONSTANTS.NMEA_MASK.DEFAULT,
+          nmeaWakeS: 0
+        });
+      } catch (e) {
+        logger.error(`Failed to arm default telemetry: ${e}`);
       }
 
+      connectionChangedCallback?.(true, bleDevice.name || bleDevice.id);
       return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       logger.error(`Error connecting: ${message}`);
-      console.error("Connection Error:", error);
-
-      if (bleDevice && bleDevice.gatt?.connected) {
+      if (bleDevice?.gatt?.connected) {
         bleDevice.gatt.disconnect();
+      } else {
+        resetAllState(message);
       }
-
       return false;
     }
   }
 
   function disconnect() {
-    if (bleDevice && bleDevice.gatt?.connected) {
+    if (bleDevice?.gatt?.connected) {
       logger.log("Disconnecting...");
       bleDevice.gatt.disconnect();
     } else {
@@ -228,1474 +622,338 @@ export function createBleService(logger: Logger) {
     }
   }
 
-  function onDisconnected() {
-    logger.log("Device disconnected.");
-
-    isConnected = false;
-    readWindowSupported = null;
-    rxCharacteristic = null;
-    txCharacteristic = null;
-    diagCharacteristic = null;
-    diagSupported = null;
-    diagLineBuffer = "";
-    uartService = null;
-    bleDevice = null;
-
-    Object.keys(currentPromises).forEach((key) => {
-      const promise = currentPromises[key as keyof PromiseMap];
-      if (promise && "reject" in promise) {
-        promise.reject(new Error("Device disconnected"));
-      }
-      currentPromises[key as keyof PromiseMap] = null;
-    });
-
-    if (connectionChangedCallback) {
-      connectionChangedCallback(false);
-    }
+  async function getSysInfo(): Promise<SysInfo> {
+    const rsp = await rpc(OP_GET_SYS_INFO, new Uint8Array(0), 5000);
+    return parseSysInfoPayload(rsp);
   }
 
-  async function sendBleData(data: ArrayBuffer, quietLog = false) {
-    if (!txCharacteristic || !isConnected) {
-      logger.error("TX characteristic not available or not connected.");
-      return Promise.reject(new Error("Not connected or TX characteristic not available"));
-    }
-
-    try {
-      if ("writeValueWithoutResponse" in txCharacteristic && typeof txCharacteristic.writeValueWithoutResponse === "function") {
-        await txCharacteristic.writeValueWithoutResponse(data);
-      } else {
-        await txCharacteristic.writeValue(data);
-      }
-      if (!quietLog) {
-        logger.log(`Sent ${data.byteLength} bytes: ${bytesToHex(new Uint8Array(data))}`);
-      }
-      return true;
-    } catch (error) {
-      logger.error(`Error sending data: ${error}`);
-      return Promise.reject(error);
-    }
-  }
-
-  function handleRxData(event: Event) {
-    const target = event.target as BluetoothRemoteGATTCharacteristic;
-    const value = target.value;
-    if (!value) {
-      logger.error("RX data missing value.");
-      return;
-    }
-
-    const quietRx =
-      Boolean(currentPromises.readWindow) ||
-      (suppressNextChunkLogs && Boolean(currentPromises.writeAgnssChunk));
-    const dataArray = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    if (!quietRx) {
-      logger.log(`Received ${dataArray.byteLength} bytes: ${bytesToHex(dataArray)}`);
-    }
-
-    if (dataArray.length < 2) {
-      logger.error("RX data too short for payload length.");
-      return;
-    }
-
-    const payloadLen = value.getUint16(0, true);
-    if (2 + payloadLen > value.byteLength) {
-      logger.error(`RX payload length ${payloadLen} exceeds packet size.`);
-      return;
-    }
-    const payload = new DataView(value.buffer, value.byteOffset + 2, payloadLen);
-    if (!quietRx) {
-      logger.log(`Parsed RX payload length: ${payloadLen}`);
-    }
-
-    if (currentPromises.getSysInfo && (payloadLen === CONSTANTS.SYSINFO_V1_LEN || payloadLen === CONSTANTS.SYSINFO_V2_LEN)) {
-      try {
-        const info = parseSysInfoPayload(payload, payloadLen);
-        currentPromises.getSysInfo.resolve(info);
-      } catch (error) {
-        const message = error instanceof Error ? error : new Error(String(error));
-        currentPromises.getSysInfo.reject(message);
-      }
-      currentPromises.getSysInfo = null;
-      return;
-    }
-
-    if (currentPromises.nmeaStream && payloadLen === 2) {
-      const promise = currentPromises.nmeaStream;
-      currentPromises.nmeaStream = null;
-      const accepted = payload.getUint8(0) === 1;
-      const mask = payload.getUint8(1);
-      if (!accepted) {
-        logger.log("NMEA stream request was refused by the device.");
-      }
-      promise.resolve({ accepted, mask });
-      return;
-    }
-
-    if (currentPromises.listDir) {
-      handleListDirResponse(payload, payloadLen);
-      return;
-    }
-
-    if (currentPromises.openFile) {
-      const promise = currentPromises.openFile;
-      currentPromises.openFile = null;
-
-      if (payloadLen === 4 && payload.byteLength === 4) {
-        const fileSize = payload.getUint32(0, true);
-        logger.log(`OPEN_FILE_RSP for ${promise.filePath}: success, file size = ${fileSize} bytes.`);
-        promise.resolve({ filePath: promise.filePath, fileSize });
-      } else if (payloadLen === 0) {
-        logger.error(`OPEN_FILE_RSP for ${promise.filePath}: failed to open file.`);
-        const err = new Error(`Failed to open file: ${promise.filePath}`) as Error & {
-          emptyOpenResponse?: boolean;
-        };
-        err.emptyOpenResponse = true;
-        promise.reject(err);
-      } else {
-        logger.error(`OPEN_FILE_RSP for ${promise.filePath}: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error(`OPEN_FILE_RSP unexpected payload for ${promise.filePath}`));
-      }
-      return;
-    }
-
-    if (currentPromises.readWindow) {
-      const promise = currentPromises.readWindow;
-      const frame = parseReadWindowFrame(payload);
-      const outcome = promise.assembler.push(frame);
-      if (outcome.status === "more") {
-        promise.resetWatchdog();
-        promise.onPacketProgress?.(outcome.receivedBytes);
-        return;
-      }
-      currentPromises.readWindow = null;
-      if (outcome.status === "unsupported") {
-        readWindowSupported = false;
-        promise.resolve({
-          supported: false,
-          bytesRead: 0,
-          data: new Uint8Array(0),
-          eof: false
-        });
-        return;
-      }
-      if (outcome.status === "error") {
-        logger.error(outcome.message);
-        promise.reject(new Error(outcome.message));
-        return;
-      }
-      if (readWindowSupported === null) {
-        readWindowSupported = true;
-      }
-      promise.resolve({
-        supported: true,
-        bytesRead: outcome.bytesRead,
-        data: outcome.data,
-        eof: outcome.eof
-      });
-      return;
-    }
-
-    if (currentPromises.readChunk) {
-      const promise = currentPromises.readChunk;
-      currentPromises.readChunk = null;
-
-      if (payloadLen >= 2 && payload.byteLength >= 2) {
-        const actualBytesRead = payload.getUint16(0, true);
-        logger.log(`READ_CHUNK_RSP: actual bytes read = ${actualBytesRead}`);
-
-        if (actualBytesRead > 0) {
-          if (payload.byteLength >= 2 + actualBytesRead) {
-            const fileData = new Uint8Array(
-              payload.buffer,
-              payload.byteOffset + 2,
-              actualBytesRead
-            ).slice();
-            promise.resolve({ actualBytesRead, data: fileData });
-          } else {
-            logger.error("READ_CHUNK_RSP: payload too short for data.");
-            promise.reject(new Error("READ_CHUNK_RSP: inconsistent payload for data"));
-          }
-        } else {
-          promise.resolve({ actualBytesRead: 0, data: new Uint8Array(0) });
-        }
-      } else {
-        logger.error("READ_CHUNK_RSP: payload too short for actual bytes read.");
-        promise.reject(new Error("READ_CHUNK_RSP: payload too short"));
-      }
-      return;
-    }
-
-    if (currentPromises.closeFile) {
-      const promise = currentPromises.closeFile;
-      currentPromises.closeFile = null;
-
-      if (payloadLen === 0) {
-        logger.log("CLOSE_FILE_RSP: file closed successfully.");
-        promise.resolve();
-      } else {
-        logger.error(`CLOSE_FILE_RSP: unexpected payload length ${payloadLen}. Assuming closed.`);
-        promise.resolve();
-      }
-      return;
-    }
-
-    if (currentPromises.deleteFile) {
-      const promise = currentPromises.deleteFile;
-      currentPromises.deleteFile = null;
-
-      if (payloadLen === 0) {
-        logger.log("DELETE_FILE_RSP: file deleted successfully.");
-        promise.resolve();
-      } else {
-        logger.error(`DELETE_FILE_RSP: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error("Delete failed or not permitted"));
-      }
-      return;
-    }
-
-    if (currentPromises.startAgnssWrite) {
-      const promise = currentPromises.startAgnssWrite;
-      currentPromises.startAgnssWrite = null;
-
-      if (payloadLen === 0) {
-        logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data (legacy ACK).");
-        promise.resolve({ pipelined: false, compressed: false, maxWindowChunks: 1, maxChunkBytes: 216 });
-      } else if (payloadLen >= 4 && payload.getUint8(0) === 0) {
-        const maxWindowChunks = Math.max(1, payload.getUint8(1));
-        const maxChunkBytes = Math.max(16, payload.getUint16(2, true));
-        const compressed = payloadLen >= 5 && payload.getUint8(4) === 0x01;
-        logger.log(
-          `START_AGNSS_WRITE_RSP: pipelined mode negotiated (window=${maxWindowChunks} chunks, maxChunk=${maxChunkBytes} B, compressed=${compressed}).`
-        );
-        promise.resolve({ pipelined: true, compressed, maxWindowChunks, maxChunkBytes });
-      } else if (payloadLen >= 1 && payload.getUint8(0) === 0) {
-        logger.log("START_AGNSS_WRITE_RSP: device ready to receive AGNSS data.");
-        promise.resolve({ pipelined: false, compressed: false, maxWindowChunks: 1, maxChunkBytes: 216 });
-      } else {
-        const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
-        logger.error(`START_AGNSS_WRITE_RSP: error code ${errCode} (len=${payloadLen}).`);
-        promise.reject(new Error(`START_AGNSS_WRITE failed (code ${errCode})`));
-      }
-      return;
-    }
-
-    if (currentPromises.writeAgnssChunk) {
-      const promise = currentPromises.writeAgnssChunk;
-      currentPromises.writeAgnssChunk = null;
-      const wasQuiet = suppressNextChunkLogs;
-      suppressNextChunkLogs = false;
-
-      if (payloadLen === 0) {
-        if (!wasQuiet) {
-          logger.log("WRITE_AGNSS_CHUNK_RSP: chunk written successfully.");
-        }
-        promise.resolve({});
-      } else if (payloadLen >= 5 && payload.getUint8(0) === 0) {
-        const receivedBytes = payload.getUint32(1, true);
-        if (!wasQuiet) {
-          logger.log(`WRITE_AGNSS_CHUNK_RSP: window ACK receivedBytes=${receivedBytes}.`);
-        }
-        promise.resolve({ receivedBytes });
-      } else if (payloadLen >= 1 && payload.getUint8(0) === 0) {
-        if (!wasQuiet) {
-          logger.log("WRITE_AGNSS_CHUNK_RSP: chunk written successfully.");
-        }
-        promise.resolve({});
-      } else {
-        const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
-        logger.error(`WRITE_AGNSS_CHUNK_RSP: error code ${errCode} (len=${payloadLen}).`);
-        promise.reject(new Error(`WRITE_AGNSS_CHUNK failed (code ${errCode})`));
-      }
-      return;
-    }
-
-    if (currentPromises.endAgnssWrite) {
-      const promise = currentPromises.endAgnssWrite;
-      currentPromises.endAgnssWrite = null;
-
-      if (payloadLen === 0 || (payloadLen >= 1 && payload.getUint8(0) === 0)) {
-        logger.log("END_AGNSS_WRITE_RSP: AGNSS transfer completed successfully.");
-        promise.resolve();
-      } else {
-        const errCode = payloadLen >= 1 ? payload.getUint8(0) : -1;
-        logger.error(`END_AGNSS_WRITE_RSP: error code ${errCode} (len=${payloadLen}).`);
-        promise.reject(new Error(`END_AGNSS_WRITE failed (code ${errCode})`));
-      }
-      return;
-    }
-
-    if (currentPromises.gpsWakeup) {
-      const promise = currentPromises.gpsWakeup;
-      currentPromises.gpsWakeup = null;
-
-      if (payloadLen === 0) {
-        logger.log("GPS_WAKEUP_RSP: GPS wakeup executed successfully.");
-        promise.resolve();
-      } else {
-        logger.error(`GPS_WAKEUP_RSP: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error("GPS wakeup failed"));
-      }
-      return;
-    }
-
-    if (currentPromises.gpsKeepAlive) {
-      const promise = currentPromises.gpsKeepAlive;
-      currentPromises.gpsKeepAlive = null;
-
-      if (payloadLen === 0) {
-        logger.log("GPS_KEEP_ALIVE_RSP: keep-alive set successfully.");
-        promise.resolve();
-      } else {
-        logger.error(`GPS_KEEP_ALIVE_RSP: unexpected payload length ${payloadLen}.`);
-        promise.reject(new Error("GPS keep-alive failed"));
-      }
-      return;
-    }
-
-    if (currentPromises.writeFindMyKeys) {
-      const promise = currentPromises.writeFindMyKeys;
-      currentPromises.writeFindMyKeys = null;
-
-      if (payloadLen >= 1 && payload.getUint8(0) === 0x01) {
-        logger.log("WRITE_FINDMY_KEYS_RSP: success.");
-        promise.resolve({ success: true });
-      } else {
-        logger.error("WRITE_FINDMY_KEYS_RSP: failed.");
-        promise.resolve({ success: false });
-      }
-      return;
-    }
-
-    if (currentPromises.readFindMyKeys) {
-      const promise = currentPromises.readFindMyKeys;
-      currentPromises.readFindMyKeys = null;
-
-      if (payloadLen === CONSTANTS.FINDMY_KEY_SIZE) {
-        const keys = new Uint8Array(payload.buffer, payload.byteOffset, payloadLen);
-        logger.log("READ_FINDMY_KEYS_RSP: got keys.");
-        promise.resolve({ success: true, keys: new Uint8Array(keys) });
-      } else if (payloadLen === 0) {
-        logger.log("READ_FINDMY_KEYS_RSP: no keys on device.");
-        promise.resolve({ success: false });
-      } else {
-        logger.error(`READ_FINDMY_KEYS_RSP: unexpected length ${payloadLen}.`);
-        promise.reject(new Error("Unexpected READ_FINDMY_KEYS response"));
-      }
-      return;
-    }
-
-    if (currentPromises.getFindMyStatus) {
-      const promise = currentPromises.getFindMyStatus;
-      currentPromises.getFindMyStatus = null;
-
-      if (payloadLen >= 1) {
-        const enabled = payload.getUint8(0) === 0x01;
-        logger.log(`GET_FINDMY_STATUS_RSP: enabled=${enabled}.`);
-        promise.resolve({ enabled });
-      } else {
-        logger.error("GET_FINDMY_STATUS_RSP: empty payload.");
-        promise.reject(new Error("Empty GET_FINDMY_STATUS response"));
-      }
-      return;
-    }
-
-    if (currentPromises.getAgnssInfo) {
-      const promise = currentPromises.getAgnssInfo;
-      currentPromises.getAgnssInfo = null;
-
-      if (payloadLen === 0) {
-        promise.resolve({
-          supported: false,
-          version: 0,
-          protocol: CONSTANTS.AGNSS_PROTOCOL.CASIC,
-          state: CONSTANTS.AGNSS_STATE.IDLE,
-          lastError: 0,
-          totalRecords: 0,
-          sentRecords: 0,
-          verifiedSets: { gps: 0, glonass: 0, galileo: 0, bds: 0 }
-        });
-      } else if (payloadLen >= 16) {
-        promise.resolve({
-          supported: true,
-          version: payload.getUint8(0),
-          protocol: payload.getUint8(1),
-          state: payload.getUint8(2),
-          lastError: payload.getUint8(3),
-          totalRecords: payload.getUint16(4, true),
-          sentRecords: payload.getUint16(6, true),
-          verifiedSets: {
-            gps: payload.getUint16(8, true),
-            glonass: payload.getUint16(10, true),
-            galileo: payload.getUint16(12, true),
-            bds: payload.getUint16(14, true)
-          }
-        });
-      } else {
-        promise.reject(new Error(`Unexpected GET_AGNSS_INFO payload length ${payloadLen}`));
-      }
-      return;
-    }
-
-    logger.error("Received data but no matching command promise was found.");
-  }
-
-  function handleListDirResponse(payload: DataView, payloadLen: number) {
-    const promise = currentPromises.listDir;
-    if (!promise) {
-      return;
-    }
-
-    if (payloadLen === 0) {
-      logger.error(`LIST_DIR_RSP: empty payload or error for path ${promise.path}`);
-      promise.reject(new Error("Empty LIST_DIR_RSP"));
-      currentPromises.listDir = null;
-      return;
-    }
-
-    if (payloadLen === 1 && payload.byteLength >= 1 && payload.getUint8(0) === 0x00) {
-      logger.log(`LIST_DIR_RSP for ${promise.path}: no more entries.`);
-      if (listDirEntries.length === 0 && promise.onEmpty) {
-        promise.onEmpty();
-      }
-      promise.resolve(listDirEntries);
-      currentPromises.listDir = null;
-      return;
-    }
-
-    if (payload.byteLength < 3) {
-      logger.error(`LIST_DIR_RSP: payload too short (${payload.byteLength}B).`);
-      promise.reject(new Error("LIST_DIR_RSP too short"));
-      currentPromises.listDir = null;
-      return;
-    }
-
-    let offset = 0;
-    const moreFlag = payload.getUint8(offset++);
-    const entryType = payload.getUint8(offset++);
-    const nameLength = payload.getUint8(offset++);
-
-    if (offset + nameLength > payload.byteLength) {
-      logger.error(
-        `LIST_DIR_RSP: name length ${nameLength} exceeds payload bounds (${payload.byteLength - offset}).`
-      );
-      promise.reject(new Error("LIST_DIR_RSP name length error"));
-      currentPromises.listDir = null;
-      return;
-    }
-
-    const nameBytes = new Uint8Array(payload.buffer, payload.byteOffset + offset, nameLength);
-    const name = new TextDecoder().decode(nameBytes);
-    offset += nameLength;
-
-    logger.log(`LIST_DIR_RSP: Path=${promise.path}, More=${moreFlag}, Type=${entryType}, Name=${name}`);
-
-    let fileSize: number | null = null;
-    if (entryType === ENTRY_TYPE.FILE) {
-      if (offset + 4 <= payload.byteLength) {
-        fileSize = payload.getUint32(offset, true);
-        logger.log(`  File Size: ${fileSize}`);
-      } else {
-        logger.error(`LIST_DIR_RSP: file entry '${name}' missing file size.`);
-      }
-    }
-
-    const entryFullPath = (promise.path === "/" ? "/" : `${promise.path}/`) + name;
-    const sanitizedPath = entryFullPath.replace(/\/\//g, "/");
-
-    listDirEntries.push({
-      name,
-      type: entryType === ENTRY_TYPE.DIRECTORY ? ENTRY_TYPE.DIRECTORY : ENTRY_TYPE.FILE,
-      size: fileSize,
-      path: sanitizedPath
-    });
-
-    if (promise.onEntry) {
-      promise.onEntry(name, entryType, fileSize, sanitizedPath);
-    }
-
-    if (moreFlag === 0x00) {
-      logger.log(`LIST_DIR_RSP for ${promise.path}: no more entries.`);
-      promise.resolve(listDirEntries);
-      currentPromises.listDir = null;
-    } else {
-      logger.log(`LIST_DIR_RSP for ${promise.path}: more entries exist, requesting next...`);
-      sendListDirCommand(promise.path);
-    }
-  }
-
-  async function sendListDirCommand(path: string) {
-    let pathLengthForPayload = 0;
-    let pathBytesForPayload = new Uint8Array(0);
-
-    if (path !== "/") {
-      pathBytesForPayload = new TextEncoder().encode(path);
-      pathLengthForPayload = pathBytesForPayload.byteLength;
-    }
-
-    const cmdPayloadLength = 1 + pathLengthForPayload;
-    const buffer = new ArrayBuffer(1 + 2 + cmdPayloadLength);
-    const view = new DataView(buffer);
-
-    let offset = 0;
-    view.setUint8(offset++, CONSTANTS.CMD_ID.LIST_DIR);
-    view.setUint16(offset, cmdPayloadLength, true);
-    offset += 2;
-    view.setUint8(offset++, pathLengthForPayload);
-
-    if (pathLengthForPayload > 0) {
-      new Uint8Array(buffer, offset).set(pathBytesForPayload);
-    }
-
-    return sendBleData(buffer);
-  }
-
-  function parseSysInfoPayload(payload: DataView, payloadLen: number): SysInfo {
-    let offset = 0;
-
-    const getFloat32 = () => {
-      const value = payload.getFloat32(offset, true);
-      offset += 4;
-      return value;
-    };
-
-    const getFloat64 = () => {
-      const value = payload.getFloat64(offset, true);
-      offset += 8;
-      return value;
-    };
-
-    const getUint32 = () => {
-      const value = payload.getUint32(offset, true);
-      offset += 4;
-      return value;
-    };
-
-    const getUint16 = () => {
-      const value = payload.getUint16(offset, true);
-      offset += 2;
-      return value;
-    };
-
-    const getUint8 = () => {
-      const value = payload.getUint8(offset);
-      offset += 1;
-      return value;
-    };
-
-    // Check version: 50 = V1 (master), 63 = V2 (with version byte)
-    const isV2 = payloadLen === CONSTANTS.SYSINFO_V2_LEN;
-    let version: number | undefined;
-
-    if (isV2) {
-      version = getUint8();  // Read version byte (should be 2)
-    }
-
-    // Parse 50 legacy bytes (same for V1 and V2)
-    const baseInfo: SysInfo = {
-      latitude: getFloat64(),
-      longitude: getFloat64(),
-      altitude: getFloat32(),
-      satellites: getUint32(),
-      hdop: getFloat32(),
-      speed: getFloat32(),
-      course: getFloat32(),
-      year: getUint16(),
-      month: getUint8(),
-      day: getUint8(),
-      hour: getUint8(),
-      minute: getUint8(),
-      second: getUint8(),
-      locationValid: getUint8(),
-      dateTimeValid: getUint8(),
-      batteryVoltage: getFloat32(),
-      gpsState: getUint8()
-    };
-
-    // V2 additional fields
-    if (isV2) {
-      return {
-        ...baseInfo,
-        version,
-        keepAliveRemainingS: getUint16(),
-        batteryPercent: getUint8(),
-        isStationary: getUint8(),
-        temperatureC: getFloat32(),
-        pressurePa: getFloat32()
-      };
-    }
-
-    // V1 (no additional fields)
-    return baseInfo;
-  }
-
-  async function getSysInfo() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    const payloadLength = 0;
-    const buffer = new ArrayBuffer(1 + 2);
-    const view = new DataView(buffer);
-
-    view.setUint8(0, CONSTANTS.CMD_ID.GET_SYS_INFO);
-    view.setUint16(1, payloadLength, true);
-
-    return new Promise<SysInfo>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.getSysInfo) {
-          currentPromises.getSysInfo = null;
-          reject(new Error("Timeout waiting for system info response"));
-        }
-      }, 5000);
-
-      currentPromises.getSysInfo = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.getSysInfo = null;
-        reject(error as Error);
-      });
-    });
+  async function getAgnssInfo(): Promise<AgnssInfo> {
+    const rsp = await rpc(OP_GET_AGNSS_INFO, new Uint8Array(0), 5000);
+    return parseAgnssInfoPayload(rsp);
   }
 
   async function listDirectory(
     path: string,
     onEntry?: (name: string, type: number, size: number | null, entryPath: string) => void,
     onEmpty?: () => void
-  ) {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
+  ): Promise<FileEntry[]> {
+    const pathBytes = path === "/" ? new Uint8Array(0) : new TextEncoder().encode(path);
+    const rsp = await rpc(OP_LIST_DIR, pathBytes, 10000);
+    const entries = parseDirEntries(rsp, path);
+    if (entries.length === 0) {
+      onEmpty?.();
+    } else if (onEntry) {
+      for (const e of entries) {
+        onEntry(e.name, e.type, e.size, e.path);
+      }
     }
-
-    listDirEntries = [];
-
-    return new Promise<FileEntry[]>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.listDir) {
-          currentPromises.listDir = null;
-          reject(new Error("Timeout waiting for directory listing"));
-        }
-      }, 10000);
-
-      currentPromises.listDir = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        },
-        path,
-        onEntry,
-        onEmpty
-      };
-
-      sendListDirCommand(path).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.listDir = null;
-        reject(error as Error);
-      });
-    });
+    return entries;
   }
 
-  async function sendOpenFileCommand(cmdId: number, filePath: string, timeoutMs: number) {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log(`Opening file (cmd=0x${cmdId.toString(16)}): ${filePath}...`);
-
-    return new Promise<{ filePath: string; fileSize: number }>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.openFile) {
-          currentPromises.openFile = null;
-          reject(new Error("Timeout waiting for file open response"));
-        }
-      }, timeoutMs);
-
-      currentPromises.openFile = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        },
-        filePath
-      };
-
-      const pathBytes = new TextEncoder().encode(filePath);
-      const payloadLength = 1 + pathBytes.byteLength;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      let offset = 0;
-      view.setUint8(offset++, cmdId);
-      view.setUint16(offset, payloadLength, true);
-      offset += 2;
-      view.setUint8(offset++, pathBytes.byteLength);
-      new Uint8Array(buffer, offset).set(pathBytes);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.openFile = null;
-        reject(error as Error);
-      });
-    });
+  async function deleteFile(filePath: string): Promise<void> {
+    await rpc(OP_DELETE_FILE, new TextEncoder().encode(filePath), 5000);
   }
 
-  async function openFile(filePath: string) {
-    return sendOpenFileCommand(CONSTANTS.CMD_ID.OPEN_FILE, filePath, 5000);
+  async function triggerGpsWakeup(): Promise<void> {
+    await rpc(OP_GPS_WAKEUP, new Uint8Array(0), 5000);
   }
 
-  async function openFileCompressed(filePath: string) {
+  async function setGpsKeepAlive(durationMinutes: number): Promise<void> {
+    const payload = new Uint8Array(2);
+    new DataView(payload.buffer).setUint16(0, durationMinutes & 0xffff, true);
+    await rpc(OP_GPS_KEEP_ALIVE, payload, 5000);
+  }
+
+  async function writeFindMyKeys(keysData: Uint8Array): Promise<{ success: boolean }> {
     try {
-      return await sendOpenFileCommand(CONSTANTS.CMD_ID.OPEN_FILE_COMPRESSED, filePath, 20000);
-    } catch (error) {
-      const err = error as Error & { emptyOpenResponse?: boolean };
-      if (err.emptyOpenResponse && isConnected) {
-        logger.log(
-          `OPEN_FILE_COMPRESSED returned empty payload for ${filePath}; falling back to OPEN_FILE (0x02).`
-        );
-        return openFile(filePath);
-      }
-      throw error;
+      await rpc(OP_WRITE_FINDMY_KEYS, new Uint8Array(keysData), 5000);
+      return { success: true };
+    } catch {
+      return { success: false };
     }
   }
 
-  async function readFileChunk(offsetValue: number, bytesToRead: number) {
+  async function readFindMyKeys(): Promise<{ success: boolean; keys?: Uint8Array }> {
+    try {
+      const keys = await rpc(OP_READ_FINDMY_KEYS, new Uint8Array(0), 5000);
+      return { success: true, keys };
+    } catch {
+      return { success: false };
+    }
+  }
+
+  async function getFindMyStatus(): Promise<{ enabled: boolean }> {
+    const rsp = await rpc(OP_GET_FINDMY_STATUS, new Uint8Array(0), 5000);
+    return { enabled: rsp.byteLength > 0 && rsp[0] !== 0 };
+  }
+
+  async function downloadFileStream(
+    path: string,
+    opts: BulkDownloadOptions = {}
+  ): Promise<BulkDownloadResult> {
     if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
+      throw new Error("Not connected");
+    }
+    if (activeDownload) {
+      throw new Error("Another download is already active");
     }
 
-    logger.log(`Reading chunk: offset=${offsetValue}, length=${bytesToRead}`);
+    const xferId = allocXferId();
+    const startOffset = (opts.startOffset ?? 0) >>> 0;
+    const initCredit = opts.initialCreditBytes ?? DEFAULT_DOWN_CREDIT_BYTES;
+    const preferCompressed = opts.preferCompressed ?? false;
 
-    return new Promise<{ actualBytesRead: number; data: Uint8Array }>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.readChunk) {
-          currentPromises.readChunk = null;
-          reject(new Error("Timeout waiting for read chunk response"));
-        }
-      }, 10000);
-
-      currentPromises.readChunk = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = 4 + 2;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      let idx = 0;
-      view.setUint8(idx++, CONSTANTS.CMD_ID.READ_CHUNK);
-      view.setUint16(idx, payloadLength, true);
-      idx += 2;
-      view.setUint32(idx, offsetValue, true);
-      idx += 4;
-      view.setUint16(idx, bytesToRead, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.readChunk = null;
-        reject(error as Error);
-      });
+    let resolveOpen!: (meta: { totalSize: number; actualFlags: number }) => void;
+    let rejectOpen!: (err: Error) => void;
+    const openPromise = new Promise<{ totalSize: number; actualFlags: number }>((res, rej) => {
+      resolveOpen = res;
+      rejectOpen = rej;
     });
-  }
 
-  async function readFileWindow(
-    offset: number,
-    windowLen: number,
-    maxChunkBytes: number,
-    onPacketProgress?: (windowReceivedBytes: number) => void
-  ): Promise<ReadWindowResult> {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-    if (readWindowSupported === false) {
-      return {
-        supported: false,
-        bytesRead: 0,
-        data: new Uint8Array(0),
-        eof: false
-      };
-    }
+    let resolveDone!: (res: BulkDownloadResult) => void;
+    let rejectDone!: (err: Error) => void;
+    const donePromise = new Promise<BulkDownloadResult>((res, rej) => {
+      resolveDone = res;
+      rejectDone = rej;
+    });
 
-    return new Promise<ReadWindowResult>((resolve, reject) => {
-      const assembler = createReadWindowAssembler(offset, windowLen);
-      let timeoutId: ReturnType<typeof setTimeout> | null = null;
-      const armWatchdog = () => {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        timeoutId = setTimeout(() => {
-          if (currentPromises.readWindow) {
-            currentPromises.readWindow = null;
-            reject(new Error("Timeout waiting for READ_WINDOW data"));
+    const dl: ActiveDownload = {
+      xferId,
+      expectedOffset: startOffset,
+      totalSize: 0,
+      opened: false,
+      bytesSinceCredit: 0,
+      chunks: [],
+      onMeta: opts.onMeta,
+      onProgress: opts.onProgress,
+      watchdog: null,
+      resetWatchdog: () => {
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+        // Allow up to 20s before OPEN completes (on-demand GPSL0 compaction), 6s between data frames.
+        const timeout = dl.opened ? 6000 : 20000;
+        dl.watchdog = setTimeout(() => {
+          if (activeDownload === dl) {
+            activeDownload = null;
+            const err = new Error("Timeout waiting for download stream");
+            void rawWrite(encodeFrame(CH_BULK_DOWN, 0, DOWN_ABORT, xferId));
+            dl.rejectOpen?.(err);
+            dl.rejectDone(err);
           }
-        }, 5000);
-      };
-      armWatchdog();
-
-      currentPromises.readWindow = {
-        assembler,
-        resetWatchdog: armWatchdog,
-        onPacketProgress,
-        resolve: (result) => {
-          if (timeoutId !== null) clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          if (timeoutId !== null) clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const buffer = encodeReadWindowCommand(offset, windowLen, maxChunkBytes);
-      sendBleData(buffer, true).catch((error) => {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        currentPromises.readWindow = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function closeFile() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Closing file...");
-
-    return new Promise<void>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.closeFile) {
-          currentPromises.closeFile = null;
-          resolve();
-        }
-      }, 3000);
-
-      currentPromises.closeFile = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = 0;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      view.setUint8(0, CONSTANTS.CMD_ID.CLOSE_FILE);
-      view.setUint16(1, payloadLength, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.closeFile = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function deleteFile(filePath: string) {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log(`Sending DELETE_FILE for: ${filePath}`);
-
-    return new Promise<void>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.deleteFile) {
-          currentPromises.deleteFile = null;
-          reject(new Error("Timeout waiting for delete response"));
-        }
-      }, 3000);
-
-      currentPromises.deleteFile = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const pathBytes = new TextEncoder().encode(filePath);
-      const payloadLength = 1 + pathBytes.byteLength;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      let offset = 0;
-      view.setUint8(offset++, CONSTANTS.CMD_ID.DELETE_FILE);
-      view.setUint16(offset, payloadLength, true);
-      offset += 2;
-      view.setUint8(offset++, pathBytes.byteLength);
-      new Uint8Array(buffer, offset).set(pathBytes);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.deleteFile = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  function onConnectionChanged(callback: ConnectionChangedCallback) {
-    connectionChangedCallback = callback;
-  }
-
-  function getConnectionStatus() {
-    return isConnected;
-  }
-
-  function getMtuSize() {
-    return mtuSize;
-  }
-
-  async function triggerGpsWakeup() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Triggering GPS wakeup...");
-
-    return new Promise<void>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.gpsWakeup) {
-          currentPromises.gpsWakeup = null;
-          reject(new Error("Timeout waiting for GPS wakeup response"));
-        }
-      }, 5000);
-
-      currentPromises.gpsWakeup = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = 0;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      view.setUint8(0, CONSTANTS.CMD_ID.GPS_WAKEUP);
-      view.setUint16(1, payloadLength, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.gpsWakeup = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function startAgnssWrite(options?: StartAgnssWriteOptions): Promise<StartAgnssWriteResult> {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Starting AGNSS write...");
-
-    return new Promise<StartAgnssWriteResult>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.startAgnssWrite) {
-          currentPromises.startAgnssWrite = null;
-          reject(new Error("Timeout waiting for START_AGNSS_WRITE response"));
-        }
-      }, 10000);
-
-      currentPromises.startAgnssWrite = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = options ? 26 : 0;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      view.setUint8(0, CONSTANTS.CMD_ID.START_AGNSS_WRITE);
-      view.setUint16(1, payloadLength, true);
-
-      if (options) {
-        let flags = 0;
-        const hasUtc =
-          typeof options.refUtcSec === "number" &&
-          Number.isFinite(options.refUtcSec) &&
-          options.refUtcSec > 0;
-        const hasPos =
-          typeof options.refLat === "number" &&
-          Number.isFinite(options.refLat) &&
-          typeof options.refLon === "number" &&
-          Number.isFinite(options.refLon);
-        if (hasUtc) flags |= 0x01;
-        if (hasPos) flags |= 0x02;
-        if (options.pipelined) flags |= 0x04;
-        if (options.compressed) flags |= 0x08;
-
-        view.setUint8(3, options.profileCode & 0xff);
-        view.setUint8(4, flags);
-        view.setUint32(5, options.totalBytes >>> 0, true);
-        view.setBigUint64(9, hasUtc ? BigInt(Math.floor(options.refUtcSec!)) : 0n, true);
-        view.setInt32(17, hasPos ? Math.round(options.refLat! * 1e7) : 0, true);
-        view.setInt32(21, hasPos ? Math.round(options.refLon! * 1e7) : 0, true);
-        view.setInt32(
-          25,
-          hasPos && typeof options.refAltM === "number" && Number.isFinite(options.refAltM)
-            ? Math.round(options.refAltM * 10)
-            : 0,
-          true
-        );
-      }
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.startAgnssWrite = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function writeAgnssChunk(chunkData: Uint8Array, quietLog = false): Promise<WriteAgnssChunkResult> {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    const chunkSize = chunkData.byteLength;
-    if (!quietLog) {
-      logger.log(`Writing AGNSS chunk of ${chunkSize} bytes...`);
-    }
-
-    return new Promise<WriteAgnssChunkResult>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.writeAgnssChunk) {
-          currentPromises.writeAgnssChunk = null;
-          suppressNextChunkLogs = false;
-          reject(new Error("Timeout waiting for WRITE_AGNSS_CHUNK response"));
-        }
-      }, 10000);
-
-      suppressNextChunkLogs = quietLog;
-      currentPromises.writeAgnssChunk = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = 2 + chunkSize;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-      let offset = 0;
-
-      view.setUint8(offset++, CONSTANTS.CMD_ID.WRITE_AGNSS_CHUNK);
-      view.setUint16(offset, payloadLength, true);
-      offset += 2;
-      view.setUint16(offset, chunkSize, true);
-      offset += 2;
-      new Uint8Array(buffer, offset).set(chunkData);
-
-      sendBleData(buffer, quietLog).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.writeAgnssChunk = null;
-        suppressNextChunkLogs = false;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function writeAgnssChunkNoAck(chunkData: Uint8Array, quietLog = true): Promise<void> {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    const chunkSize = chunkData.byteLength;
-    if (chunkSize === 0 || chunkSize > 0x7fff) {
-      return Promise.reject(new Error(`Invalid pipelined AGNSS chunk size: ${chunkSize}`));
-    }
-
-    const payloadLength = 2 + chunkSize;
-    const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-    const view = new DataView(buffer);
-    let offset = 0;
-
-    view.setUint8(offset++, CONSTANTS.CMD_ID.WRITE_AGNSS_CHUNK);
-    view.setUint16(offset, payloadLength, true);
-    offset += 2;
-    view.setUint16(offset, (chunkSize | 0x8000) & 0xffff, true);
-    offset += 2;
-    new Uint8Array(buffer, offset).set(chunkData);
-
-    await sendBleData(buffer, quietLog);
-  }
-
-  async function endAgnssWrite() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Ending AGNSS write...");
-
-    return new Promise<void>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.endAgnssWrite) {
-          currentPromises.endAgnssWrite = null;
-          reject(new Error("Timeout waiting for END_AGNSS_WRITE response"));
-        }
-      }, 15000);
-
-      currentPromises.endAgnssWrite = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = 0;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      view.setUint8(0, CONSTANTS.CMD_ID.END_AGNSS_WRITE);
-      view.setUint16(1, payloadLength, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.endAgnssWrite = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function setGpsKeepAlive(durationMinutes: number) {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log(`Setting GPS keep-alive for ${durationMinutes} minutes...`);
-
-    return new Promise<void>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.gpsKeepAlive) {
-          currentPromises.gpsKeepAlive = null;
-          reject(new Error("Timeout waiting for GPS keep-alive response"));
-        }
-      }, 5000);
-
-      currentPromises.gpsKeepAlive = {
-        resolve: () => {
-          clearTimeout(timeoutId);
-          resolve();
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const payloadLength = 2;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-
-      view.setUint8(0, CONSTANTS.CMD_ID.GPS_KEEP_ALIVE);
-      view.setUint16(1, payloadLength, true);
-      view.setUint16(3, durationMinutes, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.gpsKeepAlive = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function writeFindMyKeys(keysData: Uint8Array) {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Writing FindMy keys to device...");
-
-    return new Promise<{ success: boolean }>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.writeFindMyKeys) {
-          currentPromises.writeFindMyKeys = null;
-          reject(new Error("Timeout waiting for WRITE_FINDMY_KEYS response"));
-        }
-      }, 5000);
-
-      currentPromises.writeFindMyKeys = {
-        resolve: (result) => { clearTimeout(timeoutId); resolve(result); },
-        reject: (error) => { clearTimeout(timeoutId); reject(error); }
-      };
-
-      const payloadLength = keysData.byteLength;
-      const buffer = new ArrayBuffer(1 + 2 + payloadLength);
-      const view = new DataView(buffer);
-      view.setUint8(0, CONSTANTS.CMD_ID.WRITE_FINDMY_KEYS);
-      view.setUint16(1, payloadLength, true);
-      new Uint8Array(buffer, 3).set(keysData);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.writeFindMyKeys = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function readFindMyKeys() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Reading FindMy keys from device...");
-
-    return new Promise<{ success: boolean; keys?: Uint8Array }>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.readFindMyKeys) {
-          currentPromises.readFindMyKeys = null;
-          reject(new Error("Timeout waiting for READ_FINDMY_KEYS response"));
-        }
-      }, 5000);
-
-      currentPromises.readFindMyKeys = {
-        resolve: (result) => { clearTimeout(timeoutId); resolve(result); },
-        reject: (error) => { clearTimeout(timeoutId); reject(error); }
-      };
-
-      const buffer = new ArrayBuffer(1 + 2);
-      const view = new DataView(buffer);
-      view.setUint8(0, CONSTANTS.CMD_ID.READ_FINDMY_KEYS);
-      view.setUint16(1, 0, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.readFindMyKeys = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function getFindMyStatus() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    logger.log("Querying FindMy status...");
-
-    return new Promise<{ enabled: boolean }>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.getFindMyStatus) {
-          currentPromises.getFindMyStatus = null;
-          reject(new Error("Timeout waiting for GET_FINDMY_STATUS response"));
-        }
-      }, 5000);
-
-      currentPromises.getFindMyStatus = {
-        resolve: (result) => { clearTimeout(timeoutId); resolve(result); },
-        reject: (error) => { clearTimeout(timeoutId); reject(error); }
-      };
-
-      const buffer = new ArrayBuffer(1 + 2);
-      const view = new DataView(buffer);
-      view.setUint8(0, CONSTANTS.CMD_ID.GET_FINDMY_STATUS);
-      view.setUint16(1, 0, true);
-
-      sendBleData(buffer).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.getFindMyStatus = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  async function getAgnssInfo() {
-    if (!isConnected) {
-      return Promise.reject(new Error("Not connected"));
-    }
-
-    return new Promise<AgnssInfo>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.getAgnssInfo) {
-          currentPromises.getAgnssInfo = null;
-          reject(new Error("Timeout waiting for GET_AGNSS_INFO response"));
-        }
-      }, 5000);
-
-      currentPromises.getAgnssInfo = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-
-      const buffer = new ArrayBuffer(1 + 2);
-      const view = new DataView(buffer);
-      view.setUint8(0, CONSTANTS.CMD_ID.GET_AGNSS_INFO);
-      view.setUint16(1, 0, true);
-
-      sendBleData(buffer, true).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.getAgnssInfo = null;
-        reject(error as Error);
-      });
-    });
-  }
-
-  function handleDiagData(event: Event) {
-    const target = event.target as BluetoothRemoteGATTCharacteristic;
-    const value = target.value;
-    if (!value) return;
-    diagLineBuffer += new TextDecoder().decode(
-      new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-    );
-    let newline = diagLineBuffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = diagLineBuffer.slice(0, newline).replace(/\r$/, "");
-      diagLineBuffer = diagLineBuffer.slice(newline + 1);
-      if (line.startsWith("$")) {
-        for (const listener of nmeaStreamListeners) listener(line);
-      }
-      newline = diagLineBuffer.indexOf("\n");
-    }
-    // A malformed stream must not grow this buffer without bound.
-    if (diagLineBuffer.length > 512) diagLineBuffer = "";
-  }
-
-  /** `true` when the connected firmware exposes the NMEA diagnostic service. */
-  function hasNmeaStream() {
-    return diagSupported === true;
-  }
-
-  /** Subscribe to raw NMEA sentences from the opt-in tap. */
-  function onNmeaStream(listener: (line: string) => void) {
-    nmeaStreamListeners.add(listener);
-    return () => {
-      nmeaStreamListeners.delete(listener);
+        }, timeout);
+      },
+      resolveOpen,
+      rejectOpen,
+      resolveDone,
+      rejectDone
     };
+    activeDownload = dl;
+    dl.resetWatchdog();
+
+    try {
+      await rawWrite(
+        encodeFrame(
+          CH_BULK_DOWN,
+          0,
+          DOWN_OPEN,
+          xferId,
+          encodeDownOpenPayload(path, preferCompressed, startOffset, initCredit)
+        )
+      );
+      await openPromise;
+      return await donePromise;
+    } catch (err) {
+      if (activeDownload === dl) {
+        activeDownload = null;
+        if (dl.watchdog) clearTimeout(dl.watchdog);
+      }
+      throw err;
+    }
   }
 
-  function sendNmeaStreamCommand(payload: Uint8Array) {
-    return new Promise<NmeaStreamResponse>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        if (currentPromises.nmeaStream) {
-          currentPromises.nmeaStream = null;
-          reject(new Error("Timeout waiting for NMEA_STREAM response"));
+  async function abortDownload(): Promise<void> {
+    const dl = activeDownload;
+    if (!dl || !isConnected) return;
+    if (dl.abortPromise) return;
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (activeDownload === dl) {
+          activeDownload = null;
+          if (dl.watchdog) clearTimeout(dl.watchdog);
+          const err = new Error("Download aborted");
+          dl.rejectOpen?.(err);
+          dl.rejectDone(err);
         }
-      }, 5000);
-      currentPromises.nmeaStream = {
-        resolve: (result) => {
-          clearTimeout(timeoutId);
-          resolve(result);
-        },
-        reject: (error) => {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      };
-      const buffer = new ArrayBuffer(3 + payload.length);
-      const view = new DataView(buffer);
-      view.setUint8(0, CONSTANTS.CMD_ID.NMEA_STREAM);
-      view.setUint16(1, payload.length, true);
-      new Uint8Array(buffer, 3).set(payload);
-      sendBleData(buffer, true).catch((error) => {
-        clearTimeout(timeoutId);
-        currentPromises.nmeaStream = null;
-        reject(error as Error);
+        resolve();
+      }, 3000);
+      dl.abortPromise = { resolve, reject, timer };
+      void rawWrite(encodeFrame(CH_BULK_DOWN, 0, DOWN_ABORT, dl.xferId)).catch((e) => {
+        clearTimeout(timer);
+        reject(e instanceof Error ? e : new Error(String(e)));
       });
     });
   }
 
-  /** Open the tap for `seconds` with a sentence `mask` (GSV=1, GGA=2, RMC=4, GSA=8). */
-  async function enableNmeaStream(mask: number, seconds: number) {
-    if (!diagCharacteristic) {
-      throw new Error("NMEA stream is not supported by this device");
+  async function uploadAgnssStream(opts: BulkUploadOptions): Promise<void> {
+    if (!isConnected) {
+      throw new Error("Not connected");
     }
-    const payload = new Uint8Array(4);
-    payload[0] = 1;
-    payload[1] = mask & 0x0f;
-    payload[2] = seconds & 0xff;
-    payload[3] = (seconds >> 8) & 0xff;
-    return sendNmeaStreamCommand(payload);
-  }
+    if (activeUpload) {
+      throw new Error("Another upload is already active");
+    }
 
-  /** Close the tap now (the window also closes on its own). */
-  async function disableNmeaStream() {
-    if (!diagCharacteristic) return;
-    await sendNmeaStreamCommand(new Uint8Array([0]));
+    const xferId = allocXferId();
+    const up: ActiveUpload = {
+      xferId,
+      credit: 0,
+      ackedOffset: 0,
+      error: null,
+      waiters: []
+    };
+    activeUpload = up;
+
+    const waitForCredit = (needBytes: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (up.error) {
+          reject(up.error);
+          return;
+        }
+        if (up.credit >= needBytes) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          reject(new Error("Timeout waiting for UP_CREDIT from device"));
+        }, 15000);
+        const wake = () => {
+          if (up.error) {
+            clearTimeout(timer);
+            reject(up.error);
+            return;
+          }
+          if (up.credit >= needBytes) {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          up.waiters.push(wake);
+        };
+        up.waiters.push(wake);
+      });
+
+    try {
+      const startMeta = await new Promise<{
+        initialCredit: number;
+        maxChunkBytes: number;
+        compressed: boolean;
+      }>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (activeUpload === up) activeUpload = null;
+          reject(new Error("Timeout waiting for UP_START response"));
+        }, 10000);
+        up.startPromise = { resolve, reject, timer };
+        void rawWrite(
+          encodeFrame(CH_BULK_UP, 0, UP_START, xferId, encodeUpStartPayload(opts))
+        ).catch((e) => {
+          clearTimeout(timer);
+          if (activeUpload === up) activeUpload = null;
+          reject(e instanceof Error ? e : new Error(String(e)));
+        });
+      });
+
+      const maxChunk = Math.max(16, Math.min(startMeta.maxChunkBytes, maxPayload - 7));
+      let wireOffset = 0;
+
+      if (Array.isArray(opts.payload)) {
+        const totalWire = opts.payload.reduce((acc, m) => acc + m.byteLength, 0);
+        for (const msg of opts.payload) {
+          if (msg.byteLength === 0) continue;
+          await waitForCredit(msg.byteLength);
+          if (up.error) throw up.error;
+          await rawWrite(
+            encodeFrame(CH_BULK_UP, 0, UP_DATA, xferId, encodeUpDataPayload(wireOffset, msg))
+          );
+          up.credit -= msg.byteLength;
+          wireOffset += msg.byteLength;
+          opts.onProgress?.(wireOffset, totalWire);
+        }
+      } else {
+        const buf = opts.payload;
+        const totalWire = buf.byteLength;
+        while (wireOffset < totalWire) {
+          const sliceLen = Math.min(maxChunk, totalWire - wireOffset);
+          await waitForCredit(sliceLen);
+          if (up.error) throw up.error;
+          const slice = buf.subarray(wireOffset, wireOffset + sliceLen);
+          await rawWrite(
+            encodeFrame(CH_BULK_UP, 0, UP_DATA, xferId, encodeUpDataPayload(wireOffset, slice))
+          );
+          up.credit -= sliceLen;
+          wireOffset += sliceLen;
+          opts.onProgress?.(wireOffset, totalWire);
+        }
+      }
+
+      if (up.error) throw up.error;
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (activeUpload === up) activeUpload = null;
+          reject(new Error("Timeout waiting for UP_FINISH response"));
+        }, 15000);
+        up.finishPromise = { resolve, reject, timer };
+        void rawWrite(encodeFrame(CH_BULK_UP, 0, UP_FINISH, xferId)).catch((e) => {
+          clearTimeout(timer);
+          if (activeUpload === up) activeUpload = null;
+          reject(e instanceof Error ? e : new Error(String(e)));
+        });
+      });
+    } catch (err) {
+      if (activeUpload === up) {
+        activeUpload = null;
+        if (isConnected) {
+          void rawWrite(encodeFrame(CH_BULK_UP, 0, UP_ABORT, xferId));
+        }
+      }
+      throw err;
+    }
   }
 
   return {
     connect,
     disconnect,
-    isConnected: getConnectionStatus,
-    getMtuSize,
-    onConnectionChanged,
+    isConnected: () => isConnected,
+    getMtuSize: () => mtuSize,
+    getCapabilities: () => capabilities,
+    hasNmeaStream: () => isConnected && (capabilities & CAP_NMEA_TAP) !== 0,
+    onConnectionChanged(cb: ConnectionChangedCallback) {
+      connectionChangedCallback = cb;
+    },
+    onSysInfo(listener: (info: SysInfo) => void) {
+      sysInfoListeners.add(listener);
+      return () => {
+        sysInfoListeners.delete(listener);
+      };
+    },
+    onNmeaStream(listener: (line: string) => void) {
+      nmeaListeners.add(listener);
+      return () => {
+        nmeaListeners.delete(listener);
+      };
+    },
+    setTelemetry,
     getSysInfo,
     getAgnssInfo,
     listDirectory,
-    openFile,
-    openFileCompressed,
-    readFileChunk,
-    readFileWindow,
-    closeFile,
     deleteFile,
-    startAgnssWrite,
-    writeAgnssChunk,
-    writeAgnssChunkNoAck,
-    endAgnssWrite,
+    downloadFileStream,
+    abortDownload,
+    uploadAgnssStream,
     triggerGpsWakeup,
     setGpsKeepAlive,
     writeFindMyKeys,
     readFindMyKeys,
-    getFindMyStatus,
-    hasNmeaStream,
-    onNmeaStream,
-    enableNmeaStream,
-    disableNmeaStream
+    getFindMyStatus
   };
 }
 

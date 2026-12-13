@@ -77,9 +77,8 @@ enum GnssCmd {
     KeepAliveSecs(u32),
     LowBattLock(bool),
     AgnssPending,
-    /// Diagnostic NMEA tap: arm for `seconds` with `mask` (`CMD_NMEA_STREAM`).
-    TapOn { mask: u8, seconds: u16 },
-    TapOff,
+    /// Configure NMEA tap forwarding (`mask == 0` disables; `wake_seconds == 0` is passive).
+    TapConfig { mask: u8, wake_seconds: u16 },
 }
 
 static GNSS_CMD_CHANNEL: Channel<CriticalSectionRawMutex, GnssCmd, 8> = Channel::new();
@@ -116,20 +115,22 @@ pub async fn get_keep_alive_remaining_s() -> u16 {
     KEEP_ALIVE_REMAINING_S.load(Ordering::Relaxed)
 }
 
-/// Arm the opt-in NMEA tap (`CMD_NMEA_STREAM`). Returns `false` when the
-/// receiver task's command queue is full, so the host can retry.
-///
-/// This is the only way the tap turns on: nothing is forwarded until a host asks
-/// for it, and the window closes on its own after `seconds`.
-pub async fn set_nmea_tap(mask: u8, seconds: u16) -> bool {
+/// Configure the NMEA tap (`mask == 0` disables, `wake_seconds == 0` = passive,
+/// `wake_seconds > 0` = active wake lease). Returns `false` if the GNSS command
+/// queue is full.
+pub async fn set_nmea_tap(mask: u8, wake_seconds: u16) -> bool {
     GNSS_CMD_CHANNEL
-        .try_send(GnssCmd::TapOn { mask, seconds })
+        .try_send(GnssCmd::TapConfig { mask, wake_seconds })
         .is_ok()
 }
 
-/// Close the opt-in NMEA tap immediately (`CMD_NMEA_STREAM` with `on = 0`).
+/// Disable NMEA tap forwarding and clear any active wake lease.
+#[allow(dead_code)]
 pub async fn clear_nmea_tap() {
-    let _ = GNSS_CMD_CHANNEL.try_send(GnssCmd::TapOff);
+    let _ = GNSS_CMD_CHANNEL.try_send(GnssCmd::TapConfig {
+        mask: 0,
+        wake_seconds: 0,
+    });
 }
 
 /// Publish the IMU motion classification (`true` = moving, `false` = still).
@@ -578,9 +579,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 }
 
                                 if let Some(line) = line_buf.push_byte(b) {
-                                    // Opt-in diagnostic tap: one branch when off, one
-                                    // bounded copy when on. Never awaits here.
-                                    crate::nmea_tap_link::offer(line, now_ms);
+                                    // Non-blocking NMEA tap: one branch when off, one
+                                    // bounded copy when forwarding. Never awaits here.
+                                    crate::nmea_tap_link::offer(line);
                                     #[cfg(feature = "sim")]
                                     defmt::info!(
                                         "sim line: len={} first={:02x}",
@@ -698,10 +699,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         // Motion is a level: refresh it once per tick so a lost
                         // edge notification cannot keep `stillness_elapsed_s` at 0.
                         apply_motion_level(&mut sm).await;
-                        // The tap window is time-based, not tick-counted: re-read it
-                        // so the receiver falls back to its normal sleep schedule
-                        // the second the window closes.
-                        sm.tap_awake = crate::nmea_tap_link::is_on(now_ms);
+                        // Re-read the active wake lease on every tick: passive tap
+                        // leaves `tap_awake = false` so normal sleep is untouched.
+                        sm.tap_awake = crate::nmea_tap_link::is_wake_active(now_ms);
 
                         let (fix_ok, avg_spd, fix_ts, lat, lon, alt) = compute_fix_metrics(
                             &fix_tracker,
@@ -795,9 +795,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 reason,
                                 next_sniff_in_s,
                             } => {
-                                // A sleeping receiver has nothing to stream: close the
-                                // tap instead of resuming it silently on the next wake.
-                                crate::nmea_tap_link::disable();
+                                // Clear any active wake lease on sleep (e.g. low battery),
+                                // while leaving passive forwarding armed if BLE is connected.
+                                crate::nmea_tap_link::clear_wake_lease();
                                 sm.on_tap_off();
                                 defmt::info!(
                                     "GPS sleeping: reason={:?}, next_sniff={:?}s, max_snr={}, strong_sats={}",
@@ -1095,21 +1095,32 @@ async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
         GnssCmd::AgnssPending => {
             let _ = sm.on_agnss_wake();
         }
-        GnssCmd::TapOn { mask, seconds } => {
+        GnssCmd::TapConfig { mask, wake_seconds } => {
             let now_ms = Instant::now().as_millis();
-            let mask = crate::nmea_tap_link::enable(mask, seconds, now_ms);
-            if sm.low_batt_locked {
-                crate::nmea_tap_link::disable();
-                defmt::warn!("NMEA tap refused: low battery lock");
+            let (eff_mask, wake_active) =
+                crate::nmea_tap_link::configure(mask, wake_seconds, now_ms);
+            if eff_mask == 0 {
+                sm.on_tap_off();
+                defmt::info!("NMEA tap OFF");
                 return;
             }
-            let _ = sm.on_tap_wake();
-            defmt::info!("NMEA tap ON mask=0x{:02X} window={}s", mask, seconds);
-        }
-        GnssCmd::TapOff => {
-            crate::nmea_tap_link::disable();
-            sm.on_tap_off();
-            defmt::info!("NMEA tap OFF");
+            if wake_active {
+                if sm.low_batt_locked {
+                    crate::nmea_tap_link::clear_wake_lease();
+                    sm.on_tap_off();
+                    defmt::warn!("NMEA tap active wake refused: low battery lock");
+                    return;
+                }
+                let _ = sm.on_tap_wake();
+                defmt::info!(
+                    "NMEA tap ACTIVE mask=0x{:02X} wake={}s",
+                    eff_mask,
+                    wake_seconds
+                );
+            } else {
+                sm.on_tap_off();
+                defmt::info!("NMEA tap PASSIVE mask=0x{:02X}", eff_mask);
+            }
         }
     }
 }

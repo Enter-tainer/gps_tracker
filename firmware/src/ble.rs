@@ -1,11 +1,11 @@
 use core::cell::RefCell;
 use core::cmp;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bt_hci::cmd::le::LeSetExtAdvEnable;
 use bt_hci::param::{AddrKind, BdAddr};
 use embassy_executor::task;
-use embassy_futures::select::{select, select4, Either};
+use embassy_futures::select::{select, select3, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::Channel;
@@ -16,12 +16,19 @@ use heapless::Vec;
 use nrf_sdc::SoftdeviceController;
 use trouble_host::prelude::*;
 
-use crate::ble_read_window::{stream_read_window, ReadWindowRequest};
-use crate::protocol::{FileTransferProtocol, ProtocolAction};
+use crate::ble_mux::{
+    self, decode_frame, effective_max_gatt_payload, encode_down_data_frame, encode_err_frame,
+    encode_frame, parse_down_credit, parse_down_open, BulkDownState, FrameHeader, RpcReassembler,
+    ReassembleOutcome, CH_BULK_DOWN, CH_BULK_UP, CH_RPC, CH_TELEM, DOWN_ABORT, DOWN_CREDIT,
+    DOWN_DATA, DOWN_FLAG_PREFER_COMPRESSED, DOWN_FRAME_OVERHEAD, DOWN_MAX_CHUNK_DATA, DOWN_OPEN,
+    ERR_BUSY, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_FIN, FLAG_MORE,
+    FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN, TELEM_NMEA, TELEM_SYS_INFO,
+};
+use crate::protocol::{snapshot_sys_info, ProtocolState, RpcEffect};
+use crate::system_info::SYSTEM_INFO_SERIALIZED_LEN;
 
 pub const DEVICE_NAME: &str = "MGT GPS Tracker";
 const NUS_SERVICE_UUID_BYTES: [u8; 16] = 0x6e400001_b5a3_f393_e0a9_e50e24dcca9e_u128.to_le_bytes();
-const MAX_GATT_PAYLOAD: usize = 244;
 const NUS_ADV_FAST_INTERVAL_MS: u64 = 40;
 const NUS_ADV_SLOW_INTERVAL_MS: u64 = 1285;
 const FINDMY_ADV_INTERVAL_MS: u64 = 2000;
@@ -39,15 +46,40 @@ pub struct FindMyAdvData {
 }
 
 static RX_CHANNEL: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 40> = Channel::new();
+static TX_CTRL_CH: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 8> = Channel::new();
+static TX_BULK_CH: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 4> = Channel::new();
+
 static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyAdvData>>> =
     BlockingMutex::new(RefCell::new(None));
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FAST_ADV_REQUESTED: AtomicBool = AtomicBool::new(false);
-// Kept in .bss so large protocol/read-window buffers never touch the call stack.
-static PROTOCOL: Mutex<CriticalSectionRawMutex, FileTransferProtocol> =
-    Mutex::new(FileTransferProtocol::new());
+
+// Kept in .bss so large protocol / download buffers never touch the task call stack.
+static PROTOCOL: Mutex<CriticalSectionRawMutex, ProtocolState> = Mutex::new(ProtocolState::new());
+static RPC_REASM: Mutex<CriticalSectionRawMutex, RpcReassembler<256>> =
+    Mutex::new(RpcReassembler::new());
 static READ_WINDOW_BUF: Mutex<CriticalSectionRawMutex, [u8; 4096]> = Mutex::new([0u8; 4096]);
 
+static DOWN_STATE: BlockingMutex<CriticalSectionRawMutex, RefCell<BulkDownState>> =
+    BlockingMutex::new(RefCell::new(BulkDownState::idle()));
+static DOWN_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+static SYSINFO_INTERVAL_DS: AtomicU8 = AtomicU8::new(0);
+static TELEM_CFG_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static LATEST_SYSINFO: BlockingMutex<
+    CriticalSectionRawMutex,
+    RefCell<Option<[u8; SYSTEM_INFO_SERIALIZED_LEN]>>,
+> = BlockingMutex::new(RefCell::new(None));
+static SYSINFO_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+static BULK_DOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BULK_UP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NMEA_RESUME_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Single GATT service (Nordic UART Service). All logical channels (RPC,
+/// bulk download, bulk upload, SysInfo/NMEA telemetry) multiplex over `rx`/`tx`
+/// using the 3-byte `ble_mux` header so the GATT table never changes across
+/// firmware versions (avoiding iOS CoreBluetooth GATT cache & Bluefy quirks).
 #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
 pub(crate) struct NusService {
     #[characteristic(
@@ -60,23 +92,9 @@ pub(crate) struct NusService {
     tx: Vec<u8, MAX_GATT_PAYLOAD>,
 }
 
-/// Diagnostic service for the opt-in NMEA tap (`CMD_NMEA_STREAM`).
-///
-/// A dedicated notify characteristic, not the NUS `tx` channel: the existing
-/// command/response demux has no message type tag and routes a notification by
-/// whichever request is pending, so a device-initiated stream there would be
-/// dropped or misread. Old firmware has no such service, so a host that cannot
-/// find it simply hides the antenna panel.
-#[gatt_service(uuid = "6e400020-b5a3-f393-e0a9-e50e24dcca9e")]
-pub(crate) struct GpsDiagService {
-    #[characteristic(uuid = "6e400021-b5a3-f393-e0a9-e50e24dcca9e", notify)]
-    tx: Vec<u8, MAX_GATT_PAYLOAD>,
-}
-
 #[gatt_server]
 pub(crate) struct Server {
     nus: NusService,
-    diag: GpsDiagService,
 }
 
 pub fn init_server() -> Server<'static> {
@@ -109,6 +127,41 @@ pub fn set_findmy_adv(data: Option<FindMyAdvData>) {
 pub fn request_fast_advertising() {
     FAST_ADV_REQUESTED.store(true, Ordering::Release);
     BLE_RECONFIG_SIGNAL.signal(());
+}
+
+#[inline]
+fn is_any_bulk_active() -> bool {
+    BULK_DOWN_ACTIVE.load(Ordering::Acquire) || BULK_UP_ACTIVE.load(Ordering::Acquire)
+}
+
+fn set_bulk_down_active(active: bool) {
+    let was = BULK_DOWN_ACTIVE.swap(active, Ordering::AcqRel);
+    if was && !active && !BULK_UP_ACTIVE.load(Ordering::Acquire) {
+        crate::nmea_tap_link::clear_queue();
+        NMEA_RESUME_WAKE.signal(());
+    }
+}
+
+fn set_bulk_up_active(active: bool) {
+    let was = BULK_UP_ACTIVE.swap(active, Ordering::AcqRel);
+    if was && !active && !BULK_DOWN_ACTIVE.load(Ordering::Acquire) {
+        crate::nmea_tap_link::clear_queue();
+        NMEA_RESUME_WAKE.signal(());
+    }
+}
+
+async fn push_ctrl(frame: &[u8]) {
+    let mut vec: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+    if vec.extend_from_slice(frame).is_ok() {
+        TX_CTRL_CH.send(vec).await;
+    }
+}
+
+async fn push_bulk(frame: &[u8]) {
+    let mut vec: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+    if vec.extend_from_slice(frame).is_ok() {
+        TX_BULK_CH.send(vec).await;
+    }
 }
 
 #[task]
@@ -186,8 +239,6 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         let findmy_opt = FINDMY_ADV.lock(|cell| *cell.borrow());
 
-        // Clear any lingering extended-adv set (e.g. Find My Set 1 while Set 0 connected)
-        // so LeSetExtAdvParams never fails with Command Disallowed (0x0C).
         let advertiser = {
             let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::BLE_ADV);
             let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
@@ -234,9 +285,6 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
-        // Stop advertising BEFORE dropping `advertiser.accept()` on reconfigure/timeout so a
-        // peer connecting during the same millisecond can never be orphaned in `ConnectionManager`
-        // (which permanently leaks the single `peripheral_count(1)` slot with HCI 0x0D).
         let stop_fut = async {
             let _ = select(BLE_RECONFIG_SIGNAL.wait(), deadline_fut).await;
             let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
@@ -261,13 +309,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
-        RX_CHANNEL.clear();
-        {
-            let mut protocol = PROTOCOL.lock().await;
-            protocol.reset();
-        }
-        crate::nmea_tap_link::disable();
-        crate::storage::reset_transfer_state().await;
+        reset_connection_state().await;
 
         let gatt_fut = async {
             loop {
@@ -287,7 +329,9 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                                 reply.send().await;
                             }
                             if handle == rx_handle && !payload.is_empty() {
-                                RX_CHANNEL.send(payload).await;
+                                if RX_CHANNEL.try_send(payload).is_err() {
+                                    defmt::warn!("BLE RX_CHANNEL full; dropping incoming frame");
+                                }
                             }
                         }
                         other => {
@@ -304,25 +348,99 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         let rx_fut = async {
             loop {
                 let data = RX_CHANNEL.receive().await;
-                let mut protocol = PROTOCOL.lock().await;
-                process_bytes(&mut protocol, &gatt_conn, server, &data).await;
+                let att_mtu = gatt_conn.raw().att_mtu();
+                let max_payload = effective_max_gatt_payload(att_mtu);
+                dispatch_rx_frame(&data, att_mtu, max_payload).await;
             }
         };
 
-        // Opt-in NMEA tap: parks on a signal while the tap is off, so an unused
-        // diagnostic costs nothing. One notification per sentence, raw text.
-        let tap_fut = async {
-            let mut frame = [0u8; crate::gnss::nmea_tap::TAP_FRAME_MAX];
+        let bulk_down_fut = async {
             loop {
-                crate::nmea_tap_link::wait().await;
-                while let Some(len) = crate::nmea_tap_link::pop_into(&mut frame) {
-                    if ble_send_diag(&gatt_conn, server, &frame[..len])
-                        .await
-                        .is_err()
-                    {
-                        defmt::warn!("NMEA tap notify failed; dropping the rest of the window");
-                        break;
+                DOWN_WAKE.wait().await;
+                run_bulk_down_step(&gatt_conn).await;
+            }
+        };
+
+        let telem_ticker_fut = async {
+            loop {
+                let interval_ds = SYSINFO_INTERVAL_DS.load(Ordering::Acquire);
+                if interval_ds == 0 {
+                    TELEM_CFG_WAKE.wait().await;
+                    continue;
+                }
+                let mut snap = [0u8; SYSTEM_INFO_SERIALIZED_LEN];
+                let _ = snapshot_sys_info(&mut snap).await;
+                LATEST_SYSINFO.lock(|cell| {
+                    *cell.borrow_mut() = Some(snap);
+                });
+                SYSINFO_READY.signal(());
+                let period = Duration::from_millis((interval_ds as u64) * 100);
+                let _ = select(Timer::after(period), TELEM_CFG_WAKE.wait()).await;
+            }
+        };
+
+        // Single TX arbitrator: strict priority P1 (CTRL) > P2 (BULK_DOWN) > P3 (SysInfo) > P4 (NMEA).
+        let tx_fut = async {
+            let mut nmea_buf = [0u8; crate::gnss::nmea_tap::TAP_FRAME_MAX];
+            loop {
+                // P1: Drain every pending control/RPC/credit frame first.
+                while let Ok(frame) = TX_CTRL_CH.try_receive() {
+                    let _ = notify_with_backpressure(&gatt_conn, server, &frame).await;
+                }
+
+                // P2: Send one bulk download frame, then loop back so P1 can preempt immediately.
+                if let Ok(frame) = TX_BULK_CH.try_receive() {
+                    let _ = notify_with_backpressure(&gatt_conn, server, &frame).await;
+                    continue;
+                }
+
+                // P3: Latest SysInfo push (small 66 B packet; allowed even during bulk).
+                let sysinfo_opt = LATEST_SYSINFO.lock(|cell| cell.borrow_mut().take());
+                if let Some(snap) = sysinfo_opt {
+                    let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
+                    send_telem_fragmented(
+                        &gatt_conn,
+                        server,
+                        TELEM_SYS_INFO,
+                        &snap,
+                        max_payload,
+                    )
+                    .await;
+                    continue;
+                }
+
+                // P4: NMEA sentences (paused while bulk download/upload is active).
+                if !is_any_bulk_active() {
+                    if let Some(len) = crate::nmea_tap_link::pop_into(&mut nmea_buf) {
+                        let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
+                        send_nmea_chunked(&gatt_conn, server, &nmea_buf[..len], max_payload).await;
+                        continue;
                     }
+                }
+
+                // Nothing immediately ready: park on all TX sources.
+                let nmea_wait = async {
+                    if is_any_bulk_active() {
+                        NMEA_RESUME_WAKE.wait().await;
+                    } else {
+                        select(crate::nmea_tap_link::wait(), NMEA_RESUME_WAKE.wait()).await;
+                    }
+                };
+                match select4(
+                    TX_CTRL_CH.receive(),
+                    TX_BULK_CH.receive(),
+                    SYSINFO_READY.wait(),
+                    nmea_wait,
+                )
+                .await
+                {
+                    Either4::First(frame) => {
+                        let _ = notify_with_backpressure(&gatt_conn, server, &frame).await;
+                    }
+                    Either4::Second(frame) => {
+                        let _ = notify_with_backpressure(&gatt_conn, server, &frame).await;
+                    }
+                    Either4::Third(()) | Either4::Fourth(()) => {}
                 }
             }
         };
@@ -356,61 +474,442 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             core::future::pending::<()>().await
         };
 
-        let _ = select4(gatt_fut, rx_fut, tap_fut, link_opt_fut).await;
-        // A tap window belongs to the connection that opened it: closing the link
-        // must stop the stream and let the receiver sleep again.
-        crate::nmea_tap_link::disable();
-        crate::storage::reset_transfer_state().await;
+        let _ = select3(
+            gatt_fut,
+            select(rx_fut, bulk_down_fut),
+            select3(tx_fut, telem_ticker_fut, link_opt_fut),
+        )
+        .await;
+
+        reset_connection_state().await;
         fast_deadline = Some(Instant::now() + Duration::from_secs(FAST_ADV_TRIGGER_SECS));
     }
 }
 
-async fn process_bytes(
-    protocol: &mut FileTransferProtocol,
-    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
-    server: &Server<'_>,
-    data: &[u8],
-) {
-    for &byte in data {
-        match protocol.push_byte(byte).await {
-            ProtocolAction::None => {}
-            ProtocolAction::Respond(len) => {
-                ble_send(gatt_conn, server, protocol.response(len)).await;
+async fn reset_connection_state() {
+    RX_CHANNEL.clear();
+    TX_CTRL_CH.clear();
+    TX_BULK_CH.clear();
+    SYSINFO_INTERVAL_DS.store(0, Ordering::Release);
+    LATEST_SYSINFO.lock(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    DOWN_STATE.lock(|cell| {
+        cell.borrow_mut().clear();
+    });
+    BULK_DOWN_ACTIVE.store(false, Ordering::Release);
+    BULK_UP_ACTIVE.store(false, Ordering::Release);
+    {
+        let mut reasm = RPC_REASM.lock().await;
+        reasm.reset();
+    }
+    {
+        let mut protocol = PROTOCOL.lock().await;
+        protocol.reset();
+    }
+    crate::nmea_tap_link::disable();
+    let _ = crate::gnss::clear_nmea_tap().await;
+    crate::storage::reset_transfer_state().await;
+}
+
+async fn dispatch_rx_frame(raw: &[u8], att_mtu: u16, max_payload: usize) {
+    let Some((hdr, payload)) = decode_frame(raw) else {
+        return;
+    };
+
+    match hdr.ch {
+        CH_RPC => {
+            let mut assembled = [0u8; 256];
+            let assembled_len = {
+                let mut reasm = RPC_REASM.lock().await;
+                match reasm.push(hdr, payload) {
+                    ReassembleOutcome::NeedMore => return,
+                    ReassembleOutcome::Complete(n) => {
+                        assembled[..n].copy_from_slice(reasm.buffer(n));
+                        n
+                    }
+                    ReassembleOutcome::Error(code) => {
+                        let mut err = [0u8; MAX_GATT_PAYLOAD];
+                        if let Some(n) =
+                            encode_err_frame(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, code, &mut err)
+                        {
+                            push_ctrl(&err[..n]).await;
+                        }
+                        return;
+                    }
+                }
+            };
+            let effect = {
+                let mut proto = PROTOCOL.lock().await;
+                proto
+                    .handle_rpc(
+                        hdr,
+                        &assembled[..assembled_len],
+                        att_mtu,
+                        max_payload,
+                        async |frame| push_ctrl(frame).await,
+                    )
+                    .await
+            };
+            if let RpcEffect::SetSysInfoIntervalDs(ds) = effect {
+                SYSINFO_INTERVAL_DS.store(ds, Ordering::Release);
+                TELEM_CFG_WAKE.signal(());
             }
-            ProtocolAction::StreamReadWindow(req) => {
-                stream_read_window_ble(gatt_conn, server, req).await;
+        }
+        CH_BULK_DOWN => {
+            handle_bulk_down_cmd(hdr, payload).await;
+        }
+        CH_BULK_UP => {
+            let mut proto = PROTOCOL.lock().await;
+            proto
+                .handle_bulk_up(hdr, payload, max_payload, async |frame| push_ctrl(frame).await)
+                .await;
+            set_bulk_up_active(proto.is_upload_active());
+        }
+        _ => {
+            let mut err = [0u8; MAX_GATT_PAYLOAD];
+            if let Some(n) = encode_err_frame(
+                hdr.ch,
+                FLAG_RESP,
+                hdr.op,
+                hdr.seq,
+                ERR_UNSUPPORTED,
+                &mut err,
+            ) {
+                push_ctrl(&err[..n]).await;
             }
         }
     }
 }
 
-async fn stream_read_window_ble(
+async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
+    let mut frame = [0u8; MAX_GATT_PAYLOAD];
+    match hdr.op {
+        DOWN_OPEN => {
+            let Some(req) = parse_down_open(payload) else {
+                if let Some(n) = encode_err_frame(
+                    CH_BULK_DOWN,
+                    FLAG_RESP,
+                    DOWN_OPEN,
+                    hdr.seq,
+                    ERR_INVALID_ARG,
+                    &mut frame,
+                ) {
+                    push_ctrl(&frame[..n]).await;
+                }
+                return;
+            };
+            let already_active = DOWN_STATE.lock(|cell| cell.borrow().active);
+            if already_active {
+                if let Some(n) = encode_err_frame(
+                    CH_BULK_DOWN,
+                    FLAG_RESP,
+                    DOWN_OPEN,
+                    hdr.seq,
+                    ERR_BUSY,
+                    &mut frame,
+                ) {
+                    push_ctrl(&frame[..n]).await;
+                }
+                return;
+            }
+            let opened_size = if req.prefer_compressed {
+                crate::storage::open_file_compressed(req.path).await
+            } else {
+                crate::storage::open_file(req.path).await
+            };
+            let Some(total_size) = opened_size else {
+                if let Some(n) = encode_err_frame(
+                    CH_BULK_DOWN,
+                    FLAG_RESP,
+                    DOWN_OPEN,
+                    hdr.seq,
+                    ERR_NOT_FOUND,
+                    &mut frame,
+                ) {
+                    push_ctrl(&frame[..n]).await;
+                }
+                return;
+            };
+
+            let mut rsp = [0u8; 5];
+            rsp[0..4].copy_from_slice(&total_size.to_le_bytes());
+            rsp[4] = if req.prefer_compressed {
+                DOWN_FLAG_PREFER_COMPRESSED
+            } else {
+                0
+            };
+            if let Some(n) = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_OPEN, hdr.seq),
+                &rsp,
+                &mut frame,
+            ) {
+                push_ctrl(&frame[..n]).await;
+            }
+
+            DOWN_STATE.lock(|cell| {
+                cell.borrow_mut()
+                    .start(hdr.seq, req.start_offset, total_size, req.initial_credit);
+            });
+            set_bulk_down_active(true);
+            DOWN_WAKE.signal(());
+        }
+        DOWN_CREDIT => {
+            if let Some(add_bytes) = parse_down_credit(payload) {
+                let updated =
+                    DOWN_STATE.lock(|cell| cell.borrow_mut().add_credit(hdr.seq, add_bytes));
+                if updated {
+                    DOWN_WAKE.signal(());
+                }
+            }
+        }
+        DOWN_ABORT => {
+            let was_active = DOWN_STATE.lock(|cell| cell.borrow_mut().request_abort(hdr.seq));
+            if was_active {
+                DOWN_WAKE.signal(());
+            } else {
+                // Already idle: acknowledge abort immediately so host never hangs.
+                if let Some(n) = encode_frame(
+                    FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_ABORT, hdr.seq),
+                    &[],
+                    &mut frame,
+                ) {
+                    push_ctrl(&frame[..n]).await;
+                }
+            }
+        }
+        _ => {
+            if let Some(n) = encode_err_frame(
+                CH_BULK_DOWN,
+                FLAG_RESP,
+                hdr.op,
+                hdr.seq,
+                ERR_UNSUPPORTED,
+                &mut frame,
+            ) {
+                push_ctrl(&frame[..n]).await;
+            }
+        }
+    }
+}
+
+async fn run_bulk_down_step(gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>) {
+    let mut page_buf = READ_WINDOW_BUF.lock().await;
+    let mut frame = [0u8; MAX_GATT_PAYLOAD];
+
+    loop {
+        let state = DOWN_STATE.lock(|cell| *cell.borrow());
+        if !state.active {
+            set_bulk_down_active(false);
+            return;
+        }
+        if state.aborted {
+            let xfer_id = state.xfer_id;
+            TX_BULK_CH.clear();
+            let _ = crate::storage::close_file().await;
+            DOWN_STATE.lock(|cell| cell.borrow_mut().clear());
+            set_bulk_down_active(false);
+            if let Some(n) = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_ABORT, xfer_id),
+                &[],
+                &mut frame,
+            ) {
+                push_ctrl(&frame[..n]).await;
+            }
+            return;
+        }
+
+        // Empty file or start_offset already at EOF: emit terminal 0-byte FIN immediately.
+        if state.offset >= state.total_size {
+            if let Some(n) =
+                encode_down_data_frame(state.xfer_id, FLAG_FIN, state.offset, &[], &mut frame)
+            {
+                push_bulk(&frame[..n]).await;
+            }
+            let _ = crate::storage::close_file().await;
+            DOWN_STATE.lock(|cell| cell.borrow_mut().clear());
+            set_bulk_down_active(false);
+            return;
+        }
+
+        if state.credit == 0 {
+            return;
+        }
+
+        let remaining_file = (state.total_size - state.offset) as usize;
+        let want = cmp::min(cmp::min(state.credit as usize, remaining_file), page_buf.len());
+        let mut filled = 0usize;
+        let mut read_err = false;
+        let mut eof = false;
+
+        while filled < want {
+            let read_off = state.offset + filled as u32;
+            match crate::storage::read_file(read_off, &mut page_buf[filled..want]).await {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    let take = n.min(want - filled);
+                    if take == 0 {
+                        eof = true;
+                        break;
+                    }
+                    filled += take;
+                }
+                Err(()) => {
+                    read_err = true;
+                    break;
+                }
+            }
+        }
+
+        if read_err {
+            if let Some(n) = encode_err_frame(
+                CH_BULK_DOWN,
+                FLAG_FIN,
+                DOWN_DATA,
+                state.xfer_id,
+                ERR_STORAGE,
+                &mut frame,
+            ) {
+                push_bulk(&frame[..n]).await;
+            }
+            let _ = crate::storage::close_file().await;
+            DOWN_STATE.lock(|cell| cell.borrow_mut().clear());
+            set_bulk_down_active(false);
+            return;
+        }
+
+        if filled == 0 {
+            if let Some(n) =
+                encode_down_data_frame(state.xfer_id, FLAG_FIN, state.offset, &[], &mut frame)
+            {
+                push_bulk(&frame[..n]).await;
+            }
+            let _ = crate::storage::close_file().await;
+            DOWN_STATE.lock(|cell| cell.borrow_mut().clear());
+            set_bulk_down_active(false);
+            return;
+        }
+
+        let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
+        let chunk_cap = max_payload
+            .saturating_sub(DOWN_FRAME_OVERHEAD)
+            .min(DOWN_MAX_CHUNK_DATA)
+            .max(1);
+        let is_final_batch = eof || (state.offset + filled as u32 >= state.total_size);
+
+        let mut pos = 0usize;
+        while pos < filled {
+            // Check abort before every single packet so cancel reacts in < 1 packet.
+            let aborted = DOWN_STATE.lock(|cell| cell.borrow().aborted);
+            if aborted {
+                break;
+            }
+            let take = (filled - pos).min(chunk_cap);
+            let is_last = pos + take == filled;
+            let flags = if is_final_batch && is_last {
+                FLAG_FIN
+            } else {
+                0
+            };
+            let pkt_offset = state.offset + pos as u32;
+            if let Some(n) = encode_down_data_frame(
+                state.xfer_id,
+                flags,
+                pkt_offset,
+                &page_buf[pos..pos + take],
+                &mut frame,
+            ) {
+                push_bulk(&frame[..n]).await;
+            }
+            pos += take;
+            DOWN_STATE.lock(|cell| {
+                let mut st = cell.borrow_mut();
+                st.offset = st.offset.saturating_add(take as u32);
+                st.credit = st.credit.saturating_sub(take as u32);
+            });
+        }
+
+        let post = DOWN_STATE.lock(|cell| *cell.borrow());
+        if post.aborted {
+            continue; // Top of loop closes file and sends DOWN_ABORT RESP.
+        }
+        if is_final_batch {
+            let _ = crate::storage::close_file().await;
+            DOWN_STATE.lock(|cell| cell.borrow_mut().clear());
+            set_bulk_down_active(false);
+            return;
+        }
+    }
+}
+
+async fn send_telem_fragmented(
     gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
     server: &Server<'_>,
-    req: ReadWindowRequest,
+    op: u8,
+    data: &[u8],
+    max_payload: usize,
 ) {
-    let mut page_buf = READ_WINDOW_BUF.lock().await;
-    let max_gatt_payload = cmp::min(
-        gatt_conn.raw().att_mtu().saturating_sub(3) as usize,
-        MAX_GATT_PAYLOAD,
-    );
-    let summary = stream_read_window(
-        req,
-        max_gatt_payload,
-        &mut page_buf[..],
-        async |offset, dst| crate::storage::read_file(offset, dst).await,
-        async |frame| ble_send_single_notify(gatt_conn, server, frame).await,
-    )
-    .await;
-    if summary.error || summary.aborted {
-        defmt::warn!(
-            "BLE read_window offset={} ended: sent={}B pkts={} err={} aborted={}",
-            req.offset,
-            summary.bytes_sent,
-            summary.packets_sent,
-            summary.error,
-            summary.aborted
-        );
+    let chunk_cap = max_payload
+        .saturating_sub(MUX_HDR_LEN)
+        .min(ble_mux::MAX_MUX_PAYLOAD)
+        .max(1);
+    let mut raw = [0u8; MAX_GATT_PAYLOAD];
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + chunk_cap).min(data.len());
+        let flags = if end < data.len() { FLAG_MORE } else { 0 };
+        if let Some(n) = encode_frame(
+            FrameHeader::new(CH_TELEM, flags, op, 0),
+            &data[offset..end],
+            &mut raw,
+        ) {
+            let mut vec: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+            if vec.extend_from_slice(&raw[..n]).is_ok() {
+                if notify_with_backpressure(gatt_conn, server, &vec)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        offset = end;
+    }
+}
+
+async fn send_nmea_chunked(
+    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
+    line: &[u8],
+    max_payload: usize,
+) {
+    let chunk_cap = max_payload
+        .saturating_sub(MUX_HDR_LEN)
+        .min(ble_mux::MAX_MUX_PAYLOAD)
+        .max(1);
+    let mut raw = [0u8; MAX_GATT_PAYLOAD];
+    let mut offset = 0usize;
+    while offset < line.len() {
+        let end = (offset + chunk_cap).min(line.len());
+        if let Some(n) = encode_frame(
+            FrameHeader::new(CH_TELEM, 0, TELEM_NMEA, 0),
+            &line[offset..end],
+            &mut raw,
+        ) {
+            let mut vec: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
+            if vec.extend_from_slice(&raw[..n]).is_ok() {
+                if notify_with_backpressure(gatt_conn, server, &vec)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        offset = end;
     }
 }
 
@@ -433,71 +932,5 @@ async fn notify_with_backpressure(
             defmt::warn!("BLE notify failed: {:?}", err);
             Err(())
         }
-    }
-}
-
-async fn ble_send_single_notify(
-    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
-    server: &Server<'_>,
-    frame: &[u8],
-) -> Result<(), ()> {
-    if frame.len() > MAX_GATT_PAYLOAD {
-        return Err(());
-    }
-    let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-    if chunk.extend_from_slice(frame).is_err() {
-        return Err(());
-    }
-    notify_with_backpressure(gatt_conn, server, &chunk).await
-}
-
-/// One NMEA tap frame (`sentence + \r\n`) on the diagnostic characteristic.
-async fn ble_send_diag(
-    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
-    server: &Server<'_>,
-    frame: &[u8],
-) -> Result<(), ()> {
-    if frame.len() > MAX_GATT_PAYLOAD {
-        return Err(());
-    }
-    let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-    if chunk.extend_from_slice(frame).is_err() {
-        return Err(());
-    }
-    match crate::ble_tx::notify_with_backpressure(async || {
-        server.diag.tx.notify(gatt_conn, &chunk, false).await
-    })
-    .await
-    {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            defmt::warn!("NMEA tap notify failed: {:?}", err);
-            Err(())
-        }
-    }
-}
-
-async fn ble_send(
-    gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>,
-    server: &Server<'_>,
-    data: &[u8],
-) {
-    let mtu_payload = gatt_conn.raw().att_mtu().saturating_sub(3) as usize;
-    let max_payload = cmp::min(mtu_payload, MAX_GATT_PAYLOAD);
-    if max_payload == 0 {
-        return;
-    }
-
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let chunk_len = cmp::min(max_payload, data.len() - offset);
-        let mut chunk: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-        if chunk.extend_from_slice(&data[offset..offset + chunk_len]).is_err() {
-            break;
-        }
-        if notify_with_backpressure(gatt_conn, server, &chunk).await.is_err() {
-            break;
-        }
-        offset += chunk_len;
     }
 }

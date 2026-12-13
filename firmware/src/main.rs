@@ -6,7 +6,7 @@ mod battery;
 mod ble;
 #[cfg(feature = "ble")]
 mod ble_tx;
-mod ble_read_window;
+mod ble_mux;
 /// Simulator build: the BLE stack is not linked (`ble` feature off). The only
 /// surface the rest of the firmware uses when BLE is absent is the advertising
 /// hint from button/GNSS state changes, which is a no-op without a radio.
