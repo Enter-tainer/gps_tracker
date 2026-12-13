@@ -135,6 +135,11 @@ def gsv(used: int, snr: int = 0) -> str:
     A positive `snr` pins the first satellite's SNR and steps down, so the
     sniff sees a weak sky (`snr=10` is below the 22 dB strong threshold).
     """
+    if used <= 0:
+        # Empty sky: report no satellite at all. Four satellites with a strong
+        # SNR still count as "sky visible" and keep a search alive, which is the
+        # opposite of what a no-sky dropout must produce.
+        return nmea("GPGSV,1,1,00")
     if snr:
         s = [max(0, snr - 2 * i) for i in range(4)]
     else:
