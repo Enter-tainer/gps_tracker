@@ -120,11 +120,51 @@ fn strip_checksum_and_dollar(raw: &[u8]) -> Option<&[u8]> {
     Some(&body[..star])
 }
 
+/// Compact satellite sky/SNR entry for the OLED GNSS diagnostics page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GnssSkySat {
+    pub elev: u8,
+    pub az: u16,
+    pub snr: u8,
+}
+
+/// Fixed-size live GNSS snapshot consumed by the OLED renderer (zero heap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GnssDisplaySnapshot {
+    pub visible: u8,
+    pub tracked: u8,
+    pub max_snr: u8,
+    pub avg_snr: u8,
+    pub top6_snr: [u8; 6],
+    pub sky_count: u8,
+    pub sky_sats: [GnssSkySat; 12],
+}
+
+impl GnssDisplaySnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            visible: 0,
+            tracked: 0,
+            max_snr: 0,
+            avg_snr: 0,
+            top6_snr: [0; 6],
+            sky_count: 0,
+            sky_sats: [GnssSkySat {
+                elev: 255,
+                az: u16::MAX,
+                snr: 0,
+            }; 12],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GsvSlot {
     talker: [u8; 2],
     prn: u16,
     snr: u8,
+    elev: u8,
+    az: u16,
     updated_ms: u64,
     used: bool,
 }
@@ -135,6 +175,8 @@ impl GsvSlot {
             talker: [0, 0],
             prn: 0,
             snr: 0,
+            elev: 255,
+            az: u16::MAX,
             updated_ms: 0,
             used: false,
         }
@@ -185,23 +227,35 @@ impl GsvSnrTracker {
 
         loop {
             let Some(prn_s) = fields.next() else { break };
-            let Some(_elev_s) = fields.next() else { break };
-            let Some(_az_s) = fields.next() else { break };
+            let Some(elev_s) = fields.next() else { break };
+            let Some(az_s) = fields.next() else { break };
             let Some(snr_s) = fields.next() else { break };
             let Ok(prn) = prn_s.trim().parse::<u16>() else {
                 continue;
             };
+            let elev = elev_s
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|&e| e <= 90)
+                .unwrap_or(255);
+            let az = az_s
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .map(|a| a % 360)
+                .unwrap_or(u16::MAX);
             let snr = if snr_s.trim().is_empty() {
                 0
             } else {
                 snr_s.trim().parse::<u8>().unwrap_or(0)
             };
-            self.upsert(talker, prn, snr, now_ms);
+            self.upsert(talker, prn, snr, elev, az, now_ms);
         }
         true
     }
 
-    fn upsert(&mut self, talker: [u8; 2], prn: u16, snr: u8, now_ms: u64) {
+    fn upsert(&mut self, talker: [u8; 2], prn: u16, snr: u8, elev: u8, az: u16, now_ms: u64) {
         let mut free_idx: Option<usize> = None;
         let mut stale_idx: Option<usize> = None;
         let mut weakest_idx: usize = 0;
@@ -217,6 +271,12 @@ impl GsvSnrTracker {
                     }
                 } else {
                     slot.snr = snr;
+                }
+                if elev <= 90 {
+                    slot.elev = elev;
+                }
+                if az < 360 {
+                    slot.az = az;
                 }
                 slot.updated_ms = now_ms;
                 return;
@@ -248,9 +308,66 @@ impl GsvSnrTracker {
             talker,
             prn,
             snr,
+            elev,
+            az,
             updated_ms: now_ms,
             used: true,
         };
+    }
+
+    /// Snapshot visible/tracked counts, Top-6 SNR bars, and up to 12 sky-plot dots for OLED.
+    #[allow(dead_code)]
+    pub fn display_snapshot(&self, now_ms: u64) -> GnssDisplaySnapshot {
+        let mut snap = GnssDisplaySnapshot::empty();
+        let mut snr_sum: u32 = 0;
+
+        for slot in &self.slots {
+            if !slot.used || now_ms.saturating_sub(slot.updated_ms) > GSV_STALE_TIMEOUT_MS {
+                continue;
+            }
+            snap.visible = snap.visible.saturating_add(1);
+            if slot.snr > 0 {
+                snap.tracked = snap.tracked.saturating_add(1);
+                snr_sum += slot.snr as u32;
+                if slot.snr > snap.max_snr {
+                    snap.max_snr = slot.snr;
+                }
+                // Insert into sorted descending top6_snr
+                let mut v = slot.snr;
+                for entry in &mut snap.top6_snr {
+                    if v > *entry {
+                        core::mem::swap(&mut v, entry);
+                    }
+                }
+            }
+            if slot.elev <= 90 && slot.az < 360 {
+                let cand = GnssSkySat {
+                    elev: slot.elev,
+                    az: slot.az,
+                    snr: slot.snr,
+                };
+                if (snap.sky_count as usize) < snap.sky_sats.len() {
+                    snap.sky_sats[snap.sky_count as usize] = cand;
+                    snap.sky_count += 1;
+                } else {
+                    // Replace weakest sky-plot entry if candidate has higher SNR
+                    let mut min_idx = 0usize;
+                    for j in 1..snap.sky_sats.len() {
+                        if snap.sky_sats[j].snr < snap.sky_sats[min_idx].snr {
+                            min_idx = j;
+                        }
+                    }
+                    if cand.snr > snap.sky_sats[min_idx].snr {
+                        snap.sky_sats[min_idx] = cand;
+                    }
+                }
+            }
+        }
+
+        if snap.tracked > 0 {
+            snap.avg_snr = (snr_sum / snap.tracked as u32).min(99) as u8;
+        }
+        snap
     }
 
     /// Count active (non-stale) satellites with `snr >= min_snr_db`.

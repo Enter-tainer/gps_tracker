@@ -688,13 +688,14 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             .await;
                         }
 
-                        let fresh_epe_2d = last_epe.and_then(|(epe, ts)| {
+                        let fresh_epe = last_epe.and_then(|(epe, ts)| {
                             if now.duration_since(ts).as_millis() <= EPE_STALE_TIMEOUT_MS {
-                                Some(epe.epe_2d_m)
+                                Some(epe)
                             } else {
                                 None
                             }
                         });
+                        let fresh_epe_2d = fresh_epe.map(|e| e.epe_2d_m);
 
                         // Motion is a level: refresh it once per tick so a lost
                         // edge notification cannot keep `stillness_elapsed_s` at 0.
@@ -773,6 +774,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
                         sync_system_info(&fix_tracker, &sm, agnss_active, fix_ok, avg_spd, now_ms)
                             .await;
+                        {
+                            let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
+                            dt.epe_2d_m = fresh_epe.map(|e| e.epe_2d_m);
+                            dt.epe_3d_m = fresh_epe.map(|e| e.epe_3d_m);
+                            dt.sky = gsv_tracker.display_snapshot(now_ms);
+                        }
 
                         // Simulator builds have no RTT decoder at run time and no BLE
                         // console, so the state machine's progress is otherwise invisible
@@ -799,6 +806,12 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 // while leaving passive forwarding armed if BLE is connected.
                                 crate::nmea_tap_link::clear_wake_lease();
                                 sm.on_tap_off();
+                                {
+                                    let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
+                                    dt.epe_2d_m = None;
+                                    dt.epe_3d_m = None;
+                                    dt.sky = nmea_stream::GnssDisplaySnapshot::empty();
+                                }
                                 defmt::info!(
                                     "GPS sleeping: reason={:?}, next_sniff={:?}s, max_snr={}, strong_sats={}",
                                     defmt::Debug2Format(&reason),
