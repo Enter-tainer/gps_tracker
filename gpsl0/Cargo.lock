@@ -7,6 +7,13 @@ name = "gpsl0-core"
 version = "0.2.0"
 
 [[package]]
+name = "gpsl0-ffi"
+version = "0.2.0"
+dependencies = [
+ "gpsl0-core",
+]
+
+[[package]]
 name = "gpsl0-wasm"
 version = "0.2.0"
 dependencies = [

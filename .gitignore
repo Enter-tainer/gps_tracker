@@ -88,3 +88,9 @@ tools/firmware_sim/labwired/images/
 firmware/target-sim-v2/
 firmware/target-v2/
 .labwired-src/
+
+# iOS build outputs & generated Rust xcframework
+ios/build/
+ios/Frameworks/
+ios/Traceveil.xcodeproj/
+*.ipa
