@@ -1,0 +1,1087 @@
+import CoreBluetooth
+import Foundation
+
+// MARK: - Discovered Device & Log Types
+
+struct DiscoveredTracker: Identifiable, Hashable {
+    let id: UUID
+    let name: String
+    let rssi: Int
+    let lastSeen: Date
+}
+
+struct BleLogEntry: Identifiable {
+    enum Level { case info, ok, warn, error }
+    let id = UUID()
+    let time: Date
+    let level: Level
+    let message: String
+}
+
+struct TransferProgress: Sendable {
+    let label: String
+    let bytesDone: Int
+    let bytesTotal: Int
+    let bytesPerSec: Double
+
+    var fraction: Double {
+        guard bytesTotal > 0 else { return 0 }
+        return min(1.0, Double(bytesDone) / Double(bytesTotal))
+    }
+}
+
+enum ConnectionPhase: Equatable {
+    case disconnected
+    case scanning
+    case connecting(String)
+    case handshaking(String)
+    case connected(String)
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    var displayText: String {
+        switch self {
+        case .disconnected: return "未连接"
+        case .scanning: return "扫描设备中…"
+        case .connecting(let n): return "正在连接 \(n)…"
+        case .handshaking(let n): return "握手初始化 \(n)…"
+        case .connected(let n): return n
+        }
+    }
+}
+
+// MARK: - Native CoreBluetooth BLE Mux v2 Manager
+
+@MainActor
+final class BleManager: NSObject, ObservableObject {
+    @Published private(set) var bluetoothState: CBManagerState = .unknown
+    @Published private(set) var phase: ConnectionPhase = .disconnected
+    @Published private(set) var discoveredDevices: [DiscoveredTracker] = []
+    @Published private(set) var helloInfo: HelloInfo?
+    @Published private(set) var sysInfo: SysInfo?
+    @Published private(set) var lastSysInfoAt: Date?
+    @Published private(set) var telemetryStatus: TelemetryStatus?
+    @Published private(set) var activeDownloadProgress: TransferProgress?
+    @Published private(set) var activeUploadProgress: TransferProgress?
+    @Published private(set) var logs: [BleLogEntry] = []
+    @Published var autoReconnect: Bool {
+        didSet { UserDefaults.standard.set(autoReconnect, forKey: Self.autoReconnectKey) }
+    }
+
+    let skyModel = GnssSkyModel()
+
+    private static let lastPeripheralKey = "traceveil.lastPeripheralUUID"
+    private static let lastPeripheralNameKey = "traceveil.lastPeripheralName"
+    private static let autoReconnectKey = "traceveil.autoReconnect"
+
+    var lastDeviceName: String? {
+        UserDefaults.standard.string(forKey: Self.lastPeripheralNameKey)
+    }
+
+    var hasRememberedDevice: Bool {
+        UserDefaults.standard.string(forKey: Self.lastPeripheralKey) != nil
+    }
+
+    private let serviceUUID = CBUUID(string: BleConstants.uartServiceUUID)
+    private let txUUID = CBUUID(string: BleConstants.uartTxCharUUID)
+    private let rxUUID = CBUUID(string: BleConstants.uartRxCharUUID)
+
+    private var central: CBCentralManager!
+    private var peripheralsById: [UUID: CBPeripheral] = [:]
+    private var activePeripheral: CBPeripheral?
+    private var txChar: CBCharacteristic?
+    private var rxChar: CBCharacteristic?
+
+    private var maxPayload: Int = 20
+    private var nextRpcSeq: UInt8 = 1
+    private var nextXferId: UInt8 = 1
+
+    // CoreBluetooth TX backpressure queue
+    private var writeReadyWaiters: [CheckedContinuation<Void, Error>] = []
+
+    // Telemetry reassembly
+    private var telemSysInfoFrags: [Data] = []
+    private var nmeaByteBuffer = Data()
+
+    // Pending RPC map
+    private final class PendingRpc {
+        let op: UInt8
+        var fragments: [Data] = []
+        var timeoutTask: Task<Void, Never>?
+        var continuation: CheckedContinuation<Data, Error>?
+
+        init(op: UInt8, continuation: CheckedContinuation<Data, Error>) {
+            self.op = op
+            self.continuation = continuation
+        }
+    }
+    private var pendingRpc: [UInt8: PendingRpc] = [:]
+
+    // Active Bulk Download state
+    private final class ActiveDownload {
+        let xferId: UInt8
+        let filename: String
+        var expectedOffset: UInt32
+        var totalSize: UInt32 = 0
+        var opened: Bool = false
+        var bytesSinceCredit: UInt32 = 0
+        var chunks: [Data] = []
+        let startedAt = Date()
+        var watchdog: Task<Void, Never>?
+        var openCont: CheckedContinuation<(UInt32, UInt8), Error>?
+        var doneCont: CheckedContinuation<Data, Error>?
+
+        init(xferId: UInt8, filename: String, startOffset: UInt32) {
+            self.xferId = xferId
+            self.filename = filename
+            self.expectedOffset = startOffset
+        }
+    }
+    private var activeDownload: ActiveDownload?
+
+    // Active Bulk Upload state
+    private final class ActiveUpload {
+        let xferId: UInt8
+        var credit: Int = 0
+        var ackedOffset: UInt32 = 0
+        var error: Error?
+        var creditWaiters: [CheckedContinuation<Void, Error>] = []
+        var startCont: CheckedContinuation<(UInt32, UInt16, Bool), Error>?
+        var finishCont: CheckedContinuation<Void, Error>?
+        var startTimeout: Task<Void, Never>?
+        var finishTimeout: Task<Void, Never>?
+
+        init(xferId: UInt8) {
+            self.xferId = xferId
+        }
+    }
+    private var activeUpload: ActiveUpload?
+
+    private var handshakeTask: Task<Void, Never>?
+
+    override init() {
+        self.autoReconnect = UserDefaults.standard.object(forKey: Self.autoReconnectKey) as? Bool ?? true
+        super.init()
+        self.central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    // MARK: - Logging
+
+    func log(_ message: String, level: BleLogEntry.Level = .info) {
+        logs.append(BleLogEntry(time: Date(), level: level, message: message))
+        if logs.count > 250 {
+            logs.removeFirst(logs.count - 250)
+        }
+    }
+
+    func clearLogs() {
+        logs.removeAll()
+    }
+
+    // MARK: - Scanning & Connection
+
+    func startScanning() {
+        guard central.state == .poweredOn else {
+            log("蓝牙未就绪，请检查系统蓝牙开关", level: .warn)
+            return
+        }
+        discoveredDevices.removeAll()
+        if !phase.isConnected {
+            phase = .scanning
+        }
+        central.scanForPeripherals(withServices: [serviceUUID], options: [
+            CBCentralManagerScanOptionAllowDuplicatesKey: true
+        ])
+        log("开始扫描 Traceveil (NUS) 设备…")
+    }
+
+    func stopScanning() {
+        if central.isScanning {
+            central.stopScan()
+        }
+        if case .scanning = phase {
+            phase = .disconnected
+        }
+    }
+
+    func connect(to tracker: DiscoveredTracker) {
+        guard let peripheral = peripheralsById[tracker.id] else {
+            log("找不到外设实例，请重新扫描", level: .warn)
+            return
+        }
+        connectPeripheral(peripheral, displayName: tracker.name)
+    }
+
+    func reconnectLastDevice() {
+        guard central.state == .poweredOn else {
+            log("蓝牙未就绪", level: .warn)
+            return
+        }
+        guard let uuidStr = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
+              let uuid = UUID(uuidString: uuidStr) else {
+            startScanning()
+            return
+        }
+        let retrieved = central.retrievePeripherals(withIdentifiers: [uuid])
+        if let peripheral = retrieved.first {
+            let name = peripheral.name ?? lastDeviceName ?? "Traceveil"
+            peripheralsById[peripheral.identifier] = peripheral
+            connectPeripheral(peripheral, displayName: name)
+        } else {
+            startScanning()
+        }
+    }
+
+    private func connectPeripheral(_ peripheral: CBPeripheral, displayName: String) {
+        stopScanning()
+        disconnectInternal(reason: "切换连接", userInitiated: true)
+        activePeripheral = peripheral
+        peripheral.delegate = self
+        phase = .connecting(displayName)
+        log("正在连接 \(displayName)…")
+        central.connect(peripheral, options: nil)
+    }
+
+    func disconnect() {
+        disconnectInternal(reason: "用户主动断开", userInitiated: true)
+    }
+
+    private func disconnectInternal(reason: String, userInitiated: Bool) {
+        handshakeTask?.cancel()
+        handshakeTask = nil
+
+        if let p = activePeripheral, p.state == .connected || p.state == .connecting {
+            central.cancelPeripheralConnection(p)
+        }
+        resetTransportState(reason: reason)
+        if userInitiated {
+            phase = .disconnected
+        }
+    }
+
+    private func resetTransportState(reason: String) {
+        let err = BleMuxError.disconnected
+        activePeripheral = nil
+        txChar = nil
+        rxChar = nil
+        helloInfo = nil
+        telemetryStatus = nil
+        maxPayload = 20
+        telemSysInfoFrags.removeAll()
+        nmeaByteBuffer.removeAll()
+        activeDownloadProgress = nil
+        activeUploadProgress = nil
+
+        let waiters = writeReadyWaiters
+        writeReadyWaiters.removeAll()
+        for w in waiters { w.resume(throwing: err) }
+
+        for (_, p) in pendingRpc {
+            p.timeoutTask?.cancel()
+            p.continuation?.resume(throwing: err)
+            p.continuation = nil
+        }
+        pendingRpc.removeAll()
+
+        if let dl = activeDownload {
+            activeDownload = nil
+            dl.watchdog?.cancel()
+            dl.openCont?.resume(throwing: err)
+            dl.openCont = nil
+            dl.doneCont?.resume(throwing: err)
+            dl.doneCont = nil
+        }
+
+        if let up = activeUpload {
+            activeUpload = nil
+            up.startTimeout?.cancel()
+            up.finishTimeout?.cancel()
+            up.error = err
+            let cw = up.creditWaiters
+            up.creditWaiters.removeAll()
+            for w in cw { w.resume(throwing: err) }
+            up.startCont?.resume(throwing: err)
+            up.startCont = nil
+            up.finishCont?.resume(throwing: err)
+            up.finishCont = nil
+        }
+
+        if phase.isConnected {
+            log("连接已断开: \(reason)", level: .warn)
+        }
+        phase = .disconnected
+    }
+
+    // MARK: - Sequence Allocation & Raw GATT Write
+
+    private func allocSeq() -> UInt8 {
+        let s = nextRpcSeq
+        nextRpcSeq = nextRpcSeq == 255 ? 1 : (nextRpcSeq + 1)
+        return s
+    }
+
+    private func allocXferId() -> UInt8 {
+        let id = nextXferId
+        nextXferId = nextXferId == 255 ? 1 : (nextXferId + 1)
+        return id
+    }
+
+    private func rawWrite(_ frame: Data) async throws {
+        guard let p = activePeripheral, let tx = txChar, p.state == .connected else {
+            throw BleMuxError.disconnected
+        }
+        while !p.canSendWriteWithoutResponse {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                self.writeReadyWaiters.append(cont)
+            }
+            guard let p2 = activePeripheral, p2.state == .connected else {
+                throw BleMuxError.disconnected
+            }
+        }
+        p.writeValue(frame, for: tx, type: .withoutResponse)
+    }
+
+    // MARK: - RPC Channel
+
+    func rpc(_ op: RpcOp, payload: Data = Data(), timeoutSeconds: TimeInterval = 5.0) async throws -> Data {
+        guard activePeripheral?.state == .connected, txChar != nil else {
+            throw BleMuxError.disconnected
+        }
+        let seq = allocSeq()
+        let frames = BleMuxCodec.encodeRpcFrames(op: op, seq: seq, payload: payload, maxPayload: maxPayload)
+
+        return try await withCheckedThrowingContinuation { cont in
+            let pending = PendingRpc(op: op.rawValue, continuation: cont)
+            pending.timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                if let removed = self.pendingRpc.removeValue(forKey: seq) {
+                    removed.continuation?.resume(throwing: BleMuxError.timeout("RPC 0x\(String(format: "%02X", op.rawValue))"))
+                    removed.continuation = nil
+                }
+            }
+            self.pendingRpc[seq] = pending
+
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    for f in frames {
+                        try await self.rawWrite(f)
+                    }
+                } catch {
+                    if let removed = self.pendingRpc.removeValue(forKey: seq) {
+                        removed.timeoutTask?.cancel()
+                        removed.continuation?.resume(throwing: error)
+                        removed.continuation = nil
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Public Device APIs
+
+    func hello() async throws -> HelloInfo {
+        let rsp = try await rpc(.hello, payload: Data([BleConstants.protoVersion]))
+        let info = try BleMuxCodec.parseHelloPayload(rsp)
+        let cbMax = activePeripheral?.maximumWriteValueLength(for: .withoutResponse) ?? BleConstants.maxGattPayload
+        maxPayload = max(20, min(Int(info.maxPayload), min(BleConstants.maxGattPayload, cbMax)))
+        helloInfo = info
+        return info
+    }
+
+    @discardableResult
+    func setTelemetry(sysinfoIntervalDs: UInt8 = 10, nmeaMask: UInt8 = BleConstants.NmeaMask.default, nmeaWakeS: UInt16 = 0) async throws -> TelemetryStatus {
+        let cfg = TelemetryConfig(sysinfoIntervalDs: sysinfoIntervalDs, nmeaMask: nmeaMask, nmeaWakeS: nmeaWakeS)
+        let rsp = try await rpc(.setTelemetry, payload: BleMuxCodec.encodeTelemetryPayload(cfg))
+        let status = try BleMuxCodec.parseTelemetryStatus(rsp)
+        telemetryStatus = status
+        return status
+    }
+
+    func fetchSysInfo() async throws -> SysInfo {
+        let rsp = try await rpc(.getSysInfo)
+        let info = try BleMuxCodec.parseSysInfoPayload(rsp)
+        sysInfo = info
+        lastSysInfoAt = Date()
+        return info
+    }
+
+    func triggerGpsWakeup() async throws {
+        _ = try await rpc(.gpsWakeup)
+        log("已发送 GPS 唤醒指令", level: .ok)
+    }
+
+    func setGpsKeepAlive(minutes: UInt16) async throws {
+        var payload = Data(capacity: 2)
+        payload.appendUInt16LE(minutes)
+        _ = try await rpc(.gpsKeepAlive, payload: payload)
+        log(minutes == 0 ? "已取消 GPS Keep-Alive" : "已设置 GPS Keep-Alive: \(minutes) 分钟", level: .ok)
+    }
+
+    func listDirectory(path: String = "/") async throws -> [DeviceFileEntry] {
+        let payload = path == "/" ? Data() : Data(path.utf8)
+        let rsp = try await rpc(.listDir, payload: payload, timeoutSeconds: 10.0)
+        return BleMuxCodec.parseDirEntries(rsp, dirPath: path)
+    }
+
+    func deleteFile(path: String) async throws {
+        _ = try await rpc(.deleteFile, payload: Data(path.utf8))
+        log("已删除设备文件: \(path)", level: .ok)
+    }
+
+    func getAgnssInfo() async throws -> AgnssInfo {
+        let rsp = try await rpc(.getAgnssInfo)
+        return try BleMuxCodec.parseAgnssInfoPayload(rsp)
+    }
+
+    func getFindMyStatus() async throws -> Bool {
+        let rsp = try await rpc(.getFindMyStatus)
+        return !rsp.isEmpty && rsp[rsp.startIndex] != 0
+    }
+
+    func readFindMyKeys() async throws -> FindMyKeyBundle? {
+        let rsp = try await rpc(.readFindMyKeys)
+        return FindMyKeyCodec.unpack(rsp)
+    }
+
+    func writeFindMyKeys(_ bundle: FindMyKeyBundle) async throws {
+        _ = try await rpc(.writeFindMyKeys, payload: bundle.packed)
+        log("Find My 68 字节密钥已写入设备", level: .ok)
+    }
+
+    // MARK: - Bulk File Download (CH_BULK_DOWN)
+
+    func downloadFile(path: String, preferCompressed: Bool? = nil) async throws -> Data {
+        guard phase.isConnected else { throw BleMuxError.disconnected }
+        guard activeDownload == nil else { throw BleMuxError.busy("已有下载任务在进行中") }
+
+        let useCompressed = preferCompressed ?? (helloInfo?.capabilities.contains(.gpsl0Dl) ?? false)
+        let xferId = allocXferId()
+        let filename = (path as NSString).lastPathComponent
+        let dl = ActiveDownload(xferId: xferId, filename: filename, startOffset: 0)
+        activeDownload = dl
+        activeDownloadProgress = TransferProgress(label: filename, bytesDone: 0, bytesTotal: 0, bytesPerSec: 0)
+
+        func armWatchdog(timeoutSec: TimeInterval) {
+            dl.watchdog?.cancel()
+            dl.watchdog = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.activeDownload === dl else { return }
+                self.activeDownload = nil
+                self.activeDownloadProgress = nil
+                let err = BleMuxError.timeout("文件下载流超时")
+                Task { try? await self.rawWrite(BleMuxCodec.encodeFrame(channel: .bulkDown, op: BulkDownOp.abort.rawValue, seq: xferId)) }
+                dl.openCont?.resume(throwing: err)
+                dl.openCont = nil
+                dl.doneCont?.resume(throwing: err)
+                dl.doneCont = nil
+            }
+        }
+
+        armWatchdog(timeoutSec: 20.0)
+
+        do {
+            let openPayload = BleMuxCodec.encodeDownOpenPayload(
+                path: path,
+                preferCompressed: useCompressed,
+                startOffset: 0,
+                initialCredit: BleConstants.defaultDownCreditBytes
+            )
+            let openFrame = BleMuxCodec.encodeFrame(channel: .bulkDown, op: BulkDownOp.open.rawValue, seq: xferId, payload: openPayload)
+
+            let (totalSize, _) = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(UInt32, UInt8), Error>) in
+                dl.openCont = cont
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try await self.rawWrite(openFrame)
+                    } catch {
+                        if self.activeDownload === dl {
+                            self.activeDownload = nil
+                            self.activeDownloadProgress = nil
+                            dl.watchdog?.cancel()
+                        }
+                        dl.openCont?.resume(throwing: error)
+                        dl.openCont = nil
+                    }
+                }
+            }
+
+            armWatchdog(timeoutSec: 8.0)
+            log("开始下载 \(filename) (\(ByteCountFormatter.string(fromByteCount: Int64(totalSize), countStyle: .file)))")
+
+            let data = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                if dl.expectedOffset >= dl.totalSize && !dl.chunks.isEmpty && self.activeDownload !== dl {
+                    cont.resume(returning: dl.chunks.reduce(into: Data()) { $0.append($1) })
+                    return
+                }
+                dl.doneCont = cont
+            }
+            activeDownloadProgress = nil
+            return data
+        } catch {
+            if activeDownload === dl {
+                activeDownload = nil
+                dl.watchdog?.cancel()
+            }
+            activeDownloadProgress = nil
+            throw error
+        }
+    }
+
+    func abortDownload() async {
+        guard let dl = activeDownload else { return }
+        let frame = BleMuxCodec.encodeFrame(channel: .bulkDown, op: BulkDownOp.abort.rawValue, seq: dl.xferId)
+        try? await rawWrite(frame)
+        activeDownload = nil
+        activeDownloadProgress = nil
+        dl.watchdog?.cancel()
+        dl.openCont?.resume(throwing: BleMuxError.aborted)
+        dl.openCont = nil
+        dl.doneCont?.resume(throwing: BleMuxError.aborted)
+        dl.doneCont = nil
+        log("已中止下载", level: .warn)
+    }
+
+    // MARK: - Bulk EPO Upload (CH_BULK_UP)
+
+    func uploadEpo(_ prepared: PreparedEpoUpload) async throws {
+        guard phase.isConnected else { throw BleMuxError.disconnected }
+        guard activeUpload == nil else { throw BleMuxError.busy("已有上传任务在进行中") }
+
+        let canEpoc = helloInfo?.capabilities.contains(.epocV1) ?? false
+        let wireData: Data
+        let compressed: Bool
+        if canEpoc {
+            wireData = try EpoCodec.compressToEpocV1(rawRecords: prepared.rawPayload)
+            compressed = true
+            let ratio = Int((Double(wireData.count) / Double(prepared.rawPayload.count)) * 100)
+            log("EPOC v1 压缩完成: \(prepared.rawPayload.count)B → \(wireData.count)B (\(ratio)%)")
+        } else {
+            wireData = prepared.rawPayload
+            compressed = false
+        }
+
+        let xferId = allocXferId()
+        let up = ActiveUpload(xferId: xferId)
+        activeUpload = up
+        let startedAt = Date()
+        activeUploadProgress = TransferProgress(label: "A-GNSS EPO (\(prepared.profile.rawValue))", bytesDone: 0, bytesTotal: wireData.count, bytesPerSec: 0)
+
+        func waitForCredit(_ needed: Int) async throws {
+            while up.credit < needed {
+                if let err = up.error { throw err }
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    up.creditWaiters.append(cont)
+                }
+            }
+            if let err = up.error { throw err }
+        }
+
+        do {
+            let startPayload = BleMuxCodec.encodeUpStartPayload(
+                profileCode: prepared.profile.profileCode,
+                totalBytes: UInt32(prepared.rawPayload.count),
+                compressed: compressed,
+                refUtcSec: prepared.refUtcSec,
+                refLat: prepared.refLat,
+                refLon: prepared.refLon,
+                refAltM: prepared.refAltM
+            )
+            let startFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.start.rawValue, seq: xferId, payload: startPayload)
+
+            let startMeta = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(UInt32, UInt16, Bool), Error>) in
+                up.startCont = cont
+                up.startTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard !Task.isCancelled, let self, self.activeUpload === up else { return }
+                    self.activeUpload = nil
+                    up.startCont?.resume(throwing: BleMuxError.timeout("UP_START"))
+                    up.startCont = nil
+                }
+                Task { [weak self] in
+                    do { try await self?.rawWrite(startFrame) } catch {
+                        up.startTimeout?.cancel()
+                        if self?.activeUpload === up { self?.activeUpload = nil }
+                        up.startCont?.resume(throwing: error)
+                        up.startCont = nil
+                    }
+                }
+            }
+
+            let maxChunk = max(16, min(Int(startMeta.1), maxPayload - 7))
+            var wireOffset = 0
+            while wireOffset < wireData.count {
+                let sliceLen = min(maxChunk, wireData.count - wireOffset)
+                try await waitForCredit(sliceLen)
+                let slice = wireData.subdata(in: wireOffset..<(wireOffset + sliceLen))
+                let dataFrame = BleMuxCodec.encodeFrame(
+                    channel: .bulkUp,
+                    op: BulkUpOp.data.rawValue,
+                    seq: xferId,
+                    payload: BleMuxCodec.encodeUpDataPayload(offset: UInt32(wireOffset), chunk: slice)
+                )
+                try await rawWrite(dataFrame)
+                up.credit -= sliceLen
+                wireOffset += sliceLen
+
+                let dt = max(0.05, Date().timeIntervalSince(startedAt))
+                activeUploadProgress = TransferProgress(
+                    label: "A-GNSS EPO (\(prepared.profile.rawValue))",
+                    bytesDone: wireOffset,
+                    bytesTotal: wireData.count,
+                    bytesPerSec: Double(wireOffset) / dt
+                )
+            }
+
+            let finFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.finish.rawValue, seq: xferId)
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                up.finishCont = cont
+                up.finishTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard !Task.isCancelled, let self, self.activeUpload === up else { return }
+                    self.activeUpload = nil
+                    up.finishCont?.resume(throwing: BleMuxError.timeout("UP_FINISH"))
+                    up.finishCont = nil
+                }
+                Task { [weak self] in
+                    do { try await self?.rawWrite(finFrame) } catch {
+                        up.finishTimeout?.cancel()
+                        if self?.activeUpload === up { self?.activeUpload = nil }
+                        up.finishCont?.resume(throwing: error)
+                        up.finishCont = nil
+                    }
+                }
+            }
+
+            activeUploadProgress = nil
+            log("EPO 星历传输完成 (\(prepared.recordCount) 条记录)，等待模块写入验证", level: .ok)
+        } catch {
+            if activeUpload === up {
+                activeUpload = nil
+                if phase.isConnected {
+                    let abortFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.abort.rawValue, seq: xferId)
+                    try? await rawWrite(abortFrame)
+                }
+            }
+            activeUploadProgress = nil
+            throw error
+        }
+    }
+
+    // MARK: - Inbound Notification Dispatch
+
+    private func handleNotification(_ data: Data) {
+        guard let frame = BleMuxCodec.decodeFrame(data) else { return }
+        switch frame.channel {
+        case .telem:
+            handleTelemFrame(frame)
+        case .rpc:
+            handleRpcFrame(frame)
+        case .bulkDown:
+            handleBulkDownFrame(frame)
+        case .bulkUp:
+            handleBulkUpFrame(frame)
+        }
+    }
+
+    private func handleTelemFrame(_ frame: DecodedMuxFrame) {
+        if frame.op == TelemOp.sysInfo.rawValue {
+            telemSysInfoFrags.append(frame.payload)
+            if frame.flags.contains(.more) {
+                if telemSysInfoFrags.count > 16 { telemSysInfoFrags.removeAll() }
+                return
+            }
+            let full = telemSysInfoFrags.reduce(into: Data()) { $0.append($1) }
+            telemSysInfoFrags.removeAll()
+            do {
+                let info = try BleMuxCodec.parseSysInfoPayload(full)
+                sysInfo = info
+                lastSysInfoAt = Date()
+            } catch {
+                log("SysInfo 解析失败 (\(full.count)B): \(error.localizedDescription)", level: .warn)
+            }
+        } else if frame.op == TelemOp.nmea.rawValue {
+            // Split on raw 0x0A byte (LF) — NOT Swift String.firstIndex(of: "\n"),
+            // because "\r\n" is a single Unicode grapheme cluster in Swift String!
+            nmeaByteBuffer.append(frame.payload)
+            while let nlIdx = nmeaByteBuffer.firstIndex(of: 0x0A) {
+                var lineBytes = nmeaByteBuffer.subdata(in: nmeaByteBuffer.startIndex..<nlIdx)
+                nmeaByteBuffer.removeSubrange(nmeaByteBuffer.startIndex...nlIdx)
+                if lineBytes.last == 0x0D {
+                    lineBytes.removeLast()
+                }
+                if let rawLine = String(data: lineBytes, encoding: .utf8), rawLine.hasPrefix("$") {
+                    skyModel.feed(line: rawLine)
+                }
+            }
+            if nmeaByteBuffer.count > 1024 {
+                nmeaByteBuffer.removeAll()
+            }
+        }
+    }
+
+    private func handleRpcFrame(_ frame: DecodedMuxFrame) {
+        guard let pending = pendingRpc[frame.seq] else { return }
+        if frame.flags.contains(.err) {
+            pendingRpc.removeValue(forKey: frame.seq)
+            pending.timeoutTask?.cancel()
+            let code = frame.payload.first ?? 0
+            pending.continuation?.resume(throwing: BleMuxError.rpcFailed(op: frame.op, code: code))
+            pending.continuation = nil
+            return
+        }
+
+        pending.fragments.append(frame.payload)
+        if frame.flags.contains(.more) { return }
+
+        pendingRpc.removeValue(forKey: frame.seq)
+        pending.timeoutTask?.cancel()
+        let full = pending.fragments.reduce(into: Data()) { $0.append($1) }
+        pending.continuation?.resume(returning: full)
+        pending.continuation = nil
+    }
+
+    private func handleBulkDownFrame(_ frame: DecodedMuxFrame) {
+        guard let dl = activeDownload, frame.seq == dl.xferId else { return }
+
+        if frame.op == BulkDownOp.open.rawValue, frame.flags.contains(.resp) {
+            if frame.flags.contains(.err) {
+                let code = frame.payload.first ?? 0
+                let err = BleMuxError.rpcFailed(op: frame.op, code: code)
+                activeDownload = nil
+                activeDownloadProgress = nil
+                dl.watchdog?.cancel()
+                dl.openCont?.resume(throwing: err)
+                dl.openCont = nil
+                dl.doneCont?.resume(throwing: err)
+                dl.doneCont = nil
+                return
+            }
+            do {
+                let meta = try BleMuxCodec.parseDownOpenResp(frame.payload)
+                dl.totalSize = meta.totalSize
+                dl.opened = true
+                activeDownloadProgress = TransferProgress(label: dl.filename, bytesDone: 0, bytesTotal: Int(meta.totalSize), bytesPerSec: 0)
+                dl.openCont?.resume(returning: meta)
+                dl.openCont = nil
+            } catch {
+                activeDownload = nil
+                activeDownloadProgress = nil
+                dl.watchdog?.cancel()
+                dl.openCont?.resume(throwing: error)
+                dl.openCont = nil
+                dl.doneCont?.resume(throwing: error)
+                dl.doneCont = nil
+            }
+            return
+        }
+
+        if frame.op == BulkDownOp.abort.rawValue, frame.flags.contains(.resp) {
+            activeDownload = nil
+            activeDownloadProgress = nil
+            dl.watchdog?.cancel()
+            dl.openCont?.resume(throwing: BleMuxError.aborted)
+            dl.openCont = nil
+            dl.doneCont?.resume(throwing: BleMuxError.aborted)
+            dl.doneCont = nil
+            return
+        }
+
+        if frame.op == BulkDownOp.data.rawValue {
+            // Refresh 8s data watchdog
+            dl.watchdog?.cancel()
+            dl.watchdog = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard !Task.isCancelled, let self, self.activeDownload === dl else { return }
+                self.activeDownload = nil
+                self.activeDownloadProgress = nil
+                dl.doneCont?.resume(throwing: BleMuxError.timeout("下载中断"))
+                dl.doneCont = nil
+            }
+
+            if frame.flags.contains(.err) {
+                let code = frame.payload.first ?? 0
+                activeDownload = nil
+                activeDownloadProgress = nil
+                dl.watchdog?.cancel()
+                dl.doneCont?.resume(throwing: BleMuxError.rpcFailed(op: frame.op, code: code))
+                dl.doneCont = nil
+                return
+            }
+
+            guard let parsed = BleMuxCodec.parseDownDataPayload(frame.payload) else { return }
+            if parsed.offset != dl.expectedOffset {
+                let err = BleMuxError.offsetMismatch(expected: dl.expectedOffset, got: parsed.offset)
+                activeDownload = nil
+                activeDownloadProgress = nil
+                dl.watchdog?.cancel()
+                Task { try? await self.rawWrite(BleMuxCodec.encodeFrame(channel: .bulkDown, op: BulkDownOp.abort.rawValue, seq: dl.xferId)) }
+                dl.doneCont?.resume(throwing: err)
+                dl.doneCont = nil
+                return
+            }
+
+            if !parsed.data.isEmpty {
+                dl.chunks.append(parsed.data)
+                dl.expectedOffset += UInt32(parsed.data.count)
+                dl.bytesSinceCredit += UInt32(parsed.data.count)
+                let dt = max(0.05, Date().timeIntervalSince(dl.startedAt))
+                activeDownloadProgress = TransferProgress(
+                    label: dl.filename,
+                    bytesDone: Int(dl.expectedOffset),
+                    bytesTotal: Int(dl.totalSize),
+                    bytesPerSec: Double(dl.expectedOffset) / dt
+                )
+            }
+
+            if frame.flags.contains(.fin) {
+                activeDownload = nil
+                activeDownloadProgress = nil
+                dl.watchdog?.cancel()
+                let full = dl.chunks.reduce(into: Data()) { $0.append($1) }
+                dl.doneCont?.resume(returning: full)
+                dl.doneCont = nil
+                return
+            }
+
+            if dl.bytesSinceCredit >= BleConstants.downCreditRefillThreshold {
+                let grant = dl.bytesSinceCredit
+                dl.bytesSinceCredit = 0
+                let creditFrame = BleMuxCodec.encodeFrame(
+                    channel: .bulkDown,
+                    op: BulkDownOp.credit.rawValue,
+                    seq: dl.xferId,
+                    payload: BleMuxCodec.encodeDownCreditPayload(addBytes: grant)
+                )
+                Task { try? await self.rawWrite(creditFrame) }
+            }
+        }
+    }
+
+    private func handleBulkUpFrame(_ frame: DecodedMuxFrame) {
+        guard let up = activeUpload, frame.seq == up.xferId else { return }
+
+        func wakeCreditWaiters(error: Error? = nil) {
+            let list = up.creditWaiters
+            up.creditWaiters.removeAll()
+            for w in list {
+                if let err = error { w.resume(throwing: err) }
+                else { w.resume() }
+            }
+        }
+
+        if frame.op == BulkUpOp.start.rawValue, frame.flags.contains(.resp), let cont = up.startCont {
+            up.startCont = nil
+            up.startTimeout?.cancel()
+            if frame.flags.contains(.err) {
+                let code = frame.payload.first ?? 0
+                activeUpload = nil
+                cont.resume(throwing: BleMuxError.rpcFailed(op: frame.op, code: code))
+                return
+            }
+            do {
+                let meta = try BleMuxCodec.parseUpStartResp(frame.payload)
+                up.credit = Int(meta.initialCredit)
+                cont.resume(returning: meta)
+            } catch {
+                activeUpload = nil
+                cont.resume(throwing: error)
+            }
+            return
+        }
+
+        if frame.op == BulkUpOp.credit.rawValue {
+            if frame.flags.contains(.err) {
+                let code = frame.payload.first ?? 0
+                let err = BleMuxError.rpcFailed(op: frame.op, code: code)
+                up.error = err
+                wakeCreditWaiters(error: err)
+                return
+            }
+            if let parsed = BleMuxCodec.parseUpCreditPayload(frame.payload) {
+                up.ackedOffset = parsed.ackedOffset
+                up.credit += Int(parsed.addCredit)
+                wakeCreditWaiters()
+            }
+            return
+        }
+
+        if frame.op == BulkUpOp.finish.rawValue, frame.flags.contains(.resp), let cont = up.finishCont {
+            up.finishCont = nil
+            up.finishTimeout?.cancel()
+            activeUpload = nil
+            if frame.flags.contains(.err) {
+                let code = frame.payload.first ?? 0
+                cont.resume(throwing: BleMuxError.rpcFailed(op: frame.op, code: code))
+            } else {
+                cont.resume()
+            }
+        }
+    }
+
+    // MARK: - Post-Discovery Handshake
+
+    private func beginMuxHandshake(deviceName: String, peripheralId: UUID) {
+        phase = .handshaking(deviceName)
+        handshakeTask?.cancel()
+        handshakeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let info = try await self.hello()
+                self.log("Mux v\(info.protoVersion) 就绪 · MTU=\(info.attMtu) · payload=\(self.maxPayload)B · \(info.capabilities.labels.joined(separator: ", "))", level: .ok)
+                do {
+                    let st = try await self.setTelemetry(
+                        sysinfoIntervalDs: 10,
+                        nmeaMask: BleConstants.NmeaMask.default,
+                        nmeaWakeS: 0
+                    )
+                    self.log("遥测已就绪 · SysInfo \(Double(st.sysinfoIntervalDs) / 10.0)s · NMEA 0x\(String(format: "%02X", st.nmeaMask))", level: .ok)
+                } catch {
+                    self.log("开启默认遥测失败: \(error.localizedDescription)", level: .warn)
+                }
+
+                UserDefaults.standard.set(peripheralId.uuidString, forKey: Self.lastPeripheralKey)
+                UserDefaults.standard.set(deviceName, forKey: Self.lastPeripheralNameKey)
+                self.phase = .connected(deviceName)
+            } catch {
+                self.log("握手失败: \(error.localizedDescription)", level: .error)
+                self.disconnectInternal(reason: error.localizedDescription, userInitiated: false)
+            }
+        }
+    }
+}
+
+// MARK: - CBCentralManagerDelegate & CBPeripheralDelegate
+
+extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        Task { @MainActor in
+            self.bluetoothState = central.state
+            if central.state == .poweredOn {
+                self.log("CoreBluetooth 已就绪")
+                if self.autoReconnect && self.hasRememberedDevice && self.phase == .disconnected {
+                    self.reconnectLastDevice()
+                }
+            } else if central.state == .poweredOff {
+                self.resetTransportState(reason: "系统蓝牙已关闭")
+            }
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            ?? peripheral.name
+            ?? "Traceveil-\(peripheral.identifier.uuidString.prefix(4))"
+        let rssiVal = RSSI.intValue == 127 ? -99 : RSSI.intValue
+
+        Task { @MainActor in
+            self.peripheralsById[peripheral.identifier] = peripheral
+            let item = DiscoveredTracker(id: peripheral.identifier, name: name, rssi: rssiVal, lastSeen: Date())
+            if let idx = self.discoveredDevices.firstIndex(where: { $0.id == item.id }) {
+                self.discoveredDevices[idx] = item
+            } else {
+                self.discoveredDevices.append(item)
+            }
+            self.discoveredDevices.sort { $0.rssi > $1.rssi }
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        Task { @MainActor in
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            self.log("GATT 已连接，正在发现 NUS 服务…")
+            peripheral.discoverServices([self.serviceUUID])
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        let msg = error?.localizedDescription ?? "未知连接错误"
+        Task { @MainActor in
+            self.log("连接失败: \(msg)", level: .error)
+            self.resetTransportState(reason: msg)
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        let msg = error?.localizedDescription ?? "远端断开"
+        Task { @MainActor in
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            self.resetTransportState(reason: msg)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        Task { @MainActor in
+            if let error {
+                self.log("服务发现失败: \(error.localizedDescription)", level: .error)
+                self.disconnectInternal(reason: error.localizedDescription, userInitiated: false)
+                return
+            }
+            guard let svc = peripheral.services?.first(where: { $0.uuid == self.serviceUUID }) else {
+                self.log("未找到 Nordic UART Service", level: .error)
+                self.disconnectInternal(reason: "无 NUS 服务", userInitiated: false)
+                return
+            }
+            peripheral.discoverCharacteristics([self.txUUID, self.rxUUID], for: svc)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        Task { @MainActor in
+            if let error {
+                self.log("特征发现失败: \(error.localizedDescription)", level: .error)
+                self.disconnectInternal(reason: error.localizedDescription, userInitiated: false)
+                return
+            }
+            guard let chars = service.characteristics else { return }
+            for ch in chars {
+                if ch.uuid == self.txUUID { self.txChar = ch }
+                if ch.uuid == self.rxUUID { self.rxChar = ch }
+            }
+            guard let rx = self.rxChar, self.txChar != nil else {
+                self.log("NUS TX/RX 特征不完整", level: .error)
+                self.disconnectInternal(reason: "NUS 特征不完整", userInitiated: false)
+                return
+            }
+            peripheral.setNotifyValue(true, for: rx)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        Task { @MainActor in
+            if let error {
+                self.log("开启 RX 通知失败: \(error.localizedDescription)", level: .error)
+                self.disconnectInternal(reason: error.localizedDescription, userInitiated: false)
+                return
+            }
+            guard characteristic.uuid == self.rxUUID, characteristic.isNotifying else { return }
+            let name = peripheral.name ?? self.lastDeviceName ?? "Traceveil"
+            self.beginMuxHandshake(deviceName: name, peripheralId: peripheral.identifier)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, let value = characteristic.value else { return }
+        Task { @MainActor in
+            self.handleNotification(value)
+        }
+    }
+
+    nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        Task { @MainActor in
+            let waiters = self.writeReadyWaiters
+            self.writeReadyWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
+    }
+}

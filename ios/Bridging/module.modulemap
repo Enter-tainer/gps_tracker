@@ -1,0 +1,4 @@
+module Gpsl0FFI {
+    header "gpsl0_ffi.h"
+    export *
+}

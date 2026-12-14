@@ -1,0 +1,11 @@
+[package]
+name = "gpsl0-ffi"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "gpsl0_ffi"
+crate-type = ["staticlib"]
+
+[dependencies]
+gpsl0-core = { path = "../gpsl0-core" }
