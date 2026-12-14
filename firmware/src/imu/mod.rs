@@ -231,8 +231,9 @@ mod v2_imu {
 
         loop {
             if is_gps_sleeping() {
-                // Switch LIS2DW12 to 25 Hz LP1 (Wake-up + Free-fall, no double-tap) and drop TWIM0
-                // completely + Errata 89 power-cycle so TWIM0 draws 0 uA during sleep.
+                // Switch LIS2DW12 to 50 Hz LP2 (14-bit, hardware INT1 Wake-up + Free-fall) with
+                // locked static gravity offset (`USR_OFF_ON_WU`), then drop TWIM0 completely +
+                // Errata 89 power-cycle so TWIM0 draws 0 uA while MCU sleeps on WFI.
                 {
                     let twi = twim::Twim::new(
                         twi_p.reborrow(),
@@ -243,15 +244,42 @@ mod v2_imu {
                         &mut tx_buf,
                     );
                     let mut dev = Lis2dw12::new(twi, addr);
-                    if let Err(e) = dev.configure_sleep_interrupts().await {
-                        defmt::warn!("LIS2DW12 sleep cfg error: {:?}", defmt::Debug2Format(&e));
+                    // Average 4 quick samples from active 400 Hz mode for a clean resting gravity baseline.
+                    let mut sum = [0.0f32; 3];
+                    let mut n_ok = 0u8;
+                    for _ in 0..4 {
+                        if let Ok(s) = dev.read_accel_g().await {
+                            sum[0] += s.x_g;
+                            sum[1] += s.y_g;
+                            sum[2] += s.z_g;
+                            n_ok += 1;
+                        }
+                        Timer::after_millis(3).await;
                     }
-                    // Wait ~450 ms (> 11 samples at 25 Hz) so the HPF step response settles
-                    // after switching 400 Hz LPF -> 25 Hz HPF, then clear latches and arm INT1.
-                    Timer::after_millis(450).await;
+                    let baseline = if n_ok > 0 {
+                        let inv = 1.0 / (n_ok as f32);
+                        Some(lis2dw12::AccelSample {
+                            x_g: sum[0] * inv,
+                            y_g: sum[1] * inv,
+                            z_g: sum[2] * inv,
+                        })
+                    } else {
+                        None
+                    };
+                    let used_offset = match dev.configure_sleep_interrupts_with_baseline(baseline).await {
+                        Ok(flag) => flag,
+                        Err(e) => {
+                            defmt::warn!("LIS2DW12 sleep cfg error: {:?}", defmt::Debug2Format(&e));
+                            false
+                        }
+                    };
+                    // Wait for filter settling: ~100 ms (5 samples @ 50 Hz) in LPF+offset mode,
+                    // or ~300 ms if HPF fallback was used, then clear latches and arm INT1.
+                    Timer::after_millis(if used_offset { 100 } else { 300 }).await;
                     if let Ok(cleared) = dev.arm_sleep_int1().await {
                         defmt::debug!(
-                            "LIS2DW12 sleep armed: cleared=0x{:02x} int1_high={}",
+                            "LIS2DW12 sleep armed (50Hz LP2, static_ofs={}): cleared=0x{:02x} int1_high={}",
+                            used_offset,
                             cleared.raw_all_int_src,
                             int1.is_high()
                         );

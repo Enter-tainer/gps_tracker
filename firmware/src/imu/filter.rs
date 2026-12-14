@@ -27,10 +27,10 @@ pub struct MotionFilter {
 impl MotionFilter {
     pub const STILL_COUNT_THRESHOLD: u16 = 120; // ~6 s at 50 ms
     pub const MOVE_COUNT_THRESHOLD: u16 = 8;
-    pub const PLANAR_MOVE_COUNT_THRESHOLD: u16 = 20;
+    pub const PLANAR_MOVE_COUNT_THRESHOLD: u16 = 15;
     pub const STILL_ENTER_THRESHOLD_G: f32 = 0.040;
     pub const MOVE_EXIT_THRESHOLD_G: f32 = 0.080;
-    pub const PLANAR_MOVE_THRESHOLD_G: f32 = 0.032;
+    pub const PLANAR_MOVE_THRESHOLD_G: f32 = 0.025;
     pub const FREEFALL_THRESHOLD_G: f32 = 0.45;
     pub const FREEFALL_MIN_SAMPLES: u8 = 2;
     pub const FREEFALL_COOLDOWN_SAMPLES: u8 = 40; // ~2 s at 50 ms

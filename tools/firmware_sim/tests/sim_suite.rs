@@ -911,17 +911,27 @@ fn test_lis2dw12_mock_and_motion_filter() {
     let ctrl4 = pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap();
     assert_eq!(ctrl4, bits::INT1_FF | bits::INT1_TAP);
 
-    // Sleep mode must enable CTRL6.FDS (HPF) to strip static 1g gravity from Wake-up
-    // and route WU + FF (no double-tap) at 25 Hz LP1.
-    pollster::block_on(dev.configure_sleep_interrupts()).unwrap();
+    // Sleep mode must run at 50 Hz LP2 (14-bit), lock static gravity into X/Y/Z_OFS_USR
+    // with CTRL7.USR_OFF_ON_WU + USR_OFF_W (zero HPF attenuation on car start), set WK_THS=2
+    // (~62.5 mg), and keep INT1 masked until arm_sleep_int1().
+    let used_ofs = pollster::block_on(dev.configure_sleep_interrupts()).unwrap();
+    assert!(used_ofs);
     assert_eq!(
         pollster::block_on(dev.read_reg(reg::CTRL1)).unwrap(),
-        bits::ODR_25HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT
+        bits::ODR_50HZ | bits::MODE_LP | bits::LP_MODE_2_14BIT
     );
     assert_eq!(
         pollster::block_on(dev.read_reg(reg::CTRL6)).unwrap(),
-        bits::CTRL6_FDS
+        bits::CTRL6_LOW_NOISE
     );
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL7)).unwrap(),
+        bits::CTRL7_INTERRUPTS_ENABLE | bits::CTRL7_USR_OFF_ON_WU | bits::CTRL7_USR_OFF_W
+    );
+    assert_eq!(pollster::block_on(dev.read_reg(reg::WAKE_UP_THS)).unwrap(), 2);
+    // Mock gravity is (0, 0, +1.0g) -> Z_OFS_USR = round(1.0 / 0.015625) = 64
+    assert_eq!(pollster::block_on(dev.read_reg(reg::X_OFS_USR)).unwrap(), 0);
+    assert_eq!(pollster::block_on(dev.read_reg(reg::Z_OFS_USR)).unwrap() as i8, 64);
     assert_eq!(
         pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap(),
         0x00
@@ -930,6 +940,17 @@ fn test_lis2dw12_mock_and_motion_filter() {
     assert_eq!(
         pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap(),
         bits::INT1_WU | bits::INT1_FF
+    );
+    // Fallback without baseline must select ODR/20 HPF path instead of USR_OFF_ON_WU.
+    let used_ofs_none = pollster::block_on(dev.configure_sleep_interrupts_with_baseline(None)).unwrap();
+    assert!(!used_ofs_none);
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL6)).unwrap(),
+        bits::CTRL6_BW_FILT_ODR_20 | bits::CTRL6_FDS | bits::CTRL6_LOW_NOISE
+    );
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::CTRL7)).unwrap(),
+        bits::CTRL7_INTERRUPTS_ENABLE
     );
     // Restore active mode for remaining mock assertions below
     pollster::block_on(dev.configure_low_power_interrupts()).unwrap();
