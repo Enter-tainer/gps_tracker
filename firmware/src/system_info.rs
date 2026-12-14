@@ -1,5 +1,8 @@
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+
+use crate::gnss::nmea_stream::GnssDisplaySnapshot;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +78,44 @@ impl SystemInfo {
 
 pub static SYSTEM_INFO: Mutex<CriticalSectionRawMutex, SystemInfo> =
     Mutex::new(SystemInfo::new());
+
+/// Extra display-only GNSS diagnostics (kept separate from the 63-byte BLE `SystemInfo` wire format).
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayTelemetry {
+    pub epe_2d_m: Option<f32>,
+    pub epe_3d_m: Option<f32>,
+    pub sky: GnssDisplaySnapshot,
+}
+
+impl DisplayTelemetry {
+    pub const fn new() -> Self {
+        Self {
+            epe_2d_m: None,
+            epe_3d_m: None,
+            sky: GnssDisplaySnapshot::empty(),
+        }
+    }
+}
+
+pub static DISPLAY_TELEM: Mutex<CriticalSectionRawMutex, DisplayTelemetry> =
+    Mutex::new(DisplayTelemetry::new());
+
+static FLASH_USED_KB: AtomicU32 = AtomicU32::new(0);
+static FLASH_TOTAL_KB: AtomicU32 = AtomicU32::new(0);
+
+#[allow(dead_code)]
+pub fn set_flash_usage_kb(used_kb: u32, total_kb: u32) {
+    FLASH_USED_KB.store(used_kb, Ordering::Relaxed);
+    FLASH_TOTAL_KB.store(total_kb, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub fn flash_usage_kb() -> (u32, u32) {
+    (
+        FLASH_USED_KB.load(Ordering::Relaxed),
+        FLASH_TOTAL_KB.load(Ordering::Relaxed),
+    )
+}
 
 pub const SYSTEM_INFO_VERSION: u8 = 2;
 pub const SYSTEM_INFO_SERIALIZED_LEN: usize = 63;

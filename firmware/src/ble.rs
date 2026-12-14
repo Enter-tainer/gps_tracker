@@ -53,6 +53,11 @@ static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyA
     BlockingMutex::new(RefCell::new(None));
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FAST_ADV_REQUESTED: AtomicBool = AtomicBool::new(false);
+static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_connected() -> bool {
+    BLE_CONNECTED.load(Ordering::Relaxed)
+}
 
 // Kept in .bss so large protocol / download buffers never touch the task call stack.
 static PROTOCOL: Mutex<CriticalSectionRawMutex, ProtocolState> = Mutex::new(ProtocolState::new());
@@ -301,6 +306,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         defmt::info!("BLE client connected");
+        BLE_CONNECTED.store(true, Ordering::Release);
         let gatt_conn = match conn.with_attribute_server(server) {
             Ok(gc) => gc,
             Err(err) => {
@@ -487,6 +493,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 }
 
 async fn reset_connection_state() {
+    BLE_CONNECTED.store(false, Ordering::Release);
     RX_CHANNEL.clear();
     TX_CTRL_CH.clear();
     TX_BULK_CH.clear();

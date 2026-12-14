@@ -13,9 +13,10 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Instant, Timer};
 use embedded_graphics::image::{Image, ImageRaw};
 use embedded_graphics::mono_font::MonoTextStyle;
-use embedded_graphics::mono_font::ascii::FONT_6X9;
+use embedded_graphics::mono_font::ascii::{FONT_6X9, FONT_10X20};
 use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::{Circle, Line, PrimitiveStyle, Rectangle};
 use embedded_graphics::text::renderer::TextRenderer;
 use embedded_graphics::text::{Baseline, Text, TextStyleBuilder};
 use heapless::String;
@@ -119,13 +120,25 @@ const USB_ICON: [u8; 128] = [
 
 use crate::battery::estimate_battery_level;
 use crate::gnss as gps;
-use crate::system_info::{GpsState, SYSTEM_INFO, SystemInfo};
+use crate::system_info::{
+    DISPLAY_TELEM, DisplayTelemetry, GpsState, SYSTEM_INFO, SystemInfo, flash_usage_kb,
+};
 use crate::timezone::TzCache;
 
 const DISPLAY_UPDATE_INTERVAL_MS: u64 = 500;
 const DISPLAY_TIMEOUT_MS: u64 = 30_000;
 const SCREEN_WIDTH: i32 = 128;
-const LINE_HEIGHT: i32 = 9;
+const PAGE_COUNT: usize = 5;
+
+#[cfg(feature = "ble")]
+fn ble_is_connected() -> bool {
+    crate::ble::is_connected()
+}
+
+#[cfg(not(feature = "ble"))]
+fn ble_is_connected() -> bool {
+    false
+}
 
 #[cfg(feature = "board-v1")]
 type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
@@ -140,8 +153,22 @@ type Display<DI = DefaultDi> =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DisplayPage {
     Main,
+    Gnss,
+    Location,
     FindMy,
     Diag,
+}
+
+impl DisplayPage {
+    const fn index(self) -> usize {
+        match self {
+            DisplayPage::Main => 0,
+            DisplayPage::Gnss => 1,
+            DisplayPage::Location => 2,
+            DisplayPage::FindMy => 3,
+            DisplayPage::Diag => 4,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -579,7 +606,9 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
             }
 
             let next_page = match *current_page {
-                DisplayPage::Main => Some(DisplayPage::FindMy),
+                DisplayPage::Main => Some(DisplayPage::Gnss),
+                DisplayPage::Gnss => Some(DisplayPage::Location),
+                DisplayPage::Location => Some(DisplayPage::FindMy),
                 DisplayPage::FindMy => Some(DisplayPage::Diag),
                 DisplayPage::Diag => None,
             };
@@ -750,8 +779,15 @@ async fn render_current_page<DI: WriteOnlyDataCommand>(
     findmy_addr: Option<[u8; 6]>,
     findmy_time_anchor: &mut Option<DisplayTimeAnchor>,
 ) {
+    let telem = { *DISPLAY_TELEM.lock().await };
     match page {
-        DisplayPage::Main => render_main_page(display, text_style, text_settings, info, tz_cache),
+        DisplayPage::Main => {
+            render_main_page(display, text_style, text_settings, info, &telem, tz_cache)
+        }
+        DisplayPage::Gnss => render_gnss_page(display, text_style, text_settings, info, &telem),
+        DisplayPage::Location => {
+            render_location_page(display, text_style, text_settings, info, &telem)
+        }
         DisplayPage::FindMy => {
             let findmy_time = resolve_findmy_display_time(info, findmy_time_anchor);
             render_findmy_page(
@@ -759,12 +795,271 @@ async fn render_current_page<DI: WriteOnlyDataCommand>(
                 text_style,
                 text_settings,
                 info,
+                &telem,
+                tz_cache,
                 findmy_addr,
                 findmy_time,
             )
         }
-        DisplayPage::Diag => render_diag_page(display, text_style, text_settings, info),
+        DisplayPage::Diag => render_diag_page(display, text_style, text_settings, info, &telem),
     }
+}
+
+fn gps_badge_label(state: GpsState) -> (&'static str, bool) {
+    match state {
+        GpsState::S0Initializing => ("INIT", false),
+        GpsState::S1GpsSearchingFix => ("SRCH", false),
+        GpsState::S2IdleGpsOff => ("SLP", false),
+        GpsState::S3TrackingFixed => ("FIX", true),
+        GpsState::S4AnalyzingStillness => ("STL", false),
+        GpsState::S5AgnssProcessing => ("AGNS", false),
+    }
+}
+
+fn compass_dir(course: f32) -> &'static str {
+    if !course.is_finite() {
+        return "--";
+    }
+    let idx = ((((course % 360.0) + 360.0) % 360.0 + 22.5) / 45.0) as usize % 8;
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    DIRS[idx]
+}
+
+fn snr_bar_level(max_snr: u8) -> u8 {
+    if max_snr >= 40 {
+        4
+    } else if max_snr >= 34 {
+        3
+    } else if max_snr >= 27 {
+        2
+    } else if max_snr >= 18 {
+        1
+    } else {
+        0
+    }
+}
+
+fn draw_px<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, x: i32, y: i32) {
+    if (0..SCREEN_WIDTH).contains(&x) && (0..64).contains(&y) {
+        let _ = Pixel(Point::new(x, y), BinaryColor::On).draw(display);
+    }
+}
+
+fn draw_top_bar<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+) {
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+
+    // 1. State badge pill (left)
+    let (badge, solid) = gps_badge_label(info.gps_state);
+    let bw = (badge.len() as i32) * 6 + 4;
+    if solid {
+        let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
+            .into_styled(on_fill)
+            .draw(display);
+        let _ = Text::with_text_style(badge, Point::new(2, 1), inv_text, text_settings)
+            .draw(display);
+    } else {
+        let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
+            .into_styled(on_stroke)
+            .draw(display);
+        let _ = Text::with_text_style(badge, Point::new(2, 1), *text_style, text_settings)
+            .draw(display);
+    }
+
+    // 2. BLE connected icon
+    if ble_is_connected() {
+        let bx = bw + 4;
+        let _ = Rectangle::new(Point::new(bx, 1), Size::new(1, 9))
+            .into_styled(on_fill)
+            .draw(display);
+        draw_px(display, bx + 1, 2);
+        draw_px(display, bx + 2, 3);
+        draw_px(display, bx + 1, 4);
+        draw_px(display, bx + 2, 6);
+        draw_px(display, bx + 2, 7);
+        draw_px(display, bx + 1, 8);
+    }
+
+    // 3. 4-bar SNR indicator + satellite count
+    let sx = 48;
+    let level = snr_bar_level(telem.sky.max_snr);
+    for i in 0..4i32 {
+        let bh = 2 + i * 2;
+        if (i as u8) < level {
+            let _ = Rectangle::new(Point::new(sx + i * 3, 10 - bh), Size::new(2, bh as u32))
+                .into_styled(on_fill)
+                .draw(display);
+        } else {
+            let _ = Rectangle::new(Point::new(sx + i * 3, 9), Size::new(2, 1))
+                .into_styled(on_fill)
+                .draw(display);
+        }
+    }
+    let mut sat_str = String::<8>::new();
+    let _ = write!(sat_str, "{:2}", info.satellites.min(99));
+    let _ = Text::with_text_style(&sat_str, Point::new(sx + 13, 1), *text_style, text_settings)
+        .draw(display);
+
+    // 4. Battery % + graphical battery icon (right)
+    let bat_pct: u8 = if info.battery_voltage >= 0.0 {
+        estimate_battery_level(info.battery_voltage * 1000.0).clamp(0.0, 100.0) as u8
+    } else {
+        info.battery_percent.min(100)
+    };
+    let mut bat_str = String::<8>::new();
+    if info.battery_voltage >= 0.0 || info.battery_percent > 0 {
+        let _ = write!(bat_str, "{}%", bat_pct);
+    } else {
+        let _ = bat_str.push_str("--%");
+    }
+    let bw_txt = text_width(text_style, &bat_str);
+    let _ = Text::with_text_style(
+        &bat_str,
+        Point::new(110 - bw_txt, 1),
+        *text_style,
+        text_settings,
+    )
+    .draw(display);
+
+    let _ = Rectangle::new(Point::new(112, 2), Size::new(14, 7))
+        .into_styled(on_stroke)
+        .draw(display);
+    let _ = Rectangle::new(Point::new(126, 4), Size::new(2, 3))
+        .into_styled(on_fill)
+        .draw(display);
+    let fill_w = ((bat_pct as u32 * 10) / 100).max(if bat_pct > 0 { 1 } else { 0 });
+    if fill_w > 0 {
+        let _ = Rectangle::new(Point::new(114, 4), Size::new(fill_w, 3))
+            .into_styled(on_fill)
+            .draw(display);
+    }
+
+    // Bottom divider
+    let _ = Line::new(Point::new(0, 12), Point::new(SCREEN_WIDTH - 1, 12))
+        .into_styled(on_stroke)
+        .draw(display);
+}
+
+fn draw_page_dots<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, page: DisplayPage) {
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let active = page.index();
+    for i in 0..PAGE_COUNT {
+        let x = 102 + (i as i32) * 5;
+        if i == active {
+            let _ = Rectangle::new(Point::new(x, 58), Size::new(3, 3))
+                .into_styled(on_fill)
+                .draw(display);
+        } else {
+            draw_px(display, x + 1, 59);
+        }
+    }
+}
+
+struct LocalClockParts {
+    hm: String<8>,
+    sec: String<4>,
+    hms: String<10>,
+    date_tz: String<12>,
+}
+
+fn compute_local_clock(info: &SystemInfo, tz_cache: &mut TzCache) -> LocalClockParts {
+    let mut hm = String::<8>::new();
+    let mut sec = String::<4>::new();
+    let mut hms = String::<10>::new();
+    let mut date_tz = String::<12>::new();
+
+    if !info.date_time_valid {
+        let _ = hm.push_str("--:--");
+        let _ = sec.push_str(":--");
+        let _ = hms.push_str("--:--:--");
+        let _ = date_tz.push_str("--/-- UTC");
+        return LocalClockParts {
+            hm,
+            sec,
+            hms,
+            date_tz,
+        };
+    }
+
+    let offset = if info.location_valid {
+        tz_cache.get_offset(
+            info.latitude as f32,
+            info.longitude as f32,
+            info.year,
+            info.month,
+            info.day,
+            info.hour,
+            info.minute,
+            info.second,
+        )
+    } else {
+        crate::timezone::UtcOffset::from_minutes(0)
+    };
+
+    let utc_min = info.hour as i32 * 60 + info.minute as i32;
+    let local_min = utc_min + offset.total_minutes as i32;
+    let (day_delta, adj_min) = if local_min < 0 {
+        (-1i64, local_min + 24 * 60)
+    } else if local_min >= 24 * 60 {
+        (1i64, local_min - 24 * 60)
+    } else {
+        (0i64, local_min)
+    };
+    let lh = (adj_min / 60) as u8;
+    let lm = (adj_min % 60) as u8;
+
+    let _ = write!(hm, "{:02}:{:02}", lh, lm);
+    let _ = write!(sec, ":{:02}", info.second);
+    let _ = write!(hms, "{:02}:{:02}:{:02}", lh, lm, info.second);
+
+    let (disp_month, disp_day) = if let Some(d) =
+        chrono::NaiveDate::from_ymd_opt(info.year as i32, info.month as u32, info.day as u32)
+            .and_then(|base| base.checked_add_signed(chrono::Duration::days(day_delta)))
+    {
+        (d.month() as u8, d.day() as u8)
+    } else {
+        (info.month, info.day)
+    };
+
+    if info.location_valid {
+        let sign = if offset.is_positive() { '+' } else { '-' };
+        let oh = offset.hours().unsigned_abs();
+        let om = offset.minutes();
+        if om == 0 {
+            let _ = write!(date_tz, "{:02}/{:02} {}{}", disp_month, disp_day, sign, oh);
+        } else {
+            let _ = write!(
+                date_tz,
+                "{:02}/{:02}{}{}.{}",
+                disp_month,
+                disp_day,
+                sign,
+                oh,
+                om / 6
+            );
+        }
+    } else {
+        let _ = write!(date_tz, "{:02}/{:02} UTC", disp_month, disp_day);
+    }
+
+    LocalClockParts {
+        hm,
+        sec,
+        hms,
+        date_tz,
+    }
+}
+
+fn flush_display<DI: WriteOnlyDataCommand>(display: &mut Display<DI>) {
+    let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
+    let _ = display.flush();
 }
 
 fn render_main_page<DI: WriteOnlyDataCommand>(
@@ -772,116 +1067,358 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
     text_style: &MonoTextStyle<'_, BinaryColor>,
     text_settings: embedded_graphics::text::TextStyle,
     info: &SystemInfo,
+    telem: &DisplayTelemetry,
     tz_cache: &mut TzCache,
 ) {
     let _ = display.clear(BinaryColor::Off);
+    draw_top_bar(display, text_style, text_settings, info, telem);
 
-    // Line 0: Speed (left) + Battery (right)
-    let mut speed_str = String::<32>::new();
-    speed_str.push_str("Spd: ").ok();
-    if info.speed >= 0.0 {
-        let _ = write!(speed_str, "{:.1}", info.speed);
+    let big_style = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let clk = compute_local_clock(info, tz_cache);
+
+    if info.gps_state == GpsState::S2IdleGpsOff {
+        // Idle / Sleeping hero: large HH:MM + crisp :SS + date/tz + voltage/temp
+        let _ = Text::with_text_style(&clk.hm, Point::new(2, 15), big_style, text_settings)
+            .draw(display);
+        let _ = Text::with_text_style(&clk.sec, Point::new(54, 24), *text_style, text_settings)
+            .draw(display);
+        let _ = Text::with_text_style(&clk.date_tz, Point::new(2, 38), *text_style, text_settings)
+            .draw(display);
+
+        let mut volt = String::<10>::new();
+        if info.battery_voltage >= 0.0 {
+            let _ = write!(volt, "{:.2}V", info.battery_voltage);
+        } else {
+            let _ = volt.push_str("--V");
+        }
+        let _ = Text::with_text_style(&volt, Point::new(92, 16), *text_style, text_settings)
+            .draw(display);
+
+        let mut temp = String::<10>::new();
+        if info.temperature_c.is_finite() {
+            let _ = write!(temp, "{:.1}C", info.temperature_c);
+        } else {
+            let _ = temp.push_str("--C");
+        }
+        let _ = Text::with_text_style(&temp, Point::new(92, 28), *text_style, text_settings)
+            .draw(display);
+
+        let _ = Line::new(Point::new(0, 51), Point::new(SCREEN_WIDTH - 1, 51))
+            .into_styled(on_stroke)
+            .draw(display);
+        let mut foot = String::<20>::new();
+        let _ = foot.push_str(if info.is_stationary {
+            "SLEEP STILL"
+        } else {
+            "SLEEP MOV"
+        });
+        if info.keep_alive_remaining_s > 0 {
+            let _ = write!(foot, " K{}m", (info.keep_alive_remaining_s + 59) / 60);
+        }
+        let _ = Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings)
+            .draw(display);
     } else {
-        speed_str.push_str("N/A").ok();
-    }
-    if info.is_stationary {
-        speed_str.push_str(" S").ok();
-    }
-    if info.keep_alive_remaining_s > 0 {
-        speed_str.push_str(" K").ok();
-    }
-    Text::with_text_style(&speed_str, Point::new(0, 0), *text_style, text_settings)
-        .draw(display)
-        .ok();
+        // Active / Driving / Searching hero: big speed left + HH:MM:SS / date+TZ / EPE right
+        let mut spd = String::<8>::new();
+        if info.location_valid && info.speed >= 0.0 {
+            if info.speed >= 100.0 {
+                let _ = write!(spd, "{:.0}", info.speed);
+            } else {
+                let _ = write!(spd, "{:.1}", info.speed);
+            }
+        } else {
+            let _ = spd.push_str("--.-");
+        }
+        let _ = Text::with_text_style(&spd, Point::new(2, 15), big_style, text_settings)
+            .draw(display);
 
-    // Battery on right side of line 0
-    let mut battery = String::<16>::new();
-    if info.battery_voltage >= 0.0 {
-        let percent = estimate_battery_level(info.battery_voltage * 1000.0);
-        let _ = write!(battery, "{:.0}%", percent);
+        let mut sub = String::<14>::new();
+        if info.location_valid {
+            let _ = write!(sub, "km/h {}", compass_dir(info.course));
+        } else {
+            let _ = sub.push_str("km/h --");
+        }
+        let _ = Text::with_text_style(&sub, Point::new(2, 38), *text_style, text_settings)
+            .draw(display);
+
+        // Vertical divider at x=70 leaves 55px (9 chars @ 6px = 54px) at x=73..127 -> "12/14 UTC" never clips!
+        let _ = Line::new(Point::new(70, 15), Point::new(70, 48))
+            .into_styled(on_stroke)
+            .draw(display);
+        let _ = Text::with_text_style(&clk.hms, Point::new(73, 16), *text_style, text_settings)
+            .draw(display);
+        let _ = Text::with_text_style(&clk.date_tz, Point::new(73, 28), *text_style, text_settings)
+            .draw(display);
+
+        let mut acc = String::<12>::new();
+        if let Some(epe) = telem.epe_2d_m {
+            if epe >= 100.0 {
+                let _ = write!(acc, "E:{:.0}m", epe);
+            } else {
+                let _ = write!(acc, "E:{:.1}m", epe);
+            }
+        } else if info.hdop < 99.0 {
+            let _ = write!(acc, "H:{:.1}", info.hdop);
+        } else {
+            let _ = acc.push_str("E:--");
+        }
+        let _ = Text::with_text_style(&acc, Point::new(73, 40), *text_style, text_settings)
+            .draw(display);
+
+        // Bottom summary bar
+        let _ = Line::new(Point::new(0, 51), Point::new(SCREEN_WIDTH - 1, 51))
+            .into_styled(on_stroke)
+            .draw(display);
+        let mut foot = String::<20>::new();
+        if info.keep_alive_remaining_s > 0 {
+            let _ = write!(
+                foot,
+                "{}dB K:{}m",
+                telem.sky.max_snr,
+                (info.keep_alive_remaining_s + 59) / 60
+            );
+        } else if info.location_valid {
+            let _ = write!(
+                foot,
+                "{}dB {:.0}m H:{:.1}",
+                telem.sky.max_snr, info.altitude, info.hdop
+            );
+        } else {
+            let _ = write!(
+                foot,
+                "{}dB VIS:{}",
+                telem.sky.max_snr, telem.sky.visible
+            );
+        }
+        let _ = Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings)
+            .draw(display);
+    }
+
+    draw_page_dots(display, DisplayPage::Main);
+    flush_display(display);
+}
+
+fn render_gnss_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+) {
+    let _ = display.clear(BinaryColor::Off);
+    draw_top_bar(display, text_style, text_settings, info, telem);
+
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+
+    // Left: Strictly bounded Sky Plot (cx=20, cy=32, r=16 => y=16..48 inside y=13..51)
+    const CX: i32 = 20;
+    const CY: i32 = 32;
+    const R: i32 = 16;
+    let _ = Circle::with_center(Point::new(CX, CY), (R * 2) as u32)
+        .into_styled(on_stroke)
+        .draw(display);
+    let _ = Circle::with_center(Point::new(CX, CY), R as u32)
+        .into_styled(on_stroke)
+        .draw(display);
+    // Cardinal ticks & center dot
+    let _ = Line::new(Point::new(CX, CY - R), Point::new(CX, CY - R + 2))
+        .into_styled(on_stroke)
+        .draw(display);
+    let _ = Line::new(Point::new(CX, CY + R - 2), Point::new(CX, CY + R))
+        .into_styled(on_stroke)
+        .draw(display);
+    let _ = Line::new(Point::new(CX - R, CY), Point::new(CX - R + 2, CY))
+        .into_styled(on_stroke)
+        .draw(display);
+    let _ = Line::new(Point::new(CX + R - 2, CY), Point::new(CX + R, CY))
+        .into_styled(on_stroke)
+        .draw(display);
+    draw_px(display, CX, CY);
+    let _ = Text::with_text_style("N", Point::new(1, 14), *text_style, text_settings)
+        .draw(display);
+
+    // Plot live satellites
+    for i in 0..(telem.sky.sky_count as usize) {
+        let sat = telem.sky.sky_sats[i];
+        if sat.elev > 90 || sat.az >= 360 {
+            continue;
+        }
+        let dist = ((90.0 - sat.elev as f32) / 90.0) * ((R - 2) as f32);
+        let rad = (sat.az as f32 - 90.0) * (core::f32::consts::PI / 180.0);
+        let sx = CX + libm::roundf(libm::cosf(rad) * dist) as i32;
+        let sy = CY + libm::roundf(libm::sinf(rad) * dist) as i32;
+        let rect = Rectangle::new(Point::new(sx - 1, sy - 1), Size::new(3, 3));
+        if sat.snr >= 28 {
+            let _ = rect.into_styled(on_fill).draw(display);
+        } else {
+            let _ = rect.into_styled(on_stroke).draw(display);
+        }
+    }
+
+    // Vertical divider
+    let _ = Line::new(Point::new(42, 14), Point::new(42, 50))
+        .into_styled(on_stroke)
+        .draw(display);
+
+    // Right top: intuitive SNR max/avg header
+    let mut hdr = String::<16>::new();
+    if info.gps_state == GpsState::S2IdleGpsOff {
+        let _ = hdr.push_str("GNSS SLEEP");
+    } else if telem.sky.max_snr > 0 {
+        let _ = write!(hdr, "SNR {}/{}dB", telem.sky.max_snr, telem.sky.avg_snr);
     } else {
-        battery.push_str("N/A").ok();
+        let _ = hdr.push_str("SNR --/--dB");
     }
-    let battery_width = text_width(text_style, &battery);
-    let battery_x = SCREEN_WIDTH - 1 - battery_width;
-    Text::with_text_style(
-        &battery,
-        Point::new(battery_x, 0),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let _ = Text::with_text_style(&hdr, Point::new(46, 14), *text_style, text_settings)
+        .draw(display);
 
-    draw_line(
-        display,
-        text_style,
-        text_settings,
-        1,
-        "Date: ",
-        format_date(info),
-    );
+    // Top-6 C/N0 bar chart with 30 dB-Hz dashed reference line
+    const BX0: i32 = 46;
+    const BASE_Y: i32 = 47;
+    const MAX_H: i32 = 21;
+    let y30 = BASE_Y - (30 * MAX_H) / 50;
+    let mut xx = BX0;
+    while xx < BX0 + 48 {
+        draw_px(display, xx, y30);
+        xx += 2;
+    }
+    let _ = Line::new(Point::new(BX0, BASE_Y), Point::new(BX0 + 47, BASE_Y))
+        .into_styled(on_stroke)
+        .draw(display);
 
-    // Time line with local time and UTC offset
-    let time_str = format_local_time(info, tz_cache);
-    draw_line(display, text_style, text_settings, 2, "", time_str);
-    draw_line(
-        display,
-        text_style,
-        text_settings,
-        3,
-        "Lat: ",
-        format_lat(info),
-    );
-    draw_line(
-        display,
-        text_style,
-        text_settings,
-        4,
-        "Lng: ",
-        format_lng(info),
-    );
+    for (idx, &v) in telem.sky.top6_snr.iter().enumerate() {
+        let bh = (((v as i32).min(50) * MAX_H) / 50).max(0);
+        let x = BX0 + 1 + (idx as i32) * 8;
+        if bh > 0 {
+            let _ = Rectangle::new(Point::new(x, BASE_Y - bh), Size::new(6, bh as u32))
+                .into_styled(on_fill)
+                .draw(display);
+        } else {
+            let _ = Rectangle::new(Point::new(x, BASE_Y - 1), Size::new(6, 1))
+                .into_styled(on_fill)
+                .draw(display);
+        }
+    }
 
-    let mut line6 = String::<32>::new();
-    line6.push_str("A:").ok();
-    if info.location_valid {
-        let _ = write!(line6, "{:.1}m", info.altitude);
+    // Right-edge SAT used/visible
+    let _ = Text::with_text_style("SAT", Point::new(98, 26), *text_style, text_settings)
+        .draw(display);
+    let mut sat_ratio = String::<8>::new();
+    let _ = write!(sat_ratio, "{}/{}", info.satellites.min(99), telem.sky.visible);
+    let _ = Text::with_text_style(&sat_ratio, Point::new(98, 37), *text_style, text_settings)
+        .draw(display);
+
+    // Bottom full-width accuracy bar: EPE + HDOP
+    let _ = Line::new(Point::new(0, 51), Point::new(SCREEN_WIDTH - 1, 51))
+        .into_styled(on_stroke)
+        .draw(display);
+    let mut foot = String::<20>::new();
+    if let Some(epe) = telem.epe_2d_m {
+        let _ = write!(foot, "EPE:{:.1}m", epe);
     } else {
-        line6.push_str("N/A").ok();
+        let _ = foot.push_str("EPE:--");
     }
-    let _ = write!(line6, " S:{}", info.satellites);
-    line6.push_str(" H:").ok();
     if info.hdop < 99.0 {
-        let _ = write!(line6, "{:.1}", info.hdop);
+        let _ = write!(foot, " H:{:.1}", info.hdop);
     } else {
-        line6.push_str("N/A").ok();
+        let _ = foot.push_str(" H:--");
     }
-    Text::with_text_style(
-        &line6,
-        Point::new(0, LINE_HEIGHT * 5),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let _ = Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings)
+        .draw(display);
 
-    let gps_state = gps_state_label(info.gps_state);
-    let mut line7 = String::<32>::new();
-    line7.push_str("GPS: ").ok();
-    line7.push_str(gps_state).ok();
-    Text::with_text_style(
-        &line7,
-        Point::new(0, LINE_HEIGHT * 6),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    draw_page_dots(display, DisplayPage::Gnss);
+    flush_display(display);
+}
 
-    {
-        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
-        let _ = display.flush();
+fn render_location_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+) {
+    let _ = display.clear(BinaryColor::Off);
+    draw_top_bar(display, text_style, text_settings, info, telem);
+
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+
+    let mut lat_line = String::<20>::new();
+    let mut lon_line = String::<20>::new();
+    if info.location_valid {
+        let ns = if info.latitude >= 0.0 { 'N' } else { 'S' };
+        let ew = if info.longitude >= 0.0 { 'E' } else { 'W' };
+        let _ = write!(lat_line, "{:.5} {}", libm::fabs(info.latitude), ns);
+        let _ = write!(lon_line, "{:.5} {}", libm::fabs(info.longitude), ew);
+    } else {
+        let _ = lat_line.push_str("NO FIX");
+        let _ = write!(lon_line, "VIS {} SATS", telem.sky.visible);
     }
+    let _ = Text::with_text_style(&lat_line, Point::new(4, 15), *text_style, text_settings)
+        .draw(display);
+    let _ = Text::with_text_style(&lon_line, Point::new(4, 26), *text_style, text_settings)
+        .draw(display);
+
+    let _ = Line::new(Point::new(0, 37), Point::new(SCREEN_WIDTH - 1, 37))
+        .into_styled(on_stroke)
+        .draw(display);
+
+    let mut mid = String::<22>::new();
+    if let (Some(e2), Some(e3)) = (telem.epe_2d_m, telem.epe_3d_m) {
+        let _ = write!(mid, "E2:{:.1}m E3:{:.1}m", e2, e3);
+    } else if info.location_valid {
+        let _ = write!(mid, "ALT {:.0}m", info.altitude);
+        if info.temperature_c.is_finite() {
+            let _ = write!(mid, " {:.1}C", info.temperature_c);
+        }
+    } else if info.temperature_c.is_finite() {
+        let _ = write!(mid, "TEMP {:.1}C", info.temperature_c);
+    } else {
+        let _ = mid.push_str("E2:--  E3:--");
+    }
+    let _ = Text::with_text_style(&mid, Point::new(4, 41), *text_style, text_settings)
+        .draw(display);
+
+    // Bottom: Flash capacity progress bar (v2 W25Q128) or voltage/temp fallback
+    let (used_kb, total_kb) = flash_usage_kb();
+    if total_kb > 0 {
+        let _ = Rectangle::new(Point::new(4, 54), Size::new(42, 7))
+            .into_styled(on_stroke)
+            .draw(display);
+        let fill_w = ((used_kb as u64 * 38) / (total_kb as u64)).min(38) as u32;
+        if fill_w > 0 {
+            let _ = Rectangle::new(Point::new(6, 56), Size::new(fill_w, 3))
+                .into_styled(on_fill)
+                .draw(display);
+        }
+        let mut fls = String::<12>::new();
+        let used_mb_x10 = (used_kb * 10) / 1024;
+        let total_mb = total_kb / 1024;
+        let _ = write!(
+            fls,
+            "{}.{}/{}M",
+            used_mb_x10 / 10,
+            used_mb_x10 % 10,
+            total_mb
+        );
+        let _ = Text::with_text_style(&fls, Point::new(50, 53), *text_style, text_settings)
+            .draw(display);
+    } else {
+        let mut env = String::<18>::new();
+        if info.battery_voltage >= 0.0 {
+            let _ = write!(env, "{:.2}V", info.battery_voltage);
+        }
+        if info.temperature_c.is_finite() {
+            let _ = write!(env, " {:.1}C", info.temperature_c);
+        }
+        let _ = Text::with_text_style(&env, Point::new(4, 53), *text_style, text_settings)
+            .draw(display);
+    }
+
+    draw_page_dots(display, DisplayPage::Location);
+    flush_display(display);
 }
 
 fn render_findmy_page<DI: WriteOnlyDataCommand>(
@@ -889,66 +1426,61 @@ fn render_findmy_page<DI: WriteOnlyDataCommand>(
     text_style: &MonoTextStyle<'_, BinaryColor>,
     text_settings: embedded_graphics::text::TextStyle,
     info: &SystemInfo,
+    telem: &DisplayTelemetry,
+    tz_cache: &mut TzCache,
     findmy_addr: Option<[u8; 6]>,
     findmy_time: FindMyDisplayTime,
 ) {
     let _ = display.clear(BinaryColor::Off);
+    draw_top_bar(display, text_style, text_settings, info, telem);
 
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
     let status = findmy_status_text(info, findmy_addr);
-
-    // Keep line-0 right-side battery style consistent with page 1.
-    let mut battery = String::<16>::new();
-    if info.battery_voltage >= 0.0 {
-        let percent = estimate_battery_level(info.battery_voltage * 1000.0);
-        let _ = write!(battery, "{:.0}%", percent);
-    } else {
-        battery.push_str("N/A").ok();
-    }
-    let battery_width = text_width(text_style, &battery);
-    let battery_x = SCREEN_WIDTH - 1 - battery_width;
-    Text::with_text_style(
-        &battery,
-        Point::new(battery_x, 0),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let mut line1 = String::<22>::new();
+    let _ = write!(line1, "FM:{}", status);
+    let _ = Text::with_text_style(&line1, Point::new(2, 15), *text_style, text_settings)
+        .draw(display);
 
     let mac = format_findmy_mac(findmy_addr);
-    draw_line(display, text_style, text_settings, 1, "FM:", status);
-    draw_line(display, text_style, text_settings, 2, "MAC:", mac);
+    let _ = Text::with_text_style(&mac, Point::new(2, 27), *text_style, text_settings)
+        .draw(display);
 
-    let (date_text, time_text, estimated_time) = if info.date_time_valid {
-        (format_date(info), format_time(info), false)
+    let _ = Line::new(Point::new(0, 39), Point::new(SCREEN_WIDTH - 1, 39))
+        .into_styled(on_stroke)
+        .draw(display);
+
+    let mut time_line = String::<22>::new();
+    if info.date_time_valid {
+        let clk = compute_local_clock(info, tz_cache);
+        let _ = write!(time_line, "T:{}", clk.hms);
     } else if let Some(unix_ts) = findmy_time.unix_ts {
-        (
-            format_date_from_unix(unix_ts),
-            format_time_from_unix(unix_ts),
-            findmy_time.estimated,
-        )
+        let t = format_time_from_unix(unix_ts);
+        let _ = write!(
+            time_line,
+            "{}{}",
+            if findmy_time.estimated { "T*:" } else { "T:" },
+            t
+        );
     } else {
-        let mut na_date = String::<32>::new();
-        na_date.push_str("N/A").ok();
-        let mut na_time = String::<32>::new();
-        na_time.push_str("N/A").ok();
-        (na_date, na_time, false)
-    };
-
-    draw_line(display, text_style, text_settings, 3, "Date: ", date_text);
-    draw_line(
-        display,
-        text_style,
-        text_settings,
-        4,
-        if estimated_time { "Time*: " } else { "Time: " },
-        time_text,
-    );
-
-    {
-        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
-        let _ = display.flush();
+        let _ = time_line.push_str("T:N/A");
     }
+    let _ = Text::with_text_style(&time_line, Point::new(2, 42), *text_style, text_settings)
+        .draw(display);
+
+    let mut env = String::<18>::new();
+    if info.battery_voltage >= 0.0 {
+        let _ = write!(env, "{:.2}V", info.battery_voltage);
+    } else {
+        let _ = env.push_str("--V");
+    }
+    if info.temperature_c.is_finite() {
+        let _ = write!(env, " {:.1}C", info.temperature_c);
+    }
+    let _ = Text::with_text_style(&env, Point::new(2, 54), *text_style, text_settings)
+        .draw(display);
+
+    draw_page_dots(display, DisplayPage::FindMy);
+    flush_display(display);
 }
 
 fn render_diag_page<DI: WriteOnlyDataCommand>(
@@ -956,129 +1488,62 @@ fn render_diag_page<DI: WriteOnlyDataCommand>(
     text_style: &MonoTextStyle<'_, BinaryColor>,
     text_settings: embedded_graphics::text::TextStyle,
     info: &SystemInfo,
+    telem: &DisplayTelemetry,
 ) {
     let _ = display.clear(BinaryColor::Off);
-
-    Text::with_text_style("Diagnostics", Point::new(0, 0), *text_style, text_settings)
-        .draw(display)
-        .ok();
-
-    let mut battery = String::<16>::new();
-    if info.battery_voltage >= 0.0 {
-        let percent = estimate_battery_level(info.battery_voltage * 1000.0);
-        let _ = write!(battery, "{:.0}%", percent);
-    } else {
-        battery.push_str("N/A").ok();
-    }
-    let battery_width = text_width(text_style, &battery);
-    let battery_x = SCREEN_WIDTH - 1 - battery_width;
-    Text::with_text_style(
-        &battery,
-        Point::new(battery_x, 0),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    draw_top_bar(display, text_style, text_settings, info, telem);
 
     let (diag_code, reset_reas) = crate::diag::last_boot_diag();
     let (crash_pc, crash_lr, trace) = crate::diag::last_boot_crash_info();
-
-    let mut line1 = String::<24>::new();
-    let _ = write!(
-        line1,
-        "Reset: {} ({:02X})",
-        crate::diag::reset_reason_name(reset_reas),
-        reset_reas
-    );
-    Text::with_text_style(
-        &line1,
-        Point::new(0, LINE_HEIGHT),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
 
     let fault_prefix = if diag_code & crate::diag::FAULT_BIT != 0 {
         "!"
     } else {
         ""
     };
-    let mut line2 = String::<24>::new();
+    let mut line1 = String::<24>::new();
     let _ = write!(
-        line2,
-        "Last: {}{} ({:02X})",
+        line1,
+        "RST:{}({:02X}) {}{:02X}",
+        crate::diag::reset_reason_name(reset_reas),
+        reset_reas,
         fault_prefix,
-        crate::diag::code_name(diag_code),
         diag_code
     );
-    Text::with_text_style(
-        &line2,
-        Point::new(0, LINE_HEIGHT * 2),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let _ = Text::with_text_style(&line1, Point::new(2, 15), *text_style, text_settings)
+        .draw(display);
+
+    let mut line2 = String::<24>::new();
+    let _ = write!(line2, "PC:0x{:08X}", crash_pc);
+    let _ = Text::with_text_style(&line2, Point::new(2, 24), *text_style, text_settings)
+        .draw(display);
 
     let mut line3 = String::<24>::new();
-    let _ = write!(line3, "PC: 0x{:08X}", crash_pc);
-    Text::with_text_style(
-        &line3,
-        Point::new(0, LINE_HEIGHT * 3),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let _ = write!(line3, "LR:0x{:08X}", crash_lr);
+    let _ = Text::with_text_style(&line3, Point::new(2, 33), *text_style, text_settings)
+        .draw(display);
 
     let mut line4 = String::<24>::new();
-    let _ = write!(line4, "LR: 0x{:08X}", crash_lr);
-    Text::with_text_style(
-        &line4,
-        Point::new(0, LINE_HEIGHT * 4),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
-
-    let mut line5 = String::<24>::new();
     let _ = write!(
-        line5,
-        "Tr: {:02X}-{:02X}-{:02X}-{:02X}",
+        line4,
+        "TR:{:02X}-{:02X}-{:02X}-{:02X}",
         trace[0], trace[1], trace[2], trace[3]
     );
-    Text::with_text_style(
-        &line5,
-        Point::new(0, LINE_HEIGHT * 5),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let _ = Text::with_text_style(&line4, Point::new(2, 42), *text_style, text_settings)
+        .draw(display);
 
     let up = Instant::now().as_secs();
     let d = up / 86_400;
     let h = (up % 86_400) / 3_600;
     let m = (up % 3_600) / 60;
     let s = up % 60;
-    let mut line6 = String::<24>::new();
-    let _ = write!(line6, "Up: {}d {:02}h {:02}m {:02}s", d, h, m, s);
-    Text::with_text_style(
-        &line6,
-        Point::new(0, LINE_HEIGHT * 6),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
+    let mut line5 = String::<24>::new();
+    let _ = write!(line5, "UP:{}d {:02}:{:02}:{:02}", d, h, m, s);
+    let _ = Text::with_text_style(&line5, Point::new(2, 52), *text_style, text_settings)
+        .draw(display);
 
-    {
-        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
-        let _ = display.flush();
-    }
+    draw_page_dots(display, DisplayPage::Diag);
+    flush_display(display);
 }
 
 fn render_usb_mode<DI: WriteOnlyDataCommand>(
@@ -1125,29 +1590,6 @@ fn render_usb_mode<DI: WriteOnlyDataCommand>(
     let _ = display.flush();
 }
 
-fn draw_line<D>(
-    display: &mut D,
-    text_style: &MonoTextStyle<'_, BinaryColor>,
-    text_settings: embedded_graphics::text::TextStyle,
-    line_index: i32,
-    prefix: &str,
-    value: String<32>,
-) where
-    D: DrawTarget<Color = BinaryColor>,
-{
-    let mut line = String::<32>::new();
-    line.push_str(prefix).ok();
-    line.push_str(&value).ok();
-    Text::with_text_style(
-        &line,
-        Point::new(0, LINE_HEIGHT * line_index),
-        *text_style,
-        text_settings,
-    )
-    .draw(display)
-    .ok();
-}
-
 fn resolve_findmy_display_time(
     info: &SystemInfo,
     anchor: &mut Option<DisplayTimeAnchor>,
@@ -1178,16 +1620,6 @@ fn resolve_findmy_display_time(
     }
 }
 
-fn format_date_from_unix(unix_ts: u64) -> String<32> {
-    let mut out = String::<32>::new();
-    if let Some(dt) = chrono::DateTime::from_timestamp(unix_ts as i64, 0) {
-        let _ = write!(out, "{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day());
-    } else {
-        out.push_str("N/A").ok();
-    }
-    out
-}
-
 fn format_time_from_unix(unix_ts: u64) -> String<32> {
     let mut out = String::<32>::new();
     if let Some(dt) = chrono::DateTime::from_timestamp(unix_ts as i64, 0) {
@@ -1198,117 +1630,6 @@ fn format_time_from_unix(unix_ts: u64) -> String<32> {
             dt.minute(),
             dt.second()
         );
-    } else {
-        out.push_str("N/A").ok();
-    }
-    out
-}
-
-fn format_date(info: &SystemInfo) -> String<32> {
-    let mut out = String::<32>::new();
-    if info.date_time_valid {
-        let _ = write!(out, "{:04}-{:02}-{:02}", info.year, info.month, info.day);
-    } else {
-        out.push_str("N/A").ok();
-    }
-    out
-}
-
-#[allow(dead_code)]
-fn format_time(info: &SystemInfo) -> String<32> {
-    let mut out = String::<32>::new();
-    if info.date_time_valid {
-        let _ = write!(
-            out,
-            "{:02}:{:02}:{:02}",
-            info.hour, info.minute, info.second
-        );
-    } else {
-        out.push_str("N/A").ok();
-    }
-    out
-}
-
-/// Format local time with UTC offset, e.g. "Time: 14:30:00 +8"
-fn format_local_time(info: &SystemInfo, tz_cache: &mut TzCache) -> String<32> {
-    let mut out = String::<32>::new();
-    out.push_str("Time: ").ok();
-
-    if !info.date_time_valid {
-        out.push_str("N/A").ok();
-        return out;
-    }
-
-    // Get UTC offset if we have valid location
-    let offset = if info.location_valid {
-        tz_cache.get_offset(
-            info.latitude as f32,
-            info.longitude as f32,
-            info.year,
-            info.month,
-            info.day,
-            info.hour,
-            info.minute,
-            info.second,
-        )
-    } else {
-        crate::timezone::UtcOffset::from_minutes(0)
-    };
-
-    // Convert UTC time to local time
-    let utc_minutes = info.hour as i32 * 60 + info.minute as i32;
-    let local_minutes = utc_minutes + offset.total_minutes as i32;
-
-    // Handle day wraparound
-    let (local_hour, local_minute) = if local_minutes < 0 {
-        let adjusted = local_minutes + 24 * 60;
-        ((adjusted / 60) as u8, (adjusted % 60) as u8)
-    } else if local_minutes >= 24 * 60 {
-        let adjusted = local_minutes - 24 * 60;
-        ((adjusted / 60) as u8, (adjusted % 60) as u8)
-    } else {
-        ((local_minutes / 60) as u8, (local_minutes % 60) as u8)
-    };
-
-    // Format time
-    let _ = write!(
-        out,
-        "{:02}:{:02}:{:02}",
-        local_hour, local_minute, info.second
-    );
-
-    // Add UTC offset
-    if info.location_valid {
-        let sign = if offset.is_positive() { '+' } else { '-' };
-        let hours = offset.hours().unsigned_abs();
-        let mins = offset.minutes();
-
-        if mins == 0 {
-            let _ = write!(out, " {}{}", sign, hours);
-        } else {
-            let _ = write!(out, " {}{}:{:02}", sign, hours, mins);
-        }
-    } else {
-        out.push_str(" UTC").ok();
-    }
-
-    out
-}
-
-fn format_lat(info: &SystemInfo) -> String<32> {
-    let mut out = String::<32>::new();
-    if info.location_valid {
-        let _ = write!(out, "{:.7}", info.latitude);
-    } else {
-        out.push_str("N/A").ok();
-    }
-    out
-}
-
-fn format_lng(info: &SystemInfo) -> String<32> {
-    let mut out = String::<32>::new();
-    if info.location_valid {
-        let _ = write!(out, "{:.7}", info.longitude);
     } else {
         out.push_str("N/A").ok();
     }
@@ -1381,6 +1702,7 @@ fn findmy_waiting_epoch(info: &SystemInfo) -> bool {
 }
 
 #[cfg(not(feature = "findmy"))]
+#[allow(dead_code)]
 fn findmy_waiting_epoch(_info: &SystemInfo) -> bool {
     false
 }
@@ -1392,17 +1714,6 @@ fn info_unix_ts(info: &SystemInfo) -> Option<u64> {
     let dt = chrono::NaiveDate::from_ymd_opt(info.year as i32, info.month as u32, info.day as u32)?
         .and_hms_opt(info.hour as u32, info.minute as u32, info.second as u32)?;
     Some(dt.and_utc().timestamp() as u64)
-}
-
-fn gps_state_label(state: GpsState) -> &'static str {
-    match state {
-        GpsState::S0Initializing => "Initializing",
-        GpsState::S1GpsSearchingFix => "Searching",
-        GpsState::S2IdleGpsOff => "Idle (GPS Off)",
-        GpsState::S3TrackingFixed => "Fixed",
-        GpsState::S4AnalyzingStillness => "Analyze-Still",
-        GpsState::S5AgnssProcessing => "AGNSS Proc",
-    }
 }
 
 fn text_width(style: &MonoTextStyle<'_, BinaryColor>, text: &str) -> i32 {

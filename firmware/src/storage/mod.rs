@@ -369,6 +369,13 @@ mod v2_nor {
                 match with_lfs(pinned, |lfs, bus| lfs.mount_or_format(bus)) {
                     Some(Ok(())) => {
                         pinned.present = true;
+                        if let Some(Ok(free)) = with_lfs(pinned, |lfs, bus| lfs.free_bytes(bus)) {
+                            let total = crate::storage::nor_w25q128::FLASH_TOTAL_BYTES;
+                            crate::system_info::set_flash_usage_kb(
+                                total.saturating_sub(free) / 1024,
+                                total / 1024,
+                            );
+                        }
                         defmt::info!("W25Q128 LittleFS mounted cleanly (16 MiB, 4 KiB blocks)");
                     }
                     Some(Err(NorError::InvalidJedecId(id))) => {
