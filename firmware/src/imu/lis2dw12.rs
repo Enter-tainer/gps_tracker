@@ -39,6 +39,9 @@ pub mod reg {
     pub const TAP_SRC: u8 = 0x39;
     pub const SIXD_SRC: u8 = 0x3A;
     pub const ALL_INT_SRC: u8 = 0x3B;
+    pub const X_OFS_USR: u8 = 0x3C;
+    pub const Y_OFS_USR: u8 = 0x3D;
+    pub const Z_OFS_USR: u8 = 0x3E;
     pub const CTRL7: u8 = 0x3F;
 }
 
@@ -47,9 +50,11 @@ pub mod reg {
 pub mod bits {
     // CTRL1: ODR[3:0] | MODE[1:0] | LP_MODE[1:0]
     pub const ODR_25HZ: u8 = 0x30;
+    pub const ODR_50HZ: u8 = 0x40;
     pub const ODR_400HZ: u8 = 0x70;
     pub const MODE_LP: u8 = 0x00;
     pub const LP_MODE_1_12BIT: u8 = 0x00;
+    pub const LP_MODE_2_14BIT: u8 = 0x01;
 
     // CTRL2
     pub const CTRL2_SOFT_RESET: u8 = 0x40;
@@ -73,10 +78,14 @@ pub mod bits {
     pub const WAKE_UP_SLEEP_ON: u8 = 0x40;
 
     // CTRL6
-    pub const CTRL6_FDS: u8 = 0x08; // High-pass filter path (strips 1g DC gravity for Wake-Up)
+    pub const CTRL6_BW_FILT_ODR_20: u8 = 0xC0; // ODR/20 filter bandwidth
+    pub const CTRL6_FDS: u8 = 0x08;            // High-pass filter path (strips 1g DC gravity for Wake-Up)
+    pub const CTRL6_LOW_NOISE: u8 = 0x04;      // Low-noise enable (DS11811 Table 38)
 
-    // CTRL7
+    // CTRL7 (0x3F, DS11811 Table 57)
     pub const CTRL7_INTERRUPTS_ENABLE: u8 = 0x20;
+    pub const CTRL7_USR_OFF_ON_WU: u8 = 0x08;  // Subtract X/Y/Z_OFS_USR on Wake-Up data path (no HPF)
+    pub const CTRL7_USR_OFF_W: u8 = 0x04;      // 1 = 15.625 mg/LSB coarse offset (±2g range)
 
     // ALL_INT_SRC (0x3B) bits
     pub const SRC_SLEEP_CHANGE: u8 = 0x20;
@@ -184,47 +193,110 @@ impl<I2C: I2c> Lis2dw12<I2C> {
         )
         .await?;
         self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
-        // Master interrupt enable
+        // Clear any sleep-mode user gravity offsets before restoring active interrupts
+        self.write_reg(reg::X_OFS_USR, 0x00).await?;
+        self.write_reg(reg::Y_OFS_USR, 0x00).await?;
+        self.write_reg(reg::Z_OFS_USR, 0x00).await?;
+        // Master interrupt enable (USR_OFF_ON_WU = 0)
         self.write_reg(reg::CTRL7, bits::CTRL7_INTERRUPTS_ENABLE)
             .await?;
         Ok(())
     }
 
-    /// Ultra-low-power sleep mode: 25 Hz Low-Power Mode 1 (~3.0 uA typ) with `CTRL6.FDS = 1`
-    /// (high-pass filter strips static 1 g gravity from Wake-up while Free-fall still monitors LPF1).
+    /// Quantize a static gravity axis reading in `g` into LIS2DW12 coarse user offset
+    /// (`CTRL7.USR_OFF_W = 1` => `15.625 mg/LSB`, signed two's complement `-127..=+127`).
+    /// Hardware computes `data_wu = data_measured - ofs_usr`, so writing the resting
+    /// gravity vector cancels static 1 g DC in any mounting orientation without HPF attenuation.
+    #[inline]
+    pub fn g_to_coarse_offset(g: f32) -> i8 {
+        const G_PER_LSB: f32 = 2.0 / 128.0; // 15.625 mg/LSB
+        let q = libm::roundf(g / G_PER_LSB) as i32;
+        q.clamp(-127, 127) as i8
+    }
+
+    /// Ultra-low-power hardware-INT1 sleep mode tuned for vehicle & pocket wake-up:
+    /// - **50 Hz Low-Power Mode 2 (14-bit, ~6.5 uA typ)**: captures 20–50 Hz gasoline engine
+    ///   crank/idle vibration that 25 Hz LP1 aliased out, while keeping MCU completely asleep.
+    /// - **`USR_OFF_ON_WU = 1` + `USR_OFF_W = 1`** (when a valid ~1 g resting baseline is given):
+    ///   subtracts the resting gravity vector directly on the low-pass path (`CTRL6.FDS = 0`),
+    ///   giving **zero high-pass attenuation** on smooth 0.2–1.5 Hz car pull-aways!
+    /// - Falls back to `ODR/20` (2.5 Hz) HPF if baseline is unavailable/out-of-range.
+    /// - **`WK_THS = 2` (62.5 mg)** + **`WAKE_DUR = 1` (2 consecutive samples = 40 ms @ 50 Hz)**.
     ///
-    /// Keeps `CTRL4_INT1_PAD_CTRL = 0x00` initially so HPF settling transients do not assert `INT1`;
-    /// call [`Self::arm_sleep_int1`] after waiting for HPF stabilization (~450 ms at 25 Hz).
+    /// Keeps `CTRL4_INT1_PAD_CTRL = 0x00` initially so filter settling transients do not assert
+    /// `INT1`; call [`Self::arm_sleep_int1`] after waiting for settling (~100 ms at 50 Hz).
     #[allow(dead_code)]
-    pub async fn configure_sleep_interrupts(&mut self) -> Result<(), I2C::Error> {
+    pub async fn configure_sleep_interrupts_with_baseline(
+        &mut self,
+        gravity_baseline: Option<AccelSample>,
+    ) -> Result<bool, I2C::Error> {
         // Mask INT1 routing before switching ODR/filter path (ST AN5038)
         self.write_reg(reg::CTRL4_INT1_PAD_CTRL, 0x00).await?;
         self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
         self.write_reg(reg::CTRL2, bits::CTRL2_BDU | bits::CTRL2_IF_ADD_INC)
             .await?;
-        // 25 Hz, LP Mode 1 (12-bit)
+        // 50 Hz, LP Mode 2 (14-bit low noise, ~6.5 uA typ)
         self.write_reg(
             reg::CTRL1,
-            bits::ODR_25HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT,
+            bits::ODR_50HZ | bits::MODE_LP | bits::LP_MODE_2_14BIT,
         )
         .await?;
         self.write_reg(reg::CTRL3, bits::CTRL3_LIR).await?;
-        // CTRL6: ±2g full scale + FDS=1 (high-pass filter strips static 1g DC gravity for WU)
-        self.write_reg(reg::CTRL6, bits::CTRL6_FDS).await?;
-        // WAKE_UP_THS: DOUBLE_TAP=0, WK_THS=5 (~156 mg — ignores table/probe micro-vibration)
-        self.write_reg(reg::WAKE_UP_THS, 5).await?;
-        // WAKE_UP_DUR: WAKE_DUR=1 (bit 5 -> 2 consecutive samples = 80 ms @ 25 Hz)
+
+        let valid_baseline = gravity_baseline.filter(|b| {
+            let mag2 = b.x_g * b.x_g + b.y_g * b.y_g + b.z_g * b.z_g;
+            mag2 > 0.25 && mag2 < 2.25 // 0.5 g < |g| < 1.5 g
+        });
+
+        let used_static_offset = if let Some(b) = valid_baseline {
+            // Cancel static 1 g gravity via coarse user offset (15.625 mg/LSB) on LPF path
+            self.write_reg(reg::X_OFS_USR, Self::g_to_coarse_offset(b.x_g) as u8)
+                .await?;
+            self.write_reg(reg::Y_OFS_USR, Self::g_to_coarse_offset(b.y_g) as u8)
+                .await?;
+            self.write_reg(reg::Z_OFS_USR, Self::g_to_coarse_offset(b.z_g) as u8)
+                .await?;
+            // CTRL6: ±2g, FDS=0 (LPF path -> zero low-freq attenuation), LOW_NOISE=1
+            self.write_reg(reg::CTRL6, bits::CTRL6_LOW_NOISE).await?;
+            true
+        } else {
+            // Fallback when baseline unavailable: ODR/20 (2.5 Hz) HPF path
+            self.write_reg(reg::X_OFS_USR, 0x00).await?;
+            self.write_reg(reg::Y_OFS_USR, 0x00).await?;
+            self.write_reg(reg::Z_OFS_USR, 0x00).await?;
+            self.write_reg(
+                reg::CTRL6,
+                bits::CTRL6_BW_FILT_ODR_20 | bits::CTRL6_FDS | bits::CTRL6_LOW_NOISE,
+            )
+            .await?;
+            false
+        };
+
+        // WAKE_UP_THS: DOUBLE_TAP=0, WK_THS=2 (~62.5 mg @ ±2g; safely above ±7.8 mg offset step)
+        self.write_reg(reg::WAKE_UP_THS, 2).await?;
+        // WAKE_UP_DUR: WAKE_DUR=1 (bit 5 -> 2 consecutive samples = 40 ms @ 50 Hz)
         self.write_reg(reg::WAKE_UP_DUR, 0x20).await?;
         // Disable tap recognition axes in sleep
         self.write_reg(reg::TAP_THS_X, 0x00).await?;
         self.write_reg(reg::TAP_THS_Y, 0x00).await?;
         self.write_reg(reg::TAP_THS_Z, 0x00).await?;
-        // FREE_FALL: FF_DUR=3 (~120ms at 25Hz), FF_THS=3 (~312 mg)
-        self.write_reg(reg::FREE_FALL, (3 << 3) | 3).await?;
-        // Master interrupt enable (HPF runs while pad routing stays masked until settled)
-        self.write_reg(reg::CTRL7, bits::CTRL7_INTERRUPTS_ENABLE)
-            .await?;
-        Ok(())
+        // FREE_FALL: FF_DUR=6 (~120 ms at 50 Hz), FF_THS=3 (~312 mg)
+        self.write_reg(reg::FREE_FALL, (6 << 3) | 3).await?;
+        // Master interrupt enable (+ USR_OFF_ON_WU & USR_OFF_W when static baseline locked)
+        let ctrl7 = if used_static_offset {
+            bits::CTRL7_INTERRUPTS_ENABLE | bits::CTRL7_USR_OFF_ON_WU | bits::CTRL7_USR_OFF_W
+        } else {
+            bits::CTRL7_INTERRUPTS_ENABLE
+        };
+        self.write_reg(reg::CTRL7, ctrl7).await?;
+        Ok(used_static_offset)
+    }
+
+    /// Convenience wrapper that reads current resting gravity and configures sleep interrupts.
+    #[allow(dead_code)]
+    pub async fn configure_sleep_interrupts(&mut self) -> Result<bool, I2C::Error> {
+        let baseline = self.read_accel_g().await.ok();
+        self.configure_sleep_interrupts_with_baseline(baseline).await
     }
 
     /// Clear post-settling interrupt latches and route `Wake-up + Free-fall` to `INT1`.
