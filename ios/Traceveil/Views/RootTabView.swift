@@ -3,6 +3,7 @@ import SwiftUI
 struct RootTabView: View {
     @EnvironmentObject private var ble: BleManager
     @EnvironmentObject private var trackStore: LocalTrackStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTab = 0
     @State private var showDevicePicker = false
@@ -38,6 +39,27 @@ struct RootTabView: View {
             DevicePickerSheet()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .onAppear {
+            ble.updateTelemetryDemand(
+                appInForeground: scenePhase != .background,
+                liveTabVisible: selectedTab == 0 || selectedTab == 1
+            )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:
+                ble.updateTelemetryDemand(appInForeground: true)
+            case .background:
+                ble.updateTelemetryDemand(appInForeground: false)
+            case .inactive:
+                break
+            @unknown default:
+                break
+            }
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            ble.updateTelemetryDemand(liveTabVisible: newTab == 0 || newTab == 1)
         }
     }
 }

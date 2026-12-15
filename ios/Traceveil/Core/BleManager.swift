@@ -1,5 +1,6 @@
 import CoreBluetooth
 import Foundation
+import UIKit
 
 // MARK: - Discovered Device & Log Types
 
@@ -103,9 +104,16 @@ final class BleManager: NSObject, ObservableObject {
     // CoreBluetooth TX backpressure queue
     private var writeReadyWaiters: [CheckedContinuation<Void, Error>] = []
 
-    // Telemetry reassembly
+    // Telemetry reassembly & demand-driven pause/resume
     private var telemSysInfoFrags: [Data] = []
     private var nmeaByteBuffer = Data()
+    private var isAppInForeground: Bool = true
+    private var isLiveTelemetryTabVisible: Bool = true
+    private var telemetrySyncTask: Task<Void, Never>?
+
+    var wantsPassiveTelemetry: Bool {
+        isAppInForeground && isLiveTelemetryTabVisible
+    }
 
     // Pending RPC map
     private final class PendingRpc {
@@ -253,6 +261,8 @@ final class BleManager: NSObject, ObservableObject {
     private func disconnectInternal(reason: String, userInitiated: Bool) {
         handshakeTask?.cancel()
         handshakeTask = nil
+        telemetrySyncTask?.cancel()
+        telemetrySyncTask = nil
 
         if let p = activePeripheral, p.state == .connected || p.state == .connecting {
             central.cancelPeripheralConnection(p)
@@ -401,6 +411,63 @@ final class BleManager: NSObject, ObservableObject {
         let status = try BleMuxCodec.parseTelemetryStatus(rsp)
         telemetryStatus = status
         return status
+    }
+
+    /// Pause 1 Hz SysInfo + passive NMEA pushes when the app is backgrounded or on non-telemetry tabs
+    /// (Files / Tools), and resume them automatically when returning to Dashboard / Signal.
+    /// Never disturbs an active user-initiated antenna wake lease (`wakeActive == true`).
+    func updateTelemetryDemand(appInForeground: Bool? = nil, liveTabVisible: Bool? = nil) {
+        if let fg = appInForeground { isAppInForeground = fg }
+        if let tab = liveTabVisible { isLiveTelemetryTabVisible = tab }
+
+        guard phase.isConnected else { return }
+        if telemetryStatus?.wakeActive == true { return }
+
+        let wants = wantsPassiveTelemetry
+        let desiredDs: UInt8 = wants ? 10 : 0
+        let desiredMask: UInt8 = wants ? BleConstants.NmeaMask.default : 0
+
+        if telemetryStatus?.sysinfoIntervalDs == desiredDs && telemetryStatus?.nmeaMask == desiredMask {
+            return
+        }
+
+        let enteringBackground = (appInForeground == false)
+        telemetrySyncTask?.cancel()
+        telemetrySyncTask = Task { [weak self] in
+            guard let self else { return }
+            var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+            if enteringBackground {
+                bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "PauseBleTelemetry") {
+                    if bgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskId)
+                        bgTaskId = .invalid
+                    }
+                }
+            }
+            defer {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                }
+            }
+
+            do {
+                guard !Task.isCancelled, self.phase.isConnected else { return }
+                let st = try await self.setTelemetry(
+                    sysinfoIntervalDs: desiredDs,
+                    nmeaMask: desiredMask,
+                    nmeaWakeS: 0
+                )
+                if st.sysinfoIntervalDs == 0 {
+                    self.log("已暂停 1 Hz 遥测推送（后台/非监控页省电）", level: .info)
+                } else {
+                    self.log("已恢复 1 Hz 遥测推送（SysInfo + NMEA）", level: .info)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.log("切换遥测推送状态失败: \(error.localizedDescription)", level: .warn)
+                }
+            }
+        }
     }
 
     func fetchSysInfo() async throws -> SysInfo {
@@ -960,12 +1027,18 @@ final class BleManager: NSObject, ObservableObject {
                 let info = try await self.hello()
                 self.log("Mux v\(info.protoVersion) 就绪 · MTU=\(info.attMtu) · payload=\(self.maxPayload)B · \(info.capabilities.labels.joined(separator: ", "))", level: .ok)
                 do {
+                    let wants = self.wantsPassiveTelemetry
                     let st = try await self.setTelemetry(
-                        sysinfoIntervalDs: 10,
-                        nmeaMask: BleConstants.NmeaMask.default,
+                        sysinfoIntervalDs: wants ? 10 : 0,
+                        nmeaMask: wants ? BleConstants.NmeaMask.default : 0,
                         nmeaWakeS: 0
                     )
-                    self.log("遥测已就绪 · SysInfo \(Double(st.sysinfoIntervalDs) / 10.0)s · NMEA 0x\(String(format: "%02X", st.nmeaMask))", level: .ok)
+                    if wants {
+                        self.log("遥测已就绪 · SysInfo \(Double(st.sysinfoIntervalDs) / 10.0)s · NMEA 0x\(String(format: "%02X", st.nmeaMask))", level: .ok)
+                    } else {
+                        _ = try? await self.fetchSysInfo()
+                        self.log("已连接（当前非监控页，周期遥测暂挂省电）", level: .ok)
+                    }
                 } catch {
                     self.log("开启默认遥测失败: \(error.localizedDescription)", level: .warn)
                 }
