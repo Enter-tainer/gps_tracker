@@ -6,6 +6,7 @@ struct DashboardView: View {
 
     @State private var busyAction: String?
     @State private var actionFeedback: String?
+    @State private var showLiveMap = false
 
     var body: some View {
         NavigationStack {
@@ -43,6 +44,9 @@ struct DashboardView: View {
                         showDevicePicker = true
                     }
                 }
+            }
+            .sheet(isPresented: $showLiveMap) {
+                LiveTrackerMapSheet()
             }
         }
     }
@@ -264,9 +268,24 @@ struct DashboardView: View {
                 }
 
                 if let info, info.locationValid {
+                    Button {
+                        TVTheme.hapticLight()
+                        showLiveMap = true
+                    } label: {
+                        LiveMiniMapPreview(
+                            latitude: info.latitude,
+                            longitude: info.longitude,
+                            course: info.course,
+                            speedKmh: info.speed,
+                            epeMeters: ble.skyModel.lastEpe?.epe2dM,
+                            trail: ble.liveTrail
+                        )
+                    }
+                    .buttonStyle(.plain)
+
                     HStack(spacing: 16) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("纬度 LAT")
+                            Text("纬度 LAT (WGS-84)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Text(String(format: "%.6f°", info.latitude))

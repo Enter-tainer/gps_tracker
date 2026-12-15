@@ -275,6 +275,31 @@ struct GnssSignalView: View {
                 )
                 .frame(height: 256)
 
+                // C/N0 fill strength + in-use halo legend (matches Web AntennaPanel)
+                HStack(spacing: 10) {
+                    cn0LegendDot(color: TVTheme.emerald, label: "≥40")
+                    cn0LegendDot(color: TVTheme.amber, label: "30-39")
+                    cn0LegendDot(color: TVTheme.rose, label: "<30 dB")
+                    HStack(spacing: 4) {
+                        Circle()
+                            .strokeBorder(.secondary.opacity(0.7), style: StrokeStyle(lineWidth: 1.1, dash: [2, 1.5]))
+                            .frame(width: 8, height: 8)
+                        Text("未锁定").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 4) {
+                        ZStack {
+                            Circle()
+                                .strokeBorder(TVTheme.sky.opacity(0.8), lineWidth: 1.1)
+                                .frame(width: 11, height: 11)
+                            Circle()
+                                .fill(TVTheme.emerald)
+                                .frame(width: 5.5, height: 5.5)
+                        }
+                        Text("解算中").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         legendChip(title: "全部 (\(sky.satellites.count))", constellation: nil, color: .primary, selected: selectedConstellation == nil) {
@@ -318,6 +343,15 @@ struct GnssSignalView: View {
             .overlay(Capsule().strokeBorder(selected ? color.opacity(0.6) : .clear, lineWidth: 1))
         }
         .buttonStyle(.plain)
+    }
+
+    private func cn0LegendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7.5, height: 7.5)
+            Text(label)
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
     }
 
     // MARK: - Dedicated EPE & DOP Card
@@ -714,20 +748,39 @@ struct SkyPlotCanvas: View {
                 let cx = center.x + CGFloat(cos(rad) * dist)
                 let cy = center.y + CGFloat(sin(rad) * dist)
                 let tracked = (sat.cn0 ?? 0) > 0
-                let dotR: CGFloat = sat.inUse ? 6.5 : (tracked ? 5.4 : 4.2)
-                let shapePath = ConstellationShapes.path(for: sat.constellation, center: CGPoint(x: cx, y: cy), radius: dotR)
+                let dotR = CGFloat(tracked ? (4.4 + min(3.2, Double(sat.cn0 ?? 0) / 16.0)) : 4.6)
+                let pt = CGPoint(x: cx, y: cy)
+                let constColor = sat.constellation.color
+                let fillCol = TVTheme.cn0Color(sat.cn0)
 
+                // Outer halo ring for satellites actively used in the fix (matches Web AntennaPanel)
+                if sat.inUse && tracked {
+                    let haloR = dotR + 3.2
+                    let haloRect = CGRect(x: cx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2)
+                    ctx.stroke(Path(ellipseIn: haloRect), with: .color(constColor.opacity(0.8)), lineWidth: 1.3)
+                }
+
+                // Shape + stroke = Constellation; Fill = C/N0 signal strength
                 if sat.constellation == .sb {
-                    let strokeCol = sat.inUse ? sat.constellation.color : (tracked ? sat.constellation.color.opacity(0.75) : .secondary.opacity(0.5))
-                    ctx.stroke(shapePath, with: .color(strokeCol), style: StrokeStyle(lineWidth: sat.inUse ? 2.4 : 1.8, lineCap: .round))
-                } else if sat.inUse {
-                    ctx.fill(shapePath, with: .color(sat.constellation.color))
-                    ctx.stroke(shapePath, with: .color(.white.opacity(0.92)), lineWidth: 1.2)
-                } else if tracked {
-                    ctx.fill(shapePath, with: .color(sat.constellation.color.opacity(0.32)))
-                    ctx.stroke(shapePath, with: .color(sat.constellation.color), lineWidth: 1.4)
+                    let circleR = dotR * 0.9
+                    let circlePath = Path(ellipseIn: CGRect(x: cx - circleR, y: cy - circleR, width: circleR * 2, height: circleR * 2))
+                    let crossPath = ConstellationShapes.path(for: .sb, center: pt, radius: dotR)
+                    if tracked {
+                        ctx.fill(circlePath, with: .color(fillCol.opacity(0.92)))
+                        ctx.stroke(circlePath, with: .color(constColor), lineWidth: 1.3)
+                        ctx.stroke(crossPath, with: .color(constColor), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+                    } else {
+                        ctx.stroke(circlePath, with: .color(constColor.opacity(0.65)), style: StrokeStyle(lineWidth: 1.2, dash: [2.2, 1.8]))
+                        ctx.stroke(crossPath, with: .color(constColor.opacity(0.65)), style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
+                    }
                 } else {
-                    ctx.stroke(shapePath, with: .color(.secondary.opacity(0.45)), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                    let shapePath = ConstellationShapes.path(for: sat.constellation, center: pt, radius: dotR)
+                    if tracked {
+                        ctx.fill(shapePath, with: .color(fillCol.opacity(0.92)))
+                        ctx.stroke(shapePath, with: .color(constColor), lineWidth: 1.4)
+                    } else {
+                        ctx.stroke(shapePath, with: .color(constColor.opacity(0.65)), style: StrokeStyle(lineWidth: 1.3, dash: [2.2, 1.8]))
+                    }
                 }
 
                 if sat.inUse || (sat.cn0 ?? 0) >= 30 {
@@ -735,7 +788,7 @@ struct SkyPlotCanvas: View {
                         Text("\(sat.prn)")
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.primary.opacity(0.85)),
-                        at: CGPoint(x: cx, y: cy - dotR - 6)
+                        at: CGPoint(x: cx, y: cy - dotR - (sat.inUse && tracked ? 8.5 : 6))
                     )
                 }
             }
@@ -790,11 +843,18 @@ struct ConstellationGlyphView: View {
 
     var body: some View {
         Canvas { ctx, sz in
-            let p = ConstellationShapes.path(for: constellation, center: CGPoint(x: sz.width / 2, y: sz.height / 2), radius: sz.width * 0.42)
+            let center = CGPoint(x: sz.width / 2, y: sz.height / 2)
+            let r = sz.width * 0.42
             if constellation == .sb {
-                ctx.stroke(p, with: .color(constellation.color), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                let circleR = r * 0.85
+                let circlePath = Path(ellipseIn: CGRect(x: center.x - circleR, y: center.y - circleR, width: circleR * 2, height: circleR * 2))
+                let crossPath = ConstellationShapes.path(for: .sb, center: center, radius: r)
+                ctx.stroke(circlePath, with: .color(constellation.color), lineWidth: 1.3)
+                ctx.stroke(crossPath, with: .color(constellation.color), style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
             } else {
-                ctx.fill(p, with: .color(constellation.color))
+                let p = ConstellationShapes.path(for: constellation, center: center, radius: r)
+                ctx.fill(p, with: .color(constellation.color.opacity(0.22)))
+                ctx.stroke(p, with: .color(constellation.color), lineWidth: 1.5)
             }
         }
         .frame(width: size, height: size)

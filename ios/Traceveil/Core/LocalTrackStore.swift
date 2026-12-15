@@ -65,6 +65,15 @@ final class LocalTrackStore: ObservableObject {
         record.gpxFilename.map { tracksDir.appendingPathComponent($0) }
     }
 
+    /// Decode the full raw track (`.gpz` or `.gpsl0`) on demand for high-resolution map replay.
+    func loadFullPoints(for record: StoredTrackRecord) -> [GpsPoint] {
+        guard let data = try? Data(contentsOf: rawURL(for: record)),
+              let points = try? TrackCodec.decodeTrack(data) else {
+            return []
+        }
+        return points
+    }
+
     /// Save a downloaded track from BLE Flash, decode (GPZ or GPSL0), compute stats, and emit an offline GPX file.
     @discardableResult
     func saveDownloaded(sourceName: String, rawData: Data) throws -> StoredTrackRecord {
