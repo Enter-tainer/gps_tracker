@@ -413,15 +413,13 @@ final class BleManager: NSObject, ObservableObject {
         return status
     }
 
-    /// Pause 1 Hz SysInfo + passive NMEA pushes when the app is backgrounded or on non-telemetry tabs
+    /// Pause 1 Hz SysInfo + passive NMEA pushes when the app is backgrounded or on non-live tabs
     /// (Files / Tools), and resume them automatically when returning to Dashboard / Signal.
-    /// Never disturbs an active user-initiated antenna wake lease (`wakeActive == true`).
     func updateTelemetryDemand(appInForeground: Bool? = nil, liveTabVisible: Bool? = nil) {
         if let fg = appInForeground { isAppInForeground = fg }
         if let tab = liveTabVisible { isLiveTelemetryTabVisible = tab }
 
         guard phase.isConnected else { return }
-        if telemetryStatus?.wakeActive == true { return }
 
         let wants = wantsPassiveTelemetry
         let desiredDs: UInt8 = wants ? 10 : 0
