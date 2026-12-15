@@ -15,8 +15,7 @@ struct GnssSignalView: View {
     @State private var showSectorRadar = true
     @State private var selectedConstellation: ConstellationId? = nil
     @State private var sortMode: SatSortMode = .cn0
-    @State private var wakeDurationS: UInt16 = 300
-    @State private var activeStreamBusy = false
+    @State private var wakingGps = false
 
     private var filteredSatellites: [SatRecord] {
         let base = selectedConstellation == nil
@@ -139,43 +138,47 @@ struct GnssSignalView: View {
                     .disabled(sky.baseline == nil && sky.trackedCount == 0)
                 }
 
-                // Bottom row: Passive/Active NMEA wake selector + Pause
+                // Bottom row: Unified GPS state / one-tap wakeup + Pause
                 HStack(spacing: 8) {
-                    Text(ble.telemetryStatus?.wakeActive == true ? "主动测试中" : "被动监听")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-
-                    if ble.phase.isConnected {
-                        Menu {
-                            Button("60 秒") { wakeDurationS = 60 }
-                            Button("120 秒") { wakeDurationS = 120 }
-                            Button("300 秒 (5m)") { wakeDurationS = 300 }
-                            Button("600 秒 (10m)") { wakeDurationS = 600 }
-                        } label: {
-                            Text("\(wakeDurationS)s ▾")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+                    if let info = ble.sysInfo, ble.phase.isConnected {
+                        let stColor = TVTheme.gpsStateColor(info.gpsState)
+                        HStack(spacing: 5) {
+                            Circle().fill(stColor).frame(width: 6, height: 6)
+                            Text("GPS \(info.gpsState.label)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
                         }
-                        .foregroundStyle(.primary)
+                        if info.keepAliveRemainingS > 0 {
+                            Label(Formatters.duration(UInt32(info.keepAliveRemainingS)), systemImage: "timer")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(TVTheme.amber)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(TVTheme.amber.opacity(0.14)))
+                        }
+                    } else {
+                        Text(ble.phase.isConnected ? "实时监听 NMEA" : "未连接设备")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
 
-                        Spacer()
+                    Spacer()
 
+                    if ble.phase.isConnected,
+                       let st = ble.sysInfo?.gpsState,
+                       st == .idleOff || st == .initializing {
                         Button {
-                            toggleActiveNmea()
+                            wakeGpsOnce()
                         } label: {
-                            Text(ble.telemetryStatus?.wakeActive == true ? "切回被动" : "唤醒测天线")
+                            Label("唤醒 GPS", systemImage: "sun.max.fill")
                                 .font(.caption.weight(.semibold))
                                 .lineLimit(1)
                                 .frame(height: 20)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(ble.telemetryStatus?.wakeActive == true ? .secondary : TVTheme.sky)
+                        .tint(TVTheme.emerald)
                         .controlSize(.small)
-                        .disabled(activeStreamBusy)
-                    } else {
-                        Spacer()
+                        .disabled(wakingGps)
                     }
 
                     Button {
@@ -659,27 +662,19 @@ struct GnssSignalView: View {
         }
     }
 
-    private func toggleActiveNmea() {
+    private func wakeGpsOnce() {
         TVTheme.hapticLight()
-        activeStreamBusy = true
-        let turningOn = !(ble.telemetryStatus?.wakeActive == true)
-        let nextWake: UInt16 = turningOn ? wakeDurationS : 0
+        wakingGps = true
         Task {
             do {
-                _ = try await ble.setTelemetry(
-                    sysinfoIntervalDs: 10,
-                    nmeaMask: BleConstants.NmeaMask.default,
-                    nmeaWakeS: nextWake
-                )
-                if turningOn {
-                    sky.startTtffIfUnfixed()
-                }
+                try await ble.triggerGpsWakeup()
+                sky.startTtffIfUnfixed()
                 TVTheme.hapticSuccess()
             } catch {
                 TVTheme.hapticError()
-                ble.log("切换 NMEA 模式失败: \(error.localizedDescription)", level: .error)
+                ble.log("唤醒 GPS 失败: \(error.localizedDescription)", level: .error)
             }
-            activeStreamBusy = false
+            wakingGps = false
         }
     }
 }
