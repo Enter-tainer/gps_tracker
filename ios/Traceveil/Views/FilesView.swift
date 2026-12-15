@@ -243,6 +243,8 @@ struct FilesView: View {
                                             HStack(spacing: 6) {
                                                 Text(rec.displayTitle)
                                                     .font(.headline.monospaced())
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
                                                 if rec.isCompressedSource {
                                                     Text("GPSL0")
                                                         .font(.system(size: 10, weight: .bold))
@@ -251,11 +253,13 @@ struct FilesView: View {
                                                         .background(TVTheme.indigo.opacity(0.16))
                                                         .foregroundStyle(TVTheme.indigo)
                                                         .clipShape(Capsule())
+                                                        .fixedSize()
                                                 }
                                             }
                                             Text("下载于 \(rec.downloadedAt.formatted(date: .abbreviated, time: .shortened)) · \(Formatters.bytes(rec.rawByteCount))")
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
+                                                .lineLimit(1)
                                         }
                                         Spacer()
                                         Menu {
@@ -299,35 +303,48 @@ struct FilesView: View {
                                         .buttonStyle(.plain)
                                     }
 
-                                    HStack(spacing: 12) {
+                                    HStack(spacing: 0) {
                                         statPill(icon: "point.3.connected.trianglepath.dotted", text: "\(rec.stats.pointCount) 点")
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                         statPill(icon: "road.lanes", text: Formatters.distance(rec.stats.distanceMeters))
+                                            .frame(maxWidth: .infinity, alignment: .center)
                                         statPill(icon: "clock", text: Formatters.duration(rec.stats.durationSeconds))
-                                        Spacer()
+                                            .frame(maxWidth: .infinity, alignment: .trailing)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.primary.opacity(0.04))
+                                    )
+
+                                    HStack(spacing: 10) {
                                         if rec.previewCoords.count >= 2 {
                                             Button {
                                                 TVTheme.hapticLight()
                                                 mapTrack = rec
                                             } label: {
-                                                Label("地图", systemImage: "map")
-                                                    .font(.caption.weight(.semibold))
-                                                    .fixedSize()
+                                                Label("地图回放", systemImage: "map.fill")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .lineLimit(1)
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(height: 24)
                                             }
                                             .buttonStyle(.bordered)
                                             .tint(TVTheme.sky)
-                                            .controlSize(.mini)
-                                            .fixedSize()
+                                            .controlSize(.small)
                                         }
                                         if let gpxURL = trackStore.gpxURL(for: rec) {
                                             ShareLink(item: gpxURL) {
-                                                Label("GPX", systemImage: "square.and.arrow.up")
-                                                    .font(.caption.weight(.semibold))
-                                                    .fixedSize()
+                                                Label("导出 GPX", systemImage: "square.and.arrow.up")
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .lineLimit(1)
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(height: 24)
                                             }
                                             .buttonStyle(.borderedProminent)
                                             .tint(TVTheme.emerald)
-                                            .controlSize(.mini)
-                                            .fixedSize()
+                                            .controlSize(.small)
                                         }
                                     }
                                 }
@@ -348,6 +365,8 @@ struct FilesView: View {
                 .foregroundStyle(.secondary)
             Text(text)
                 .font(.caption.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
     }
 

@@ -217,7 +217,7 @@ struct GnssSignalView: View {
             MetricTile(
                 icon: "scope",
                 iconColor: TVTheme.sky,
-                title: "追踪 / 可见",
+                title: "追踪/可见",
                 value: "\(sky.trackedCount)/\(sky.satellites.count)",
                 detail: sky.lastGga.map { "解算 \($0.usedSats) 颗" } ?? "等待 GGA"
             )
@@ -279,29 +279,30 @@ struct GnssSignalView: View {
                 .frame(height: 256)
 
                 // C/N0 fill strength + in-use halo legend (matches Web AntennaPanel)
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     cn0LegendDot(color: TVTheme.emerald, label: "≥40")
                     cn0LegendDot(color: TVTheme.amber, label: "30-39")
-                    cn0LegendDot(color: TVTheme.rose, label: "<30 dB")
-                    HStack(spacing: 4) {
+                    cn0LegendDot(color: TVTheme.rose, label: "<30dB")
+                    HStack(spacing: 3) {
                         Circle()
                             .strokeBorder(.secondary.opacity(0.7), style: StrokeStyle(lineWidth: 1.1, dash: [2, 1.5]))
                             .frame(width: 8, height: 8)
-                        Text("未锁定").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text("未锁定").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         ZStack {
                             Circle()
                                 .strokeBorder(TVTheme.sky.opacity(0.8), lineWidth: 1.1)
-                                .frame(width: 11, height: 11)
+                                .frame(width: 10, height: 10)
                             Circle()
                                 .fill(TVTheme.emerald)
-                                .frame(width: 5.5, height: 5.5)
+                                .frame(width: 5, height: 5)
                         }
-                        Text("解算中").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text("解算中").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
+                .minimumScaleFactor(0.85)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
