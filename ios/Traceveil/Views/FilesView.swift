@@ -16,6 +16,7 @@ struct FilesView: View {
     @State private var isLoadingDir = false
     @State private var statusBanner: String?
     @State private var errorMessage: String?
+    @State private var mapTrack: StoredTrackRecord?
 
     var body: some View {
         NavigationStack {
@@ -96,6 +97,9 @@ struct FilesView: View {
                 if ble.phase.isConnected && entries.isEmpty {
                     refreshDirectory(path: currentPath)
                 }
+            }
+            .sheet(item: $mapTrack) { rec in
+                TrackReplayMapSheet(record: rec)
             }
         }
     }
@@ -276,8 +280,23 @@ struct FilesView: View {
                                     }
 
                                     if rec.previewCoords.count >= 2 {
-                                        TrackMiniCanvas(coords: rec.previewCoords)
-                                            .frame(height: 82)
+                                        Button {
+                                            TVTheme.hapticLight()
+                                            mapTrack = rec
+                                        } label: {
+                                            ZStack(alignment: .topTrailing) {
+                                                TrackMiniCanvas(coords: rec.previewCoords)
+                                                    .frame(height: 82)
+                                                Label("查看地图", systemImage: "map.fill")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(TVTheme.sky)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 3)
+                                                    .background(.ultraThinMaterial, in: Capsule())
+                                                    .padding(6)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
                                     }
 
                                     HStack(spacing: 12) {
@@ -285,14 +304,30 @@ struct FilesView: View {
                                         statPill(icon: "road.lanes", text: Formatters.distance(rec.stats.distanceMeters))
                                         statPill(icon: "clock", text: Formatters.duration(rec.stats.durationSeconds))
                                         Spacer()
+                                        if rec.previewCoords.count >= 2 {
+                                            Button {
+                                                TVTheme.hapticLight()
+                                                mapTrack = rec
+                                            } label: {
+                                                Label("地图", systemImage: "map")
+                                                    .font(.caption.weight(.semibold))
+                                                    .fixedSize()
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .tint(TVTheme.sky)
+                                            .controlSize(.mini)
+                                            .fixedSize()
+                                        }
                                         if let gpxURL = trackStore.gpxURL(for: rec) {
                                             ShareLink(item: gpxURL) {
                                                 Label("GPX", systemImage: "square.and.arrow.up")
                                                     .font(.caption.weight(.semibold))
+                                                    .fixedSize()
                                             }
                                             .buttonStyle(.borderedProminent)
                                             .tint(TVTheme.emerald)
                                             .controlSize(.mini)
+                                            .fixedSize()
                                         }
                                     }
                                 }

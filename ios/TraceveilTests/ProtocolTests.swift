@@ -103,4 +103,27 @@ final class ProtocolTests: XCTestCase {
         let unpacked = FindMyKeyCodec.unpack(bundle.packed)
         XCTAssertEqual(unpacked?.publicKey, bundle.publicKey)
     }
+
+    func testCoordTransformGcj02() {
+        // Beijing Tiananmen (inside China) should shift ~300-600m in GCJ-02
+        let bjLat = 39.908722
+        let bjLon = 116.397499
+        XCTAssertFalse(CoordTransform.outOfChina(lat: bjLat, lon: bjLon))
+        let gcj = CoordTransform.wgs84ToGcj02(lat: bjLat, lon: bjLon)
+        let shiftM = CoordTransform.haversineMeters(lat1: bjLat, lon1: bjLon, lat2: gcj.lat, lon2: gcj.lon)
+        XCTAssertGreaterThan(shiftM, 200.0)
+        XCTAssertLessThan(shiftM, 800.0)
+
+        let back = CoordTransform.gcj02ToWgs84(lat: gcj.lat, lon: gcj.lon)
+        XCTAssertEqual(back.lat, bjLat, accuracy: 1e-4)
+        XCTAssertEqual(back.lon, bjLon, accuracy: 1e-4)
+
+        // Tokyo (outside China) should remain untouched in .auto mode
+        let tyLat = 35.681236
+        let tyLon = 139.767125
+        XCTAssertTrue(CoordTransform.outOfChina(lat: tyLat, lon: tyLon))
+        let tyDisplay = CoordTransform.displayCoordinate(lat: tyLat, lon: tyLon, mode: .auto)
+        XCTAssertEqual(tyDisplay.latitude, tyLat, accuracy: 1e-9)
+        XCTAssertEqual(tyDisplay.longitude, tyLon, accuracy: 1e-9)
+    }
 }

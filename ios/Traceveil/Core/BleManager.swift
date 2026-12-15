@@ -63,6 +63,7 @@ final class BleManager: NSObject, ObservableObject {
     @Published private(set) var helloInfo: HelloInfo?
     @Published private(set) var sysInfo: SysInfo?
     @Published private(set) var lastSysInfoAt: Date?
+    @Published private(set) var liveTrail: [PreviewCoord] = []
     @Published private(set) var telemetryStatus: TelemetryStatus?
     @Published private(set) var activeDownloadProgress: TransferProgress?
     @Published private(set) var activeUploadProgress: TransferProgress?
@@ -405,9 +406,34 @@ final class BleManager: NSObject, ObservableObject {
     func fetchSysInfo() async throws -> SysInfo {
         let rsp = try await rpc(.getSysInfo)
         let info = try BleMuxCodec.parseSysInfoPayload(rsp)
+        applySysInfo(info)
+        return info
+    }
+
+    func clearLiveTrail() {
+        liveTrail.removeAll()
+    }
+
+    private func applySysInfo(_ info: SysInfo) {
         sysInfo = info
         lastSysInfoAt = Date()
-        return info
+        guard info.locationValid,
+              info.latitude.isFinite, info.longitude.isFinite,
+              abs(info.latitude) <= 90, abs(info.longitude) <= 180,
+              !(info.latitude == 0 && info.longitude == 0) else {
+            return
+        }
+        if let last = liveTrail.last {
+            let dist = CoordTransform.haversineMeters(
+                lat1: last.lat, lon1: last.lon,
+                lat2: info.latitude, lon2: info.longitude
+            )
+            if dist < 2.5 { return }
+        }
+        liveTrail.append(PreviewCoord(lat: info.latitude, lon: info.longitude))
+        if liveTrail.count > 1200 {
+            liveTrail.removeFirst(liveTrail.count - 1200)
+        }
     }
 
     func triggerGpsWakeup() async throws {
@@ -700,8 +726,7 @@ final class BleManager: NSObject, ObservableObject {
             telemSysInfoFrags.removeAll()
             do {
                 let info = try BleMuxCodec.parseSysInfoPayload(full)
-                sysInfo = info
-                lastSysInfoAt = Date()
+                applySysInfo(info)
             } catch {
                 log("SysInfo 解析失败 (\(full.count)B): \(error.localizedDescription)", level: .warn)
             }
