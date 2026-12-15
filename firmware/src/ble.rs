@@ -81,6 +81,7 @@ static BULK_DOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BULK_UP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NMEA_RESUME_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static CONN_PROFILE_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static CONN_PARAMS_UPDATED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnProfile {
@@ -119,10 +120,26 @@ impl ConnProfile {
             },
         }
     }
+
+    /// Check whether the actual negotiated BLE connection parameters (`raw_conn.params()`)
+    /// satisfy this profile (instead of assuming a sent L2CAP/HCI request was accepted).
+    fn matches(self, actual: &ConnParams) -> bool {
+        match self {
+            ConnProfile::Fast => {
+                actual.conn_interval > Duration::from_ticks(0)
+                    && actual.conn_interval <= Duration::from_millis(20)
+                    && actual.peripheral_latency == 0
+            }
+            ConnProfile::PowerSave => {
+                actual.conn_interval >= Duration::from_millis(30) && actual.peripheral_latency >= 4
+            }
+        }
+    }
 }
 
 const FAST_PROFILE_COOLDOWN: Duration = Duration::from_secs(3);
 const INITIAL_HANDSHAKE_GRACE: Duration = Duration::from_secs(2);
+const CONN_PARAMS_RETRY_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
 
 /// Single GATT service (Nordic UART Service). All logical channels (RPC,
 /// bulk download, bulk upload, SysInfo/NMEA telemetry) multiplex over `rx`/`tx`
@@ -395,6 +412,19 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                             }
                         }
                     },
+                    GattConnectionEvent::ConnectionParamsUpdated {
+                        conn_interval,
+                        peripheral_latency,
+                        supervision_timeout,
+                    } => {
+                        defmt::info!(
+                            "BLE conn params updated: interval={}us lat={} timeout={}ms",
+                            conn_interval.as_micros(),
+                            peripheral_latency,
+                            supervision_timeout.as_millis()
+                        );
+                        CONN_PARAMS_UPDATED.signal(());
+                    }
                     _ => {}
                 }
             }
@@ -520,12 +550,13 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                 let _ = select(Timer::after(INITIAL_HANDSHAKE_GRACE), CONN_PROFILE_WAKE.wait()).await;
             }
 
-            let mut applied_profile: Option<ConnProfile> = None;
+            let mut prev_target: Option<ConnProfile> = None;
+            let mut retry_step: usize = 0;
             loop {
                 let target = if is_any_bulk_active() {
                     ConnProfile::Fast
                 } else {
-                    if applied_profile == Some(ConnProfile::Fast) {
+                    if prev_target == Some(ConnProfile::Fast) {
                         let _ = select(Timer::after(FAST_PROFILE_COOLDOWN), CONN_PROFILE_WAKE.wait()).await;
                         if is_any_bulk_active() {
                             continue;
@@ -534,62 +565,80 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                     ConnProfile::PowerSave
                 };
 
-                if applied_profile != Some(target) {
-                    let params = target.params();
-                    let mut accepted = false;
-                    for attempt in 0u8..2 {
-                        match with_timeout(
-                            Duration::from_millis(1500),
-                            raw_conn.update_connection_params(stack, &params),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                accepted = true;
-                                break;
-                            }
-                            _ => {
-                                if attempt == 0 {
-                                    let _ = select(Timer::after_secs(2), CONN_PROFILE_WAKE.wait()).await;
-                                    // Abort retry if bulk state flipped while waiting.
-                                    let desired_now = if is_any_bulk_active() {
-                                        ConnProfile::Fast
-                                    } else {
-                                        ConnProfile::PowerSave
-                                    };
-                                    if desired_now != target {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let desired_now = if is_any_bulk_active() {
-                        ConnProfile::Fast
-                    } else {
-                        ConnProfile::PowerSave
-                    };
-                    if desired_now != target {
-                        continue;
-                    }
-                    applied_profile = Some(target);
-                    match (target, accepted) {
-                        (ConnProfile::Fast, true) => {
-                            defmt::info!("BLE conn profile -> Fast (7.5-15ms, lat=0)");
-                        }
-                        (ConnProfile::PowerSave, true) => {
-                            defmt::info!("BLE conn profile -> PowerSave (30-45ms, lat=15)");
-                        }
-                        (ConnProfile::Fast, false) => {
-                            defmt::warn!("BLE conn profile -> Fast update rejected/timed out");
-                        }
-                        (ConnProfile::PowerSave, false) => {
-                            defmt::warn!("BLE conn profile -> PowerSave update rejected/timed out");
-                        }
-                    }
+                if prev_target != Some(target) {
+                    retry_step = 0;
+                    prev_target = Some(target);
                 }
 
-                CONN_PROFILE_WAKE.wait().await;
+                let actual = raw_conn.params();
+                if target.matches(&actual) {
+                    retry_step = 0;
+                    // Park until bulk state changes OR the peer autonomously updates conn params.
+                    let _ = select(CONN_PROFILE_WAKE.wait(), CONN_PARAMS_UPDATED.wait()).await;
+                    continue;
+                }
+
+                // Clear any stale update event before issuing a fresh request.
+                CONN_PARAMS_UPDATED.reset();
+                let req = target.params();
+                let sent_ok = matches!(
+                    with_timeout(
+                        Duration::from_millis(1500),
+                        raw_conn.update_connection_params(stack, &req),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                );
+
+                if sent_ok {
+                    // Wait for the peer's ConnectionParamsUpdated event (or timeout / bulk flip).
+                    let _ = select3(
+                        CONN_PARAMS_UPDATED.wait(),
+                        Timer::after_secs(2),
+                        CONN_PROFILE_WAKE.wait(),
+                    )
+                    .await;
+                }
+
+                // Abort immediately if bulk state flipped while negotiating.
+                let desired_now = if is_any_bulk_active() {
+                    ConnProfile::Fast
+                } else {
+                    ConnProfile::PowerSave
+                };
+                if desired_now != target {
+                    continue;
+                }
+
+                let after = raw_conn.params();
+                if target.matches(&after) {
+                    retry_step = 0;
+                    defmt::info!(
+                        "BLE conn profile active: fast={} interval={}us lat={}",
+                        target == ConnProfile::Fast,
+                        after.conn_interval.as_micros(),
+                        after.peripheral_latency
+                    );
+                    let _ = select(CONN_PROFILE_WAKE.wait(), CONN_PARAMS_UPDATED.wait()).await;
+                } else {
+                    let wait_s = CONN_PARAMS_RETRY_BACKOFF_SECS
+                        [retry_step.min(CONN_PARAMS_RETRY_BACKOFF_SECS.len() - 1)];
+                    retry_step = retry_step.saturating_add(1);
+                    defmt::warn!(
+                        "BLE conn profile not yet applied (want fast={}, sent_ok={}, actual={}us lat={}); retry in {}s",
+                        target == ConnProfile::Fast,
+                        sent_ok,
+                        after.conn_interval.as_micros(),
+                        after.peripheral_latency,
+                        wait_s
+                    );
+                    let _ = select3(
+                        Timer::after_secs(wait_s),
+                        CONN_PROFILE_WAKE.wait(),
+                        CONN_PARAMS_UPDATED.wait(),
+                    )
+                    .await;
+                }
             }
         };
 
@@ -620,6 +669,7 @@ async fn reset_connection_state() {
     BULK_DOWN_ACTIVE.store(false, Ordering::Release);
     BULK_UP_ACTIVE.store(false, Ordering::Release);
     CONN_PROFILE_WAKE.reset();
+    CONN_PARAMS_UPDATED.reset();
     {
         let mut reasm = RPC_REASM.lock().await;
         reasm.reset();
