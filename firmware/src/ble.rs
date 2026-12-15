@@ -80,6 +80,49 @@ static SYSINFO_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static BULK_DOWN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BULK_UP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NMEA_RESUME_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static CONN_PROFILE_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnProfile {
+    /// High-throughput mode for bulk file download / upload (7.5–15 ms, latency 0).
+    Fast,
+    /// Low-power idle / telemetry mode (30–45 ms, slave latency 15, timeout 4 s).
+    ///
+    /// - Peripheral -> Central notifications (`TELEM_SYS_INFO`, `TELEM_NMEA`, RPC responses)
+    ///   ignore slave latency and fire on the next 30–45 ms event (zero extra latency).
+    /// - Central -> Peripheral writes wait at most 480–720 ms (avg ~240–360 ms).
+    /// - Complies with Apple BLE Accessory Design Guidelines:
+    ///   `Interval Min >= 15 ms`, `Interval Min + 15 ms <= Interval Max`,
+    ///   `Slave Latency <= 30`, `Interval Max * (Latency + 1) <= 2 s`,
+    ///   `Interval Max * (Latency + 1) * 3 < Supervision Timeout <= 6 s`.
+    PowerSave,
+}
+
+impl ConnProfile {
+    fn params(self) -> RequestedConnParams {
+        match self {
+            ConnProfile::Fast => RequestedConnParams {
+                min_connection_interval: Duration::from_micros(7500),
+                max_connection_interval: Duration::from_millis(15),
+                max_latency: 0,
+                min_event_length: Duration::from_secs(0),
+                max_event_length: Duration::from_secs(0),
+                supervision_timeout: Duration::from_secs(4),
+            },
+            ConnProfile::PowerSave => RequestedConnParams {
+                min_connection_interval: Duration::from_millis(30),
+                max_connection_interval: Duration::from_millis(45),
+                max_latency: 15,
+                min_event_length: Duration::from_secs(0),
+                max_event_length: Duration::from_secs(0),
+                supervision_timeout: Duration::from_secs(4),
+            },
+        }
+    }
+}
+
+const FAST_PROFILE_COOLDOWN: Duration = Duration::from_secs(3);
+const INITIAL_HANDSHAKE_GRACE: Duration = Duration::from_secs(2);
 
 /// Single GATT service (Nordic UART Service). All logical channels (RPC,
 /// bulk download, bulk upload, SysInfo/NMEA telemetry) multiplex over `rx`/`tx`
@@ -141,6 +184,9 @@ fn is_any_bulk_active() -> bool {
 
 fn set_bulk_down_active(active: bool) {
     let was = BULK_DOWN_ACTIVE.swap(active, Ordering::AcqRel);
+    if was != active {
+        CONN_PROFILE_WAKE.signal(());
+    }
     if was && !active && !BULK_UP_ACTIVE.load(Ordering::Acquire) {
         crate::nmea_tap_link::clear_queue();
         NMEA_RESUME_WAKE.signal(());
@@ -149,6 +195,9 @@ fn set_bulk_down_active(active: bool) {
 
 fn set_bulk_up_active(active: bool) {
     let was = BULK_UP_ACTIVE.swap(active, Ordering::AcqRel);
+    if was != active {
+        CONN_PROFILE_WAKE.signal(());
+    }
     if was && !active && !BULK_DOWN_ACTIVE.load(Ordering::Acquire) {
         crate::nmea_tap_link::clear_queue();
         NMEA_RESUME_WAKE.signal(());
@@ -452,7 +501,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         let link_opt_fut = async {
-            Timer::after_millis(600).await;
+            let _ = select(Timer::after_millis(600), CONN_PROFILE_WAKE.wait()).await;
             let raw_conn = gatt_conn.raw();
             let _ = with_timeout(
                 Duration::from_millis(500),
@@ -464,20 +513,84 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                 raw_conn.set_phy(stack, PhyKind::Le2M),
             )
             .await;
-            let conn_params = RequestedConnParams {
-                min_connection_interval: Duration::from_micros(7500),
-                max_connection_interval: Duration::from_millis(15),
-                max_latency: 0,
-                min_event_length: Duration::from_secs(0),
-                max_event_length: Duration::from_secs(0),
-                supervision_timeout: Duration::from_secs(4),
-            };
-            let _ = with_timeout(
-                Duration::from_millis(500),
-                raw_conn.update_connection_params(stack, &conn_params),
-            )
-            .await;
-            core::future::pending::<()>().await
+
+            // Let initial HELLO / GET_SYS_INFO / LIST_DIR handshake finish at the host's
+            // default zero-latency interval unless a bulk transfer already started.
+            if !is_any_bulk_active() {
+                let _ = select(Timer::after(INITIAL_HANDSHAKE_GRACE), CONN_PROFILE_WAKE.wait()).await;
+            }
+
+            let mut applied_profile: Option<ConnProfile> = None;
+            loop {
+                let target = if is_any_bulk_active() {
+                    ConnProfile::Fast
+                } else {
+                    if applied_profile == Some(ConnProfile::Fast) {
+                        let _ = select(Timer::after(FAST_PROFILE_COOLDOWN), CONN_PROFILE_WAKE.wait()).await;
+                        if is_any_bulk_active() {
+                            continue;
+                        }
+                    }
+                    ConnProfile::PowerSave
+                };
+
+                if applied_profile != Some(target) {
+                    let params = target.params();
+                    let mut accepted = false;
+                    for attempt in 0u8..2 {
+                        match with_timeout(
+                            Duration::from_millis(1500),
+                            raw_conn.update_connection_params(stack, &params),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                accepted = true;
+                                break;
+                            }
+                            _ => {
+                                if attempt == 0 {
+                                    let _ = select(Timer::after_secs(2), CONN_PROFILE_WAKE.wait()).await;
+                                    // Abort retry if bulk state flipped while waiting.
+                                    let desired_now = if is_any_bulk_active() {
+                                        ConnProfile::Fast
+                                    } else {
+                                        ConnProfile::PowerSave
+                                    };
+                                    if desired_now != target {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let desired_now = if is_any_bulk_active() {
+                        ConnProfile::Fast
+                    } else {
+                        ConnProfile::PowerSave
+                    };
+                    if desired_now != target {
+                        continue;
+                    }
+                    applied_profile = Some(target);
+                    match (target, accepted) {
+                        (ConnProfile::Fast, true) => {
+                            defmt::info!("BLE conn profile -> Fast (7.5-15ms, lat=0)");
+                        }
+                        (ConnProfile::PowerSave, true) => {
+                            defmt::info!("BLE conn profile -> PowerSave (30-45ms, lat=15)");
+                        }
+                        (ConnProfile::Fast, false) => {
+                            defmt::warn!("BLE conn profile -> Fast update rejected/timed out");
+                        }
+                        (ConnProfile::PowerSave, false) => {
+                            defmt::warn!("BLE conn profile -> PowerSave update rejected/timed out");
+                        }
+                    }
+                }
+
+                CONN_PROFILE_WAKE.wait().await;
+            }
         };
 
         let _ = select3(
@@ -506,6 +619,7 @@ async fn reset_connection_state() {
     });
     BULK_DOWN_ACTIVE.store(false, Ordering::Release);
     BULK_UP_ACTIVE.store(false, Ordering::Release);
+    CONN_PROFILE_WAKE.reset();
     {
         let mut reasm = RPC_REASM.lock().await;
         reasm.reset();
