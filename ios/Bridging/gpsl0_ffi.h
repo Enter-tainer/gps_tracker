@@ -102,6 +102,32 @@ uint8_t *tv_fog_handle_render_tile(
     uint32_t opacity
 );
 
+/// Stateful immutable region-heat lookup table for MVT choropleth rendering.
+void *tv_region_state_new(
+    const uint32_t *rids_ptr,
+    const float *heats_ptr,
+    uint32_t count
+);
+void tv_region_state_free(void *handle);
+
+/// Render an MVT region tile (`layer_id`: 0=l0, 1=l1, 2=l2, 3=l3) to premultiplied RGBA.
+uint8_t *tv_render_region_mvt_tile(
+    const void *state_handle,
+    const uint8_t *mvt_ptr,
+    uint32_t mvt_len,
+    uint32_t layer_id,
+    uint32_t tile_z,
+    uint32_t tile_x,
+    uint32_t tile_y,
+    uint32_t mvt_z,
+    uint32_t mvt_x,
+    uint32_t mvt_y,
+    uint32_t use_gcj02,
+    uint32_t shroud_alpha,
+    uint32_t selected_rid,
+    uint32_t out_size
+);
+
 #ifdef __cplusplus
 }
 #endif

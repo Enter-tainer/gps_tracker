@@ -43,6 +43,8 @@ final class CloudSyncStore: ObservableObject {
     @Published private(set) var visitedRegions: [CloudVisitedRegion] = []
     @Published private(set) var fogHandle: FogRendererHandle
     @Published private(set) var fogRevision: Int = 0
+    @Published private(set) var regionHandle: RegionRendererHandle
+    @Published private(set) var regionRevision: Int = 0
 
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastSyncedAt: Date?
@@ -55,6 +57,8 @@ final class CloudSyncStore: ObservableObject {
     private var cachedFogBytes: Data = Data()
     private var cachedFogEtag: String?
     private var cachedMvtVersion: String?
+    private let mvtMemCache = NSCache<NSString, NSData>()
+    private var inFlightMvtTasks: [String: Task<Data, Never>] = [:]
 
     private var cacheDir: URL {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -83,7 +87,14 @@ final class CloudSyncStore: ObservableObject {
     init(auth: CloudAuthManager) {
         self.auth = auth
         self.fogHandle = FogRendererHandle(fogPackData: Data())
+        self.regionHandle = RegionRendererHandle(visitedRegions: [])
+        self.mvtMemCache.countLimit = 256
         loadOfflineCache()
+    }
+
+    private func rebuildRegionHandle() {
+        self.regionHandle = RegionRendererHandle(visitedRegions: self.visitedRegions)
+        self.regionRevision &+= 1
     }
 
     // MARK: - Offline Cache Persistence
@@ -94,6 +105,7 @@ final class CloudSyncStore: ObservableObject {
             self.stats = decoded.stats
             self.tracks = decoded.tracks
             self.visitedRegions = decoded.regions
+            rebuildRegionHandle()
         }
         if let fogData = try? Data(contentsOf: fogFileURL), !fogData.isEmpty {
             self.cachedFogBytes = fogData
@@ -118,6 +130,11 @@ final class CloudSyncStore: ObservableObject {
         cachedFogEtag = nil
         fogHandle = FogRendererHandle(fogPackData: Data())
         fogRevision &+= 1
+        regionHandle = RegionRendererHandle(visitedRegions: [])
+        regionRevision &+= 1
+        mvtMemCache.removeAllObjects()
+        inFlightMvtTasks.values.forEach { $0.cancel() }
+        inFlightMvtTasks.removeAll()
         lastSyncedAt = nil
         syncError = nil
     }
@@ -170,6 +187,7 @@ final class CloudSyncStore: ObservableObject {
             self.stats = decoded.stats
             self.tracks = decoded.tracks
             self.visitedRegions = decoded.regions
+            rebuildRegionHandle()
             saveBootstrapCache(decoded)
             trackStore?.reconcileWithCloudTracks(decoded.tracks)
 
@@ -476,23 +494,71 @@ final class CloudSyncStore: ObservableObject {
         return "v1"
     }
 
+    /// Fetch any administrative region MVT tile (`z = 0..10`) with memory cache, disk cache, and in-flight deduplication.
+    /// Returns empty `Data()` for ocean/empty tiles or when offline without cache.
+    func fetchRegionMvtTile(z: Int, x: Int, y: Int) async -> Data {
+        let clampedZ = max(0, min(10, z))
+        let maxIdx = (1 << clampedZ) - 1
+        guard x >= 0, x <= maxIdx, y >= 0, y <= maxIdx else { return Data() }
+
+        let key = "\(clampedZ)_\(x)_\(y)"
+        if let mem = mvtMemCache.object(forKey: key as NSString) {
+            return mem as Data
+        }
+        if let existingTask = inFlightMvtTasks[key] {
+            return await existingTask.value
+        }
+
+        let task = Task<Data, Never> {
+            // Try disk cache first (even if offline or not signed in)
+            let verPrefix = (cachedMvtVersion ?? "v1").replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
+            let diskFile = mvtCacheDir.appendingPathComponent("\(verPrefix)_\(clampedZ)_\(x)_\(y).mvt")
+            if let cached = try? Data(contentsOf: diskFile) {
+                mvtMemCache.setObject(cached as NSData, forKey: key as NSString)
+                return cached
+            }
+
+            guard auth.isSignedIn, let (baseUrl, _) = try? await auth.validAccessToken() else {
+                return Data()
+            }
+            let version = await fetchMvtVersion(baseUrl: baseUrl)
+            let safeVer = version.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
+            let verDiskFile = mvtCacheDir.appendingPathComponent("\(safeVer)_\(clampedZ)_\(x)_\(y).mvt")
+            if let cached = try? Data(contentsOf: verDiskFile) {
+                mvtMemCache.setObject(cached as NSData, forKey: key as NSString)
+                return cached
+            }
+
+            guard let url = URL(string: "\(baseUrl)/api/regions/tiles/\(clampedZ)/\(x)/\(y).mvt") else {
+                return Data()
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            guard let (data, resp) = try? await auth.authorizedData(for: req) else {
+                return Data()
+            }
+            if resp.statusCode == 204 || resp.statusCode == 404 {
+                try? Data().write(to: verDiskFile, options: .atomic)
+                mvtMemCache.setObject(Data() as NSData, forKey: key as NSString)
+                return Data()
+            }
+            if (200..<300).contains(resp.statusCode), !data.isEmpty {
+                try? data.write(to: verDiskFile, options: .atomic)
+                mvtMemCache.setObject(data as NSData, forKey: key as NSString)
+                return data
+            }
+            return Data()
+        }
+
+        inFlightMvtTasks[key] = task
+        let result = await task.value
+        inFlightMvtTasks.removeValue(forKey: key)
+        return result
+    }
+
     private func fetchMvtTile(baseUrl: String, version: String, x10: Int, y10: Int) async -> Data? {
-        let safeVer = version.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
-        let cacheFile = mvtCacheDir.appendingPathComponent("\(safeVer)_10_\(x10)_\(y10).mvt")
-        if let cached = try? Data(contentsOf: cacheFile) {
-            return cached.isEmpty ? nil : cached
-        }
-        guard let url = URL(string: "\(baseUrl)/api/regions/tiles/10/\(x10)/\(y10).mvt") else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 20
-        guard let (data, resp) = try? await auth.authorizedData(for: req) else { return nil }
-        if resp.statusCode == 204 || resp.statusCode == 404 {
-            try? Data().write(to: cacheFile, options: .atomic)
-            return nil
-        }
-        guard (200..<300).contains(resp.statusCode), !data.isEmpty else { return nil }
-        try? data.write(to: cacheFile, options: .atomic)
-        return data
+        let data = await fetchRegionMvtTile(z: 10, x: x10, y: y10)
+        return data.isEmpty ? nil : data
     }
 
     private func bestEffortClassifyRegions(
@@ -561,6 +627,7 @@ final class CloudSyncStore: ObservableObject {
                 if a.heat != b.heat { return a.heat > b.heat }
                 return a.exploredAreaKm2 > b.exploredAreaKm2
             }
+            rebuildRegionHandle()
         }
 
         let dates = nextTracks.map(\.date).sorted()

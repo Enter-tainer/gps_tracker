@@ -43,7 +43,7 @@ export type BootstrapStats = {
   exploredAreaKm2: number;
 };
 
-export type FogRenderStyle = "hybrid" | "fine" | "regions";
+export type FogRenderStyle = "hybrid" | "fine";
 export type RegionLevel = 0 | 1 | 2 | 3;
 export type LodTier = "l0" | "l1" | "l2" | "l3" | "fine";
 
@@ -139,7 +139,7 @@ export type FogPackData = {
   tiles: Map<number, FogTileEntry>;
 };
 
-export type MapVisualizationMode = "fog" | "heatmap" | "tracks" | "spatial";
+export type MapVisualizationMode = "fog" | "regions" | "tracks" | "spatial";
 export type TrackColorMode = "speed" | "elevation" | "track";
 
 export type CompactTrackTileTuple = [

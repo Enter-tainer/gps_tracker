@@ -177,22 +177,22 @@ function appendVisitedRegionUpserts(
       params.push(
         r.rid,
         r.level,
-        r.parentRid,
-        r.country,
-        r.nameZh,
-        r.nameEn,
-        r.directChildCount,
-        r.leafChildCount,
-        r.litDirectChildren,
-        r.litLeafChildren,
-        r.areaKm2,
-        r.exploredCells,
-        r.exploredAreaKm2,
-        r.visitDays,
-        r.trackCount,
-        r.heat,
-        r.firstTs,
-        r.lastTs,
+        r.parentRid ?? null,
+        r.country ?? "",
+        r.nameZh ?? "",
+        r.nameEn ?? "",
+        r.directChildCount ?? 0,
+        r.leafChildCount ?? 0,
+        r.litDirectChildren ?? 0,
+        r.litLeafChildren ?? 0,
+        r.areaKm2 ?? 0,
+        r.exploredCells ?? 0,
+        r.exploredAreaKm2 ?? 0,
+        r.visitDays ?? 0,
+        r.trackCount ?? 0,
+        r.heat ?? 0,
+        r.firstTs ?? 0,
+        r.lastTs ?? 0,
         JSON.stringify(r.bbox ?? [0, 0, 0, 0])
       );
     }
@@ -667,18 +667,10 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
     : [];
 
   const gpsl0Buf = new Uint8Array(await (gpsl0Entry as File).arrayBuffer());
-  const r2Writes: Promise<unknown>[] = [];
-
-  if (fogEntry && typeof fogEntry !== "string") {
-    const fogBuf = await (fogEntry as File).arrayBuffer();
-    if (fogBuf.byteLength >= 16) {
-      r2Writes.push(
-        env.TRACKS_BUCKET.put(FOG_KEY, fogBuf, {
-          httpMetadata: { contentType: "application/octet-stream" }
-        })
-      );
-    }
-  }
+  const fogBuf =
+    fogEntry && typeof fogEntry !== "string"
+      ? await (fogEntry as File).arrayBuffer()
+      : null;
 
   const stmts: D1PreparedStatement[] = [
     env.TRACKS_DB.prepare(
@@ -756,6 +748,15 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
       env.TRACKS_DB,
       parsedMeta.visitedRegions,
       false
+    );
+  }
+
+  const r2Writes: Promise<unknown>[] = [];
+  if (fogBuf && fogBuf.byteLength >= 16) {
+    r2Writes.push(
+      env.TRACKS_BUCKET.put(FOG_KEY, fogBuf, {
+        httpMetadata: { contentType: "application/octet-stream" }
+      })
     );
   }
 

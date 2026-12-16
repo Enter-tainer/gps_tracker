@@ -28,9 +28,8 @@ const FOG_STYLE_OPTIONS: Array<{
   label: string;
   desc: string;
 }> = [
-  { id: "hybrid", label: "智能分级 LOD", desc: "宏观区划热力 + 放大街道擦除" },
-  { id: "fine", label: "精细街道", desc: "全程显示 Z15/Z21 GPS 精准擦除" },
-  { id: "regions", label: "仅区划热力", desc: "始终按国/省/市/区县热力展示" }
+  { id: "hybrid", label: "智能混合 LOD", desc: "远看行政区划点亮 + 拉近街道精细擦除" },
+  { id: "fine", label: "全程精细街道", desc: "全缩放级别仅显示 Z15/Z21 精准擦除" }
 ];
 
 export const LayerSettingsPanel: React.FC<LayerSettingsPanelProps> = ({
@@ -73,7 +72,7 @@ export const LayerSettingsPanel: React.FC<LayerSettingsPanelProps> = ({
         <div className="text-xs font-medium text-foreground">
           迷雾渲染模式 (LOD)
         </div>
-        <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
           {FOG_STYLE_OPTIONS.map((opt) => {
             const active = fogStyle === opt.id;
             return (

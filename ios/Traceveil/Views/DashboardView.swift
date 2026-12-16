@@ -47,11 +47,13 @@ struct DashboardView: View {
 
                 if !ble.phase.isConnected {
                     disconnectedHero
+                    DeviceAgnssCard()
                 } else {
                     connectedHeroCard
                     telemetryGrid
                     coordinatesCard
                     quickControlsCard
+                    DeviceAgnssCard()
                     if let hello = ble.helloInfo {
                         capabilitiesFooter(hello)
                     }

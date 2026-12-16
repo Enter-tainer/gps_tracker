@@ -414,145 +414,305 @@ pub fn render_fog_tile_rgba(
     let tile_origin_x21 = (x as f64) * scale_z21;
     let tile_origin_y21 = (y as f64) * scale_z21;
 
-    // Bounding box in WGS-84 Z15 tile space (with 1-tile padding for smooth edges & dilation)
-    let pad_cells = (scale_z21 / 64.0).max(4.0);
-    let wgs_min_x21 = tile_origin_x21 + dx21 - pad_cells;
-    let wgs_max_x21 = tile_origin_x21 + scale_z21 + dx21 + pad_cells;
-    let wgs_min_y21 = tile_origin_y21 + dy21 - pad_cells;
-    let wgs_max_y21 = tile_origin_y21 + scale_z21 + dy21 + pad_cells;
+    // Track continuous clear strength per pixel in [0.0, 1.0] (1.0 = fully cleared, 0.0 = opaque fog)
+    let mut clear_strength = vec![0.0f32; DIM * DIM];
 
-    let max_z15 = ((1u32 << FOG_TILE_ZOOM) - 1) as i32;
-    let min_tx = ((wgs_min_x21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
-    let max_tx = ((wgs_max_x21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
-    let min_ty = ((wgs_min_y21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
-    let max_ty = ((wgs_max_y21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
+    if z >= 13 {
+        // High-res Web-parity path:
+        // 1) Extract dense Z21 occupancy over this tile + 2-cell border (seamlessly crossing Z15 tile boundaries)
+        // 2) Apply 3x3 weighted neighbor feathering (cardinal=2, diagonal=1, matching Web `createBitmaskCanvas`)
+        // 3) Build a soft outer glow field + bilinearly sample both per output pixel (zero circles, zero seams!)
+        let wgs_origin_x21 = tile_origin_x21 + dx21;
+        let wgs_origin_y21 = tile_origin_y21 + dy21;
 
-    // Pixel radius of a cleared cell so paths remain crisp & legible at low/medium zooms
-    let cell_px = (DIM as f64) / scale_z21;
-    let radius_px: i32 = if z <= 6 {
-        2
-    } else if z <= 10 {
-        2
-    } else if z <= 12 {
-        2
-    } else {
-        ((cell_px * 0.65).ceil() as i32).clamp(1, 24)
-    };
+        let max_cell = ((1i64 << FOG_CELL_ZOOM) - 1) as i32;
+        let gx0 = (wgs_origin_x21.floor() as i32 - 3).max(0);
+        let gy0 = (wgs_origin_y21.floor() as i32 - 3).max(0);
+        let gx1 = ((wgs_origin_x21 + scale_z21).ceil() as i32 + 3).min(max_cell);
+        let gy1 = ((wgs_origin_y21 + scale_z21).ceil() as i32 + 3).min(max_cell);
 
-    // Track minimum alpha per pixel (0 = fully clear, 255 = unchanged fog)
-    let mut clear_mask = vec![255u8; DIM * DIM];
-
-    let mut stamp_clear = |cx: i32, cy: i32, rad: i32| {
-        if cx + rad < 0 || cx - rad >= DIM as i32 || cy + rad < 0 || cy - rad >= DIM as i32 {
-            return;
+        if gx1 < gx0 || gy1 < gy0 {
+            return rgba;
         }
-        let r2 = (rad * rad) as f32;
-        let inner_r2 = ((rad - 1).max(0) * (rad - 1).max(0)) as f32;
-        let y0 = (cy - rad).max(0);
-        let y1 = (cy + rad).min(DIM as i32 - 1);
-        let x0 = (cx - rad).max(0);
-        let x1 = (cx + rad).min(DIM as i32 - 1);
-        for py in y0..=y1 {
-            let dy = (py - cy) as f32;
-            let row = (py as usize) * DIM;
-            for px in x0..=x1 {
-                let dx = (px - cx) as f32;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= inner_r2 || rad <= 1 {
-                    clear_mask[row + px as usize] = 0;
-                } else if d2 <= r2 {
-                    let frac = (d2.sqrt() - (rad - 1) as f32).clamp(0.0, 1.0);
-                    let edge_a = (frac * 180.0) as u8;
-                    let idx = row + px as usize;
-                    if edge_a < clear_mask[idx] {
-                        clear_mask[idx] = edge_a;
-                    }
-                }
-            }
-        }
-    };
+        let gw = (gx1 - gx0 + 1) as usize;
+        let gh = (gy1 - gy0 + 1) as usize;
 
-    // Fast path for very low zooms (z <= 8): iterate over `pack.tiles` directly (typically a few hundred tiles)
-    // instead of scanning millions of empty (tx, ty) keys!
-    let span_tiles = (max_tx.saturating_sub(min_tx) as u64 + 1)
-        .saturating_mul(max_ty.saturating_sub(min_ty) as u64 + 1);
+        let min_tx = (gx0 >> 6) as u32;
+        let max_tx = (gx1 >> 6) as u32;
+        let min_ty = (gy0 >> 6) as u32;
+        let max_ty = (gy1 >> 6) as u32;
 
-    let px_per_z21 = (DIM as f64) / scale_z21;
+        let mut hit = vec![0u8; gw * gh];
+        let mut any_hit = false;
 
-    let mut process_tile = |tile: &FogTileEntry| {
-        if tile.tx < min_tx || tile.tx > max_tx || tile.ty < min_ty || tile.ty > max_ty {
-            return;
-        }
-        // Per-tile exact GCJ-02 shift (for very low zooms covering huge regions where China shift varies)
-        let (t_dx21, t_dy21) = if use_gcj02 && z <= 9 {
-            let (t_lat, t_lon) = tile_xy_to_lat_lon(tile.tx as f64 + 0.5, tile.ty as f64 + 0.5, FOG_TILE_ZOOM);
-            let (g_lat, g_lon) = wgs84_to_gcj02(t_lat, t_lon);
-            let (wf_x, wf_y) = lat_lon_to_tile_fractional(t_lat, t_lon, FOG_CELL_ZOOM);
-            let (gf_x, gf_y) = lat_lon_to_tile_fractional(g_lat, g_lon, FOG_CELL_ZOOM);
-            (gf_x - wf_x, gf_y - wf_y)
-        } else {
-            (-dx21, -dy21)
-        };
-
-        if z <= 8 {
-            // At continental zoom, a whole Z15 tile is < 1 pixel — stamp its center once!
-            let gx = (tile.tx as f64) * 64.0 + 32.0 + t_dx21;
-            let gy = (tile.ty as f64) * 64.0 + 32.0 + t_dy21;
-            let px = ((gx - tile_origin_x21) * px_per_z21).round() as i32;
-            let py = ((gy - tile_origin_y21) * px_per_z21).round() as i32;
-            stamp_clear(px, py, radius_px);
-            return;
-        }
-
-        let base_gx = (tile.tx * FOG_SUBGRID_SIZE) as f64 + t_dx21;
-        let base_gy = (tile.ty * FOG_SUBGRID_SIZE) as f64 + t_dy21;
-
-        for byte_idx in 0..FOG_BITMASK_BYTES {
-            let mut b = tile.bitmask[byte_idx];
-            if b == 0 {
-                continue;
-            }
-            let base_bit = byte_idx << 3;
-            while b != 0 {
-                let tz = b.trailing_zeros() as usize;
-                b &= b - 1;
-                let bit_idx = base_bit + tz;
-                let lx = (bit_idx & 63) as f64;
-                let ly = (bit_idx >> 6) as f64;
-                let px = ((base_gx + lx + 0.5 - tile_origin_x21) * px_per_z21).round() as i32;
-                let py = ((base_gy + ly + 0.5 - tile_origin_y21) * px_per_z21).round() as i32;
-                stamp_clear(px, py, radius_px);
-            }
-        }
-    };
-
-    if span_tiles <= (pack.tiles.len() as u64).saturating_mul(2) && span_tiles <= 4096 {
         for tx in min_tx..=max_tx {
             let start_key = encode_tile_key(tx, min_ty);
             let end_key = encode_tile_key(tx, max_ty);
             for (_, tile) in pack.tiles.range(start_key..=end_key) {
-                process_tile(tile);
+                let tile_gx = (tile.tx << 6) as i32;
+                let tile_gy = (tile.ty << 6) as i32;
+                let lx_start = (gx0 - tile_gx).max(0) as usize;
+                let lx_end = (gx1 - tile_gx).min(63) as usize;
+                let ly_start = (gy0 - tile_gy).max(0) as usize;
+                let ly_end = (gy1 - tile_gy).min(63) as usize;
+
+                for ly in ly_start..=ly_end {
+                    let dst_row = ((tile_gy + ly as i32 - gy0) as usize) * gw;
+                    let row_bit_base = ly << 6;
+                    for lx in lx_start..=lx_end {
+                        let bit_idx = row_bit_base + lx;
+                        if (tile.bitmask[bit_idx >> 3] & (1u8 << (bit_idx & 7))) != 0 {
+                            hit[dst_row + (tile_gx + lx as i32 - gx0) as usize] = 1;
+                            any_hit = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_hit {
+            return rgba;
+        }
+
+        // 3x3 weighted neighbor feathering (cardinal=2, diagonal=1, max=12)
+        let mut feathered = vec![0.0f32; gw * gh];
+        for cy in 1..(gh.saturating_sub(1)) {
+            let row = cy * gw;
+            let row_u = (cy - 1) * gw;
+            let row_d = (cy + 1) * gw;
+            for cx in 1..(gw.saturating_sub(1)) {
+                if hit[row + cx] != 0 {
+                    feathered[row + cx] = 1.0;
+                } else {
+                    let cardinal = hit[row + cx - 1]
+                        + hit[row + cx + 1]
+                        + hit[row_u + cx]
+                        + hit[row_d + cx];
+                    let diag = hit[row_u + cx - 1]
+                        + hit[row_u + cx + 1]
+                        + hit[row_d + cx - 1]
+                        + hit[row_d + cx + 1];
+                    let w = (cardinal as u32) * 2 + (diag as u32);
+                    if w > 0 {
+                        feathered[row + cx] = ((w as f32 / 12.0) * 0.88).min(0.86);
+                    }
+                }
+            }
+        }
+
+        // Soft outer glow pass (separable 3-tap blur on feathered grid)
+        let mut glow_tmp = vec![0.0f32; gw * gh];
+        for cy in 1..(gh.saturating_sub(1)) {
+            let row = cy * gw;
+            for cx in 1..(gw.saturating_sub(1)) {
+                glow_tmp[row + cx] =
+                    0.25 * feathered[row + cx - 1]
+                        + 0.50 * feathered[row + cx]
+                        + 0.25 * feathered[row + cx + 1];
+            }
+        }
+        let mut glow = vec![0.0f32; gw * gh];
+        for cy in 1..(gh.saturating_sub(1)) {
+            let row = cy * gw;
+            let row_u = (cy - 1) * gw;
+            let row_d = (cy + 1) * gw;
+            for cx in 1..(gw.saturating_sub(1)) {
+                glow[row + cx] =
+                    0.25 * glow_tmp[row_u + cx]
+                        + 0.50 * glow_tmp[row + cx]
+                        + 0.25 * glow_tmp[row_d + cx];
+            }
+        }
+
+        let step_z21 = scale_z21 / (DIM as f64);
+        let max_sx = (gw - 2) as i32;
+        let max_sy = (gh - 2) as i32;
+
+        for py in 0..DIM {
+            let fy = wgs_origin_y21 + (py as f64 + 0.5) * step_z21 - (gy0 as f64) - 0.5;
+            let iy = (fy.floor() as i32).clamp(0, max_sy) as usize;
+            let ty = (fy - iy as f64).clamp(0.0, 1.0) as f32;
+            let row0 = iy * gw;
+            let row1 = (iy + 1) * gw;
+            let dst_row = py * DIM;
+
+            for px in 0..DIM {
+                let fx = wgs_origin_x21 + (px as f64 + 0.5) * step_z21 - (gx0 as f64) - 0.5;
+                let ix = (fx.floor() as i32).clamp(0, max_sx) as usize;
+                let tx = (fx - ix as f64).clamp(0.0, 1.0) as f32;
+
+                let c00 = feathered[row0 + ix];
+                let c10 = feathered[row0 + ix + 1];
+                let c01 = feathered[row1 + ix];
+                let c11 = feathered[row1 + ix + 1];
+                let core = (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty)
+                    + (c01 * (1.0 - tx) + c11 * tx) * ty;
+
+                let g00 = glow[row0 + ix];
+                let g10 = glow[row0 + ix + 1];
+                let g01 = glow[row1 + ix];
+                let g11 = glow[row1 + ix + 1];
+                let gl = (g00 * (1.0 - tx) + g10 * tx) * (1.0 - ty)
+                    + (g01 * (1.0 - tx) + g11 * tx) * ty;
+
+                // Boost core slightly so connected corridors erase crisply to 100% while edges feather softly
+                let core_curved = (core * 1.18).clamp(0.0, 1.0);
+                let erase = core_curved.max(gl * 0.55).clamp(0.0, 1.0);
+                clear_strength[dst_row + px] = erase;
             }
         }
     } else {
-        for tile in pack.tiles.values() {
-            process_tile(tile);
+        // Low / Medium zoom path (z <= 12, used in "Pure Fine Fog" mode):
+        // Splat Z21 cells into a pixel coverage buffer, then apply a smooth separable blur so
+        // macro paths form soft continuous ribbons instead of discrete dots.
+        let pad_cells = (scale_z21 / 32.0).max(8.0);
+        let wgs_min_x21 = tile_origin_x21 + dx21 - pad_cells;
+        let wgs_max_x21 = tile_origin_x21 + scale_z21 + dx21 + pad_cells;
+        let wgs_min_y21 = tile_origin_y21 + dy21 - pad_cells;
+        let wgs_max_y21 = tile_origin_y21 + scale_z21 + dy21 + pad_cells;
+
+        let max_z15 = ((1u32 << FOG_TILE_ZOOM) - 1) as i32;
+        let min_tx = ((wgs_min_x21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
+        let max_tx = ((wgs_max_x21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
+        let min_ty = ((wgs_min_y21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
+        let max_ty = ((wgs_max_y21 / 64.0).floor() as i32).clamp(0, max_z15) as u32;
+
+        let span_tiles = (max_tx.saturating_sub(min_tx) as u64 + 1)
+            .saturating_mul(max_ty.saturating_sub(min_ty) as u64 + 1);
+        let px_per_z21 = (DIM as f64) / scale_z21;
+
+        const PAD: usize = 4;
+        const BW: usize = DIM + PAD * 2;
+        let mut raw_buf = vec![0.0f32; BW * BW];
+        let mut any_splat = false;
+
+        let mut splat = |cx: i32, cy: i32, rad: i32| {
+            let bx = cx + PAD as i32;
+            let by = cy + PAD as i32;
+            if bx + rad < 0 || bx - rad >= BW as i32 || by + rad < 0 || by - rad >= BW as i32 {
+                return;
+            }
+            let y0 = (by - rad).max(0) as usize;
+            let y1 = (by + rad).min(BW as i32 - 1) as usize;
+            let x0 = (bx - rad).max(0) as usize;
+            let x1 = (bx + rad).min(BW as i32 - 1) as usize;
+            for py in y0..=y1 {
+                let row = py * BW;
+                for px in x0..=x1 {
+                    raw_buf[row + px] = 1.0;
+                }
+            }
+            any_splat = true;
+        };
+
+        let splat_rad: i32 = if z <= 8 { 2 } else { 1 };
+
+        let mut process_tile = |tile: &FogTileEntry| {
+            if tile.tx < min_tx || tile.tx > max_tx || tile.ty < min_ty || tile.ty > max_ty {
+                return;
+            }
+            let (t_dx21, t_dy21) = if use_gcj02 && z <= 9 {
+                let (t_lat, t_lon) = tile_xy_to_lat_lon(tile.tx as f64 + 0.5, tile.ty as f64 + 0.5, FOG_TILE_ZOOM);
+                let (g_lat, g_lon) = wgs84_to_gcj02(t_lat, t_lon);
+                let (wf_x, wf_y) = lat_lon_to_tile_fractional(t_lat, t_lon, FOG_CELL_ZOOM);
+                let (gf_x, gf_y) = lat_lon_to_tile_fractional(g_lat, g_lon, FOG_CELL_ZOOM);
+                (gf_x - wf_x, gf_y - wf_y)
+            } else {
+                (-dx21, -dy21)
+            };
+
+            if z <= 8 {
+                let gx = (tile.tx as f64) * 64.0 + 32.0 + t_dx21;
+                let gy = (tile.ty as f64) * 64.0 + 32.0 + t_dy21;
+                let px = ((gx - tile_origin_x21) * px_per_z21).round() as i32;
+                let py = ((gy - tile_origin_y21) * px_per_z21).round() as i32;
+                splat(px, py, splat_rad);
+                return;
+            }
+
+            let base_gx = (tile.tx * FOG_SUBGRID_SIZE) as f64 + t_dx21;
+            let base_gy = (tile.ty * FOG_SUBGRID_SIZE) as f64 + t_dy21;
+
+            for byte_idx in 0..FOG_BITMASK_BYTES {
+                let mut b = tile.bitmask[byte_idx];
+                if b == 0 {
+                    continue;
+                }
+                let base_bit = byte_idx << 3;
+                while b != 0 {
+                    let tz = b.trailing_zeros() as usize;
+                    b &= b - 1;
+                    let bit_idx = base_bit + tz;
+                    let lx = (bit_idx & 63) as f64;
+                    let ly = (bit_idx >> 6) as f64;
+                    let px = ((base_gx + lx + 0.5 - tile_origin_x21) * px_per_z21).round() as i32;
+                    let py = ((base_gy + ly + 0.5 - tile_origin_y21) * px_per_z21).round() as i32;
+                    splat(px, py, splat_rad);
+                }
+            }
+        };
+
+        if span_tiles <= (pack.tiles.len() as u64).saturating_mul(2) && span_tiles <= 4096 {
+            for tx in min_tx..=max_tx {
+                let start_key = encode_tile_key(tx, min_ty);
+                let end_key = encode_tile_key(tx, max_ty);
+                for (_, tile) in pack.tiles.range(start_key..=end_key) {
+                    process_tile(tile);
+                }
+            }
+        } else {
+            for tile in pack.tiles.values() {
+                process_tile(tile);
+            }
+        }
+
+        if !any_splat {
+            return rgba;
+        }
+
+        // Separable 5-tap Gaussian blur [1, 4, 6, 4, 1] / 16 for soft organic macro corridors
+        let mut h_blur = vec![0.0f32; BW * BW];
+        for py in 0..BW {
+            let row = py * BW;
+            for px in 2..(BW - 2) {
+                h_blur[row + px] = (raw_buf[row + px - 2]
+                    + 4.0 * raw_buf[row + px - 1]
+                    + 6.0 * raw_buf[row + px]
+                    + 4.0 * raw_buf[row + px + 1]
+                    + raw_buf[row + px + 2])
+                    * (1.0 / 16.0);
+            }
+        }
+        for py in 0..DIM {
+            let by = py + PAD;
+            let dst_row = py * DIM;
+            for px in 0..DIM {
+                let bx = px + PAD;
+                let v = (h_blur[(by - 2) * BW + bx]
+                    + 4.0 * h_blur[(by - 1) * BW + bx]
+                    + 6.0 * h_blur[by * BW + bx]
+                    + 4.0 * h_blur[(by + 1) * BW + bx]
+                    + h_blur[(by + 2) * BW + bx])
+                    * (1.0 / 16.0);
+                let core = raw_buf[by * BW + bx];
+                clear_strength[dst_row + px] = core.max((v * 1.45).min(1.0));
+            }
         }
     }
 
     for i in 0..(DIM * DIM) {
-        let m = clear_mask[i];
-        if m == 255 {
+        let erase = clear_strength[i];
+        if erase <= 0.002 {
             continue;
         }
         let off = i * 4;
-        if m == 0 {
+        if erase >= 0.996 {
             rgba[off] = 0;
             rgba[off + 1] = 0;
             rgba[off + 2] = 0;
             rgba[off + 3] = 0;
         } else {
-            let eff_a = ((a as u16 * m as u16) / 255) as u8;
+            let eff_a = ((a as f32) * (1.0 - erase)).round().clamp(0.0, 255.0) as u8;
             rgba[off] = ((r as u16 * eff_a as u16 + 127) / 255) as u8;
             rgba[off + 1] = ((g as u16 * eff_a as u16 + 127) / 255) as u8;
             rgba[off + 2] = ((b as u16 * eff_a as u16 + 127) / 255) as u8;

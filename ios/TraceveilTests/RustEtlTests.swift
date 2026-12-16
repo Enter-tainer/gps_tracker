@@ -58,11 +58,33 @@ final class RustEtlTests: XCTestCase {
         XCTAssertGreaterThan(handle.stats.totalCells, 0)
         XCTAssertGreaterThan(handle.stats.exploredAreaKm2, 0)
 
-        // Render tile covering Shanghai at Z12 with GCJ-02 alignment
-        let png = handle.renderTilePNG(z: 12, x: 3430, y: 1672, useGcj02: true, style: .dark, opacity: 215)
-        XCTAssertNotNil(png)
-        // PNG magic signature: 89 50 4E 47
-        XCTAssertEqual(png?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
+        // Render tile covering Shanghai at Z14 (high-res bilinear path) & Z12 (macro blur path)
+        let pngZ14 = handle.renderTilePNG(z: 14, x: 13721, y: 6689, useGcj02: true, style: .dark, opacity: 215)
+        XCTAssertNotNil(pngZ14)
+        XCTAssertEqual(pngZ14?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
+
+        let pngZ12 = handle.renderTilePNG(z: 12, x: 3430, y: 1672, useGcj02: true, style: .dark, opacity: 215)
+        XCTAssertNotNil(pngZ12)
+        XCTAssertEqual(pngZ12?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
+
+        // Region choropleth renderer handle (empty ocean tile returns valid dark shroud PNG)
+        let regionHandle = RegionRendererHandle(visitedRegions: [])
+        let regionPng = regionHandle.renderRegionTilePNG(
+            mvtData: Data(),
+            layerId: 1,
+            tileZ: 4,
+            tileX: 13,
+            tileY: 6,
+            mvtZ: 4,
+            mvtX: 13,
+            mvtY: 6,
+            useGcj02: true,
+            shroudAlpha: 180,
+            selectedRid: 0,
+            outSize: 256
+        )
+        XCTAssertNotNil(regionPng)
+        XCTAssertEqual(regionPng?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
     }
 
     func testServerUrlNormalization() {
@@ -70,5 +92,20 @@ final class RustEtlTests: XCTestCase {
         XCTAssertEqual(CloudAuthManager.normalizeBaseUrl("https://track.example.com///"), "https://track.example.com")
         XCTAssertEqual(CloudAuthManager.normalizeBaseUrl("http://127.0.0.1:8787/"), "http://127.0.0.1:8787")
         XCTAssertNil(CloudAuthManager.normalizeBaseUrl("   "))
+    }
+
+    func testVisitedRegionEncodesExplicitNullParentRid() throws {
+        let country = CloudVisitedRegion(
+            rid: 1, level: 0, parentRid: nil, country: "CN",
+            nameZh: "中国", nameEn: "China",
+            directChildCount: 34, leafChildCount: 2800,
+            litDirectChildren: 5, litLeafChildren: 42,
+            areaKm2: 9600000, exploredCells: 1200, exploredAreaKm2: 0.3,
+            visitDays: 10, trackCount: 8, heat: 0.4,
+            firstTs: 1700000000, lastTs: 1710000000, bbox: [73, 18, 135, 53]
+        )
+        let data = try JSONEncoder().encode(country)
+        let json = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(json.contains("\"parentRid\":null"), "parentRid must encode explicitly as null, got: \(json)")
     }
 }

@@ -10,10 +10,14 @@ struct RootTabView: View {
     @State private var selectedTab = 0
     @State private var showDevicePicker = false
     @State private var didInitialCloudRefresh = false
+    @State private var pendingLocalReplay: StoredTrackRecord?
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            ExploreMapView(showDevicePicker: $showDevicePicker) {
+            ExploreMapView(
+                showDevicePicker: $showDevicePicker,
+                pendingLocalReplay: $pendingLocalReplay
+            ) {
                 selectedTab = 3
             }
             .tabItem {
@@ -27,11 +31,14 @@ struct RootTabView: View {
                 }
                 .tag(1)
 
-            FilesView(showDevicePicker: $showDevicePicker)
-                .tabItem {
-                    Label("同步", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                }
-                .tag(2)
+            FilesView(showDevicePicker: $showDevicePicker) { record in
+                pendingLocalReplay = record
+                selectedTab = 0
+            }
+            .tabItem {
+                Label("同步", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+            }
+            .tag(2)
 
             ToolsView(showDevicePicker: $showDevicePicker)
                 .tabItem {

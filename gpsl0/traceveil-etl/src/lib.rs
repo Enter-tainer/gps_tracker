@@ -109,4 +109,67 @@ mod tests {
         assert_eq!(tlat, 35.681236);
         assert_eq!(tlon, 139.767125);
     }
+
+    #[test]
+    fn test_mvt_render_offtile_negative_coords_no_panic() {
+        use std::collections::HashMap;
+        use crate::mvt::render_region_mvt_tile_rgba;
+
+        // Build minimal MVT v2 `l3` layer with a polygon extending off the left edge (x=-800..-100)
+        // and another spanning -500..4800 to guard against i32->usize underflow in scanline fill.
+        fn enc_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v & 0x7f) | 0x80) as u8);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn zz(v: i32) -> u64 {
+            ((v << 1) ^ (v >> 31)) as u32 as u64
+        }
+        fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+            enc_varint((field << 3) | 2, out);
+            enc_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn pb_varint(field: u64, val: u64, out: &mut Vec<u8>) {
+            enc_varint((field << 3) | 0, out);
+            enc_varint(val, out);
+        }
+
+        let pts = [(-800, 100), (-100, 100), (-100, 3900), (-800, 3900)];
+        let mut geom = Vec::new();
+        enc_varint(1 | (1 << 3), &mut geom); // MoveTo(1)
+        enc_varint(zz(pts[0].0), &mut geom);
+        enc_varint(zz(pts[0].1), &mut geom);
+        enc_varint(2 | (3 << 3), &mut geom); // LineTo(3)
+        for i in 1..4 {
+            enc_varint(zz(pts[i].0 - pts[i - 1].0), &mut geom);
+            enc_varint(zz(pts[i].1 - pts[i - 1].1), &mut geom);
+        }
+        enc_varint(7 | (1 << 3), &mut geom); // ClosePath(1)
+
+        let mut feat = Vec::new();
+        pb_varint(1, 99, &mut feat);
+        pb_varint(3, 3, &mut feat); // POLYGON
+        pb_bytes(4, &geom, &mut feat);
+
+        let mut layer = Vec::new();
+        pb_varint(15, 2, &mut layer);
+        pb_bytes(1, b"l3", &mut layer);
+        pb_bytes(2, &feat, &mut layer);
+        pb_varint(5, 4096, &mut layer);
+
+        let mut tile = Vec::new();
+        pb_bytes(3, &layer, &mut tile);
+
+        let mut heats = HashMap::new();
+        heats.insert(99u32, 0.75f32);
+
+        // Must never panic when polygon x is completely negative or cropped at higher zoom
+        let rgba = render_region_mvt_tile_rgba(
+            &heats, &tile, "l3", 12, 3430, 1672, 10, 857, 418, true, 180, 99, 256,
+        );
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+    }
 }
