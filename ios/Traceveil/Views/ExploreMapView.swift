@@ -212,7 +212,7 @@ struct ExploreMapView: View {
                         }
                     },
                     onLongPressWgs: { lat, lon in
-                        runSpatialQuery(wgsLat: lat, lon: lon)
+                        runSpatialQuery(wgsLat: lat, wgsLon: lon)
                     }
                 )
                 .ignoresSafeArea()
