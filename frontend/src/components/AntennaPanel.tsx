@@ -19,7 +19,6 @@ import {
   Timer
 } from "lucide-react";
 
-import { CONSTANTS } from "../constants.ts";
 import type { Logger } from "../hooks/useLogger.ts";
 import type { createBleService } from "../services/bleService.ts";
 import {
@@ -66,7 +65,15 @@ const SAT_STALE_MS = 6500;
 const TREND_WINDOW = 90;
 const DRIFT_WINDOW = 120;
 const RAW_LOG_LIMIT = 120;
-const DEFAULT_MASK = CONSTANTS.NMEA_MASK.DEFAULT;
+
+const GPS_STATE_LABELS = [
+  "初始化",
+  "搜星中",
+  "休眠待机",
+  "定位追踪",
+  "静止检测",
+  "星历注入"
+];
 
 function cn0Color(cn0: number | null): string {
   if (cn0 === null || cn0 <= 0) return "#94a3b8";
@@ -341,11 +348,8 @@ type AntennaPanelProps = {
 };
 
 export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: AntennaPanelProps) {
-  const [wakeActive, setWakeActive] = useState(false);
-  const [wakeRemainingS, setWakeRemainingS] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [wakingGps, setWakingGps] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [seconds, setSeconds] = useState(120);
 
   // Live parsed GNSS state
   const [sats, setSats] = useState<Record<string, SatRecord>>({});
@@ -377,7 +381,6 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
   const [rawLines, setRawLines] = useState<string[]>([]);
   const [, setTick] = useState(0);
 
-  const wakeActiveRef = useRef(false);
   const rawPausedRef = useRef(false);
   const recordedLinesRef = useRef<string[]>([]);
   const latestSatsRef = useRef<Record<string, SatRecord>>({});
@@ -389,9 +392,6 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
   const supported = bleService?.hasNmeaStream() ?? false;
   const gpsSleeping = sysInfo?.gpsState === 2;
 
-  useEffect(() => {
-    wakeActiveRef.current = wakeActive;
-  }, [wakeActive]);
   useEffect(() => {
     rawPausedRef.current = rawPaused;
   }, [rawPaused]);
@@ -411,7 +411,7 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
     ttffDoneRef.current = ttffDoneS;
   }, [ttffDoneS]);
 
-  // 1 Hz housekeeping: prune stale sats, sample trend timeline, tick wake countdown.
+  // 1 Hz housekeeping: prune stale sats and sample the trend timeline.
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = Date.now();
@@ -450,7 +450,6 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
         setTrends((prev) => [...prev.slice(-(TREND_WINDOW - 1)), sample]);
       }
 
-      setWakeRemainingS((rem) => (rem > 1 ? rem - 1 : 0));
       setTick((n) => n + 1);
     }, 1000);
     return () => window.clearInterval(timer);
@@ -535,8 +534,6 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
   // Reset dashboard state on disconnect.
   useEffect(() => {
     if (!isConnected) {
-      setWakeActive(false);
-      setWakeRemainingS(0);
       setSats({});
       setGga(null);
       setRmc(null);
@@ -554,70 +551,28 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
     }
   }, [isConnected]);
 
-  const stopWake = useCallback(async () => {
-    setWakeActive(false);
-    setWakeRemainingS(0);
-    if (!bleService || !bleService.isConnected()) return;
-    try {
-      await bleService.setTelemetry({
-        sysinfoIntervalDs: 10,
-        nmeaMask: DEFAULT_MASK,
-        nmeaWakeS: 0
-      });
-      logger.log("已取消强制唤醒，恢复被动转发模式。");
-    } catch {
-      // Ignore late stop error.
-    }
-  }, [bleService, logger]);
-
-  // Leaving the tab releases any forced wake lease while keeping passive mode armed.
-  useEffect(
-    () => () => {
-      if (wakeActiveRef.current && bleService?.isConnected()) {
-        void bleService.setTelemetry({
-          sysinfoIntervalDs: 10,
-          nmeaMask: DEFAULT_MASK,
-          nmeaWakeS: 0
-        });
-      }
-    },
-    [bleService]
-  );
-
-  const startWake = useCallback(async () => {
-    if (!bleService || busy) return;
-    setBusy(true);
+  // Match iOS: one-tap GPS wake uses the normal firmware wake path
+  // (OP_GPS_WAKEUP -> SmCore::on_user_wake), with no separate NMEA wake lease.
+  const wakeGpsOnce = useCallback(async () => {
+    if (!bleService || wakingGps) return;
+    setWakingGps(true);
     setError(null);
     try {
-      const res = await bleService.setTelemetry({
-        sysinfoIntervalDs: 10,
-        nmeaMask: DEFAULT_MASK,
-        nmeaWakeS: seconds
-      });
-      setWakeActive(res.wakeActive);
-      setWakeRemainingS(res.wakeActive ? seconds : 0);
+      await bleService.triggerGpsWakeup();
       // Start TTFF stopwatch if GPS doesn't currently have a fix.
       if (!latestGgaRef.current || latestGgaRef.current.fixQuality === 0) {
         setTtffStartMs(Date.now());
         setTtffDoneS(null);
       }
-      logger.success(`已强制唤醒 GPS：${seconds}s 窗口，掩码 0x${res.nmeaMask.toString(16)}`);
+      logger.success("已发送 GPS 唤醒指令");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      logger.error(`唤醒 GPS 失败: ${msg}`);
     } finally {
-      setBusy(false);
+      setWakingGps(false);
     }
-  }, [bleService, busy, logger, seconds]);
-
-  useEffect(() => {
-    if (!wakeActive) return undefined;
-    const timer = window.setTimeout(() => {
-      setWakeActive(false);
-      setWakeRemainingS(0);
-      logger.log("强制唤醒窗口已结束，恢复被动转发模式。");
-    }, seconds * 1000 + 1000);
-    return () => window.clearTimeout(timer);
-  }, [wakeActive, seconds, logger]);
+  }, [bleService, wakingGps, logger]);
 
   // Derived satellite collections & stats
   const allSats = useMemo(() => Object.values(sats), [sats]);
@@ -707,7 +662,7 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
   const ttffLiveS =
     ttffDoneS !== null
       ? ttffDoneS
-      : ttffStartMs !== null && wakeActive
+      : ttffStartMs !== null
         ? (nowMs - ttffStartMs) / 1000
         : null;
 
@@ -761,15 +716,14 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
     });
   }, [rawFilter, rawLines]);
 
-  const statusText = wakeActive
-    ? isReceiving
-      ? `强制唤醒 · ${wakeRemainingS}s`
-      : `强制唤醒 · 等待星历 (${wakeRemainingS}s)`
+  const gpsStateText = sysInfo
+    ? GPS_STATE_LABELS[sysInfo.gpsState] ?? `状态 ${sysInfo.gpsState}`
+    : null;
+  const statusText = gpsStateText
+    ? `GPS ${gpsStateText}`
     : isReceiving
-      ? "被动监听 · 实时"
-      : gpsSleeping
-        ? "GPS 休眠中"
-        : "被动监听 · 等待语句";
+      ? "NMEA 实时"
+      : "等待 GNSS 数据";
 
   const accuracySeries = useMemo(() => {
     const hasEpe = trends.some((s) => s.epe2dM !== null);
@@ -870,31 +824,17 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
-            <select
-              aria-label="唤醒时长"
-              value={seconds}
-              onChange={(e) => setSeconds(Number(e.target.value))}
-              disabled={wakeActive}
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs"
-            >
-              {[60, 120, 300].map((v) => (
-                <option key={v} value={v}>
-                  {v}s
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => (wakeActive ? void stopWake() : void startWake())}
-              disabled={busy}
-              className={`h-8 rounded-md px-3 text-xs font-medium transition-colors ${
-                wakeActive
-                  ? "bg-muted text-foreground hover:bg-muted/70"
-                  : "bg-foreground text-background hover:opacity-85"
-              } disabled:opacity-50`}
-            >
-              {busy ? "…" : wakeActive ? "停止唤醒" : "强制唤醒"}
-            </button>
+            {sysInfo &&
+              (sysInfo.gpsState === 0 || sysInfo.gpsState === 2) && (
+                <button
+                  type="button"
+                  onClick={() => void wakeGpsOnce()}
+                  disabled={wakingGps}
+                  className="h-8 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {wakingGps ? "唤醒中…" : "唤醒 GPS"}
+                </button>
+              )}
             <button
               type="button"
               onClick={handleToggleBaseline}
@@ -922,9 +862,9 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
           </div>
         </div>
 
-        {gpsSleeping && !wakeActive && (
+        {gpsSleeping && (
           <div className="mt-2.5 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-            GPS 当前处于休眠状态（零额外耗电）。晃动设备唤醒后将自动开始接收，或点「强制唤醒」立即开测。
+            GPS 当前处于休眠状态（零额外耗电）。晃动设备唤醒后将自动开始接收，或点「唤醒 GPS」立即开测。
           </div>
         )}
 
@@ -1554,8 +1494,8 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
 
         {barSats.length === 0 ? (
           <div className="py-6 text-center text-xs text-muted-foreground">
-            {gpsSleeping && !wakeActive
-              ? "GPS 休眠中，可点击上方「强制唤醒」立即测量"
+            {gpsSleeping
+              ? "GPS 休眠中，可点击上方「唤醒 GPS」立即测量"
               : "等待 GSV 卫星语句…"}
           </div>
         ) : (

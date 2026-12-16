@@ -13,6 +13,7 @@ import type {
   BulkUploadOptions,
   FileEntry,
   SysInfo,
+  TelemetryDemand,
   TelemetryConfig,
   TelemetryStatus
 } from "../types/ble";
@@ -149,6 +150,14 @@ export function createMockBleService(
   let telemTimer: ReturnType<typeof setInterval> | null = null;
   let nmeaMask: number = CONSTANTS.NMEA_MASK.DEFAULT;
   let epoch = 0;
+  let telemetryDemand = {
+    appInForeground: true,
+    liveTabVisible: true
+  };
+
+  function wantsPassiveTelemetry(): boolean {
+    return telemetryDemand.appInForeground && telemetryDemand.liveTabVisible;
+  }
 
   function stopTimers() {
     if (telemTimer !== null) {
@@ -223,7 +232,9 @@ export function createMockBleService(
     async connect() {
       connected = true;
       logger.log("Connected to mock tracker (Mux v2).");
-      startTimers(1000);
+      const wants = wantsPassiveTelemetry();
+      nmeaMask = wants ? CONSTANTS.NMEA_MASK.DEFAULT : 0;
+      startTimers(wants ? 1000 : 0);
       onConnChanged?.(true, "MGT GPS Tracker (mock)");
       return true;
     },
@@ -262,6 +273,18 @@ export function createMockBleService(
         nmeaMask,
         wakeActive: cfg.nmeaWakeS > 0 && nmeaMask !== 0
       };
+    },
+    async updateTelemetryDemand(next: TelemetryDemand): Promise<void> {
+      if (typeof next.appInForeground === "boolean") {
+        telemetryDemand.appInForeground = next.appInForeground;
+      }
+      if (typeof next.liveTabVisible === "boolean") {
+        telemetryDemand.liveTabVisible = next.liveTabVisible;
+      }
+      if (!connected) return;
+      const wants = wantsPassiveTelemetry();
+      nmeaMask = wants ? CONSTANTS.NMEA_MASK.DEFAULT : 0;
+      startTimers(wants ? 1000 : 0);
     },
     async getSysInfo() {
       return { ...BASE_SYS_INFO, gpsState: gpsAwake ? 3 : 2 };

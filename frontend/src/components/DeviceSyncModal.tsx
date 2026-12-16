@@ -59,6 +59,8 @@ type DeviceSyncModalProps = {
   variant?: "modal" | "page";
   staticMode?: boolean;
   isOpen?: boolean;
+  /** Route hosting this page is the visible one (`/` vs hidden `/map`). */
+  isRouteVisible?: boolean;
   onClose?: () => void;
   onOpenMap?: () => void;
   fogPack: FogPackData | null;
@@ -77,6 +79,9 @@ type DeviceSyncModalProps = {
 
 type ModalTab = "upload" | "ble" | "antenna" | "findmy" | "logs";
 type DisplayEntry = FileEntry & { isParent?: boolean };
+
+/** Tabs that display live device/GNSS data (mirrors iOS Dashboard + Signal). */
+const LIVE_TELEMETRY_TABS: ReadonlySet<ModalTab> = new Set(["ble", "antenna"]);
 
 const gpsStateLabels = [
   "Initializing",
@@ -164,6 +169,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   variant = "modal",
   staticMode = false,
   isOpen = true,
+  isRouteVisible = true,
   onClose,
   onOpenMap,
   fogPack,
@@ -175,6 +181,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   onFogRebuilt
 }) => {
   const [activeTab, setActiveTab] = useState<ModalTab>("ble");
+  const [isDocumentVisible, setIsDocumentVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden"
+  );
   const [rebuildStage, setRebuildStage] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== "undefined" ? navigator.onLine : true
@@ -189,6 +198,14 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
+  }, []);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      setIsDocumentVisible(document.visibilityState !== "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, []);
   const { entries: logEntries, logger, clear: clearLogs } = useLogger(120);
   const bleServiceRef = useRef<ReturnType<typeof createBleService> | null>(null);
@@ -297,6 +314,19 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       }
     };
   }, [logger]);
+
+  // Mirror the iOS companion app: keep 1 Hz SysInfo + passive NMEA only while
+  // the page is visible and a live telemetry tab is showing. Upload / Find My /
+  // Logs tabs and the `/map` route pause it; BLE stays connected in firmware's
+  // PowerSave connection profile, and GPS is never woken by this call.
+  useEffect(() => {
+    const bleService = bleServiceRef.current;
+    if (!bleService) return;
+    void bleService.updateTelemetryDemand({
+      appInForeground: isDocumentVisible,
+      liveTabVisible: isRouteVisible && LIVE_TELEMETRY_TABS.has(activeTab)
+    });
+  }, [activeTab, isRouteVisible, isDocumentVisible, logger]);
 
   const handleUploadFiles = useCallback(
     async (files: FileList | File[]) => {
