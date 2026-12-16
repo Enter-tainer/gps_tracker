@@ -197,6 +197,7 @@ impl GpzStreamDecoder {
         }
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         *self = Self::new();
     }

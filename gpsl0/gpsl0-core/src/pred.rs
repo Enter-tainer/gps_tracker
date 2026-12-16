@@ -175,6 +175,20 @@ pub fn round_div(a: i64, b: i64) -> i64 {
 /// (ties `.5` round toward `+infinity`).
 #[inline]
 pub fn round_div_half_up_pos(val: i32, q: u32) -> i32 {
+    // Fast 32-bit path (uses hardware SDIV on Cortex-M4 instead of 64-bit __aeabi_ldivmod):
+    // when `2 * val + q` and `2 * q` both fit in `i32`, compute floor((2*val + q) / (2*q)) in i32.
+    if q <= (i32::MAX as u32) / 2 {
+        let q_i32 = q as i32;
+        if let Some(num) = val.checked_mul(2).and_then(|v2| v2.checked_add(q_i32)) {
+            let den = q_i32 << 1;
+            let mut quot = num / den;
+            let rem = num - quot * den;
+            if rem < 0 {
+                quot -= 1;
+            }
+            return quot;
+        }
+    }
     let v = val as i64;
     let qq = q as i64;
     (2 * v + qq).div_euclid(2 * qq) as i32

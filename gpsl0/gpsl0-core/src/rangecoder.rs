@@ -432,6 +432,68 @@ impl RangeEncoderV2Core {
         Ok(())
     }
 
+    /// Specialized hot-path encoder for frozen GPSL0 v3 (`RC_V2_FROZEN`: 12-bit prob,
+    /// exact bound, dual-speed adaptation, `min_prob = 4`, shifts `7 / 5 / 5`).
+    ///
+    /// Bit-exact with [`Self::encode_bit_packed`] under `RC_V2_FROZEN`, while letting
+    /// 32-bit MCUs compile `>> 12` to inline register shifts instead of `__aeabi_llsr`.
+    #[inline]
+    pub fn encode_bit_packed_v3<S: ByteSink>(
+        &mut self,
+        sink: &mut S,
+        cells: &mut [u16],
+        index: usize,
+        bit: u8,
+        kind: SlotKind,
+    ) -> Result<(), StreamError<S::Error>> {
+        const PROB_BITS: u32 = RC_V2_FROZEN.prob_bits; // 12
+        const PROB_SCALE: u16 = 1u16 << PROB_BITS; // 4096
+        const MIN_P: u16 = RC_V2_FROZEN.min_prob; // 4
+        const MAX_P: u16 = PROB_SCALE - MIN_P; // 4092
+
+        let cell = *cells
+            .get(index)
+            .ok_or(StreamError::InvalidInput("prob index out of range"))?;
+        let p = cell & PACKED_PROB_MASK;
+        let count = (cell >> PACKED_COUNT_SHIFT) as u8;
+        let bound = (((self.range as u64) * (p as u64)) >> PROB_BITS) as u32;
+        if bit == 0 {
+            self.range = bound;
+        } else {
+            self.low += bound as u64;
+            self.range -= bound;
+        }
+        let shift = if count < 2 {
+            2u32
+        } else if count < 6 {
+            3u32
+        } else if count < 14 {
+            4u32
+        } else {
+            match kind {
+                SlotKind::SlowZero => RC_V2_FROZEN.slow_zero_shift,
+                SlotKind::FastZero => RC_V2_FROZEN.fast_zero_shift,
+                SlotKind::MagSign => RC_V2_FROZEN.mag_shift,
+            }
+        };
+        let round = 1u16 << (shift - 1);
+        let new_p = if bit == 0 {
+            let diff = PROB_SCALE - p;
+            let delta = ((diff + round) >> shift).max(1);
+            (p + delta).min(MAX_P)
+        } else {
+            let delta = ((p + round) >> shift).max(1);
+            p.saturating_sub(delta).max(MIN_P)
+        };
+        let new_count = if count < 14 { count + 1 } else { 14 };
+        cells[index] = new_p | ((new_count as u16) << PACKED_COUNT_SHIFT);
+        while self.range < TOP {
+            self.shift_low(sink).map_err(StreamError::Sink)?;
+            self.range <<= 8;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn encode_direct<S: ByteSink>(&mut self, sink: &mut S, bit: u8) -> Result<(), S::Error> {
         self.range >>= 1;

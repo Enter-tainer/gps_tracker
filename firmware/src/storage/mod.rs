@@ -36,8 +36,8 @@ mod v2_nor {
     use static_cell::ConstStaticCell;
 
     use super::gpsl0_compact::{
-        compact_gpz_file, compact_gpz_snapshot_to_tmp, should_compact_on_demand, CompactFs,
-        COMP_DL_TMP,
+        compact_gpz_file, compact_gpz_snapshot, required_free_bytes_for_snapshot,
+        should_compact_on_demand, CompactFs, COMP_DL_TMP, ON_DEMAND_MIN_GPZ_BYTES,
     };
     use super::gpz::{
         format_track_cpath, unix_to_date, GpsDataEncoder, GpxPointInternal, ENCODER_BUFFER_SIZE,
@@ -245,6 +245,7 @@ mod v2_nor {
         ymd: Option<(u16, u8, u8)>,
         src_size: u32,
         out_size: u32,
+        in_ram: bool,
     }
 
     struct OnDemandReq {
@@ -257,7 +258,7 @@ mod v2_nor {
 
     struct OnDemandResp {
         req_id: u32,
-        result: Result<u32, NorError>,
+        result: Result<(u32, bool), NorError>,
     }
 
     struct NorRuntime {
@@ -270,6 +271,8 @@ mod v2_nor {
         pending_ymd: Option<(u16, u8, u8)>,
         open_cpath: [u8; MAX_PATH_LENGTH + 4],
         open_cpath_len: usize,
+        open_in_ram: bool,
+        open_ram_len: usize,
         open_ymd: Option<(u16, u8, u8)>,
         dir_cpath: [u8; MAX_PATH_LENGTH + 4],
         dir_cpath_len: usize,
@@ -277,6 +280,8 @@ mod v2_nor {
         compacting_ymd: Option<(u16, u8, u8)>,
         compacting_aborted: bool,
         dl_cache: Option<DlCacheEntry>,
+        dl_ram_buf: &'static mut [u8; 8192],
+        cached_free_bytes: Option<u32>,
         on_demand_active: bool,
         on_demand_ymd: Option<(u16, u8, u8)>,
         on_demand_aborted: bool,
@@ -287,7 +292,9 @@ mod v2_nor {
         ConstStaticCell::new(LfsWorkspace::new_zeroed());
     static GPSL0_ENCODER: ConstStaticCell<StreamingEncoderV3> =
         ConstStaticCell::new(StreamingEncoderV3::new_unconfigured());
-    static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
+    static COMPACT_READ_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
+    static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 8192]> = ConstStaticCell::new([0u8; 8192]);
+    static DL_RAM_BUF: ConstStaticCell<[u8; 8192]> = ConstStaticCell::new([0u8; 8192]);
     static TODAY_YMD_PACKED: AtomicU32 = AtomicU32::new(0);
     static COMPACT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
     static ON_DEMAND_REQ_ID: AtomicU32 = AtomicU32::new(1);
@@ -351,6 +358,8 @@ mod v2_nor {
             pending_ymd: None,
             open_cpath: [0; MAX_PATH_LENGTH + 4],
             open_cpath_len: 0,
+            open_in_ram: false,
+            open_ram_len: 0,
             open_ymd: None,
             dir_cpath: [0; MAX_PATH_LENGTH + 4],
             dir_cpath_len: 0,
@@ -358,6 +367,8 @@ mod v2_nor {
             compacting_ymd: None,
             compacting_aborted: false,
             dl_cache: None,
+            dl_ram_buf: DL_RAM_BUF.take(),
+            cached_free_bytes: None,
             on_demand_active: false,
             on_demand_ymd: None,
             on_demand_aborted: false,
@@ -370,6 +381,7 @@ mod v2_nor {
                     Some(Ok(())) => {
                         pinned.present = true;
                         if let Some(Ok(free)) = with_lfs(pinned, |lfs, bus| lfs.free_bytes(bus)) {
+                            pinned.cached_free_bytes = Some(free);
                             let total = crate::storage::nor_w25q128::FLASH_TOTAL_BYTES;
                             crate::system_info::set_flash_usage_kb(
                                 total.saturating_sub(free) / 1024,
@@ -412,6 +424,8 @@ mod v2_nor {
         let mut guard = NOR_RT.lock().await;
         if let Some(rt) = guard.as_mut() {
             rt.open_cpath_len = 0;
+            rt.open_in_ram = false;
+            rt.open_ram_len = 0;
             rt.open_ymd = None;
             rt.dir_cpath_len = 0;
             rt.dir_cursor = 0;
@@ -443,6 +457,9 @@ mod v2_nor {
         match res {
             Some(Ok(())) => {
                 rt.pending_len = 0;
+                if let Some(ref mut free) = rt.cached_free_bytes {
+                    *free = free.saturating_sub(len as u32);
+                }
                 true
             }
             Some(Err(e)) => {
@@ -635,6 +652,8 @@ mod v2_nor {
         let size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, &cpath[..clen + 1]))??;
         rt.open_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
         rt.open_cpath_len = clen;
+        rt.open_in_ram = false;
+        rt.open_ram_len = 0;
         rt.open_ymd = ymd;
         if rt.open_ymd.is_some() && rt.open_ymd == rt.compacting_ymd {
             rt.compacting_aborted = true;
@@ -659,7 +678,9 @@ mod v2_nor {
         open_raw_inner(rt, &cpath, clen, ymd)
     }
 
-    pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
+    /// Open a file for download, preferring a compressed GPSL0 stream when eligible.
+    /// Returns `Some((opened_size, is_compressed))`.
+    pub async fn open_file_compressed(path: &[u8]) -> Option<(u32, bool)> {
         if is_protected_name(path) {
             return None;
         }
@@ -671,7 +692,7 @@ mod v2_nor {
             || parse_ymd_from_path(path).map_or(false, |(_, g)| g);
         let ymd_opt = parse_ymd_from_path(path).map(|(ymd, _)| ymd);
 
-        let (src_size, sibling_size) = {
+        let src_size = {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut()?;
             if !rt.present {
@@ -689,7 +710,6 @@ mod v2_nor {
             let src_size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, &cpath[..clen + 1]))??;
 
             // If a compacted sibling .gpsl0 already exists, open it directly.
-            let mut sibling_opened: Option<u32> = None;
             if is_gpz {
                 if let Some((y, m, d)) = ymd_opt {
                     let mut sib_cpath = [0u8; MAX_PATH_LENGTH + 4];
@@ -701,51 +721,84 @@ mod v2_nor {
                     {
                         rt.open_cpath[..sib_len + 1].copy_from_slice(&sib_cpath[..sib_len + 1]);
                         rt.open_cpath_len = sib_len;
+                        rt.open_in_ram = false;
+                        rt.open_ram_len = 0;
                         rt.open_ymd = ymd_opt;
-                        sibling_opened = Some(sz);
+                        return Some((sz, true));
                     }
                 }
             }
-            if sibling_opened.is_some() {
-                return sibling_opened;
-            }
 
-            // Single-slot cache hit: same path and snapshot size, and /_dl.gl0 still intact.
-            let cached_out_size = rt.dl_cache.as_ref().and_then(|cache| {
+            // Single-slot cache hit: same path and snapshot size (in RAM or in /_dl.gl0).
+            let cached_hit = rt.dl_cache.as_ref().and_then(|cache| {
                 if cache.src_cpath_len == clen
                     && cache.src_cpath[..clen] == cpath[..clen]
                     && cache.src_size == src_size
                 {
-                    Some(cache.out_size)
+                    Some((cache.out_size, cache.in_ram))
                 } else {
                     None
                 }
             });
-            if let Some(expected_out) = cached_out_size {
-                let cached_sz =
-                    with_lfs(rt, |lfs, bus| lfs.file_size(bus, COMP_DL_TMP)).flatten();
-                if cached_sz == Some(expected_out) {
-                    let dl_len = COMP_DL_TMP.len() - 1;
-                    rt.open_cpath[..dl_len + 1].copy_from_slice(COMP_DL_TMP);
-                    rt.open_cpath_len = dl_len;
+            if let Some((expected_out, in_ram)) = cached_hit {
+                if in_ram && (expected_out as usize) <= rt.dl_ram_buf.len() {
+                    rt.open_cpath_len = 0;
+                    rt.open_in_ram = true;
+                    rt.open_ram_len = expected_out as usize;
                     rt.open_ymd = ymd_opt;
                     defmt::debug!(
-                        "On-demand GPSL0 cache hit: {}B -> {}B",
+                        "On-demand GPSL0 RAM cache hit: {}B -> {}B",
                         src_size,
                         expected_out
                     );
-                    return Some(expected_out);
+                    return Some((expected_out, true));
+                }
+                if !in_ram {
+                    let cached_sz =
+                        with_lfs(rt, |lfs, bus| lfs.file_size(bus, COMP_DL_TMP)).flatten();
+                    if cached_sz == Some(expected_out) {
+                        let dl_len = COMP_DL_TMP.len() - 1;
+                        rt.open_cpath[..dl_len + 1].copy_from_slice(COMP_DL_TMP);
+                        rt.open_cpath_len = dl_len;
+                        rt.open_in_ram = false;
+                        rt.open_ram_len = 0;
+                        rt.open_ymd = ymd_opt;
+                        defmt::debug!(
+                            "On-demand GPSL0 flash cache hit: {}B -> {}B",
+                            src_size,
+                            expected_out
+                        );
+                        return Some((expected_out, true));
+                    }
                 }
             }
 
-            let free_bytes = with_lfs(rt, |lfs, bus| lfs.free_bytes(bus)).and_then(|r| r.ok());
-            if !should_compact_on_demand(
-                is_gpz,
-                crate::battery::is_low_battery(),
-                src_size,
-                free_bytes,
-            ) {
-                return open_raw_inner(rt, &cpath, clen, ymd_opt);
+            let low_batt = crate::battery::is_low_battery();
+            if !is_gpz || low_batt || src_size < ON_DEMAND_MIN_GPZ_BYTES {
+                return open_raw_inner(rt, &cpath, clen, ymd_opt).map(|sz| (sz, false));
+            }
+
+            // Avoid expensive full-FS `lfs_fs_size()` traversal when cached free space
+            // comfortably covers the required margin (or when small track fits in RAM).
+            let need_free = required_free_bytes_for_snapshot(src_size);
+            let free_bytes = if src_size <= 56 * 1024 {
+                rt.cached_free_bytes.or(Some(need_free))
+            } else if let Some(cached) = rt.cached_free_bytes {
+                if cached >= need_free.saturating_add(64 * 1024) {
+                    Some(cached)
+                } else {
+                    let fresh = with_lfs(rt, |lfs, bus| lfs.free_bytes(bus)).and_then(|r| r.ok());
+                    rt.cached_free_bytes = fresh;
+                    fresh
+                }
+            } else {
+                let fresh = with_lfs(rt, |lfs, bus| lfs.free_bytes(bus)).and_then(|r| r.ok());
+                rt.cached_free_bytes = fresh;
+                fresh
+            };
+
+            if !should_compact_on_demand(is_gpz, low_batt, src_size, free_bytes) {
+                return open_raw_inner(rt, &cpath, clen, ymd_opt).map(|sz| (sz, false));
             }
 
             if rt.compacting_ymd.is_some() {
@@ -754,9 +807,8 @@ mod v2_nor {
             rt.on_demand_active = true;
             rt.on_demand_ymd = ymd_opt;
             rt.on_demand_aborted = false;
-            (src_size, None::<u32>)
+            src_size
         };
-        let _ = sibling_size;
 
         let req_id = ON_DEMAND_REQ_ID.fetch_add(1, Ordering::Relaxed);
         ON_DEMAND_RESP.reset();
@@ -776,7 +828,30 @@ mod v2_nor {
         };
 
         match comp_res {
-            Ok(out_size) => {
+            Ok((out_size, true)) => {
+                let mut guard = NOR_RT.lock().await;
+                let rt = guard.as_mut()?;
+                if !rt.present {
+                    return None;
+                }
+                if (out_size as usize) <= rt.dl_ram_buf.len() {
+                    rt.dl_cache = Some(DlCacheEntry {
+                        src_cpath: cpath,
+                        src_cpath_len: clen,
+                        ymd: ymd_opt,
+                        src_size,
+                        out_size,
+                        in_ram: true,
+                    });
+                    rt.open_cpath_len = 0;
+                    rt.open_in_ram = true;
+                    rt.open_ram_len = out_size as usize;
+                    rt.open_ymd = ymd_opt;
+                    return Some((out_size, true));
+                }
+                open_raw_inner(rt, &cpath, clen, ymd_opt).map(|sz| (sz, false))
+            }
+            Ok((out_size, false)) => {
                 let mut guard = NOR_RT.lock().await;
                 let rt = guard.as_mut()?;
                 if !rt.present {
@@ -791,21 +866,24 @@ mod v2_nor {
                         ymd: ymd_opt,
                         src_size,
                         out_size,
+                        in_ram: false,
                     });
                     let dl_len = COMP_DL_TMP.len() - 1;
                     rt.open_cpath[..dl_len + 1].copy_from_slice(COMP_DL_TMP);
                     rt.open_cpath_len = dl_len;
+                    rt.open_in_ram = false;
+                    rt.open_ram_len = 0;
                     rt.open_ymd = ymd_opt;
-                    return Some(out_size);
+                    return Some((out_size, true));
                 }
-                open_raw_inner(rt, &cpath, clen, ymd_opt)
+                open_raw_inner(rt, &cpath, clen, ymd_opt).map(|sz| (sz, false))
             }
             Err(e) => {
                 defmt::warn!(
                     "On-demand GPSL0 failed ({:?}), falling back to raw GPZ",
                     defmt::Debug2Format(&e)
                 );
-                open_file(path).await
+                open_file(path).await.map(|sz| (sz, false))
             }
         }
     }
@@ -813,7 +891,19 @@ mod v2_nor {
     pub async fn read_file(offset: u32, out: &mut [u8]) -> Result<usize, ()> {
         let mut guard = NOR_RT.lock().await;
         let rt = guard.as_mut().ok_or(())?;
-        if !rt.present || rt.open_cpath_len == 0 {
+        if !rt.present {
+            return Err(());
+        }
+        if rt.open_in_ram {
+            let off = offset as usize;
+            if off >= rt.open_ram_len {
+                return Ok(0);
+            }
+            let take = (rt.open_ram_len - off).min(out.len());
+            out[..take].copy_from_slice(&rt.dl_ram_buf[off..off + take]);
+            return Ok(take);
+        }
+        if rt.open_cpath_len == 0 {
             return Err(());
         }
         let mut cpath = [0u8; MAX_PATH_LENGTH + 4];
@@ -831,6 +921,8 @@ mod v2_nor {
         let mut guard = NOR_RT.lock().await;
         if let Some(rt) = guard.as_mut() {
             rt.open_cpath_len = 0;
+            rt.open_in_ram = false;
+            rt.open_ram_len = 0;
             rt.open_ymd = None;
             true
         } else {
@@ -849,7 +941,7 @@ mod v2_nor {
         let Some(rt) = guard.as_mut() else {
             return false;
         };
-        if !rt.present || rt.open_cpath_len > 0 {
+        if !rt.present || rt.open_in_ram || rt.open_cpath_len > 0 {
             return false;
         }
         if matches!(
@@ -880,9 +972,13 @@ mod v2_nor {
             Some(Ok(()))
         );
         if removed {
+            rt.cached_free_bytes = None;
             if invalidate_cache {
+                let was_in_ram = rt.dl_cache.as_ref().map_or(false, |c| c.in_ram);
                 rt.dl_cache = None;
-                let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, COMP_DL_TMP));
+                if !was_in_ram {
+                    let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, COMP_DL_TMP));
+                }
             }
             if let Some((ymd, true)) = parsed {
                 if rt.pending_ymd == Some(ymd) {
@@ -1168,22 +1264,30 @@ mod v2_nor {
             with_lfs(rt, |mut lfs, bus| {
                 if aborted {
                     let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
-                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    if !tmp_pay_cstr.is_empty() {
+                        let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    }
                     return Err(NorError::Aborted);
                 }
                 if lfs.as_mut().exists(bus, dst_cstr) {
                     let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
-                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    if !tmp_pay_cstr.is_empty() {
+                        let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    }
                     return Err(NorError::AlreadyExists);
                 }
                 lfs.as_mut().rename_path(bus, tmp_out_cstr, dst_cstr)?;
-                let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                if !tmp_pay_cstr.is_empty() {
+                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                }
                 match lfs.as_mut().remove_path(bus, src_cstr) {
                     Ok(()) | Err(NorError::NotFound) => Ok(()),
                     Err(e) => Err(e),
                 }
             })
-            .ok_or(NorError::BusError)?
+            .ok_or(NorError::BusError)??;
+            rt.cached_free_bytes = None;
+            Ok(())
         }
 
         async fn finalize_snapshot(
@@ -1198,15 +1302,24 @@ mod v2_nor {
                 return Err(NorError::BusError);
             }
             let aborted = rt.on_demand_aborted;
+            if !aborted && tmp_out_cstr == dst_tmp_cstr && tmp_pay_cstr.is_empty() {
+                return Ok(());
+            }
             with_lfs(rt, |mut lfs, bus| {
                 if aborted {
                     let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
-                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    if !tmp_pay_cstr.is_empty() {
+                        let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    }
                     return Err(NorError::Aborted);
                 }
-                let _ = lfs.as_mut().remove_path(bus, dst_tmp_cstr);
-                lfs.as_mut().rename_path(bus, tmp_out_cstr, dst_tmp_cstr)?;
-                let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                if tmp_out_cstr != dst_tmp_cstr {
+                    let _ = lfs.as_mut().remove_path(bus, dst_tmp_cstr);
+                    lfs.as_mut().rename_path(bus, tmp_out_cstr, dst_tmp_cstr)?;
+                }
+                if !tmp_pay_cstr.is_empty() {
+                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                }
                 Ok(())
             })
             .ok_or(NorError::BusError)?
@@ -1248,14 +1361,17 @@ mod v2_nor {
     async fn run_on_demand_job(
         req: OnDemandReq,
         encoder: &mut StreamingEncoderV3,
-        stage_buf: &mut [u8; 4096],
+        read_buf: &mut [u8; 4096],
+        stage_buf: &mut [u8; 8192],
     ) {
         let t0 = Instant::now();
         let mut fs = McuCompactFs { on_demand: true };
-        let res = compact_gpz_snapshot_to_tmp(
+        let mut res = compact_gpz_snapshot(
             &mut fs,
             encoder,
+            read_buf,
             stage_buf,
+            true,
             &req.src_cpath[..req.src_cpath_len + 1],
             COMP_DL_TMP,
             req.snapshot_len,
@@ -1269,6 +1385,20 @@ mod v2_nor {
         {
             let mut guard = NOR_RT.lock().await;
             if let Some(rt) = guard.as_mut() {
+                if rt.on_demand_aborted {
+                    res = Err(NorError::Aborted);
+                } else if let Ok(stats) = res {
+                    if stats.in_ram {
+                        let len = stats.gpsl0_bytes as usize;
+                        if len <= rt.dl_ram_buf.len() {
+                            rt.dl_ram_buf[..len].copy_from_slice(&stage_buf[..len]);
+                        } else {
+                            res = Err(NorError::OutOfSpace);
+                        }
+                    } else if let Some(ref mut free) = rt.cached_free_bytes {
+                        *free = free.saturating_sub(stats.gpsl0_bytes);
+                    }
+                }
                 rt.on_demand_active = false;
                 rt.on_demand_ymd = None;
                 rt.on_demand_aborted = false;
@@ -1278,7 +1408,8 @@ mod v2_nor {
         match &res {
             Ok(stats) => {
                 defmt::info!(
-                    "On-demand GPSL0 v3: {} pts, {}B -> {}B in {}ms (yields={})",
+                    "On-demand GPSL0 v3 ({}): {} pts, {}B -> {}B in {}ms (yields={})",
+                    if stats.in_ram { "RAM" } else { "flash" },
                     stats.n_points,
                     stats.gpz_bytes,
                     stats.gpsl0_bytes,
@@ -1297,7 +1428,7 @@ mod v2_nor {
 
         ON_DEMAND_RESP.signal(OnDemandResp {
             req_id: req.req_id,
-            result: res.map(|s| s.gpsl0_bytes),
+            result: res.map(|s| (s.gpsl0_bytes, s.in_ram)),
         });
     }
 
@@ -1306,6 +1437,7 @@ mod v2_nor {
     #[embassy_executor::task]
     pub async fn compaction_task() {
         let encoder = GPSL0_ENCODER.take();
+        let read_buf = COMPACT_READ_BUF.take();
         let stage_buf = COMPACT_STAGE_BUF.take();
         let mut fs = McuCompactFs { on_demand: false };
         let mut failed_after_ymd: Option<(u16, u8, u8)> = None;
@@ -1314,7 +1446,7 @@ mod v2_nor {
         loop {
             match select(ON_DEMAND_REQ.wait(), COMPACT_SIGNAL.wait()).await {
                 Either::First(req) => {
-                    run_on_demand_job(req, encoder, stage_buf).await;
+                    run_on_demand_job(req, encoder, read_buf, stage_buf).await;
                     continue;
                 }
                 Either::Second(()) => {}
@@ -1322,7 +1454,7 @@ mod v2_nor {
 
             loop {
                 if let Some(req) = ON_DEMAND_REQ.try_take() {
-                    run_on_demand_job(req, encoder, stage_buf).await;
+                    run_on_demand_job(req, encoder, read_buf, stage_buf).await;
                     continue;
                 }
 
@@ -1364,7 +1496,7 @@ mod v2_nor {
 
                 defmt::info!("Compacting {:04}-{:02}-{:02}.gpz -> GPSL0 v3", y, m, d);
                 let t0 = Instant::now();
-                let res = compact_gpz_file(&mut fs, encoder, stage_buf, y, m, d).await;
+                let res = compact_gpz_file(&mut fs, encoder, read_buf, stage_buf, y, m, d).await;
                 let elapsed_ms = t0.elapsed().as_millis();
 
                 {
@@ -1397,7 +1529,7 @@ mod v2_nor {
                         defmt::debug!("GPSL0 compaction aborted/preempted; will retry later");
                         match select(ON_DEMAND_REQ.wait(), Timer::after_secs(5)).await {
                             Either::First(req) => {
-                                run_on_demand_job(req, encoder, stage_buf).await;
+                                run_on_demand_job(req, encoder, read_buf, stage_buf).await;
                             }
                             Either::Second(()) => {}
                         }

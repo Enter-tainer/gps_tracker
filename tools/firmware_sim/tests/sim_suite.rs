@@ -39,7 +39,7 @@ use firmware_sim::imu::filter::{MotionEvent, MotionFilter};
 use firmware_sim::imu::lis2dw12::{bits, reg, Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_WHO_AM_I};
 use firmware_sim::power_core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
 use firmware_sim::storage::gpsl0_compact::{
-    compact_gpz_file, compact_gpz_file_with_ext, compact_gpz_snapshot_to_tmp,
+    compact_gpz_file, compact_gpz_file_with_ext, compact_gpz_snapshot, compact_gpz_snapshot_to_tmp,
     required_free_bytes_for_snapshot, should_compact_on_demand, CompactFs, COMP_DL_TMP,
 };
 use firmware_sim::storage::gpz::{
@@ -1324,18 +1324,24 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
     ) -> Result<(), NorError> {
         if self.aborted {
             let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
-            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            if !tmp_pay_cstr.is_empty() {
+                let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            }
             return Err(NorError::Aborted);
         }
         if self.lfs.as_mut().exists(self.bus, dst_cstr) {
             let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
-            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            if !tmp_pay_cstr.is_empty() {
+                let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            }
             return Err(NorError::AlreadyExists);
         }
         self.lfs
             .as_mut()
             .rename_path(self.bus, tmp_out_cstr, dst_cstr)?;
-        let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+        if !tmp_pay_cstr.is_empty() {
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+        }
         match self.lfs.as_mut().remove_path(self.bus, src_cstr) {
             Ok(()) | Err(NorError::NotFound) => Ok(()),
             Err(e) => Err(e),
@@ -1350,14 +1356,20 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
     ) -> Result<(), NorError> {
         if self.aborted {
             let _ = self.lfs.as_mut().remove_path(self.bus, tmp_out_cstr);
-            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            if !tmp_pay_cstr.is_empty() {
+                let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+            }
             return Err(NorError::Aborted);
         }
-        let _ = self.lfs.as_mut().remove_path(self.bus, dst_tmp_cstr);
-        self.lfs
-            .as_mut()
-            .rename_path(self.bus, tmp_out_cstr, dst_tmp_cstr)?;
-        let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+        if tmp_out_cstr != dst_tmp_cstr {
+            let _ = self.lfs.as_mut().remove_path(self.bus, dst_tmp_cstr);
+            self.lfs
+                .as_mut()
+                .rename_path(self.bus, tmp_out_cstr, dst_tmp_cstr)?;
+        }
+        if !tmp_pay_cstr.is_empty() {
+            let _ = self.lfs.as_mut().remove_path(self.bus, tmp_pay_cstr);
+        }
         Ok(())
     }
 
@@ -1545,8 +1557,9 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         None
     );
 
-    // Compact with static `.bss`-compatible StreamingEncoderV3 and 4 KiB staging buffer
+    // Compact with static `.bss`-compatible StreamingEncoderV3 and 4 KiB read/staging buffers
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
     let stats = {
         let mut env = SimCompactEnv {
@@ -1561,6 +1574,7 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         pollster::block_on(compact_gpz_file(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             2026,
             11,
@@ -1621,17 +1635,16 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         None
     );
 
-    // Test low-battery abort mid-Pass 2 leaves source .gpz intact!
+    // Test low-battery abort mid-compaction leaves source .gpz intact!
     lfs_box
         .as_mut()
         .write_new_file(&mut bus, b"/2026/11/20261127.gpz\0", &gpz_bytes)
         .unwrap();
-    let pass1_reads = (gpz_bytes.len() as u32).div_ceil(256) + 1;
     let res = {
         let mut env = SimCompactEnv {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
-            lock_after_reads: Some(pass1_reads + 2),
+            lock_after_reads: Some(1),
             abort_after_reads: None,
             append_after_reads: None,
             aborted: false,
@@ -1640,6 +1653,7 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         pollster::block_on(compact_gpz_file(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             2026,
             11,
@@ -1682,14 +1696,14 @@ fn test_compaction_preempted_aborts_and_cleans_temp_files() {
         .unwrap();
 
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
-    let pass1_reads = (gpz_bytes.len() as u32).div_ceil(256) + 1;
     let res = {
         let mut env = SimCompactEnv {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
             lock_after_reads: None,
-            abort_after_reads: Some(pass1_reads + 2),
+            abort_after_reads: Some(1),
             append_after_reads: None,
             aborted: false,
             reads_seen: 0,
@@ -1697,6 +1711,7 @@ fn test_compaction_preempted_aborts_and_cleans_temp_files() {
         pollster::block_on(compact_gpz_file(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             2026,
             11,
@@ -1748,6 +1763,7 @@ fn test_rollover_gpz_to_gl0_fat32_extension() {
         .unwrap();
 
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
     let mut env = SimCompactEnv {
         lfs: lfs_box.as_mut(),
@@ -1761,6 +1777,7 @@ fn test_rollover_gpz_to_gl0_fat32_extension() {
     let stats = pollster::block_on(compact_gpz_file_with_ext(
         &mut env,
         &mut encoder,
+        &mut read_buf,
         &mut stage_buf,
         2026,
         11,
@@ -2075,6 +2092,7 @@ fn test_on_demand_snapshot_compaction_byte_exact_vs_gpsl0_core() {
         .unwrap();
 
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
     let stats = {
         let mut env = SimCompactEnv {
@@ -2089,6 +2107,7 @@ fn test_on_demand_snapshot_compaction_byte_exact_vs_gpsl0_core() {
         pollster::block_on(compact_gpz_snapshot_to_tmp(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             src_path,
             COMP_DL_TMP,
@@ -2643,9 +2662,9 @@ fn test_on_demand_snapshot_concurrent_gps_append_mid_compaction() {
         .unwrap();
 
     let snapshot_len = prefix_gpz.len() as u32;
-    let pass1_reads = snapshot_len.div_ceil(256);
 
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
     let stats = {
         let mut env = SimCompactEnv {
@@ -2653,13 +2672,14 @@ fn test_on_demand_snapshot_concurrent_gps_append_mid_compaction() {
             bus: &mut bus,
             lock_after_reads: None,
             abort_after_reads: None,
-            append_after_reads: Some((pass1_reads + 2, src_path, suffix_gpz.clone())),
+            append_after_reads: Some((1, src_path, suffix_gpz.clone())),
             aborted: false,
             reads_seen: 0,
         };
         pollster::block_on(compact_gpz_snapshot_to_tmp(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             src_path,
             COMP_DL_TMP,
@@ -2759,13 +2779,13 @@ fn test_on_demand_degradation_low_battery_low_space_and_small_file() {
     assert!(free_after_write < free_empty);
 
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
-    let pass1_reads = (gpz_bytes.len() as u32).div_ceil(256);
     let err = {
         let mut env = SimCompactEnv {
             lfs: lfs_box.as_mut(),
             bus: &mut bus,
-            lock_after_reads: Some(pass1_reads + 2),
+            lock_after_reads: Some(1),
             abort_after_reads: None,
             append_after_reads: None,
             aborted: false,
@@ -2774,6 +2794,7 @@ fn test_on_demand_degradation_low_battery_low_space_and_small_file() {
         pollster::block_on(compact_gpz_snapshot_to_tmp(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             src_path,
             COMP_DL_TMP,
@@ -2820,6 +2841,7 @@ fn test_on_demand_chunked_read_and_reconnect_resume_byte_exact() {
         .unwrap();
 
     let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
     let mut stage_buf = [0u8; 4096];
     let stats = {
         let mut env = SimCompactEnv {
@@ -2834,6 +2856,7 @@ fn test_on_demand_chunked_read_and_reconnect_resume_byte_exact() {
         pollster::block_on(compact_gpz_snapshot_to_tmp(
             &mut env,
             &mut encoder,
+            &mut read_buf,
             &mut stage_buf,
             src_path,
             COMP_DL_TMP,
@@ -2892,6 +2915,82 @@ fn test_on_demand_chunked_read_and_reconnect_resume_byte_exact() {
     }
 
     assert_eq!(assembled, reference_gpsl0_v3(&t, &lat, &lon, &alt));
+}
+
+#[test]
+fn test_on_demand_ram_fast_path_zero_writes_and_bit_exact() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs_box = Box::pin(LfsWorkspace::new_zeroed());
+    lfs_box.as_mut().mount_or_format(&mut bus).unwrap();
+
+    // 1,300-point GPZ (~6.1 KB -> ~900 B GPSL0) must fit completely in the 8 KiB RAM stage buffer
+    // without issuing a single flash program or sector erase.
+    let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
+    let mut t = Vec::new();
+    let mut lat = Vec::new();
+    let mut lon = Vec::new();
+    let mut alt = Vec::new();
+    let mut gpz_bytes = Vec::new();
+    for i in 0..1_300u32 {
+        let ts = 1_796_601_600u32 + i;
+        let la = 31.23040 + (i as f64) * 0.00004 + (((i * 17) % 5) as f64) * 0.00001;
+        let lo = 121.47370 - (i as f64) * 0.00003 - (((i * 31) % 5) as f64) * 0.00001;
+        let al = 18.0 + ((i % 25) as f32) * 0.3;
+        let pt = GpxPointInternal::from_raw(ts, la, lo, al);
+        t.push(pt.timestamp as i32);
+        lat.push(pt.latitude_scaled_1e5 * 100);
+        lon.push(pt.longitude_scaled_1e5 * 100);
+        alt.push(pt.altitude_m_scaled_1e1);
+        let n = enc.encode(pt);
+        gpz_bytes.extend_from_slice(&enc.buffer()[..n]);
+    }
+
+    let src_path: &'static [u8] = b"/2026/12/20261216.gpz\0";
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 12).unwrap();
+    lfs_box
+        .as_mut()
+        .write_new_file(&mut bus, src_path, &gpz_bytes)
+        .unwrap();
+
+    // Lock flash writes to prove the RAM fast path performs zero writes/erases.
+    bus.write_locked = true;
+    let mut encoder = Box::new(StreamingEncoderV3::new_unconfigured());
+    let mut read_buf = [0u8; 4096];
+    let mut stage_buf = [0u8; 8192];
+    let stats = {
+        let mut env = SimCompactEnv {
+            lfs: lfs_box.as_mut(),
+            bus: &mut bus,
+            lock_after_reads: None,
+            abort_after_reads: None,
+            append_after_reads: None,
+            aborted: false,
+            reads_seen: 0,
+        };
+        pollster::block_on(compact_gpz_snapshot(
+            &mut env,
+            &mut encoder,
+            &mut read_buf,
+            &mut stage_buf,
+            true,
+            src_path,
+            COMP_DL_TMP,
+            gpz_bytes.len() as u32,
+            2026,
+            12,
+            16,
+        ))
+        .unwrap()
+    };
+
+    assert!(stats.in_ram, "small track should complete in RAM fast path");
+    assert_eq!(stats.n_points, 1_300);
+    assert!(stats.gpsl0_bytes < 2048);
+    assert!(!lfs_box.as_mut().exists(&mut bus, COMP_DL_TMP));
+    assert_eq!(
+        &stage_buf[..stats.gpsl0_bytes as usize],
+        reference_gpsl0_v3(&t, &lat, &lon, &alt).as_slice()
+    );
 }
 
 #[test]
