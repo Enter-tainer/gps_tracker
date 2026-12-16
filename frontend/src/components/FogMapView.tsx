@@ -187,31 +187,42 @@ const REGION_LINE_COLOR_EXPR: DataDrivenPropertyValueSpecification<string> = [
   "rgba(148, 163, 184, 0.3)"
 ];
 
-function computeLodTier(zoom: number, fogStyle: FogRenderStyle): LodTier {
-  if (fogStyle === "fine") return "fine";
+type EffectiveFogStyle = "hybrid" | "fine" | "regions";
+
+function resolveEffectiveFogStyle(
+  mode: MapVisualizationMode,
+  fogStyle: FogRenderStyle
+): EffectiveFogStyle {
+  if (mode === "regions") return "regions";
+  return fogStyle;
+}
+
+function computeLodTier(
+  zoom: number,
+  mode: MapVisualizationMode,
+  fogStyle: FogRenderStyle
+): LodTier {
+  const eff = resolveEffectiveFogStyle(mode, fogStyle);
+  if (eff === "fine") return "fine";
   if (zoom < 3.8) return "l0";
   if (zoom < 6.4) return "l1";
   if (zoom < 8.4) return "l2";
-  if (fogStyle === "hybrid" && zoom >= 10.2) return "fine";
+  if (eff === "hybrid" && zoom >= 10.2) return "fine";
   return "l3";
 }
 
-function isAllTracksHiddenInFog(
-  mode: MapVisualizationMode,
-  fogStyle: FogRenderStyle,
-  zoom: number
-): boolean {
-  return mode === "fog" && fogStyle !== "regions" && zoom >= 10.8;
+function isAllTracksHidden(mode: MapVisualizationMode): boolean {
+  return mode === "fog" || mode === "regions";
 }
 
 function buildTierFillOpacityExpr(
   tier: "l0" | "l1" | "l2" | "l3",
   fogOpacity: number,
-  fogStyle: FogRenderStyle
+  effStyle: EffectiveFogStyle
 ): DataDrivenPropertyValueSpecification<number> {
   const shroudAlpha = Math.max(
     0.2,
-    Math.min(0.92, fogOpacity * (fogStyle === "regions" ? 0.68 : 0.86))
+    Math.min(0.92, fogOpacity * (effStyle === "regions" ? 0.68 : 0.86))
   );
   const activeExpr: DataDrivenPropertyValueSpecification<number> = [
     "case",
@@ -239,7 +250,7 @@ function buildTierFillOpacityExpr(
   if (tier === "l2") {
     return ["interpolate", ["linear"], ["zoom"], 5.8, 0, 6.4, activeExpr, 8.0, activeExpr, 8.6, 0] as unknown as DataDrivenPropertyValueSpecification<number>;
   }
-  if (fogStyle === "regions") {
+  if (effStyle === "regions") {
     return ["interpolate", ["linear"], ["zoom"], 7.8, 0, 8.4, activeExpr] as unknown as DataDrivenPropertyValueSpecification<number>;
   }
   return ["interpolate", ["linear"], ["zoom"], 7.8, 0, 8.4, activeExpr, 9.8, activeExpr, 10.8, 0] as unknown as DataDrivenPropertyValueSpecification<number>;
@@ -247,7 +258,7 @@ function buildTierFillOpacityExpr(
 
 function buildTierLineOpacityExpr(
   tier: "l0" | "l1" | "l2" | "l3",
-  fogStyle: FogRenderStyle
+  effStyle: EffectiveFogStyle
 ): DataDrivenPropertyValueSpecification<number> {
   const activeExpr: DataDrivenPropertyValueSpecification<number> = [
     "case",
@@ -267,7 +278,7 @@ function buildTierLineOpacityExpr(
   if (tier === "l2") {
     return ["interpolate", ["linear"], ["zoom"], 5.8, 0, 6.4, activeExpr, 8.0, activeExpr, 8.6, 0] as unknown as DataDrivenPropertyValueSpecification<number>;
   }
-  if (fogStyle === "regions") {
+  if (effStyle === "regions") {
     return ["interpolate", ["linear"], ["zoom"], 7.8, 0, 8.4, activeExpr] as unknown as DataDrivenPropertyValueSpecification<number>;
   }
   return ["interpolate", ["linear"], ["zoom"], 7.8, 0, 8.4, activeExpr, 9.8, activeExpr, 10.8, 0] as unknown as DataDrivenPropertyValueSpecification<number>;
@@ -595,27 +606,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     mapRef.current?.triggerRepaint();
   }, [fogPack]);
 
-  const heatmapGeoJson = useMemo<GeoJSON.FeatureCollection>(() => {
-    if (!fogPack || fogPack.tiles.size === 0) return emptyFeatureCollection();
-    const features: GeoJSON.Feature[] = [];
-    for (const tile of fogPack.tiles.values()) {
-      const [lat, lon] = tileXYToLatLon(
-        tile.tx + 0.5,
-        tile.ty + 0.5,
-        FOG_TILE_ZOOM
-      );
-      const coords = applyDisplayLonLat(lon, lat, useGcj02);
-      features.push({
-        type: "Feature",
-        geometry: { type: "Point", coordinates: coords },
-        properties: {
-          weight: Math.min(12, Math.max(1, tile.visitCount))
-        }
-      });
-    }
-    return { type: "FeatureCollection", features };
-  }, [fogPack, useGcj02]);
-
   const allTracksGeoJson = useMemo<GeoJSON.FeatureCollection>(() => {
     const matchSet = new Set(spatialMatchIds);
     const selectedSet = new Set(selectedTrackIds);
@@ -812,7 +802,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   }, [hoverPoint, useGcj02]);
 
   const latestDataRef = useRef({
-    heatmapGeoJson,
     allTracksGeoJson,
     selectedTracksGeoJson,
     spatialGeoJson,
@@ -824,7 +813,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     spatialMatchIds
   });
   latestDataRef.current = {
-    heatmapGeoJson,
     allTracksGeoJson,
     selectedTracksGeoJson,
     spatialGeoJson,
@@ -871,19 +859,21 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
   function updateAllTracksLayerAppearance(map: MapLibreMap): void {
     const data = latestDataRef.current;
-    const showRegions = data.mode === "fog" && data.fogStyle !== "fine";
+    const effStyle = resolveEffectiveFogStyle(data.mode, data.fogStyle);
+    const showRegions =
+      data.mode === "regions" || (data.mode === "fog" && data.fogStyle === "hybrid");
     const visValue = showRegions ? "visible" : "none";
 
     if (map.getLayer("world-shroud-layer")) {
       map.setLayoutProperty("world-shroud-layer", "visibility", visValue);
       const shroudMax = Math.max(
         0.15,
-        Math.min(0.88, data.fogOpacity * (data.fogStyle === "regions" ? 0.6 : 0.78))
+        Math.min(0.88, data.fogOpacity * (effStyle === "regions" ? 0.6 : 0.78))
       );
       map.setPaintProperty(
         "world-shroud-layer",
         "fill-opacity",
-        data.fogStyle === "regions"
+        effStyle === "regions"
           ? shroudMax
           : (["interpolate", ["linear"], ["zoom"], 9.8, shroudMax, 10.8, 0] as unknown as DataDrivenPropertyValueSpecification<number>)
       );
@@ -897,7 +887,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         map.setPaintProperty(
           fillId,
           "fill-opacity",
-          buildTierFillOpacityExpr(tier, data.fogOpacity, data.fogStyle)
+          buildTierFillOpacityExpr(tier, data.fogOpacity, effStyle)
         );
       }
       if (map.getLayer(lineId)) {
@@ -905,7 +895,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         map.setPaintProperty(
           lineId,
           "line-opacity",
-          buildTierLineOpacityExpr(tier, data.fogStyle)
+          buildTierLineOpacityExpr(tier, effStyle)
         );
       }
     }
@@ -918,33 +908,13 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       );
     }
 
-    if (map.getLayer("heatmap-layer")) {
-      map.setLayoutProperty(
-        "heatmap-layer",
-        "visibility",
-        data.mode === "heatmap" ? "visible" : "none"
-      );
-    }
-
     if (map.getLayer("all-tracks-casing")) {
       const casingOpacity: DataDrivenPropertyValueSpecification<number> =
         data.mode === "tracks"
           ? 0.65
-          : data.mode === "fog"
-            ? data.fogStyle === "regions"
-              ? 0.4
-              : ([
-                  "interpolate",
-                  ["linear"],
-                  ["zoom"],
-                  9.8,
-                  0.4,
-                  10.8,
-                  0
-                ] as unknown as DataDrivenPropertyValueSpecification<number>)
-            : data.mode === "spatial"
-              ? 0.45
-              : 0;
+          : data.mode === "spatial"
+            ? 0.45
+            : 0;
       map.setPaintProperty(
         "all-tracks-casing",
         "line-opacity",
@@ -958,21 +928,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       let opacity: DataDrivenPropertyValueSpecification<number> = 0;
       if (data.mode === "tracks") {
         opacity = 0.88;
-      } else if (data.mode === "fog") {
-        opacity =
-          data.fogStyle === "regions"
-            ? 0.42
-            : ([
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                9.8,
-                0.42,
-                10.8,
-                0
-              ] as unknown as DataDrivenPropertyValueSpecification<number>);
-      } else if (data.mode === "heatmap") {
-        opacity = 0.14;
       } else if (data.mode === "spatial") {
         opacity = hasSpatialResult
           ? ["case", ["==", ["get", "isMatched"], 1], 0.94, 0.16]
@@ -1007,7 +962,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       });
     }
     ensureGeoJsonSource("world-shroud", WORLD_SHROUD_GEOJSON);
-    ensureGeoJsonSource("heatmap-points", data.heatmapGeoJson);
     ensureGeoJsonSource("all-tracks", data.allTracksGeoJson);
     ensureGeoJsonSource("selected-tracks", data.selectedTracksGeoJson);
     ensureGeoJsonSource("spatial-query", data.spatialGeoJson);
@@ -1069,7 +1023,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
                 "fill-opacity": buildTierFillOpacityExpr(
                   cfg.tier,
                   data.fogOpacity,
-                  data.fogStyle
+                  resolveEffectiveFogStyle(data.mode, data.fogStyle)
                 )
               }
             },
@@ -1095,7 +1049,10 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
                   1.3,
                   0.55
                 ],
-                "line-opacity": buildTierLineOpacityExpr(cfg.tier, data.fogStyle)
+                "line-opacity": buildTierLineOpacityExpr(
+                  cfg.tier,
+                  resolveEffectiveFogStyle(data.mode, data.fogStyle)
+                )
               }
             },
             firstSymbolId
@@ -1121,68 +1078,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
           firstSymbolId
         );
       }
-    }
-
-    if (!map.getLayer("heatmap-layer")) {
-      map.addLayer({
-        id: "heatmap-layer",
-        type: "heatmap",
-        source: "heatmap-points",
-        layout: {
-          visibility: data.mode === "heatmap" ? "visible" : "none"
-        },
-        paint: {
-          "heatmap-weight": [
-            "interpolate",
-            ["linear"],
-            ["get", "weight"],
-            1,
-            0.25,
-            12,
-            1
-          ],
-          "heatmap-intensity": [
-            "interpolate",
-            ["linear"],
-            ["zoom"],
-            2,
-            0.85,
-            12,
-            2.2
-          ],
-          "heatmap-radius": [
-            "interpolate",
-            ["linear"],
-            ["zoom"],
-            2,
-            5,
-            8,
-            12,
-            13,
-            24,
-            16,
-            34
-          ],
-          "heatmap-opacity": 0.88,
-          "heatmap-color": [
-            "interpolate",
-            ["linear"],
-            ["heatmap-density"],
-            0,
-            "rgba(0,0,0,0)",
-            0.15,
-            "rgba(14,165,233,0.55)",
-            0.35,
-            "rgba(34,211,238,0.8)",
-            0.55,
-            "rgba(52,211,153,0.9)",
-            0.78,
-            "rgba(250,204,21,0.95)",
-            1.0,
-            "rgba(244,63,94,1)"
-          ]
-        }
-      });
     }
 
     if (!map.getLayer("all-tracks-casing")) {
@@ -1490,15 +1385,13 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
     const zoom = map.getZoom();
     const fineBlend =
-      curFogStyle === "regions"
-        ? 0
-        : curFogStyle === "fine"
-          ? 1
-          : zoom <= 9.6
-            ? 0
-            : zoom >= 10.8
-              ? 1
-              : (zoom - 9.6) / 1.2;
+      curFogStyle === "fine"
+        ? 1
+        : zoom <= 9.6
+          ? 0
+          : zoom >= 10.8
+            ? 1
+            : (zoom - 9.6) / 1.2;
     if (fineBlend <= 0.01) return;
 
     let bufCanvas = fogBufferCanvasRef.current;
@@ -1819,7 +1712,11 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
       const emitActiveLod = () => {
         if (!map) return;
-        const tier = computeLodTier(map.getZoom(), propsRef.current.fogStyle);
+        const tier = computeLodTier(
+          map.getZoom(),
+          propsRef.current.mode,
+          propsRef.current.fogStyle
+        );
         if (tier !== lastLodTierRef.current) {
           lastLodTierRef.current = tier;
           propsRef.current.onActiveLodChange?.(tier);
@@ -1875,7 +1772,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
         if (
           map.getLayer("all-tracks-layer") &&
-          !isAllTracksHiddenInFog(p.mode, p.fogStyle, map.getZoom())
+          !isAllTracksHidden(p.mode)
         ) {
           const isCoarse =
             typeof window !== "undefined" &&
@@ -1902,9 +1799,8 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         }
 
         if (
-          p.mode === "fog" &&
-          p.fogStyle !== "fine" &&
-          (p.fogStyle === "regions" || map.getZoom() < 10.4)
+          p.mode === "regions" ||
+          (p.mode === "fog" && p.fogStyle === "hybrid" && map.getZoom() < 10.4)
         ) {
           const hasOrmFeature = map
             .queryRenderedFeatures(e.point)
@@ -1977,11 +1873,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
         if (
           map &&
           propsRef.current.mode !== "spatial" &&
-          !isAllTracksHiddenInFog(
-            propsRef.current.mode,
-            propsRef.current.fogStyle,
-            map.getZoom()
-          )
+          !isAllTracksHidden(propsRef.current.mode)
         ) {
           map.getCanvas().style.cursor = "pointer";
         }
@@ -2072,7 +1964,7 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     if (!map || (!styleReadyRef.current && !isStyleReady(map))) return;
     syncCustomSourcesAndLayers(map);
     drawFogCanvas();
-    const tier = computeLodTier(map.getZoom(), fogStyle);
+    const tier = computeLodTier(map.getZoom(), mode, fogStyle);
     if (tier !== lastLodTierRef.current) {
       lastLodTierRef.current = tier;
       propsRef.current.onActiveLodChange?.(tier);
@@ -2083,7 +1975,6 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     fogStyle,
     fogOpacity,
     fogGlow,
-    heatmapGeoJson,
     allTracksGeoJson,
     selectedTracksGeoJson,
     spatialGeoJson,

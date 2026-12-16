@@ -4,16 +4,30 @@ import SwiftUI
 
 enum ExploreMode: String, CaseIterable, Identifiable {
     case fog = "迷雾"
-    case tracks = "轨迹"
     case regions = "足迹"
+    case tracks = "轨迹"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
         case .fog: return "cloud.fog.fill"
-        case .tracks: return "point.topleft.down.curvedto.point.bottomright.up.fill"
         case .regions: return "globe.asia.australia.fill"
+        case .tracks: return "point.topleft.down.curvedto.point.bottomright.up.fill"
+        }
+    }
+}
+
+enum FogLodPreference: String, CaseIterable, Identifiable {
+    case hybrid = "hybrid"
+    case fine = "fine"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .hybrid: return "智能混合"
+        case .fine: return "全程精细"
         }
     }
 }
@@ -36,14 +50,15 @@ struct ExploreMapView: View {
     @AppStorage("traceveil.map.gcjMode") private var gcjModeRaw: String = GcjCorrectionMode.auto.rawValue
     @AppStorage("traceveil.map.style") private var styleRaw: String = AppleMapStyleChoice.standard.rawValue
     @AppStorage("traceveil.fog.style") private var fogStyleRaw: Int = Int(FogRenderStyle.dark.rawValue)
+    @AppStorage("traceveil.fog.lodPref") private var fogLodPrefRaw: String = FogLodPreference.hybrid.rawValue
     @AppStorage("traceveil.fog.opacity") private var fogOpacityVal: Double = 215
-    @AppStorage("traceveil.fog.enabled") private var fogEnabled: Bool = true
 
     @State private var mode: ExploreMode = .fog
     @State private var detent: DrawerDetent = .mini
     @State private var dragTranslation: CGFloat = 0
     @State private var showFogPopover = false
     @State private var searchText = ""
+    @State private var currentMapZoom: Double = 5.0
 
     // Selected track & timeline playback
     @State private var selectedTrack: CloudTrackMetadata?
@@ -54,8 +69,9 @@ struct ExploreMapView: View {
     @State private var playbackSpeed: Int = 8
     @State private var playbackTask: Task<Void, Never>?
 
-    // Hierarchical regions drill-down
+    // Hierarchical regions drill-down & map highlight
     @State private var regionParentStack: [CloudVisitedRegion] = []
+    @State private var selectedRegionRid: UInt32 = 0
 
     // Long-press spatial query
     @State private var spatialQueryPinWgs: (lat: Double, lon: Double)?
@@ -80,6 +96,42 @@ struct ExploreMapView: View {
     private var fogStyle: FogRenderStyle {
         get { FogRenderStyle(rawValue: UInt32(max(0, fogStyleRaw))) ?? .dark }
         nonmutating set { fogStyleRaw = Int(newValue.rawValue) }
+    }
+
+    private var fogLodPref: FogLodPreference {
+        get { FogLodPreference(rawValue: fogLodPrefRaw) ?? .hybrid }
+        nonmutating set { fogLodPrefRaw = newValue.rawValue }
+    }
+
+    private var activeOverlayStrategy: MapOverlayStrategy {
+        switch mode {
+        case .fog:
+            return fogLodPref == .hybrid ? .hybrid : .fineOnly
+        case .regions:
+            return .regionsOnly
+        case .tracks:
+            return .none
+        }
+    }
+
+    private var activeLodBadgeText: String? {
+        switch activeOverlayStrategy {
+        case .none:
+            return nil
+        case .fineOnly:
+            return "精细街道迷雾"
+        case .hybrid:
+            if currentMapZoom >= 10.5 { return "精细街道迷雾" }
+            if currentMapZoom < 3.5 { return "国家足迹" }
+            if currentMapZoom < 5.5 { return "省级足迹" }
+            if currentMapZoom < 7.5 { return "城市足迹" }
+            return "区县足迹"
+        case .regionsOnly:
+            if currentMapZoom < 3.5 { return "国家足迹" }
+            if currentMapZoom < 5.5 { return "省级足迹" }
+            if currentMapZoom < 7.5 { return "城市足迹" }
+            return "区县足迹"
+        }
     }
 
     private var liveCoord: (lat: Double, lon: Double)? {
@@ -130,16 +182,22 @@ struct ExploreMapView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // Full-screen Apple MapKit + local Rust Fog-of-War overlay
+                // Full-screen Apple MapKit + unified Rust Fog & Administrative Regions overlay
                 FogMapViewRepresentable(
+                    overlayStrategy: activeOverlayStrategy,
                     fogHandle: cloudSync.fogHandle,
                     fogRevision: cloudSync.fogRevision,
-                    showFog: fogEnabled && mode != .tracks,
+                    regionHandle: cloudSync.regionHandle,
+                    regionRevision: cloudSync.regionRevision,
+                    selectedRegionRid: mode == .regions ? selectedRegionRid : 0,
+                    mvtFetcher: { [cloudSync] z, x, y in
+                        await cloudSync.fetchRegionMvtTile(z: z, x: x, y: y)
+                    },
                     fogStyle: fogStyle,
                     fogOpacity: UInt8(min(250, max(40, Int(fogOpacityVal)))),
                     mapStyleChoice: mapStyleChoice,
                     gcjMode: gcjMode,
-                    showAllTrackOverviews: mode == .tracks || !fogEnabled,
+                    showAllTrackOverviews: mode == .tracks,
                     cloudTracks: cloudSync.tracks,
                     selectedTrackId: selectedTrack?.id,
                     selectedTrackFullPoints: selectedTrackPoints,
@@ -149,6 +207,11 @@ struct ExploreMapView: View {
                     liveTrail: ble.liveTrail,
                     spatialQueryPinWgs: spatialQueryPinWgs,
                     cameraRequest: cameraRequest,
+                    onZoomChanged: { z in
+                        if abs(z - currentMapZoom) >= 0.25 {
+                            currentMapZoom = z
+                        }
+                    },
                     onLongPressWgs: { lat, lon in
                         runSpatialQuery(wgsLat: lat, wgsLon: lon)
                     }
@@ -162,9 +225,24 @@ struct ExploreMapView: View {
                         .padding(.top, 8)
 
                     HStack(alignment: .top) {
-                        if spatialQueryPinWgs != nil {
-                            spatialQueryBanner
-                                .transition(.move(edge: .top).combined(with: .opacity))
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let lodText = activeLodBadgeText {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(lodText.contains("精细") ? TVTheme.sky : TVTheme.emerald)
+                                        .frame(width: 6, height: 6)
+                                    Text(lodText)
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .shadow(color: .black.opacity(0.1), radius: 6, y: 2)
+                            }
+                            if spatialQueryPinWgs != nil {
+                                spatialQueryBanner
+                                    .transition(.move(edge: .top).combined(with: .opacity))
+                            }
                         }
                         Spacer()
                         rightFloatingControls
@@ -303,7 +381,7 @@ struct ExploreMapView: View {
                 TVTheme.hapticLight()
                 showFogPopover.toggle()
             } label: {
-                mapControlIcon("slider.horizontal.3", active: fogEnabled && mode != .tracks)
+                mapControlIcon("slider.horizontal.3", active: activeOverlayStrategy != .none)
             }
             .popover(isPresented: $showFogPopover, arrowEdge: .trailing) {
                 fogSettingsPopover
@@ -343,11 +421,26 @@ struct ExploreMapView: View {
 
     private var fogSettingsPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("显示探索迷雾", isOn: $fogEnabled)
-                .font(.subheadline.weight(.semibold))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("迷雾分级模式")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Picker("迷雾分级模式", selection: Binding(
+                    get: { fogLodPref },
+                    set: { fogLodPref = $0 }
+                )) {
+                    ForEach(FogLodPreference.allCases) { p in
+                        Text(p.label).tag(p)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(fogLodPref == .hybrid ? "远看行政区划点亮，拉近自动切精细街道迷雾" : "全缩放级别仅显示 Z15/Z21 精细街道迷雾")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("迷雾主题")
+                Text("精细迷雾主题")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Picker("迷雾主题", selection: Binding(
@@ -363,7 +456,7 @@ struct ExploreMapView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("迷雾浓度")
+                    Text("迷雾 / 暗幕浓度")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -393,7 +486,7 @@ struct ExploreMapView: View {
             }
         }
         .padding(16)
-        .frame(width: 260)
+        .frame(width: 272)
     }
 
     // MARK: - Long-Press Spatial Query Banner
@@ -670,8 +763,19 @@ struct ExploreMapView: View {
             }
 
             if let pts = selectedTrackPoints, pts.count >= 2 {
-                let cur = pts[min(max(0, playbackIndex), pts.count - 1)]
-                HStack(spacing: 8) {
+                let idx = min(max(0, playbackIndex), pts.count - 1)
+                let cur = pts[idx]
+                let speedKmh: Double = {
+                    guard idx > 0 else { return 0 }
+                    let prev = pts[idx - 1]
+                    let dt = Double(cur.timestamp > prev.timestamp ? (cur.timestamp - prev.timestamp) : 0)
+                    guard dt > 0 else { return 0 }
+                    let d = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                        .distance(from: CLLocation(latitude: cur.latitude, longitude: cur.longitude))
+                    let v = (d / dt) * 3.6
+                    return v <= 350 ? v : 0
+                }()
+                VStack(spacing: 4) {
                     Slider(
                         value: Binding(
                             get: { Double(playbackIndex) },
@@ -681,14 +785,16 @@ struct ExploreMapView: View {
                     )
                     .tint(.orange)
 
-                    VStack(alignment: .trailing, spacing: 0) {
-                        Text(Date(timeIntervalSince1970: TimeInterval(cur.timestamp)).formatted(date: .omitted, time: .shortened))
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                        Text(String(format: "%.0fm", cur.altitudeM))
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Label(Date(timeIntervalSince1970: TimeInterval(cur.timestamp)).formatted(date: .omitted, time: .standard), systemImage: "clock")
+                        Label(String(format: "%.1f km/h", speedKmh), systemImage: "speedometer")
+                        Label(String(format: "%.0f m", cur.altitudeM), systemImage: "mountain.2")
+                        Spacer()
+                        Text("\(idx + 1)/\(pts.count)")
+                            .foregroundStyle(.tertiary)
                     }
-                    .frame(width: 48, alignment: .trailing)
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
                 }
             }
         }
@@ -797,6 +903,7 @@ struct ExploreMapView: View {
                     HStack(spacing: 6) {
                         Button {
                             regionParentStack.removeAll()
+                            selectedRegionRid = 0
                         } label: {
                             Text("全球")
                                 .font(.caption.weight(.semibold))
@@ -844,6 +951,7 @@ struct ExploreMapView: View {
                             let hasChildren = cloudSync.visitedRegions.contains { $0.parentRid == reg.rid }
                             Button {
                                 TVTheme.hapticLight()
+                                selectedRegionRid = UInt32(max(0, reg.rid))
                                 flyToRegion(reg)
                                 if hasChildren {
                                     regionParentStack.append(reg)
@@ -950,6 +1058,7 @@ struct ExploreMapView: View {
     }
 
     private func flyToRegion(_ reg: CloudVisitedRegion) {
+        selectedRegionRid = UInt32(max(0, reg.rid))
         guard reg.bbox.count == 4 else { return }
         cameraRequest = .fitting(
             minLat: reg.bbox[1],

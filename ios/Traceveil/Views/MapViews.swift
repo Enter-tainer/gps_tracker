@@ -648,3 +648,145 @@ private struct TrackEndpointDot: View {
             .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
     }
 }
+
+// MARK: - Lightweight Cached Apple Map Snapshot Preview (for Sync / Local Track Cards)
+
+private enum TrackSnapshotCache {
+    static let shared: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 64
+        return c
+    }()
+}
+
+struct TrackMiniMapPreview: View {
+    let cacheId: String
+    let coords: [PreviewCoord]
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("traceveil.map.gcjMode") private var gcjModeRaw: String = GcjCorrectionMode.auto.rawValue
+    @AppStorage("traceveil.map.style") private var styleRaw: String = AppleMapStyleChoice.standard.rawValue
+
+    @State private var snapshotImage: UIImage?
+
+    private var gcjMode: GcjCorrectionMode { GcjCorrectionMode(rawValue: gcjModeRaw) ?? .auto }
+    private var styleChoice: AppleMapStyleChoice { AppleMapStyleChoice(rawValue: styleRaw) ?? .standard }
+
+    private var cacheKey: String {
+        "\(cacheId)_\(coords.count)_\(gcjMode.rawValue)_\(styleChoice.rawValue)_\(colorScheme == .dark ? "d" : "l")"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if let img = snapshotImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                } else {
+                    TrackMiniCanvas(coords: coords)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .task(id: "\(cacheKey)_\(Int(geo.size.width))x\(Int(geo.size.height))") {
+                await loadSnapshot(size: geo.size)
+            }
+        }
+    }
+
+    private func loadSnapshot(size: CGSize) async {
+        guard coords.count >= 2, size.width >= 40, size.height >= 40 else { return }
+        if let cached = TrackSnapshotCache.shared.object(forKey: cacheKey as NSString) {
+            snapshotImage = cached
+            return
+        }
+
+        let displayCoords = coords.map {
+            CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode)
+        }
+        guard var minLat = displayCoords.first?.latitude,
+              var maxLat = displayCoords.first?.latitude,
+              var minLon = displayCoords.first?.longitude,
+              var maxLon = displayCoords.first?.longitude else { return }
+        for c in displayCoords {
+            minLat = min(minLat, c.latitude)
+            maxLat = max(maxLat, c.latitude)
+            minLon = min(minLon, c.longitude)
+            maxLon = max(maxLon, c.longitude)
+        }
+
+        let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) * 0.5, longitude: (minLon + maxLon) * 0.5)
+        let span = MKCoordinateSpan(
+            latitudeDelta: max(0.004, (maxLat - minLat) * 1.48),
+            longitudeDelta: max(0.004, (maxLon - minLon) * 1.48)
+        )
+
+        let opts = MKMapSnapshotter.Options()
+        opts.region = MKCoordinateRegion(center: center, span: span)
+        opts.size = size
+        opts.scale = UIScreen.main.scale
+        opts.showsBuildings = false
+        switch styleChoice {
+        case .standard:
+            opts.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat)
+        case .hybrid:
+            opts.preferredConfiguration = MKHybridMapConfiguration(elevationStyle: .flat)
+        case .imagery:
+            opts.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .flat)
+        }
+        opts.traitCollection = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+
+        let snapshotter = MKMapSnapshotter(options: opts)
+        guard let snap = try? await snapshotter.start() else { return }
+
+        let rendered = UIGraphicsImageRenderer(size: size).image { ctx in
+            snap.image.draw(at: .zero)
+            let cg = ctx.cgContext
+
+            // Soft white/dark outer halo for legibility on any map style
+            let path = UIBezierPath()
+            for (idx, c) in displayCoords.enumerated() {
+                let pt = snap.point(for: c)
+                if idx == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+            }
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+
+            cg.saveGState()
+            UIColor.white.withAlphaComponent(0.75).setStroke()
+            path.lineWidth = 5.0
+            path.stroke()
+            UIColor(TVTheme.sky).setStroke()
+            path.lineWidth = 3.0
+            path.stroke()
+            cg.restoreGState()
+
+            // Start (emerald) & End (rose) dots
+            if let first = displayCoords.first {
+                let p = snap.point(for: first)
+                let r = CGRect(x: p.x - 4.5, y: p.y - 4.5, width: 9, height: 9)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: r.insetBy(dx: -1.5, dy: -1.5)).fill()
+                UIColor(TVTheme.emerald).setFill()
+                UIBezierPath(ovalIn: r).fill()
+            }
+            if let last = displayCoords.last {
+                let p = snap.point(for: last)
+                let r = CGRect(x: p.x - 4.5, y: p.y - 4.5, width: 9, height: 9)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: r.insetBy(dx: -1.5, dy: -1.5)).fill()
+                UIColor(TVTheme.rose).setFill()
+                UIBezierPath(ovalIn: r).fill()
+            }
+        }
+
+        TrackSnapshotCache.shared.setObject(rendered, forKey: cacheKey as NSString)
+        snapshotImage = rendered
+    }
+}

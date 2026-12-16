@@ -4,8 +4,8 @@ import {
   Compass,
   Crosshair,
   EyeOff,
-  Flame,
   Footprints,
+  Globe2,
   Layers,
   Loader2,
   MapPin,
@@ -72,16 +72,16 @@ export type MapWorkspaceProps = {
 };
 
 const LOD_TIER_LABELS: Record<LodTier, string> = {
-  l0: "国家级热力",
-  l1: "省·州级热力",
-  l2: "地市级热力",
-  l3: "区·县级热力",
-  fine: "街道精准迷雾"
+  l0: "国家级足迹",
+  l1: "省·州级足迹",
+  l2: "城市级足迹",
+  l3: "区·县级足迹",
+  fine: "精细街道迷雾"
 };
 
 const MODE_TABS = [
-  { id: "fog", desktopLabel: "世界迷雾", mobileLabel: "迷雾", Icon: EyeOff },
-  { id: "heatmap", desktopLabel: "足迹热力", mobileLabel: "热力", Icon: Flame },
+  { id: "fog", desktopLabel: "探索迷雾", mobileLabel: "迷雾", Icon: EyeOff },
+  { id: "regions", desktopLabel: "行政足迹", mobileLabel: "足迹", Icon: Globe2 },
   { id: "tracks", desktopLabel: "全部轨迹", mobileLabel: "轨迹", Icon: Route },
   { id: "spatial", desktopLabel: "空间反查", mobileLabel: "反查", Icon: MapPin }
 ] as const;
@@ -780,6 +780,7 @@ export default function MapWorkspace({
           {(isBootstrapping ||
             bootError ||
             mode === "spatial" ||
+            mode === "regions" ||
             (mode === "fog" && fogStyle !== "fine")) && (
             <div
               style={{
@@ -787,7 +788,7 @@ export default function MapWorkspace({
               }}
               className="pointer-events-none absolute inset-x-3 z-20 flex flex-col gap-2"
             >
-              {mode === "fog" && fogStyle !== "fine" && (
+              {(mode === "regions" || (mode === "fog" && fogStyle !== "fine")) && (
                 <div className="pointer-events-auto inline-flex items-center gap-2 self-start rounded-full border border-border/90 bg-background/90 px-2.5 py-1 text-[11px] text-foreground shadow-md backdrop-blur-md">
                   <span className="font-medium text-sky-700">
                     {LOD_TIER_LABELS[activeLodTier]}
@@ -1060,7 +1061,7 @@ export default function MapWorkspace({
               desktopSidebarOpen ? "left-[364px]" : "left-[144px]"
             }`}
           >
-            {mode === "fog" && fogStyle !== "fine" && (
+            {(mode === "regions" || (mode === "fog" && fogStyle !== "fine")) && (
               <div className="pointer-events-auto inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background/90 px-2.5 py-1.5 text-[11px] shadow-md backdrop-blur-md">
                 <span className="font-medium text-sky-700">
                   {LOD_TIER_LABELS[activeLodTier]}

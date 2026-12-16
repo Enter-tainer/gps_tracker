@@ -66,7 +66,14 @@ private final class TrackerLiveAnnotation: MKPointAnnotation {}
 private final class PlaybackAnnotation: MKPointAnnotation {}
 private final class QueryPinAnnotation: MKPointAnnotation {}
 
-// MARK: - Custom Rust-Backed Fog Tile Overlay
+enum MapOverlayStrategy: String, Equatable {
+    case hybrid
+    case fineOnly
+    case regionsOnly
+    case none
+}
+
+// MARK: - Unified Rust-Backed Fog + Administrative Regions Tile Overlay
 
 final class RustFogTileOverlay: MKTileOverlay {
     private static let renderQueue = DispatchQueue(
@@ -75,24 +82,33 @@ final class RustFogTileOverlay: MKTileOverlay {
         attributes: .concurrent
     )
 
+    let strategy: MapOverlayStrategy
     let fogHandle: FogRendererHandle
-    let fogRevision: Int
+    let regionHandle: RegionRendererHandle
+    let mvtFetcher: @Sendable (Int, Int, Int) async -> Data
     let useGcj02: Bool
     let fogStyle: FogRenderStyle
     let fogOpacity: UInt8
+    let selectedRegionRid: UInt32
 
     init(
+        strategy: MapOverlayStrategy,
         fogHandle: FogRendererHandle,
-        fogRevision: Int,
+        regionHandle: RegionRendererHandle,
+        mvtFetcher: @escaping @Sendable (Int, Int, Int) async -> Data,
         useGcj02: Bool,
         style: FogRenderStyle,
-        opacity: UInt8
+        opacity: UInt8,
+        selectedRegionRid: UInt32
     ) {
+        self.strategy = strategy
         self.fogHandle = fogHandle
-        self.fogRevision = fogRevision
+        self.regionHandle = regionHandle
+        self.mvtFetcher = mvtFetcher
         self.useGcj02 = useGcj02
         self.fogStyle = style
         self.fogOpacity = opacity
+        self.selectedRegionRid = selectedRegionRid
         super.init(urlTemplate: nil)
         self.tileSize = CGSize(width: 256, height: 256)
         self.canReplaceMapContent = false
@@ -101,35 +117,96 @@ final class RustFogTileOverlay: MKTileOverlay {
         self.maximumZ = 19
     }
 
+    private static func regionLayerId(forZoom z: Int) -> UInt32 {
+        if z <= 3 { return 0 }      // l0: country
+        if z <= 5 { return 1 }      // l1: province / state
+        if z <= 7 { return 2 }      // l2: city / prefecture
+        return 3                    // l3: district / county
+    }
+
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
-        let handle = self.fogHandle
+        let z = path.z
+        let x = path.x
+        let y = path.y
         let useGcj = self.useGcj02
-        let style = self.fogStyle
         let opacity = self.fogOpacity
 
-        Self.renderQueue.async {
-            if let png = handle.renderTilePNG(
-                z: path.z,
-                x: path.x,
-                y: path.y,
-                useGcj02: useGcj,
-                style: style,
-                opacity: opacity
-            ) {
+        let shouldRenderRegion: Bool
+        switch strategy {
+        case .none:
+            result(nil, nil)
+            return
+        case .fineOnly:
+            shouldRenderRegion = false
+        case .regionsOnly:
+            shouldRenderRegion = true
+        case .hybrid:
+            // Web-aligned smart LOD: countries/provinces/cities/districts at z <= 10,
+            // smooth bilinear Z21 street fog at z >= 11.
+            shouldRenderRegion = (z <= 10)
+        }
+
+        if !shouldRenderRegion {
+            let handle = self.fogHandle
+            let style = self.fogStyle
+            Self.renderQueue.async {
+                let png = handle.renderTilePNG(
+                    z: z,
+                    x: x,
+                    y: y,
+                    useGcj02: useGcj,
+                    style: style,
+                    opacity: opacity
+                )
                 result(png, nil)
-            } else {
-                result(nil, nil)
             }
+            return
+        }
+
+        let regHandle = self.regionHandle
+        let fetcher = self.mvtFetcher
+        let selRid = self.selectedRegionRid
+        let layerId = Self.regionLayerId(forZoom: z)
+        let mvtZ = min(10, max(0, z))
+        let shift = max(0, z - mvtZ)
+        let mvtX = x >> shift
+        let mvtY = y >> shift
+        let shroudFactor: Double = (strategy == .regionsOnly) ? 0.68 : 0.86
+        let shroudAlpha = UInt8(min(235, max(50, Int((Double(opacity) * shroudFactor).rounded()))))
+        // Use 512px (@2x Retina) for crisp region borders; 256px at extreme zoom crops to stay snappy
+        let outSize = z <= 12 ? 512 : 256
+
+        Task.detached(priority: .userInitiated) {
+            let mvtData = await fetcher(mvtZ, mvtX, mvtY)
+            let png = regHandle.renderRegionTilePNG(
+                mvtData: mvtData,
+                layerId: layerId,
+                tileZ: z,
+                tileX: x,
+                tileY: y,
+                mvtZ: mvtZ,
+                mvtX: mvtX,
+                mvtY: mvtY,
+                useGcj02: useGcj,
+                shroudAlpha: shroudAlpha,
+                selectedRid: selRid,
+                outSize: outSize
+            )
+            result(png, nil)
         }
     }
 }
 
-// MARK: - UIViewRepresentable Apple MapKit Fog + Tracks + Live Tracker View
+// MARK: - UIViewRepresentable Apple MapKit Fog + Regions + Tracks + Live Tracker View
 
 struct FogMapViewRepresentable: UIViewRepresentable {
+    let overlayStrategy: MapOverlayStrategy
     let fogHandle: FogRendererHandle
     let fogRevision: Int
-    let showFog: Bool
+    let regionHandle: RegionRendererHandle
+    let regionRevision: Int
+    let selectedRegionRid: UInt32
+    let mvtFetcher: @Sendable (Int, Int, Int) async -> Data
     let fogStyle: FogRenderStyle
     let fogOpacity: UInt8
     let mapStyleChoice: AppleMapStyleChoice
@@ -147,10 +224,11 @@ struct FogMapViewRepresentable: UIViewRepresentable {
     let spatialQueryPinWgs: (lat: Double, lon: Double)?
 
     let cameraRequest: MapCameraRequest?
+    let onZoomChanged: (Double) -> Void
     let onLongPressWgs: (Double, Double) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onLongPressWgs: onLongPressWgs)
+        Coordinator(onZoomChanged: onZoomChanged, onLongPressWgs: onLongPressWgs)
     }
 
     func makeUIView(context: Context) -> MKMapView {
@@ -181,6 +259,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
         let coord = context.coordinator
+        coord.onZoomChanged = onZoomChanged
         coord.onLongPressWgs = onLongPressWgs
         coord.gcjMode = gcjMode
 
@@ -199,22 +278,25 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             }
         }
 
-        // 2. Update Rust Fog Tile Overlay
-        let useGcjForFog = (gcjMode != .off)
-        let fogSig = "\(showFog)|\(fogRevision)|\(useGcjForFog)|\(fogStyle.rawValue)|\(fogOpacity)"
-        if coord.lastFogSignature != fogSig {
-            coord.lastFogSignature = fogSig
+        // 2. Update Unified Rust Fog + Region Choropleth Tile Overlay
+        let useGcjForOverlay = (gcjMode != .off)
+        let overlaySig = "\(overlayStrategy.rawValue)|\(fogRevision)|\(regionRevision)|\(selectedRegionRid)|\(useGcjForOverlay)|\(fogStyle.rawValue)|\(fogOpacity)"
+        if coord.lastFogSignature != overlaySig {
+            coord.lastFogSignature = overlaySig
             if let oldFog = coord.fogOverlay {
                 mapView.removeOverlay(oldFog)
                 coord.fogOverlay = nil
             }
-            if showFog {
+            if overlayStrategy != .none {
                 let overlay = RustFogTileOverlay(
+                    strategy: overlayStrategy,
                     fogHandle: fogHandle,
-                    fogRevision: fogRevision,
-                    useGcj02: useGcjForFog,
+                    regionHandle: regionHandle,
+                    mvtFetcher: mvtFetcher,
+                    useGcj02: useGcjForOverlay,
                     style: fogStyle,
-                    opacity: fogOpacity
+                    opacity: fogOpacity,
+                    selectedRegionRid: selectedRegionRid
                 )
                 coord.fogOverlay = overlay
                 mapView.addOverlay(overlay, level: .aboveRoads)
@@ -389,6 +471,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
+        var onZoomChanged: (Double) -> Void
         var onLongPressWgs: (Double, Double) -> Void
         var gcjMode: GcjCorrectionMode = .auto
 
@@ -409,8 +492,20 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         fileprivate var playbackAnnotation: PlaybackAnnotation?
         fileprivate var queryAnnotation: QueryPinAnnotation?
 
-        init(onLongPressWgs: @escaping (Double, Double) -> Void) {
+        init(onZoomChanged: @escaping (Double) -> Void, onLongPressWgs: @escaping (Double, Double) -> Void) {
+            self.onZoomChanged = onZoomChanged
             self.onLongPressWgs = onLongPressWgs
+        }
+
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            let widthPt = max(1.0, Double(mapView.bounds.width))
+            let lonDelta = max(1e-5, mapView.region.span.longitudeDelta)
+            let zoom = log2(360.0 * (widthPt / 256.0) / lonDelta)
+            if zoom.isFinite {
+                DispatchQueue.main.async {
+                    self.onZoomChanged(max(0, min(20, zoom)))
+                }
+            }
         }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {

@@ -254,6 +254,96 @@ final class FogRendererHandle: @unchecked Sendable {
     }
 }
 
+/// Thread-safe immutable handle wrapping a Rust `RegionRenderState` (rid -> heat map)
+/// for high-FPS administrative region choropleth rendering (`l0`/`l1`/`l2`/`l3` MVT -> PNG).
+final class RegionRendererHandle: @unchecked Sendable {
+    private let rawHandle: UnsafeMutableRawPointer?
+
+    init(visitedRegions: [CloudVisitedRegion]) {
+        if visitedRegions.isEmpty {
+            self.rawHandle = tv_region_state_new(nil, nil, 0)
+        } else {
+            let rids = visitedRegions.map { UInt32(max(0, $0.rid)) }
+            let heats = visitedRegions.map { Float($0.heat) }
+            self.rawHandle = rids.withUnsafeBufferPointer { rBuf in
+                heats.withUnsafeBufferPointer { hBuf in
+                    tv_region_state_new(rBuf.baseAddress, hBuf.baseAddress, UInt32(visitedRegions.count))
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let h = rawHandle {
+            tv_region_state_free(h)
+        }
+    }
+
+    /// Render an administrative region MVT tile to premultiplied RGBA PNG (`outSize` = 256 or 512).
+    /// Pass empty `mvtData` for ocean/empty tiles to emit the uniform dark shroud.
+    func renderRegionTilePNG(
+        mvtData: Data,
+        layerId: UInt32,
+        tileZ: Int,
+        tileX: Int,
+        tileY: Int,
+        mvtZ: Int,
+        mvtX: Int,
+        mvtY: Int,
+        useGcj02: Bool,
+        shroudAlpha: UInt8,
+        selectedRid: UInt32,
+        outSize: Int = 512
+    ) -> Data? {
+        guard let h = rawHandle, tileZ >= 0, tileX >= 0, tileY >= 0, mvtZ >= 0, mvtX >= 0, mvtY >= 0 else {
+            return nil
+        }
+        let dim = max(64, min(512, outSize))
+        let resPtr: UnsafeMutablePointer<UInt8>?
+        if mvtData.isEmpty {
+            resPtr = tv_render_region_mvt_tile(
+                h, nil, 0, layerId,
+                UInt32(tileZ), UInt32(tileX), UInt32(tileY),
+                UInt32(mvtZ), UInt32(mvtX), UInt32(mvtY),
+                useGcj02 ? 1 : 0, UInt32(shroudAlpha), selectedRid, UInt32(dim)
+            )
+        } else {
+            resPtr = mvtData.withUnsafeBytes { raw in
+                let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                return tv_render_region_mvt_tile(
+                    h, ptr, UInt32(mvtData.count), layerId,
+                    UInt32(tileZ), UInt32(tileX), UInt32(tileY),
+                    UInt32(mvtZ), UInt32(mvtX), UInt32(mvtY),
+                    useGcj02 ? 1 : 0, UInt32(shroudAlpha), selectedRid, UInt32(dim)
+                )
+            }
+        }
+        guard let rgba = try? RustEtlBridge.consumeBytesResult(resPtr),
+              rgba.count == dim * dim * 4 else {
+            return nil
+        }
+        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let cgImage = CGImage(
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: dim * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage).pngData()
+    }
+}
+
 // MARK: - Rust ETL FFI Bridge
 
 enum RustEtlBridge {

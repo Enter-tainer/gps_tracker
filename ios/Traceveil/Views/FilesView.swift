@@ -321,13 +321,13 @@ struct FilesView: View {
                                             mapTrack = rec
                                         } label: {
                                             ZStack(alignment: .topTrailing) {
-                                                TrackMiniCanvas(coords: rec.previewCoords)
-                                                    .frame(height: 82)
-                                                Label("查看地图", systemImage: "map.fill")
+                                                TrackMiniMapPreview(cacheId: rec.id.uuidString, coords: rec.previewCoords)
+                                                    .frame(height: 122)
+                                                Label("点击回放", systemImage: "play.circle.fill")
                                                     .font(.system(size: 10, weight: .semibold))
                                                     .foregroundStyle(TVTheme.sky)
-                                                    .padding(.horizontal, 7)
-                                                    .padding(.vertical, 3)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
                                                     .background(.ultraThinMaterial, in: Capsule())
                                                     .padding(6)
                                             }
@@ -350,12 +350,12 @@ struct FilesView: View {
                                             .fill(Color.primary.opacity(0.04))
                                     )
 
-                                    HStack(spacing: 8) {
+                                    HStack(spacing: 10) {
                                         let isUploading = cloudSync.ingestingRecordIds.contains(rec.id)
                                         Button {
                                             ingestRecord(rec)
                                         } label: {
-                                            HStack(spacing: 4) {
+                                            HStack(spacing: 5) {
                                                 if isUploading {
                                                     ProgressView().controlSize(.mini)
                                                 } else {
@@ -363,38 +363,23 @@ struct FilesView: View {
                                                 }
                                                 Text(isUploading ? "入库中" : (rec.isUploaded ? "重新入库" : "云端入库"))
                                             }
-                                            .font(.caption.weight(.semibold))
+                                            .font(.subheadline.weight(.semibold))
                                             .lineLimit(1)
                                             .frame(maxWidth: .infinity)
-                                            .frame(height: 24)
+                                            .frame(height: 26)
                                         }
                                         .buttonStyle(.borderedProminent)
                                         .tint(rec.isUploaded ? TVTheme.indigo : TVTheme.sky)
                                         .controlSize(.small)
                                         .disabled(isUploading || !cloudSync.ingestingRecordIds.isEmpty)
 
-                                        if rec.previewCoords.count >= 2 {
-                                            Button {
-                                                TVTheme.hapticLight()
-                                                mapTrack = rec
-                                            } label: {
-                                                Label("回放", systemImage: "map.fill")
-                                                    .font(.caption.weight(.semibold))
-                                                    .lineLimit(1)
-                                                    .frame(maxWidth: .infinity)
-                                                    .frame(height: 24)
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .tint(TVTheme.sky)
-                                            .controlSize(.small)
-                                        }
                                         if let gpxURL = trackStore.gpxURL(for: rec) {
                                             ShareLink(item: gpxURL) {
-                                                Label("GPX", systemImage: "square.and.arrow.up")
-                                                    .font(.caption.weight(.semibold))
+                                                Label("导出 GPX", systemImage: "square.and.arrow.up")
+                                                    .font(.subheadline.weight(.semibold))
                                                     .lineLimit(1)
                                                     .frame(maxWidth: .infinity)
-                                                    .frame(height: 24)
+                                                    .frame(height: 26)
                                             }
                                             .buttonStyle(.bordered)
                                             .tint(TVTheme.emerald)

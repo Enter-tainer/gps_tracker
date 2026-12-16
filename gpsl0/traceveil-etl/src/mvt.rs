@@ -1,7 +1,9 @@
 //! Zero-dependency Mapbox Vector Tile (MVT v2) polygon decoder + Point-in-Polygon classifier
 //! for global administrative region tiles (`l3` layer at Z10).
 
-use crate::coord::decode_tile_key;
+use std::collections::HashMap;
+
+use crate::coord::{decode_tile_key, lat_lon_to_tile_fractional, tile_xy_to_lat_lon, wgs84_to_gcj02};
 
 #[derive(Debug, Clone, Copy)]
 struct RingPoint {
@@ -238,7 +240,7 @@ fn classify_rings(rings: Vec<Vec<RingPoint>>) -> Vec<Vec<Vec<RingPoint>>> {
     polygons
 }
 
-fn parse_l3_layer(buf: &[u8]) -> Option<(f64, Vec<DecodedPolyFeature>)> {
+fn parse_named_layer(buf: &[u8], target_name: &str) -> Option<(f64, Vec<DecodedPolyFeature>)> {
     let mut off = 0usize;
     let mut name: Option<&str> = None;
     let mut extent: f64 = 4096.0;
@@ -293,7 +295,7 @@ fn parse_l3_layer(buf: &[u8]) -> Option<(f64, Vec<DecodedPolyFeature>)> {
         }
     }
 
-    if name != Some("l3") {
+    if name != Some(target_name) {
         return None;
     }
 
@@ -530,7 +532,7 @@ pub fn classify_mvt_tile(mvt_bytes: &[u8], z15_keys: &[u32]) -> Vec<(u32, u32)> 
             if off + len > mvt_bytes.len() {
                 break;
             }
-            if let Some(parsed) = parse_l3_layer(&mvt_bytes[off..off + len]) {
+            if let Some(parsed) = parse_named_layer(&mvt_bytes[off..off + len], "l3") {
                 l3 = Some(parsed);
                 break;
             }
@@ -557,4 +559,455 @@ pub fn classify_mvt_tile(mvt_bytes: &[u8], z15_keys: &[u32]) -> Vec<(u32, u32)> 
         }
     }
     out
+}
+
+// MARK: - MVT Administrative Region Tile Rasterizer (Web-Parity Choropleth for iOS MKTileOverlay)
+
+fn parse_mvt_layer_by_name(mvt_bytes: &[u8], target_name: &str) -> Option<(f64, Vec<DecodedPolyFeature>)> {
+    let mut off = 0usize;
+    while off < mvt_bytes.len() {
+        let tag = read_varint_u64(mvt_bytes, &mut off)?;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 3 && wire == 2 {
+            let len = read_varint_u64(mvt_bytes, &mut off)? as usize;
+            if off + len > mvt_bytes.len() {
+                break;
+            }
+            if let Some(parsed) = parse_named_layer(&mvt_bytes[off..off + len], target_name) {
+                return Some(parsed);
+            }
+            off += len;
+        } else {
+            skip_field(mvt_bytes, &mut off, wire)?;
+        }
+    }
+    None
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+}
+
+fn sample_color_ramp(heat: f32, stops: &[(f32, (u8, u8, u8))]) -> (u8, u8, u8) {
+    let h = heat.clamp(0.0, 1.0);
+    if h <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        let (h0, c0) = w[0];
+        let (h1, c1) = w[1];
+        if h <= h1 {
+            let t = ((h - h0) / (h1 - h0).max(1e-6)).clamp(0.0, 1.0);
+            return (lerp_u8(c0.0, c1.0, t), lerp_u8(c0.1, c1.1, t), lerp_u8(c0.2, c1.2, t));
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+/// Exact match to Web `REGION_HEAT_COLOR_EXPR`.
+fn visited_fill_color_and_alpha(heat: f32) -> (u8, u8, u8, u8) {
+    const FILL_STOPS: [(f32, (u8, u8, u8)); 6] = [
+        (0.15, (0x02, 0x84, 0xc7)), // #0284c7
+        (0.35, (0x06, 0xb6, 0xd4)), // #06b6d4
+        (0.55, (0x10, 0xb9, 0x81)), // #10b981
+        (0.72, (0xfa, 0xcc, 0x15)), // #facc15
+        (0.88, (0xf9, 0x73, 0x16)), // #f97316
+        (1.00, (0xf4, 0x3f, 0x5e)), // #f43f5e
+    ];
+    let (r, g, b) = sample_color_ramp(heat, &FILL_STOPS);
+    let h = heat.clamp(0.0, 1.0);
+    let alpha_f = if h <= 0.15 {
+        0.24
+    } else if h <= 0.55 {
+        0.24 + (h - 0.15) / 0.40 * 0.10
+    } else {
+        0.34 + (h - 0.55) / 0.45 * 0.14
+    };
+    (r, g, b, (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Exact match to Web `REGION_LINE_COLOR_EXPR`.
+fn visited_border_color(heat: f32) -> (u8, u8, u8) {
+    const LINE_STOPS: [(f32, (u8, u8, u8)); 6] = [
+        (0.15, (0x38, 0xbd, 0xf8)), // #38bdf8
+        (0.35, (0x22, 0xd3, 0xee)), // #22d3ee
+        (0.55, (0x34, 0xd3, 0x99)), // #34d399
+        (0.72, (0xfd, 0xe0, 0x47)), // #fde047
+        (0.88, (0xfb, 0x92, 0x3c)), // #fb923c
+        (1.00, (0xfb, 0x71, 0x85)), // #fb7185
+    ];
+    sample_color_ramp(heat, &LINE_STOPS)
+}
+
+#[inline]
+fn blend_src_over_premul(rgba: &mut [u8], off: usize, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        rgba[off] = sr;
+        rgba[off + 1] = sg;
+        rgba[off + 2] = sb;
+        rgba[off + 3] = 255;
+        return;
+    }
+    let inv = 255u16 - sa as u16;
+    let spr = (sr as u16 * sa as u16 + 127) / 255;
+    let spg = (sg as u16 * sa as u16 + 127) / 255;
+    let spb = (sb as u16 * sa as u16 + 127) / 255;
+    rgba[off] = (spr + (rgba[off] as u16 * inv + 127) / 255).min(255) as u8;
+    rgba[off + 1] = (spg + (rgba[off + 1] as u16 * inv + 127) / 255).min(255) as u8;
+    rgba[off + 2] = (spb + (rgba[off + 2] as u16 * inv + 127) / 255).min(255) as u8;
+    rgba[off + 3] = (sa as u16 + (rgba[off + 3] as u16 * inv + 127) / 255).min(255) as u8;
+}
+
+/// Fill a multi-ring polygon (outer + holes) using even-odd scanline rasterization,
+/// replacing the underlying shroud with premultiplied `(pr, pg, pb, a)`.
+fn fill_polygon_replace(
+    rgba: &mut [u8],
+    dim: usize,
+    rings: &[Vec<(f32, f32)>],
+    pr: u8,
+    pg: u8,
+    pb: u8,
+    a: u8,
+) {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+
+    for ring in rings {
+        for &(x, y) in ring {
+            if x < min_x { min_x = x; }
+            if x > max_x { max_x = x; }
+            if y < min_y { min_y = y; }
+            if y > max_y { max_y = y; }
+        }
+    }
+    if max_x < 0.0 || min_x >= dim as f32 || max_y < 0.0 || min_y >= dim as f32 {
+        return;
+    }
+
+    let y0 = (min_y.floor() as i32).max(0) as usize;
+    let y1 = (max_y.ceil() as i32).min(dim as i32 - 1) as usize;
+    let mut xs: Vec<f32> = Vec::with_capacity(32);
+
+    for py in y0..=y1 {
+        let sy = py as f32 + 0.5;
+        xs.clear();
+        for ring in rings {
+            if ring.len() < 2 {
+                continue;
+            }
+            for i in 0..(ring.len() - 1) {
+                let (x1, y_a) = ring[i];
+                let (x2, y_b) = ring[i + 1];
+                if (y_a <= sy && y_b > sy) || (y_b <= sy && y_a > sy) {
+                    let t = (sy - y_a) / (y_b - y_a);
+                    xs.push(x1 + t * (x2 - x1));
+                }
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_unstable_by(|u, v| u.partial_cmp(v).unwrap_or(core::cmp::Ordering::Equal));
+        let row_base = py * dim * 4;
+        let mut idx = 0;
+        while idx + 1 < xs.len() {
+            let lx = (xs[idx].ceil() as i32).max(0) as usize;
+            let rx = (xs[idx + 1].floor() as i32).min(dim as i32 - 1) as usize;
+            if lx <= rx {
+                for px in lx..=rx {
+                    let off = row_base + px * 4;
+                    rgba[off] = pr;
+                    rgba[off + 1] = pg;
+                    rgba[off + 2] = pb;
+                    rgba[off + 3] = a;
+                }
+            }
+            idx += 2;
+        }
+    }
+}
+
+/// Draw a thick anti-aliased line segment over premultiplied RGBA.
+fn stroke_segment(
+    rgba: &mut [u8],
+    dim: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_width: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+    alpha: u8,
+) {
+    let margin = half_width + 1.5;
+    let min_x = x0.min(x1) - margin;
+    let max_x = x0.max(x1) + margin;
+    let min_y = y0.min(y1) - margin;
+    let max_y = y0.max(y1) + margin;
+    if max_x < 0.0 || min_x >= dim as f32 || max_y < 0.0 || min_y >= dim as f32 {
+        return;
+    }
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 1e-4 {
+        return;
+    }
+    let inv_len_sq = 1.0 / len_sq;
+
+    let ix0 = (min_x.floor() as i32).max(0) as usize;
+    let ix1 = (max_x.ceil() as i32).min(dim as i32 - 1) as usize;
+    let iy0 = (min_y.floor() as i32).max(0) as usize;
+    let iy1 = (max_y.ceil() as i32).min(dim as i32 - 1) as usize;
+
+    let outer = half_width + 0.75;
+    let outer_sq = outer * outer;
+
+    for py in iy0..=iy1 {
+        let cy = py as f32 + 0.5;
+        let row_base = py * dim * 4;
+        for px in ix0..=ix1 {
+            let cx = px as f32 + 0.5;
+            let t = ((cx - x0) * dx + (cy - y0) * dy) * inv_len_sq;
+            let tc = t.clamp(0.0, 1.0);
+            let qx = x0 + tc * dx;
+            let qy = y0 + tc * dy;
+            let dist_sq = (cx - qx) * (cx - qx) + (cy - qy) * (cy - qy);
+            if dist_sq >= outer_sq {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let cov = ((outer - dist) / 1.15).clamp(0.0, 1.0);
+            let sa = ((alpha as f32) * cov).round() as u8;
+            if sa > 0 {
+                blend_src_over_premul(rgba, row_base + px * 4, r, g, b, sa);
+            }
+        }
+    }
+}
+
+/// Render an administrative region MVT tile (`l0`/`l1`/`l2`/`l3`) to premultiplied RGBA
+/// matching Web's `FogMapView` choropleth palette, opacity, borders, and GCJ-02 alignment.
+pub fn render_region_mvt_tile_rgba(
+    visited_heats: &HashMap<u32, f32>,
+    mvt_bytes: &[u8],
+    layer_name: &str,
+    tile_z: u32,
+    tile_x: u32,
+    tile_y: u32,
+    mvt_z: u32,
+    mvt_x: u32,
+    mvt_y: u32,
+    use_gcj02: bool,
+    shroud_alpha: u8,
+    selected_rid: u32,
+    out_size: usize,
+) -> Vec<u8> {
+    let dim = out_size.clamp(64, 512);
+    let mut rgba = vec![0u8; dim * dim * 4];
+
+    // Base dark slate shroud `#070c18` matching Web's WORLD_SHROUD_GEOJSON
+    let sr: u8 = 0x07;
+    let sg: u8 = 0x0c;
+    let sb: u8 = 0x18;
+    let spr = ((sr as u16 * shroud_alpha as u16 + 127) / 255) as u8;
+    let spg = ((sg as u16 * shroud_alpha as u16 + 127) / 255) as u8;
+    let spb = ((sb as u16 * shroud_alpha as u16 + 127) / 255) as u8;
+
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = spr;
+        px[1] = spg;
+        px[2] = spb;
+        px[3] = shroud_alpha;
+    }
+
+    if mvt_bytes.is_empty() {
+        return rgba;
+    }
+
+    let Some((extent, features)) = parse_mvt_layer_by_name(mvt_bytes, layer_name) else {
+        return rgba;
+    };
+    if features.is_empty() {
+        return rgba;
+    }
+
+    let zoom_diff = tile_z.saturating_sub(mvt_z);
+    let zoom_scale = (1u64 << zoom_diff.min(16)) as f64;
+    let dim_f = dim as f64;
+    let inv_extent = 1.0 / extent.max(1.0);
+
+    // Precompute uniform GCJ-02 shift at high zooms (mvt_z >= 8); at low zooms (mvt_z <= 7)
+    // shift per-vertex so China & neighboring countries align cleanly everywhere.
+    let uniform_gcj_shift: Option<(f64, f64)> = if use_gcj02 && mvt_z >= 8 {
+        let (lat, lon) = tile_xy_to_lat_lon(mvt_x as f64 + 0.5, mvt_y as f64 + 0.5, mvt_z);
+        let (glat, glon) = wgs84_to_gcj02(lat, lon);
+        if (glat - lat).abs() < 1e-9 && (glon - lon).abs() < 1e-9 {
+            Some((0.0, 0.0))
+        } else {
+            let (wx, wy) = lat_lon_to_tile_fractional(lat, lon, mvt_z);
+            let (gx, gy) = lat_lon_to_tile_fractional(glat, glon, mvt_z);
+            Some((gx - wx, gy - wy))
+        }
+    } else {
+        None
+    };
+
+    let project_pt = |pt: RingPoint| -> (f32, f32) {
+        let mut mx = mvt_x as f64 + pt.x * inv_extent;
+        let mut my = mvt_y as f64 + pt.y * inv_extent;
+        if let Some((dx, dy)) = uniform_gcj_shift {
+            mx += dx;
+            my += dy;
+        } else if use_gcj02 {
+            let (lat, lon) = tile_xy_to_lat_lon(mx, my, mvt_z);
+            let (glat, glon) = wgs84_to_gcj02(lat, lon);
+            if (glat - lat).abs() > 1e-9 || (glon - lon).abs() > 1e-9 {
+                let (gx, gy) = lat_lon_to_tile_fractional(glat, glon, mvt_z);
+                mx = gx;
+                my = gy;
+            }
+        }
+        let px = (mx * zoom_scale - tile_x as f64) * dim_f;
+        let py = (my * zoom_scale - tile_y as f64) * dim_f;
+        (px as f32, py as f32)
+    };
+
+    struct ProjectedFeature {
+        rid: u32,
+        heat: Option<f32>,
+        polygons: Vec<Vec<Vec<(f32, f32)>>>,
+    }
+
+    let mut projected: Vec<ProjectedFeature> = Vec::with_capacity(features.len());
+    for feat in &features {
+        let heat = visited_heats.get(&feat.rid).copied();
+        let mut polys = Vec::with_capacity(feat.polygons.len());
+        for poly in &feat.polygons {
+            let mut rings = Vec::with_capacity(poly.len());
+            for ring in poly {
+                let pts: Vec<(f32, f32)> = ring.iter().map(|&p| project_pt(p)).collect();
+                if pts.len() >= 3 {
+                    rings.push(pts);
+                }
+            }
+            if !rings.is_empty() {
+                polys.push(rings);
+            }
+        }
+        if !polys.is_empty() {
+            projected.push(ProjectedFeature {
+                rid: feat.rid,
+                heat,
+                polygons: polys,
+            });
+        }
+    }
+
+    // Pass 1: Fill visited regions (lifts dark shroud and tints with Web heat color)
+    for pf in &projected {
+        let Some(heat) = pf.heat else { continue };
+        let (r, g, b, a) = visited_fill_color_and_alpha(heat);
+        let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
+        let pg = ((g as u16 * a as u16 + 127) / 255) as u8;
+        let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
+        for poly in &pf.polygons {
+            fill_polygon_replace(&mut rgba, dim, poly, pr, pg, pb, a);
+        }
+    }
+
+    let scale_w = (dim as f32) / 256.0;
+
+    // Pass 2: Subtle unvisited borders (`rgba(148, 163, 184, 0.30)`)
+    for pf in &projected {
+        if pf.heat.is_some() || pf.rid == selected_rid {
+            continue;
+        }
+        for poly in &pf.polygons {
+            for ring in poly {
+                for i in 0..(ring.len() - 1) {
+                    stroke_segment(
+                        &mut rgba,
+                        dim,
+                        ring[i].0,
+                        ring[i].1,
+                        ring[i + 1].0,
+                        ring[i + 1].1,
+                        0.45 * scale_w,
+                        148,
+                        163,
+                        184,
+                        72,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 3: Bright visited region borders
+    for pf in &projected {
+        let Some(heat) = pf.heat else { continue };
+        if pf.rid == selected_rid {
+            continue;
+        }
+        let (r, g, b) = visited_border_color(heat);
+        for poly in &pf.polygons {
+            for ring in poly {
+                for i in 0..(ring.len() - 1) {
+                    stroke_segment(
+                        &mut rgba,
+                        dim,
+                        ring[i].0,
+                        ring[i].1,
+                        ring[i + 1].0,
+                        ring[i + 1].1,
+                        0.85 * scale_w,
+                        r,
+                        g,
+                        b,
+                        216,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 4: Selected region highlight border (#ffffff)
+    if selected_rid != 0 {
+        for pf in &projected {
+            if pf.rid != selected_rid {
+                continue;
+            }
+            for poly in &pf.polygons {
+                for ring in poly {
+                    for i in 0..(ring.len() - 1) {
+                        stroke_segment(
+                            &mut rgba,
+                            dim,
+                            ring[i].0,
+                            ring[i].1,
+                            ring[i + 1].0,
+                            ring[i + 1].1,
+                            1.5 * scale_w,
+                            255,
+                            255,
+                            255,
+                            248,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    rgba
 }

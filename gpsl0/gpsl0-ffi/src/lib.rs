@@ -1,6 +1,8 @@
 use core::ffi::c_void;
+use std::collections::HashMap;
 use gpsl0_core::{decode, encode, inspect_header, DecodedTrack, EncodeOptions, Gpsl0Meta, QuantumSpec};
 use traceveil_etl::fog::{decode_fog_pack, render_fog_tile_rgba, FogPack};
+use traceveil_etl::mvt::render_region_mvt_tile_rgba;
 
 #[no_mangle]
 pub extern "C" fn gpsl0_free_result(ptr: *mut u8) {
@@ -449,6 +451,91 @@ pub extern "C" fn tv_fog_handle_render_tile(
         use_gcj02 != 0,
         style as u8,
         opacity.min(255) as u8,
+    );
+    make_bytes_ok(&rgba)
+}
+
+// MARK: - Stateful Region Choropleth Renderer Handle (MVT l0/l1/l2/l3 -> RGBA for iOS MKTileOverlay)
+
+struct RegionRenderState {
+    heats: HashMap<u32, f32>,
+}
+
+/// Create an immutable region-heat lookup table from parallel `[rid: u32]` and `[heat: f32]` arrays.
+#[no_mangle]
+pub extern "C" fn tv_region_state_new(
+    rids_ptr: *const u32,
+    heats_ptr: *const f32,
+    count: u32,
+) -> *mut c_void {
+    let n = count as usize;
+    let mut heats = HashMap::with_capacity(n);
+    if n > 0 && !rids_ptr.is_null() && !heats_ptr.is_null() {
+        let rids = unsafe { std::slice::from_raw_parts(rids_ptr, n) };
+        let hvals = unsafe { std::slice::from_raw_parts(heats_ptr, n) };
+        for i in 0..n {
+            heats.insert(rids[i], hvals[i]);
+        }
+    }
+    Box::into_raw(Box::new(RegionRenderState { heats })) as *mut c_void
+}
+
+#[no_mangle]
+pub extern "C" fn tv_region_state_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        unsafe {
+            drop(Box::from_raw(handle as *mut RegionRenderState));
+        }
+    }
+}
+
+/// Render an MVT administrative region tile (`layer_id`: 0=l0, 1=l1, 2=l2, 3=l3) to premultiplied RGBA.
+#[no_mangle]
+pub extern "C" fn tv_render_region_mvt_tile(
+    state_handle: *const c_void,
+    mvt_ptr: *const u8,
+    mvt_len: u32,
+    layer_id: u32,
+    tile_z: u32,
+    tile_x: u32,
+    tile_y: u32,
+    mvt_z: u32,
+    mvt_x: u32,
+    mvt_y: u32,
+    use_gcj02: u32,
+    shroud_alpha: u32,
+    selected_rid: u32,
+    out_size: u32,
+) -> *mut u8 {
+    if state_handle.is_null() {
+        return make_error_buf("null region state handle");
+    }
+    let state = unsafe { &*(state_handle as *const RegionRenderState) };
+    let mvt_bytes = if mvt_len == 0 || mvt_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(mvt_ptr, mvt_len as usize) }
+    };
+    let layer_name = match layer_id {
+        0 => "l0",
+        1 => "l1",
+        2 => "l2",
+        _ => "l3",
+    };
+    let rgba = render_region_mvt_tile_rgba(
+        &state.heats,
+        mvt_bytes,
+        layer_name,
+        tile_z,
+        tile_x,
+        tile_y,
+        mvt_z,
+        mvt_x,
+        mvt_y,
+        use_gcj02 != 0,
+        shroud_alpha.min(255) as u8,
+        selected_rid,
+        out_size as usize,
     );
     make_bytes_ok(&rgba)
 }
