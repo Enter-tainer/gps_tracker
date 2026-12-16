@@ -212,10 +212,10 @@ struct ExploreMapView: View {
                         }
                     },
                     onLongPressWgs: { lat, lon in
-                        runSpatialQuery(wgsLat: lat, wgsLon: lon)
+                        runSpatialQuery(wgsLat: lat, lon: lon)
                     }
                 )
-                .ignoresSafeArea(edges: .top)
+                .ignoresSafeArea()
 
                 // Top floating HUD + right map toolbar
                 VStack(spacing: 10) {
@@ -1166,6 +1166,7 @@ private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
     var body: some View {
         let maxOff = targetOffset(for: .mini)
         let currentOffset = activeDragOffset ?? targetOffset(for: detent)
+        let visibleHeight = max(miniHeight * 0.85, min(sheetHeight + 24, sheetHeight - currentOffset))
         // Smoothly fade in expanded list as drawer rises above mini detent (never unmounts mid-drag)
         let expandProgress: Double = {
             guard maxOff > 1 else { return 1 }
@@ -1173,67 +1174,65 @@ private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
             return Double(min(1, max(0, (lifted - 12) / 56)))
         }()
 
-        VStack(spacing: 0) {
-            // Drag Handle + Header
+        ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.38))
-                    .frame(width: 38, height: 4.5)
-                    .padding(.top, 9)
-                    .padding(.bottom, 5)
+                // Drag Handle + Header
+                VStack(spacing: 0) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.38))
+                        .frame(width: 38, height: 4.5)
+                        .padding(.top, 9)
+                        .padding(.bottom, 5)
 
-                header()
+                    header()
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        detent = detent == .mini ? .medium : (detent == .medium ? .expanded : .mini)
+                    }
+                }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                        .onChanged { val in
+                            let raw = targetOffset(for: detent) + val.translation.height
+                            activeDragOffset = rubberBand(raw, min: 0, max: maxOff)
+                        }
+                        .onEnded { val in
+                            let baseOff = targetOffset(for: detent)
+                            let projected = baseOff + val.predictedEndTranslation.height
+                            let targets: [(DrawerDetent, CGFloat)] = [
+                                (.expanded, targetOffset(for: .expanded)),
+                                (.medium, targetOffset(for: .medium)),
+                                (.mini, targetOffset(for: .mini)),
+                            ]
+                            let nearest = targets.min { abs($0.1 - projected) < abs($1.1 - projected) }?.0 ?? .mini
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                detent = nearest
+                                activeDragOffset = nil
+                            }
+                        }
+                )
+
+                expandedBody()
+                    .opacity(expandProgress)
+                    .allowsHitTesting(expandProgress > 0.5)
+
+                Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                    detent = detent == .mini ? .medium : (detent == .medium ? .expanded : .mini)
-                }
+            .frame(height: sheetHeight, alignment: .top)
+            .background(.regularMaterial)
+            .offset(y: currentOffset)
+            .mask(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .frame(height: visibleHeight)
             }
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 4, coordinateSpace: .global)
-                    .onChanged { val in
-                        let raw = targetOffset(for: detent) + val.translation.height
-                        activeDragOffset = rubberBand(raw, min: 0, max: maxOff)
-                    }
-                    .onEnded { val in
-                        let baseOff = targetOffset(for: detent)
-                        let projected = baseOff + val.predictedEndTranslation.height
-                        let targets: [(DrawerDetent, CGFloat)] = [
-                            (.expanded, targetOffset(for: .expanded)),
-                            (.medium, targetOffset(for: .medium)),
-                            (.mini, targetOffset(for: .mini)),
-                        ]
-                        let nearest = targets.min { abs($0.1 - projected) < abs($1.1 - projected) }?.0 ?? .mini
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                            detent = nearest
-                            activeDragOffset = nil
-                        }
-                    }
-            )
-
-            expandedBody()
-                .opacity(expandProgress)
-                .allowsHitTesting(expandProgress > 0.5)
-
-            Spacer(minLength: 0)
+            .shadow(color: .black.opacity(0.15), radius: 14, y: 2)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: sheetHeight, alignment: .top)
-        .background(.regularMaterial)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 22,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 22,
-                style: .continuous
-            )
-        )
-        .shadow(color: .black.opacity(0.14), radius: 12, y: -2)
-        .offset(y: currentOffset)
         .frame(height: sheetHeight, alignment: .bottom)
-        .clipped()
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
     }
 }
