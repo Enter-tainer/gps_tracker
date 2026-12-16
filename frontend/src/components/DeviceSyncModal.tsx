@@ -163,6 +163,120 @@ const formatSysInfo = (info: SysInfo | null) => {
     pressure,
     motion
   };
+}
+
+const AGNSS_AUTO_RENEW_STORAGE_KEY = "traceveil.agnss.autoRenew";
+
+function formatRemainingDuration(seconds: number): string {
+  const totalMinutes = Math.max(0, Math.floor(seconds / 60));
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  if (minutes > 0) return `${minutes} 分钟`;
+  return "< 1 分钟";
+}
+
+function formatExpiryLocal(unixSec: number): string {
+  const d = new Date(unixSec * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}/${dd} ${hh}:${min}`;
+}
+
+type AgnssValidityView = {
+  tone: "emerald" | "amber" | "rose" | "sky" | "muted";
+  pill: string;
+  headline: string;
+  subline: string | null;
+  hasSets: boolean;
+  needsAutoRenew: boolean;
+};
+
+function describeAgnssValidity(info: AgnssInfo, nowSec = Date.now() / 1000): AgnssValidityView {
+  const v = info.verifiedSets;
+  const hasSets = v.gps > 0 || v.glonass > 0 || v.galileo > 0 || v.bds > 0;
+  const expirySub =
+    info.expiresUtc > 0 ? `有效期至 ${formatExpiryLocal(info.expiresUtc)} · 芯片 Flash 已校验` : null;
+
+  if (
+    info.state === CONSTANTS.AGNSS_STATE.UPLOADING ||
+    info.state === CONSTANTS.AGNSS_STATE.INJECTING
+  ) {
+    return {
+      tone: "sky",
+      pill: "写入中",
+      headline:
+        info.totalRecords > 0
+          ? `正在写入模块 (${info.sentRecords}/${info.totalRecords})`
+          : "正在写入星历…",
+      subline: expirySub,
+      hasSets,
+      needsAutoRenew: false
+    };
+  }
+  if (info.state === CONSTANTS.AGNSS_STATE.FAILED && !hasSets) {
+    return {
+      tone: "rose",
+      pill: "写入失败",
+      headline: `星历写入失败 (错误码 ${info.lastError})`,
+      subline: null,
+      hasSets: false,
+      needsAutoRenew: false
+    };
+  }
+  if (!hasSets) {
+    return {
+      tone: "muted",
+      pill: "未注入",
+      headline: "未注入星历",
+      subline: "推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒",
+      hasSets: false,
+      needsAutoRenew: true
+    };
+  }
+  if (info.expiresUtc > 0) {
+    const rem = info.expiresUtc - nowSec;
+    if (rem <= 0) {
+      return {
+        tone: "rose",
+        pill: "已过期",
+        headline: "星历已过期",
+        subline: expirySub,
+        hasSets: true,
+        needsAutoRenew: true
+      };
+    }
+    if (rem < 24 * 3600) {
+      return {
+        tone: "amber",
+        pill: "即将过期",
+        headline: `即将过期 · 剩余 ${formatRemainingDuration(rem)}`,
+        subline: expirySub,
+        hasSets: true,
+        needsAutoRenew: true
+      };
+    }
+    return {
+      tone: "emerald",
+      pill: "有效",
+      headline: `星历有效 · 剩余 ${formatRemainingDuration(rem)}`,
+      subline: expirySub,
+      hasSets: true,
+      needsAutoRenew: false
+    };
+  }
+  return {
+    tone: "emerald",
+    pill: "已生效",
+    headline: "星历已生效（旧版固件无到期时间）",
+    subline: null,
+    hasSets: true,
+    needsAutoRenew: false
+  };
 };
 
 export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
@@ -229,6 +343,16 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const [isAgnssBusy, setIsAgnssBusy] = useState(false);
   const [agnssInfo, setAgnssInfo] = useState<AgnssInfo | null>(null);
   const [epoProfile, setEpoProfile] = useState<EpoProfile>("3d");
+  const [autoRenewAgnss, setAutoRenewAgnss] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AGNSS_AUTO_RENEW_STORAGE_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const didAutoRenewSessionRef = useRef(false);
+  const sysInfoRef = useRef<SysInfo | null>(null);
   const [sysInfo, setSysInfo] = useState<SysInfo | null>(null);
   const [sysInfoError, setSysInfoError] = useState<string | null>(null);
   const [currentPath, setCurrentPath] = useState("/");
@@ -290,6 +414,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       setMtuSize(connected ? bleService.getMtuSize() : null);
       setStatusMessage(connected ? `Connected to ${name ?? "device"}` : "Disconnected");
       if (!connected) {
+        didAutoRenewSessionRef.current = false;
+        sysInfoRef.current = null;
         setSysInfo(null);
         setAgnssInfo(null);
         setAgnssStatus(null);
@@ -298,6 +424,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       }
     });
     const unsubscribeSysInfo = bleService.onSysInfo((info) => {
+      sysInfoRef.current = info;
       setSysInfo(info);
       setSysInfoError(null);
     });
@@ -578,134 +705,169 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     }
   }, [isKeepAliveActive, keepAliveMinutes, logger, resetStatus]);
 
-  const handleAgnss = useCallback(async () => {
-    const bleService = bleServiceRef.current;
-    if (!bleService || !bleService.isConnected()) return;
-    setIsAgnssBusy(true);
-    setAgnssStatus("探测设备 AGNSS 协议...");
-    try {
-      let currentAgnssInfo = agnssInfo;
-      if (!currentAgnssInfo) {
-        try {
-          currentAgnssInfo = await bleService.getAgnssInfo();
-          setAgnssInfo(currentAgnssInfo);
-        } catch {
-          currentAgnssInfo = null;
+  const runAgnssSync = useCallback(
+    async (overrideInfo?: AgnssInfo | null) => {
+      const bleService = bleServiceRef.current;
+      if (!bleService || !bleService.isConnected()) return;
+      setIsAgnssBusy(true);
+      setAgnssStatus("探测设备 AGNSS 协议...");
+      try {
+        let currentAgnssInfo = overrideInfo ?? agnssInfo;
+        if (!currentAgnssInfo) {
+          try {
+            currentAgnssInfo = await bleService.getAgnssInfo();
+            setAgnssInfo(currentAgnssInfo);
+          } catch {
+            currentAgnssInfo = null;
+          }
         }
-      }
 
-      if (currentAgnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO) {
-        setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天全星座" : "14天满配"})...`);
-        const prepared = await prepareLc76gEpoUpload(epoProfile);
-        const rawTotalBytes = prepared.payload.byteLength;
-        const useCompressed = (bleService.getCapabilities() & CAP_EPOC_V1) !== 0;
+        if (currentAgnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO) {
+          setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天全星座" : "14天满配"})...`);
+          const prepared = await prepareLc76gEpoUpload(epoProfile);
+          const rawTotalBytes = prepared.payload.byteLength;
+          const useCompressed = (bleService.getCapabilities() & CAP_EPOC_V1) !== 0;
 
-        let uploadPayload = prepared.payload;
-        if (useCompressed) {
-          uploadPayload = compressEpoToEpocV1(prepared.payload);
-          const pctRatio = ((uploadPayload.byteLength / rawTotalBytes) * 100).toFixed(1);
+          let uploadPayload = prepared.payload;
+          if (useCompressed) {
+            uploadPayload = compressEpoToEpocV1(prepared.payload);
+            const pctRatio = ((uploadPayload.byteLength / rawTotalBytes) * 100).toFixed(1);
+            logger.log(
+              `EPOC v1 lossless compression: ${(rawTotalBytes / 1024).toFixed(1)} KB -> ${(uploadPayload.byteLength / 1024).toFixed(1)} KB (${pctRatio}%)`
+            );
+          }
+
+          const startedAt = performance.now();
+          let lastUiMs = 0;
+          await bleService.uploadAgnssStream({
+            profileCode: prepared.profileCode,
+            totalBytes: rawTotalBytes,
+            compressed: useCompressed,
+            refUtcSec: Math.floor(Date.now() / 1000),
+            refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
+            refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
+            refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined,
+            payload: uploadPayload,
+            onProgress: (sentBytes, wireTotal) => {
+              const now = performance.now();
+              if (sentBytes < wireTotal && now - lastUiMs < 120) return;
+              lastUiMs = now;
+              const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
+              const elapsedS = Math.max(0.05, (now - startedAt) / 1000);
+              const kbps = (sentBytes / 1024 / elapsedS).toFixed(1);
+              setAgnssStatus(
+                `BLE 上传${useCompressed ? "(EPOC压缩)" : ""} ${(sentBytes / 1024).toFixed(1)}/${(wireTotal / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
+              );
+            }
+          });
+          const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
           logger.log(
-            `EPOC v1 lossless compression: ${(rawTotalBytes / 1024).toFixed(1)} KB -> ${(uploadPayload.byteLength / 1024).toFixed(1)} KB (${pctRatio}%)`
+            `LC76G EPO BLE upload complete (${useCompressed ? "EPOC v1" : "raw"}): ${(uploadPayload.byteLength / 1024).toFixed(1)} KB wire in ${elapsedS.toFixed(2)} s (${(uploadPayload.byteLength / 1024 / elapsedS).toFixed(1)} KB/s)`
           );
-        }
 
-        const startedAt = performance.now();
-        let lastUiMs = 0;
-        await bleService.uploadAgnssStream({
-          profileCode: prepared.profileCode,
-          totalBytes: rawTotalBytes,
-          compressed: useCompressed,
-          refUtcSec: Math.floor(Date.now() / 1000),
-          refLat: prepared.geo.hasPosition ? prepared.geo.latitude : undefined,
-          refLon: prepared.geo.hasPosition ? prepared.geo.longitude : undefined,
-          refAltM: prepared.geo.hasPosition ? prepared.geo.altitude : undefined,
-          payload: uploadPayload,
-          onProgress: (sentBytes, wireTotal) => {
-            const now = performance.now();
-            if (sentBytes < wireTotal && now - lastUiMs < 120) return;
-            lastUiMs = now;
-            const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
-            const elapsedS = Math.max(0.05, (now - startedAt) / 1000);
-            const kbps = (sentBytes / 1024 / elapsedS).toFixed(1);
-            setAgnssStatus(
-              `BLE 上传${useCompressed ? "(EPOC压缩)" : ""} ${(sentBytes / 1024).toFixed(1)}/${(wireTotal / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
-            );
+          setAgnssStatus("已提交，唤醒 LC76G 写入 Flash...");
+
+          const pollDeadline = Date.now() + 90_000;
+          let latest: AgnssInfo | null = null;
+          while (Date.now() < pollDeadline && bleService.isConnected()) {
+            await new Promise((r) => setTimeout(r, 500));
+            latest = await bleService.getAgnssInfo();
+            setAgnssInfo(latest);
+            if (latest.state === CONSTANTS.AGNSS_STATE.INJECTING) {
+              setAgnssStatus(
+                `写入 LC76G Flash: ${latest.sentRecords}/${latest.totalRecords} 条...`
+              );
+              continue;
+            }
+            break;
           }
-        });
-        const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
-        logger.log(
-          `LC76G EPO BLE upload complete (${useCompressed ? "EPOC v1" : "raw"}): ${(uploadPayload.byteLength / 1024).toFixed(1)} KB wire in ${elapsedS.toFixed(2)} s (${(uploadPayload.byteLength / 1024 / elapsedS).toFixed(1)} KB/s)`
-        );
 
-        setAgnssStatus("已提交，唤醒 LC76G 写入 Flash...");
-
-        const pollDeadline = Date.now() + 90_000;
-        let latest: AgnssInfo | null = null;
-        while (Date.now() < pollDeadline && bleService.isConnected()) {
-          await new Promise((r) => setTimeout(r, 500));
-          latest = await bleService.getAgnssInfo();
-          setAgnssInfo(latest);
-          if (latest.state === CONSTANTS.AGNSS_STATE.INJECTING) {
-            setAgnssStatus(
-              `写入 LC76G Flash: ${latest.sentRecords}/${latest.totalRecords} 条...`
-            );
-            continue;
+          if (latest?.state === CONSTANTS.AGNSS_STATE.VERIFIED_OK) {
+            const summary = describeAgnssValidity(latest);
+            const okMsg = `写入校验完成 · ${summary.headline}`;
+            setAgnssStatus(okMsg);
+            logger.success(okMsg);
+          } else if (latest?.state === CONSTANTS.AGNSS_STATE.FAILED) {
+            throw new Error(`LC76G Flash EPO 注入失败 (err=${latest.lastError})`);
+          } else {
+            setAgnssStatus("已下发至设备，请稍后确认校验结果");
+            logger.log("LC76G EPO upload finished; injection still in progress.");
           }
-          break;
-        }
-
-        if (latest?.state === CONSTANTS.AGNSS_STATE.VERIFIED_OK) {
-          const v = latest.verifiedSets;
-          const okMsg = `Flash EPO 注入并校验完成 (GPS ${v.gps} / GLO ${v.glonass} / GAL ${v.galileo} / BDS ${v.bds} 集)`;
-          setAgnssStatus(okMsg);
-          logger.success(okMsg);
-        } else if (latest?.state === CONSTANTS.AGNSS_STATE.FAILED) {
-          throw new Error(`LC76G Flash EPO 注入失败 (err=${latest.lastError})`);
         } else {
-          setAgnssStatus("已下发至设备，请稍后确认 $PAIR470 校验结果");
-          logger.log("LC76G EPO upload finished; injection still in progress.");
-        }
-      } else {
-        setAgnssStatus("Downloading ephemeris...");
-        const result = await processAGNSSData();
-        if (!result || !Array.isArray(result) || result.length === 0) {
-          throw new Error("No AGNSS data received.");
-        }
-        const casicMessages = result.filter(
-          (chunk): chunk is Uint8Array => chunk instanceof Uint8Array && chunk.length > 0
-        );
-        if (casicMessages.length === 0) {
-          throw new Error("No AGNSS data received.");
-        }
-
-        const totalBytes = casicMessages.reduce((acc, m) => acc + m.byteLength, 0);
-        const startedAt = performance.now();
-        await bleService.uploadAgnssStream({
-          profileCode: 0,
-          totalBytes,
-          payload: casicMessages,
-          onProgress: (sentBytes, wireTotal) => {
-            const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
-            setAgnssStatus(`Sending CASIC AGNSS (${pct}%)...`);
+          setAgnssStatus("Downloading ephemeris...");
+          const result = await processAGNSSData();
+          if (!result || !Array.isArray(result) || result.length === 0) {
+            throw new Error("No AGNSS data received.");
           }
-        });
-        const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
-        logger.log(
-          `CASIC AGNSS upload complete: ${casicMessages.length} msgs (${totalBytes} B) in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
-        );
-        setAgnssStatus("AGNSS transfer completed.");
-        logger.success("AGNSS transfer completed.");
+          const casicMessages = result.filter(
+            (chunk): chunk is Uint8Array => chunk instanceof Uint8Array && chunk.length > 0
+          );
+          if (casicMessages.length === 0) {
+            throw new Error("No AGNSS data received.");
+          }
+
+          const totalBytes = casicMessages.reduce((acc, m) => acc + m.byteLength, 0);
+          const startedAt = performance.now();
+          await bleService.uploadAgnssStream({
+            profileCode: 0,
+            totalBytes,
+            payload: casicMessages,
+            onProgress: (sentBytes, wireTotal) => {
+              const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
+              setAgnssStatus(`Sending CASIC AGNSS (${pct}%)...`);
+            }
+          });
+          const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
+          logger.log(
+            `CASIC AGNSS upload complete: ${casicMessages.length} msgs (${totalBytes} B) in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
+          );
+          setAgnssStatus("AGNSS transfer completed.");
+          logger.success("AGNSS transfer completed.");
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setAgnssStatus(`Failed: ${msg}`);
+        logger.error(`AGNSS failed: ${msg}`);
+      } finally {
+        setIsAgnssBusy(false);
+        setTimeout(() => setAgnssStatus(null), 8000);
+        resetStatus(1600);
       }
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setAgnssStatus(`Failed: ${msg}`);
-      logger.error(`AGNSS failed: ${msg}`);
-    } finally {
-      setIsAgnssBusy(false);
-      setTimeout(() => setAgnssStatus(null), 8000);
-      resetStatus(1600);
+    },
+    [agnssInfo, epoProfile, logger, resetStatus]
+  );
+
+  const handleAgnss = useCallback(() => {
+    void runAgnssSync();
+  }, [runAgnssSync]);
+
+  const runAgnssSyncRef = useRef(runAgnssSync);
+  runAgnssSyncRef.current = runAgnssSync;
+
+  useEffect(() => {
+    if (
+      !isConnected ||
+      !autoRenewAgnss ||
+      !isOnline ||
+      isAgnssBusy ||
+      didAutoRenewSessionRef.current ||
+      !agnssInfo ||
+      agnssInfo.protocol !== CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO
+    ) {
+      return;
     }
-  }, [agnssInfo, epoProfile, logger, resetStatus]);
+    const validity = describeAgnssValidity(agnssInfo);
+    if (!validity.needsAutoRenew) return;
+    const battery = sysInfoRef.current?.batteryPercent;
+    if (battery !== undefined && battery < 20) {
+      logger.log(`星历需续期，但设备电量较低 (${battery}%)，已跳过自动推送`);
+      didAutoRenewSessionRef.current = true;
+      return;
+    }
+    didAutoRenewSessionRef.current = true;
+    logger.log(`A-GNSS 自动续期触发：${validity.headline}`);
+    void runAgnssSyncRef.current(agnssInfo);
+  }, [agnssInfo, autoRenewAgnss, isAgnssBusy, isConnected, isOnline, logger]);
 
   const handleBleSyncToCloud = useCallback(
     async (entry: FileEntry) => {
@@ -1270,21 +1432,81 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
 
               {agnssStatus && (
                 <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-800">
-                  AGNSS: {agnssStatus}
+                  A-GNSS: {agnssStatus}
                 </div>
               )}
-              {!agnssStatus &&
+              {isConnected &&
                 agnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO &&
-                (agnssInfo.verifiedSets.gps > 0 ||
-                  agnssInfo.verifiedSets.glonass > 0 ||
-                  agnssInfo.verifiedSets.galileo > 0 ||
-                  agnssInfo.verifiedSets.bds > 0) && (
-                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800">
-                    LC76G Flash EPO ($PAIR470): GPS {agnssInfo.verifiedSets.gps} · GLO{" "}
-                    {agnssInfo.verifiedSets.glonass} · GAL {agnssInfo.verifiedSets.galileo} · BDS{" "}
-                    {agnssInfo.verifiedSets.bds} 集
-                  </div>
-                )}
+                (() => {
+                  const v = describeAgnssValidity(agnssInfo);
+                  const toneStyles: Record<AgnssValidityView["tone"], string> = {
+                    emerald: "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200",
+                    amber: "border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+                    rose: "border-rose-500/35 bg-rose-500/10 text-rose-900 dark:text-rose-200",
+                    sky: "border-sky-500/30 bg-sky-500/10 text-sky-900 dark:text-sky-200",
+                    muted: "border-border bg-muted/40 text-muted-foreground"
+                  };
+                  const pillStyles: Record<AgnssValidityView["tone"], string> = {
+                    emerald: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                    amber: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                    rose: "bg-rose-500/15 text-rose-700 dark:text-rose-300",
+                    sky: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+                    muted: "bg-muted text-muted-foreground"
+                  };
+                  return (
+                    <div className={`rounded-lg border px-3.5 py-2.5 text-xs ${toneStyles[v.tone]}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ${pillStyles[v.tone]}`}
+                          >
+                            {v.pill}
+                          </span>
+                          <span className="font-semibold">{v.headline}</span>
+                        </div>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium opacity-90 select-none">
+                          <input
+                            type="checkbox"
+                            checked={autoRenewAgnss}
+                            onChange={(e) => {
+                              const next = e.target.checked;
+                              setAutoRenewAgnss(next);
+                              try {
+                                window.localStorage.setItem(
+                                  AGNSS_AUTO_RENEW_STORAGE_KEY,
+                                  String(next)
+                                );
+                              } catch {
+                                // Ignore storage errors
+                              }
+                            }}
+                            className="h-3.5 w-3.5 rounded border-current accent-primary"
+                          />
+                          <span>连接时自动续期 (&lt;24h)</span>
+                        </label>
+                      </div>
+                      {v.subline && (
+                        <div className="mt-1 text-[11px] opacity-80">{v.subline}</div>
+                      )}
+                      {v.hasSets && (
+                        <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-medium">
+                          <span className="rounded bg-background/60 px-2 py-0.5">
+                            GPS {agnssInfo.verifiedSets.gps} 组
+                          </span>
+                          <span className="rounded bg-background/60 px-2 py-0.5">
+                            BDS {agnssInfo.verifiedSets.bds} 组
+                          </span>
+                          <span className="rounded bg-background/60 px-2 py-0.5">
+                            GAL {agnssInfo.verifiedSets.galileo} 组
+                          </span>
+                          <span className="rounded bg-background/60 px-2 py-0.5">
+                            GLO {agnssInfo.verifiedSets.glonass} 组
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               {sysInfoError && (
                 <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700">
                   {sysInfoError}

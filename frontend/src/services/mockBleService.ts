@@ -127,13 +127,15 @@ const BASE_SYS_INFO: SysInfo = {
 
 const AGNSS_INFO: AgnssInfo = {
   supported: true,
-  version: 1,
+  version: 2,
   protocol: 0,
   state: 0,
   lastError: 0,
   totalRecords: 0,
   sentRecords: 0,
-  verifiedSets: { gps: 0, glonass: 0, galileo: 0, bds: 0 }
+  verifiedSets: { gps: 0, glonass: 0, galileo: 0, bds: 0 },
+  startUtc: 0,
+  expiresUtc: 0
 };
 
 export function createMockBleService(

@@ -126,4 +126,58 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(tyDisplay.latitude, tyLat, accuracy: 1e-9)
         XCTAssertEqual(tyDisplay.longitude, tyLon, accuracy: 1e-9)
     }
+
+    func testAgnssInfoV1AndV2ParsingAndValidity() throws {
+        // v1 (16-byte) backwards compatibility
+        var v1 = Data()
+        v1.append(1) // version
+        v1.append(1) // LC76G EPO
+        v1.append(3) // verifiedOk
+        v1.append(0) // err
+        v1.appendUInt16LE(1200)
+        v1.appendUInt16LE(1200)
+        v1.appendUInt16LE(12) // gps
+        v1.appendUInt16LE(12) // glo
+        v1.appendUInt16LE(12) // gal
+        v1.appendUInt16LE(12) // bds
+        let parsedV1 = try BleMuxCodec.parseAgnssInfoPayload(v1)
+        XCTAssertEqual(parsedV1.version, 1)
+        XCTAssertEqual(parsedV1.startUtc, 0)
+        XCTAssertEqual(parsedV1.expiresUtc, 0)
+        XCTAssertEqual(parsedV1.validityStatus(), .verifiedNoTimestamp)
+        XCTAssertFalse(parsedV1.needsAutoRenew())
+
+        // v2 (24-byte) with start_utc & expires_utc
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let startUtc: UInt32 = 1_799_900_000
+        let expiresValid: UInt32 = 1_800_000_000 + 2 * 86_400 + 5 * 3600
+        var v2 = v1
+        v2[0] = 2
+        v2.appendUInt32LE(startUtc)
+        v2.appendUInt32LE(expiresValid)
+        let parsedV2 = try BleMuxCodec.parseAgnssInfoPayload(v2)
+        XCTAssertEqual(parsedV2.version, 2)
+        XCTAssertEqual(parsedV2.startUtc, startUtc)
+        XCTAssertEqual(parsedV2.expiresUtc, expiresValid)
+        XCTAssertFalse(parsedV2.needsAutoRenew(now: now))
+        XCTAssertEqual(parsedV2.headlineSummary(now: now), "星历有效 · 剩余 2 天 5 小时")
+
+        // Expiring soon (< 24h) triggers auto-renew
+        var v2Soon = v1
+        v2Soon[0] = 2
+        v2Soon.appendUInt32LE(startUtc)
+        v2Soon.appendUInt32LE(1_800_000_000 + 10 * 3600 + 30 * 60)
+        let parsedSoon = try BleMuxCodec.parseAgnssInfoPayload(v2Soon)
+        XCTAssertTrue(parsedSoon.needsAutoRenew(now: now))
+        XCTAssertEqual(parsedSoon.headlineSummary(now: now), "即将过期 · 剩余 10 小时 30 分")
+
+        // Expired triggers auto-renew
+        var v2Exp = v1
+        v2Exp[0] = 2
+        v2Exp.appendUInt32LE(startUtc)
+        v2Exp.appendUInt32LE(1_799_999_000)
+        let parsedExp = try BleMuxCodec.parseAgnssInfoPayload(v2Exp)
+        XCTAssertEqual(parsedExp.validityStatus(now: now), .expired)
+        XCTAssertTrue(parsedExp.needsAutoRenew(now: now))
+    }
 }

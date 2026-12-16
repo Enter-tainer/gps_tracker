@@ -21,13 +21,13 @@ use firmware_sim::gnss::epo_codec::{
     EPOC_MAGIC, EPOC_MAX_BLOCK_RECORDS, EPOC_VERSION,
 };
 use firmware_sim::gnss::epo_frame::{
-    build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
-    flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
+    aggregate_pair470_validity, build_sv_bitmask_header, encode_data_frame, encode_end_frame,
+    encode_start_frame, flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
     format_pair470_query, format_pair472_erase, format_pair511_save_nav, format_pair513_save_cfg,
-    format_pair590_utc, format_pair600_pos, format_pair864_baud, parse_pair470,
-    plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
-    BinaryAck, BinaryAckParser, EpoConstellation, EpoRecordError, EpoRunFramer, EPO_RECORD_BYTES,
-    FLASH_EPO_MAX_TOTAL_SECTORS,
+    format_pair590_utc, format_pair600_pos, format_pair864_baud, pair470_validity_utc,
+    parse_pair470, plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record,
+    verify_pair470_against_sent, BinaryAck, BinaryAckParser, EpoConstellation, EpoRecordError,
+    EpoRunFramer, Pair470Status, EPO_RECORD_BYTES, FLASH_EPO_MAX_TOTAL_SECTORS,
 };
 use firmware_sim::gnss::nmea_stream::{
     format_nmea_command, is_fix_quality_good, parse_pair_ack, parse_pqtmepe,
@@ -2388,6 +2388,38 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
     assert_eq!(parsed.set_count, 56);
     assert_eq!(parsed.fwn, 2448);
     assert_eq!(parsed.lwn, 2450);
+
+    // $PAIR470 GPS week/TOW -> Unix UTC validity window
+    let (start_utc, expires_utc) = pair470_validity_utc(&parsed).unwrap();
+    assert_eq!(start_utc, 315_964_800 + 2448 * 604_800 - 18);
+    assert_eq!(expires_utc, 315_964_800 + 2450 * 604_800 + 6 * 3600 - 18);
+
+    // Aggregate prefers GPS validity when present (even if BDS has shorter 3d cap),
+    // and falls back to max expiry across constellations when GPS is absent.
+    let bds_short = Pair470Status {
+        system_id: 3,
+        set_count: 12,
+        fwn: 2448,
+        ftow: 0,
+        lwn: 2448,
+        ltow: 3 * 86_400,
+        fcwn: 2448,
+        fctow: 0,
+        lcwn: 2448,
+        lctow: 3 * 86_400,
+    };
+    let (agg_s, agg_e) =
+        aggregate_pair470_validity(&[Some(parsed), None, None, Some(bds_short)]);
+    assert_eq!((agg_s, agg_e), (start_utc, expires_utc));
+
+    let (bds_only_s, bds_only_e) = aggregate_pair470_validity(&[None, None, None, Some(bds_short)]);
+    assert_eq!(bds_only_s, 315_964_800 + 2448 * 604_800 - 18);
+    assert_eq!(
+        bds_only_e,
+        315_964_800 + 2448 * 604_800 + 3 * 86_400 + 6 * 3600 - 18
+    );
+
+    assert_eq!(aggregate_pair470_validity(&[None, None, None, None]), (0, 0));
 
     // 14d bundle sends 60 sets of GPS+GLO, module keeps 56 sets max; tolerates 1 leading set drop
     assert!(verify_pair470_against_sent(&[60, 60, 28, 12], &[56, 56, 28, 12]));

@@ -271,6 +271,8 @@ export function parseAgnssInfoPayload(payload: Uint8Array): AgnssInfo {
     throw new Error(`Invalid AGNSS info length: ${payload.byteLength}`);
   }
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const startUtc = payload.byteLength >= 24 ? view.getUint32(16, true) : 0;
+  const expiresUtc = payload.byteLength >= 24 ? view.getUint32(20, true) : 0;
   return {
     supported: true,
     version: view.getUint8(0),
@@ -284,7 +286,9 @@ export function parseAgnssInfoPayload(payload: Uint8Array): AgnssInfo {
       glonass: view.getUint16(10, true),
       galileo: view.getUint16(12, true),
       bds: view.getUint16(14, true)
-    }
+    },
+    startUtc,
+    expiresUtc
   };
 }
 

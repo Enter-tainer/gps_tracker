@@ -507,6 +507,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
             #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
             agnss_lc76g::send_ref_aiding(&mut uart, &mut line_buf).await;
 
+            #[cfg(all(not(feature = "sim"), feature = "board-v2", feature = "gps-lc76g-pa"))]
+            agnss_lc76g::probe_once_after_boot(&mut uart, &mut line_buf).await;
+
             let mut tick = Ticker::every(Duration::from_secs(1));
             let mut agnss_active = false;
             let mut agnss_msg_deadline: Option<Instant> = None;

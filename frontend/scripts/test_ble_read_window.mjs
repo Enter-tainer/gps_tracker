@@ -351,9 +351,17 @@ function createMockMuxDevice({
             emitRpcPayload(frame.op, frame.seq, new Uint8Array(0));
             break;
           case OP_GET_AGNSS_INFO: {
-            const rsp = new Uint8Array(16);
-            rsp[0] = 1;
+            const rsp = new Uint8Array(24);
+            const dv = new DataView(rsp.buffer);
+            rsp[0] = 2; // version v2
             rsp[1] = 1; // LC76G
+            rsp[2] = 3; // VERIFIED_OK
+            dv.setUint16(8, 12, true); // gps sets
+            dv.setUint16(10, 12, true); // glo sets
+            dv.setUint16(12, 12, true); // gal sets
+            dv.setUint16(14, 12, true); // bds sets
+            dv.setUint32(16, 1796558400, true); // startUtc
+            dv.setUint32(20, 1796817600, true); // expiresUtc
             emitRpcPayload(OP_GET_AGNSS_INFO, frame.seq, rsp);
             break;
           }
@@ -789,6 +797,12 @@ test("mid-download abort ignores stale xferId frames and allows clean immediate 
   const resB = await ble.downloadFileStream("/b.gpz");
   assert.deepEqual(resB.data, fileB);
 
+  const info = await ble.getAgnssInfo();
+  assert.equal(info.version, 2);
+  assert.equal(info.verifiedSets.gps, 12);
+  assert.equal(info.startUtc, 1796558400);
+  assert.equal(info.expiresUtc, 1796817600);
+
   ble.disconnect();
 });
 
@@ -822,6 +836,12 @@ test("credit-based uploadAgnssStream handles both 64 KiB contiguous EPO and 40 d
   });
   assert.equal(mock.getUploadedChunks().length, 40);
   assert.deepEqual(mock.getUploadedChunks()[17], msgs[17]);
+
+  const info = await ble.getAgnssInfo();
+  assert.equal(info.version, 2);
+  assert.equal(info.verifiedSets.gps, 12);
+  assert.equal(info.startUtc, 1796558400);
+  assert.equal(info.expiresUtc, 1796817600);
 
   ble.disconnect();
 });

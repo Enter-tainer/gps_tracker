@@ -66,11 +66,17 @@ final class BleManager: NSObject, ObservableObject {
     @Published private(set) var lastSysInfoAt: Date?
     @Published private(set) var liveTrail: [PreviewCoord] = []
     @Published private(set) var telemetryStatus: TelemetryStatus?
+    @Published private(set) var agnssInfo: AgnssInfo?
+    @Published private(set) var agnssAutoRenewing: Bool = false
+    @Published private(set) var agnssStatusNote: String?
     @Published private(set) var activeDownloadProgress: TransferProgress?
     @Published private(set) var activeUploadProgress: TransferProgress?
     @Published private(set) var logs: [BleLogEntry] = []
     @Published var autoReconnect: Bool {
         didSet { UserDefaults.standard.set(autoReconnect, forKey: Self.autoReconnectKey) }
+    }
+    @Published var autoRenewAgnss: Bool {
+        didSet { UserDefaults.standard.set(autoRenewAgnss, forKey: Self.autoRenewAgnssKey) }
     }
 
     let skyModel = GnssSkyModel()
@@ -78,6 +84,8 @@ final class BleManager: NSObject, ObservableObject {
     private static let lastPeripheralKey = "traceveil.lastPeripheralUUID"
     private static let lastPeripheralNameKey = "traceveil.lastPeripheralName"
     private static let autoReconnectKey = "traceveil.autoReconnect"
+    private static let autoRenewAgnssKey = "traceveil.agnss.autoRenew"
+    static let agnssProfileKey = "traceveil.agnss.profile"
 
     var lastDeviceName: String? {
         UserDefaults.standard.string(forKey: Self.lastPeripheralNameKey)
@@ -171,9 +179,13 @@ final class BleManager: NSObject, ObservableObject {
     private var activeUpload: ActiveUpload?
 
     private var handshakeTask: Task<Void, Never>?
+    private var agnssAutoRenewTask: Task<Void, Never>?
+    private var didAttemptAutoRenewThisSession = false
+    private let silentLocationHelper = PhoneLocationHelper()
 
     override init() {
         self.autoReconnect = UserDefaults.standard.object(forKey: Self.autoReconnectKey) as? Bool ?? true
+        self.autoRenewAgnss = UserDefaults.standard.object(forKey: Self.autoRenewAgnssKey) as? Bool ?? true
         super.init()
         self.central = CBCentralManager(delegate: self, queue: .main)
     }
@@ -262,6 +274,8 @@ final class BleManager: NSObject, ObservableObject {
     private func disconnectInternal(reason: String, userInitiated: Bool) {
         handshakeTask?.cancel()
         handshakeTask = nil
+        agnssAutoRenewTask?.cancel()
+        agnssAutoRenewTask = nil
         telemetrySyncTask?.cancel()
         telemetrySyncTask = nil
         telemetrySyncGen &+= 1
@@ -282,6 +296,12 @@ final class BleManager: NSObject, ObservableObject {
         rxChar = nil
         helloInfo = nil
         telemetryStatus = nil
+        agnssInfo = nil
+        agnssAutoRenewing = false
+        agnssStatusNote = nil
+        didAttemptAutoRenewThisSession = false
+        agnssAutoRenewTask?.cancel()
+        agnssAutoRenewTask = nil
         maxPayload = 20
         telemSysInfoFrags.removeAll()
         nmeaByteBuffer.removeAll()
@@ -560,9 +580,109 @@ final class BleManager: NSObject, ObservableObject {
         log("已删除设备文件: \(path)", level: .ok)
     }
 
+    @discardableResult
     func getAgnssInfo() async throws -> AgnssInfo {
         let rsp = try await rpc(.getAgnssInfo)
-        return try BleMuxCodec.parseAgnssInfoPayload(rsp)
+        let parsed = try BleMuxCodec.parseAgnssInfoPayload(rsp)
+        agnssInfo = parsed
+        return parsed
+    }
+
+    /// Poll `getAgnssInfo()` while LC76G is writing/verifying Flash EPO until settled.
+    @discardableResult
+    func pollAgnssUntilSettled(timeoutSeconds: TimeInterval = 60.0) async -> AgnssInfo? {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var latest: AgnssInfo?
+        while Date() < deadline && phase.isConnected && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard phase.isConnected && !Task.isCancelled else { break }
+            if let info = try? await getAgnssInfo() {
+                latest = info
+                if info.state != .injecting && info.state != .uploading {
+                    break
+                }
+            }
+        }
+        return latest
+    }
+
+    private func scheduleAgnssCheckAndAutoRenew() {
+        agnssAutoRenewTask?.cancel()
+        agnssAutoRenewTask = Task { [weak self] in
+            guard let self else { return }
+            guard let info = try? await self.getAgnssInfo(), !Task.isCancelled else { return }
+            guard self.autoRenewAgnss, !self.didAttemptAutoRenewThisSession else { return }
+            guard info.protocolId == 1, info.needsAutoRenew() else { return }
+
+            // Wait briefly for first SysInfo packet if not yet received so we can check battery.
+            if self.sysInfo == nil {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, self.phase.isConnected else { return }
+            }
+            if let sys = self.sysInfo, sys.batteryPercent < 20 {
+                self.log("星历需续期，但设备电量较低 (\(sys.batteryPercent)%)，已跳过自动推送", level: .warn)
+                self.agnssStatusNote = "电量低于 20%，已暂停自动续期星历"
+                return
+            }
+
+            self.didAttemptAutoRenewThisSession = true
+            self.agnssAutoRenewing = true
+            self.agnssStatusNote = "检测到星历即将过期或缺失，正在自动续期…"
+            self.log("A-GNSS 自动续期触发：\(info.headlineSummary())", level: .info)
+            defer { self.agnssAutoRenewing = false }
+
+            do {
+                var bundle = EpoCacheManager.shared.loadCached()
+                let cacheStale = bundle.map { Date().timeIntervalSince($0.fetchedAt) > 12 * 3600 } ?? true
+                if cacheStale {
+                    if let fresh = try? await EpoCacheManager.shared.fetchAndCache() {
+                        bundle = fresh
+                        self.log("自动续期：已拉取最新星历包 (\(fresh.manifest.records) 条)", level: .ok)
+                    } else if bundle != nil {
+                        self.log("自动续期：离线模式，使用本机缓存星历", level: .info)
+                    }
+                }
+                guard let cache = bundle else {
+                    self.agnssStatusNote = "自动续期失败：无网络且本机无星历缓存"
+                    self.log("自动续期跳过：无网络且本机无星历缓存", level: .warn)
+                    return
+                }
+                guard !Task.isCancelled, self.phase.isConnected else { return }
+
+                let savedRaw = UserDefaults.standard.string(forKey: Self.agnssProfileKey) ?? EpoProfile.threeDay.rawValue
+                let profile = EpoProfile(rawValue: savedRaw) ?? .threeDay
+                let sel = try EpoCodec.selectProfile(rawData: cache.data, manifest: cache.manifest, profile: profile)
+                let loc = await self.silentLocationHelper.requestSilentOneShot(timeout: 2.0)
+                guard !Task.isCancelled, self.phase.isConnected else { return }
+
+                let prepared = PreparedEpoUpload(
+                    profile: profile,
+                    rawPayload: sel.payload,
+                    recordCount: sel.recordCount,
+                    setsBySystem: sel.setsBySystem,
+                    manifest: cache.manifest,
+                    refUtcSec: UInt64(Date().timeIntervalSince1970),
+                    refLat: loc?.coordinate.latitude,
+                    refLon: loc?.coordinate.longitude,
+                    refAltM: loc?.altitude
+                )
+                try await self.uploadEpo(prepared)
+                self.agnssStatusNote = "星历已推送，等待 LC76G 写入并校验…"
+                let settled = await self.pollAgnssUntilSettled(timeoutSeconds: 60.0)
+                if let settled, settled.state == .verifiedOk {
+                    self.agnssStatusNote = "已自动续期 · \(settled.headlineSummary())"
+                    self.log("A-GNSS 自动续期完成：\(settled.headlineSummary())", level: .ok)
+                } else if let settled, settled.state == .failed {
+                    self.agnssStatusNote = "自动续期校验失败 (错误码 \(settled.lastError))"
+                    self.log("A-GNSS 自动续期失败 (err=\(settled.lastError))", level: .warn)
+                } else {
+                    self.agnssStatusNote = "已自动推送星历，模块仍在后台写入"
+                }
+            } catch {
+                self.agnssStatusNote = "自动续期失败: \(error.localizedDescription)"
+                self.log("A-GNSS 自动续期失败: \(error.localizedDescription)", level: .warn)
+            }
+        }
     }
 
     func getFindMyStatus() async throws -> Bool {
@@ -1080,6 +1200,9 @@ final class BleManager: NSObject, ObservableObject {
                 UserDefaults.standard.set(peripheralId.uuidString, forKey: Self.lastPeripheralKey)
                 UserDefaults.standard.set(deviceName, forKey: Self.lastPeripheralNameKey)
                 self.phase = .connected(deviceName)
+                if info.capabilities.contains(.lc76gEpo) {
+                    self.scheduleAgnssCheckAndAutoRenew()
+                }
             } catch {
                 self.log("握手失败: \(error.localizedDescription)", level: .error)
                 self.disconnectInternal(reason: error.localizedDescription, userInitiated: false)
