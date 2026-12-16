@@ -1127,7 +1127,7 @@ struct ExploreMapView: View {
     }
 }
 
-// MARK: - Isolated Flicker-Free 3-Detent Drawer Container (Global Coordinate Space)
+// MARK: - Isolated 120Hz GPU-Translated 3-Detent Drawer (Zero Relayout / Zero Release Jump)
 
 private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
     @Binding var detent: DrawerDetent
@@ -1138,69 +1138,102 @@ private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
     @ViewBuilder let header: () -> Header
     @ViewBuilder let expandedBody: () -> ExpandedBody
 
-    @GestureState private var dragDeltaY: CGFloat = 0
+    /// Non-nil only while finger is actively dragging; cleared atomically inside the snap spring.
+    @State private var activeDragOffset: CGFloat? = nil
 
-    private func height(for d: DrawerDetent) -> CGFloat {
+    private var sheetHeight: CGFloat {
+        min(maxHeight, expandedHeight)
+    }
+
+    private func targetOffset(for d: DrawerDetent) -> CGFloat {
         switch d {
-        case .mini: return miniHeight
-        case .medium: return mediumHeight
-        case .expanded: return expandedHeight
+        case .mini: return max(0, sheetHeight - miniHeight)
+        case .medium: return max(0, sheetHeight - mediumHeight)
+        case .expanded: return 0
         }
     }
 
+    private func rubberBand(_ value: CGFloat, min minVal: CGFloat, max maxVal: CGFloat) -> CGFloat {
+        if value < minVal {
+            return minVal + (value - minVal) * 0.22
+        }
+        if value > maxVal {
+            return maxVal + (value - maxVal) * 0.22
+        }
+        return value
+    }
+
     var body: some View {
-        let baseH = height(for: detent)
-        let currentH = max(miniHeight * 0.88, min(maxHeight, baseH - dragDeltaY))
-        let showExpanded = detent != .mini || dragDeltaY < -28
+        let maxOff = targetOffset(for: .mini)
+        let currentOffset = activeDragOffset ?? targetOffset(for: detent)
+        // Smoothly fade in expanded list as drawer rises above mini detent (never unmounts mid-drag)
+        let expandProgress: Double = {
+            guard maxOff > 1 else { return 1 }
+            let lifted = maxOff - currentOffset
+            return Double(min(1, max(0, (lifted - 12) / 56)))
+        }()
 
         VStack(spacing: 0) {
+            // Drag Handle + Header
             VStack(spacing: 0) {
                 Capsule()
-                    .fill(Color.secondary.opacity(0.4))
+                    .fill(Color.secondary.opacity(0.38))
                     .frame(width: 38, height: 4.5)
-                    .padding(.top, 8)
-                    .padding(.bottom, 4)
+                    .padding(.top, 9)
+                    .padding(.bottom, 5)
 
                 header()
             }
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
             .onTapGesture {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                     detent = detent == .mini ? .medium : (detent == .medium ? .expanded : .mini)
                 }
             }
             .highPriorityGesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .global)
-                    .updating($dragDeltaY) { val, state, _ in
-                        state = val.translation.height
+                DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                    .onChanged { val in
+                        let raw = targetOffset(for: detent) + val.translation.height
+                        activeDragOffset = rubberBand(raw, min: 0, max: maxOff)
                     }
                     .onEnded { val in
-                        let projected = baseH - val.predictedEndTranslation.height
+                        let baseOff = targetOffset(for: detent)
+                        let projected = baseOff + val.predictedEndTranslation.height
                         let targets: [(DrawerDetent, CGFloat)] = [
-                            (.mini, miniHeight),
-                            (.medium, mediumHeight),
-                            (.expanded, expandedHeight),
+                            (.expanded, targetOffset(for: .expanded)),
+                            (.medium, targetOffset(for: .medium)),
+                            (.mini, targetOffset(for: .mini)),
                         ]
                         let nearest = targets.min { abs($0.1 - projected) < abs($1.1 - projected) }?.0 ?? .mini
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                             detent = nearest
+                            activeDragOffset = nil
                         }
                     }
             )
 
-            if showExpanded {
-                expandedBody()
-            }
+            expandedBody()
+                .opacity(expandProgress)
+                .allowsHitTesting(expandProgress > 0.5)
 
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: currentH, alignment: .top)
+        .frame(height: sheetHeight, alignment: .top)
         .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 14, y: -2)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 6)
+        .clipShape(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 22,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 22,
+                style: .continuous
+            )
+        )
+        .shadow(color: .black.opacity(0.14), radius: 12, y: -2)
+        .offset(y: currentOffset)
+        .frame(height: sheetHeight, alignment: .bottom)
+        .clipped()
     }
 }
