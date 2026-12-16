@@ -6,6 +6,7 @@ struct FilesView: View {
     @EnvironmentObject private var cloudAuth: CloudAuthManager
     @EnvironmentObject private var cloudSync: CloudSyncStore
     @Binding var showDevicePicker: Bool
+    var onPreviewInExplore: ((StoredTrackRecord) -> Void)? = nil
 
     enum SourceTab: String, CaseIterable {
         case device = "设备 Flash"
@@ -18,7 +19,6 @@ struct FilesView: View {
     @State private var isLoadingDir = false
     @State private var statusBanner: String?
     @State private var errorMessage: String?
-    @State private var mapTrack: StoredTrackRecord?
 
     var body: some View {
         NavigationStack {
@@ -115,9 +115,6 @@ struct FilesView: View {
                 if ble.phase.isConnected && entries.isEmpty {
                     refreshDirectory(path: currentPath)
                 }
-            }
-            .sheet(item: $mapTrack) { rec in
-                TrackReplayMapSheet(record: rec)
             }
         }
     }
@@ -318,12 +315,12 @@ struct FilesView: View {
                                     if rec.previewCoords.count >= 2 {
                                         Button {
                                             TVTheme.hapticLight()
-                                            mapTrack = rec
+                                            onPreviewInExplore?(rec)
                                         } label: {
                                             ZStack(alignment: .topTrailing) {
                                                 TrackMiniMapPreview(cacheId: rec.id.uuidString, coords: rec.previewCoords)
                                                     .frame(height: 122)
-                                                Label("点击回放", systemImage: "play.circle.fill")
+                                                Label("在探索地图回放", systemImage: "play.circle.fill")
                                                     .font(.system(size: 10, weight: .semibold))
                                                     .foregroundStyle(TVTheme.sky)
                                                     .padding(.horizontal, 8)

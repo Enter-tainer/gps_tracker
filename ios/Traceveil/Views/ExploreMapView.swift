@@ -38,6 +38,68 @@ enum DrawerDetent: CaseIterable {
     case expanded
 }
 
+struct ActiveExploreTrack: Equatable, Identifiable {
+    let id: String
+    let title: String
+    let date: String
+    let distanceM: Double
+    let elevGainM: Double
+    let minLat: Double
+    let maxLat: Double
+    let minLon: Double
+    let maxLon: Double
+    let isLocalOffline: Bool
+    let localRecord: StoredTrackRecord?
+    let cloudTrack: CloudTrackMetadata?
+
+    static func fromCloud(_ tr: CloudTrackMetadata) -> ActiveExploreTrack {
+        ActiveExploreTrack(
+            id: tr.id,
+            title: tr.title,
+            date: tr.date,
+            distanceM: tr.distance_m,
+            elevGainM: tr.elev_gain_m,
+            minLat: tr.min_lat,
+            maxLat: tr.max_lat,
+            minLon: tr.min_lon,
+            maxLon: tr.max_lon,
+            isLocalOffline: false,
+            localRecord: nil,
+            cloudTrack: tr
+        )
+    }
+
+    static func fromLocal(_ rec: StoredTrackRecord) -> ActiveExploreTrack {
+        let coords = rec.previewCoords
+        let minLat = coords.map(\.lat).min() ?? 31.23
+        let maxLat = coords.map(\.lat).max() ?? 31.23
+        let minLon = coords.map(\.lon).min() ?? 121.47
+        let maxLon = coords.map(\.lon).max() ?? 121.47
+        let dateStr: String = {
+            if let ts = rec.stats.startTimestamp, ts > 0 {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "yyyy-MM-dd"
+                return fmt.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+            }
+            return rec.downloadedAt.formatted(date: .numeric, time: .omitted)
+        }()
+        return ActiveExploreTrack(
+            id: "local-\(rec.id.uuidString)",
+            title: rec.displayTitle,
+            date: dateStr,
+            distanceM: rec.stats.distanceMeters,
+            elevGainM: rec.stats.elevationGainMeters,
+            minLat: minLat,
+            maxLat: maxLat,
+            minLon: minLon,
+            maxLon: maxLon,
+            isLocalOffline: true,
+            localRecord: rec,
+            cloudTrack: nil
+        )
+    }
+}
+
 struct ExploreMapView: View {
     @EnvironmentObject private var ble: BleManager
     @EnvironmentObject private var trackStore: LocalTrackStore
@@ -45,6 +107,7 @@ struct ExploreMapView: View {
     @EnvironmentObject private var cloudSync: CloudSyncStore
 
     @Binding var showDevicePicker: Bool
+    @Binding var pendingLocalReplay: StoredTrackRecord?
     var onNavigateToCloudLogin: () -> Void
 
     @AppStorage("traceveil.map.gcjMode") private var gcjModeRaw: String = GcjCorrectionMode.auto.rawValue
@@ -59,8 +122,8 @@ struct ExploreMapView: View {
     @State private var searchText = ""
     @State private var currentMapZoom: Double = 5.0
 
-    // Selected track & timeline playback
-    @State private var selectedTrack: CloudTrackMetadata?
+    // Selected track & unified timeline playback (cloud or local offline)
+    @State private var selectedTrack: ActiveExploreTrack?
     @State private var selectedTrackPoints: [GpsPoint]?
     @State private var isLoadingTrackPoints = false
     @State private var playbackIndex: Int = 0
@@ -259,8 +322,17 @@ struct ExploreMapView: View {
             }
         }
         .onAppear {
-            if !didInitialAutoFit {
+            if let pending = pendingLocalReplay {
+                pendingLocalReplay = nil
+                selectLocalTrack(pending)
+            } else if !didInitialAutoFit {
                 autoFitInitialCamera()
+            }
+        }
+        .onChange(of: pendingLocalReplay) { _, newRec in
+            if let rec = newRec {
+                pendingLocalReplay = nil
+                selectLocalTrack(rec)
             }
         }
         .onChange(of: cloudSync.tracks.count) { _, newCount in
@@ -574,15 +646,17 @@ struct ExploreMapView: View {
             expandedHeight: expandedH,
             maxHeight: totalHeight * 0.84
         ) {
-            if !cloudAuth.isSignedIn && cloudSync.tracks.isEmpty {
+            if !cloudAuth.isSignedIn && cloudSync.tracks.isEmpty && selectedTrack == nil {
                 unsignedHeroPrompt
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
             } else {
-                drawerHeaderStats
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-                    .padding(.bottom, 8)
+                if cloudAuth.isSignedIn || !cloudSync.tracks.isEmpty {
+                    drawerHeaderStats
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 8)
+                }
 
                 if let sel = selectedTrack {
                     selectedTrackPlaybackBar(sel)
@@ -667,14 +741,24 @@ struct ExploreMapView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func selectedTrackPlaybackBar(_ track: CloudTrackMetadata) -> some View {
+    private func selectedTrackPlaybackBar(_ track: ActiveExploreTrack) -> some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(track.title)
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                    Text("\(track.date) · \(Formatters.distance(track.distance_m)) · 爬升 \(Int(track.elev_gain_m))m")
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(track.title)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                        if track.isLocalOffline {
+                            Text("本机预览")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(TVTheme.indigo.opacity(0.18), in: Capsule())
+                                .foregroundStyle(TVTheme.indigo)
+                        }
+                    }
+                    Text("\(track.date) · \(Formatters.distance(track.distanceM)) · 爬升 \(Int(track.elevGainM))m")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1026,10 +1110,12 @@ struct ExploreMapView: View {
 
     private func selectCloudTrack(_ tr: CloudTrackMetadata) {
         stopPlayback()
-        selectedTrack = tr
+        let active = ActiveExploreTrack.fromCloud(tr)
+        selectedTrack = active
         selectedTrackPoints = nil
         playbackIndex = 0
         isLoadingTrackPoints = true
+        didInitialAutoFit = true
 
         cameraRequest = .fitting(
             minLat: tr.min_lat,
@@ -1046,10 +1132,10 @@ struct ExploreMapView: View {
             }
         }
 
-        let targetId = tr.id
+        let targetId = active.id
         Task {
             do {
-                let pts = try await cloudSync.loadCloudTrackPoints(trackId: targetId)
+                let pts = try await cloudSync.loadCloudTrackPoints(trackId: tr.id)
                 if selectedTrack?.id == targetId {
                     selectedTrackPoints = pts
                     playbackIndex = 0
@@ -1058,6 +1144,65 @@ struct ExploreMapView: View {
                 // Keep overview polyline visible even when offline
             }
             if selectedTrack?.id == targetId {
+                isLoadingTrackPoints = false
+            }
+        }
+    }
+
+    private func selectLocalTrack(_ rec: StoredTrackRecord) {
+        stopPlayback()
+        let active = ActiveExploreTrack.fromLocal(rec)
+        selectedTrack = active
+        selectedTrackPoints = nil
+        playbackIndex = 0
+        isLoadingTrackPoints = true
+        didInitialAutoFit = true
+
+        cameraRequest = .fitting(
+            minLat: active.minLat,
+            maxLat: active.maxLat,
+            minLon: active.minLon,
+            maxLon: active.maxLon,
+            gcjMode: gcjMode,
+            paddingFactor: 1.45,
+            minSpan: 0.01
+        )
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+            detent = .mini
+        }
+
+        let targetId = active.id
+        let rawURL = trackStore.rawURL(for: rec)
+        Task {
+            let pts: [GpsPoint] = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: rawURL),
+                      let decoded = try? TrackCodec.decodeTrack(data) else {
+                    return []
+                }
+                return decoded
+            }.value
+            if selectedTrack?.id == targetId {
+                selectedTrackPoints = pts
+                playbackIndex = 0
+                if let first = pts.first {
+                    var minLat = first.latitude, maxLat = first.latitude
+                    var minLon = first.longitude, maxLon = first.longitude
+                    for p in pts {
+                        minLat = min(minLat, p.latitude)
+                        maxLat = max(maxLat, p.latitude)
+                        minLon = min(minLon, p.longitude)
+                        maxLon = max(maxLon, p.longitude)
+                    }
+                    cameraRequest = .fitting(
+                        minLat: minLat,
+                        maxLat: maxLat,
+                        minLon: minLon,
+                        maxLon: maxLon,
+                        gcjMode: gcjMode,
+                        paddingFactor: 1.45,
+                        minSpan: 0.01
+                    )
+                }
                 isLoadingTrackPoints = false
             }
         }

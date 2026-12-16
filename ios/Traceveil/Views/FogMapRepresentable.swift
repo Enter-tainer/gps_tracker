@@ -65,6 +65,8 @@ private final class StyledPolyline: MKPolyline {
 private final class TrackerLiveAnnotation: MKPointAnnotation {}
 private final class PlaybackAnnotation: MKPointAnnotation {}
 private final class QueryPinAnnotation: MKPointAnnotation {}
+private final class TrackStartAnnotation: MKPointAnnotation {}
+private final class TrackEndAnnotation: MKPointAnnotation {}
 
 enum MapOverlayStrategy: String, Equatable {
     case hybrid
@@ -381,6 +383,39 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             }
         }
 
+        // 4b. Selected Track Start ("S") and End ("E") Endpoint Markers
+        if let pts = selectedTrackFullPoints, pts.count >= 2, let first = pts.first, let last = pts.last {
+            let sCoord = CoordTransform.displayCoordinate(lat: first.latitude, lon: first.longitude, mode: gcjMode)
+            let eCoord = CoordTransform.displayCoordinate(lat: last.latitude, lon: last.longitude, mode: gcjMode)
+            if let sAnn = coord.startAnnotation {
+                sAnn.coordinate = sCoord
+            } else {
+                let sAnn = TrackStartAnnotation()
+                sAnn.coordinate = sCoord
+                sAnn.title = "起点"
+                coord.startAnnotation = sAnn
+                mapView.addAnnotation(sAnn)
+            }
+            if let eAnn = coord.endAnnotation {
+                eAnn.coordinate = eCoord
+            } else {
+                let eAnn = TrackEndAnnotation()
+                eAnn.coordinate = eCoord
+                eAnn.title = "终点"
+                coord.endAnnotation = eAnn
+                mapView.addAnnotation(eAnn)
+            }
+        } else {
+            if let sAnn = coord.startAnnotation {
+                mapView.removeAnnotation(sAnn)
+                coord.startAnnotation = nil
+            }
+            if let eAnn = coord.endAnnotation {
+                mapView.removeAnnotation(eAnn)
+                coord.endAnnotation = nil
+            }
+        }
+
         // 5. Update Playback Scrubber Pin
         if let pb = playbackPoint {
             let c = CoordTransform.displayCoordinate(lat: pb.latitude, lon: pb.longitude, mode: gcjMode)
@@ -491,6 +526,8 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         fileprivate var trackerAnnotation: TrackerLiveAnnotation?
         fileprivate var playbackAnnotation: PlaybackAnnotation?
         fileprivate var queryAnnotation: QueryPinAnnotation?
+        fileprivate var startAnnotation: TrackStartAnnotation?
+        fileprivate var endAnnotation: TrackEndAnnotation?
 
         init(onZoomChanged: @escaping (Double) -> Void, onLongPressWgs: @escaping (Double, Double) -> Void) {
             self.onZoomChanged = onZoomChanged
@@ -572,6 +609,24 @@ struct FogMapViewRepresentable: UIViewRepresentable {
                 v.image = Self.makeDotImage(fill: .systemOrange, border: .white, size: 16)
                 return v
             }
+            if annotation is TrackStartAnnotation {
+                let id = "track_start"
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                    ?? MKAnnotationView(annotation: annotation, reuseIdentifier: id)
+                v.annotation = annotation
+                v.canShowCallout = false
+                v.image = Self.makeLetterBadgeImage(letter: "S", fill: .systemGreen, size: 22)
+                return v
+            }
+            if annotation is TrackEndAnnotation {
+                let id = "track_end"
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                    ?? MKAnnotationView(annotation: annotation, reuseIdentifier: id)
+                v.annotation = annotation
+                v.canShowCallout = false
+                v.image = Self.makeLetterBadgeImage(letter: "E", fill: .systemRed, size: 22)
+                return v
+            }
             if annotation is QueryPinAnnotation {
                 let id = "query_pin"
                 let v = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
@@ -594,6 +649,25 @@ struct FogMapViewRepresentable: UIViewRepresentable {
                 let inner = rect.insetBy(dx: 3, dy: 3)
                 fill.setFill()
                 UIBezierPath(ovalIn: inner).fill()
+            }
+        }
+
+        private static func makeLetterBadgeImage(letter: String, fill: UIColor, size: CGFloat) -> UIImage {
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: size + 6, height: size + 6))
+            return renderer.image { ctx in
+                let rect = CGRect(x: 3, y: 3, width: size, height: size)
+                ctx.cgContext.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: UIColor.black.withAlphaComponent(0.3).cgColor)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: rect).fill()
+                fill.setFill()
+                UIBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2)).fill()
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 11, weight: .black),
+                    .foregroundColor: UIColor.white,
+                ]
+                let str = NSAttributedString(string: letter, attributes: attrs)
+                let sz = str.size()
+                str.draw(at: CGPoint(x: rect.midX - sz.width / 2, y: rect.midY - sz.height / 2))
             }
         }
     }
