@@ -17,9 +17,15 @@ struct StoredTrackRecord: Identifiable, Codable, Hashable, Sendable {
     let isCompressedSource: Bool
     let stats: TrackStats
     let previewCoords: [PreviewCoord]
+    var uploadedTrackId: String?
+    var uploadedAt: Date?
 
     var displayTitle: String {
         (sourceName as NSString).deletingPathExtension
+    }
+
+    var isUploaded: Bool {
+        uploadedTrackId != nil
     }
 }
 
@@ -109,12 +115,41 @@ final class LocalTrackStore: ObservableObject {
             rawByteCount: rawData.count,
             isCompressedSource: isGpsl0,
             stats: stats,
-            previewCoords: preview
+            previewCoords: preview,
+            uploadedTrackId: nil,
+            uploadedAt: nil
         )
 
         tracks.insert(record, at: 0)
         persistIndex()
         return record
+    }
+
+    func markUploaded(recordId: UUID, cloudTrackId: String) {
+        guard let idx = tracks.firstIndex(where: { $0.id == recordId }) else { return }
+        tracks[idx].uploadedTrackId = cloudTrackId
+        tracks[idx].uploadedAt = Date()
+        persistIndex()
+    }
+
+    /// Reconcile local records against cloud track metadata so already-ingested files display as uploaded.
+    func reconcileWithCloudTracks(_ cloudTracks: [CloudTrackMetadata]) {
+        guard !cloudTracks.isEmpty else { return }
+        let byId = Dictionary(uniqueKeysWithValues: cloudTracks.map { ($0.id, $0) })
+        let bySource = Dictionary(cloudTracks.map { ($0.source_file, $0) }, uniquingKeysWith: { a, _ in a })
+        var changed = false
+        for i in tracks.indices where tracks[i].uploadedTrackId == nil {
+            let candidateId = tracks[i].displayTitle
+                .replacingOccurrences(of: "[^a-zA-Z0-9_.-]", with: "_", options: .regularExpression)
+            if let match = byId[candidateId] ?? bySource[tracks[i].sourceName] {
+                tracks[i].uploadedTrackId = match.id
+                tracks[i].uploadedAt = Date(timeIntervalSince1970: TimeInterval(match.created_at))
+                changed = true
+            }
+        }
+        if changed {
+            persistIndex()
+        }
     }
 
     func delete(_ record: StoredTrackRecord) {

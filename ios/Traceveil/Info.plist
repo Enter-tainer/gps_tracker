@@ -26,6 +26,11 @@
     <true/>
     <key>UIFileSharingEnabled</key>
     <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Traceveil 需要使用低功耗蓝牙连接您的 GPS 追踪器，以查看实时状态、诊断信号、下载轨迹及推送 A-GNSS 星历。</string>
     <key>NSLocationWhenInUseUsageDescription</key>

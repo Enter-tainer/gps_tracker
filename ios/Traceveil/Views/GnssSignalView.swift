@@ -4,6 +4,7 @@ struct GnssSignalView: View {
     @EnvironmentObject private var ble: BleManager
     @ObservedObject var sky: GnssSkyModel
     @Binding var showDevicePicker: Bool
+    var embeddedInHub: Bool = false
 
     enum SatSortMode: String, CaseIterable {
         case cn0 = "C/N0"
@@ -49,37 +50,45 @@ struct GnssSignalView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    fixAndStreamCard
-                    summaryStrip
-                    skyPlotCard
-                    if sky.lastEpe != nil || sky.pdop != nil {
-                        accuracyDetailCard
+        if embeddedInHub {
+            signalScrollContent
+        } else {
+            NavigationStack {
+                signalScrollContent
+                    .navigationTitle("GNSS 信号")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ConnectionPillButton(phase: ble.phase) {
+                                showDevicePicker = true
+                            }
+                        }
                     }
-                    if let drift = driftStats {
-                        driftScatterCard(drift)
-                    }
-                    if sky.trend.count >= 2 {
-                        cn0TrendCard
-                    }
-                    cn0BarsCard
-                    rawNmeaDisclosure
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            }
-            .background(TVTheme.groupedBg)
-            .navigationTitle("GNSS 信号")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    ConnectionPillButton(phase: ble.phase) {
-                        showDevicePicker = true
-                    }
-                }
             }
         }
+    }
+
+    private var signalScrollContent: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                fixAndStreamCard
+                summaryStrip
+                skyPlotCard
+                if sky.lastEpe != nil || sky.pdop != nil {
+                    accuracyDetailCard
+                }
+                if let drift = driftStats {
+                    driftScatterCard(drift)
+                }
+                if sky.trend.count >= 2 {
+                    cn0TrendCard
+                }
+                cn0BarsCard
+                rawNmeaDisclosure
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(TVTheme.groupedBg)
     }
 
     // MARK: - Fix Quality (SPS / SBAS / 3D) + TTFF + Baseline + Wake Control

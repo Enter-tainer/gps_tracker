@@ -104,125 +104,32 @@ enum TrackCodec {
     }
 
     static func decodeGpz(_ data: Data) -> [GpsPoint] {
-        var points: [GpsPoint] = []
-        var offset = 0
-        var prevV1: GpsPoint?
-        var prevV2: GpsPoint?
-        var version: Int = 0
-
-        func readVarintS32() -> Int32? {
-            var unsignedVal: UInt32 = 0
-            var shift: UInt32 = 0
-            for _ in 0..<5 {
-                guard offset < data.count else { return nil }
-                let byte = data[data.startIndex + offset]
-                offset += 1
-                unsignedVal |= UInt32(byte & 0x7F) << shift
-                shift += 7
-                if (byte & 0x80) == 0 {
-                    let zigzag = (unsignedVal >> 1) ^ (0 &- (unsignedVal & 1))
-                    return Int32(bitPattern: zigzag)
-                }
-            }
-            return nil
-        }
-
-        while offset < data.count {
-            let start = offset
-            let header = data[data.startIndex + offset]
-            offset += 1
-
-            if header == 0xFF {
-                guard offset + 16 <= data.count else { break }
-                let pt = GpsPoint(
-                    timestamp: data.readUInt32LE(at: offset),
-                    lat1e7: data.readInt32LE(at: offset + 4) &* 100,
-                    lon1e7: data.readInt32LE(at: offset + 8) &* 100,
-                    alt1e1: data.readInt32LE(at: offset + 12)
-                )
-                offset += 16
-                version = 1
-                prevV1 = pt
-                points.append(pt)
-            } else if header == 0xFE {
-                guard offset + 16 <= data.count else { break }
-                let pt = GpsPoint(
-                    timestamp: data.readUInt32LE(at: offset),
-                    lat1e7: data.readInt32LE(at: offset + 4),
-                    lon1e7: data.readInt32LE(at: offset + 8),
-                    alt1e1: data.readInt32LE(at: offset + 12)
-                )
-                offset += 16
-                version = 2
-                prevV2 = pt
-                points.append(pt)
-            } else if (header & 0xF0) == 0x00, version == 1, var cur = prevV1 {
-                let flags = header & 0x0F
-                var ok = true
-                if (flags & 0x08) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp &+ UInt32(bitPattern: d), lat1e7: cur.lat1e7, lon1e7: cur.lon1e7, alt1e1: cur.alt1e1) } else { ok = false }
-                }
-                if ok && (flags & 0x04) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp, lat1e7: cur.lat1e7 &+ (d &* 100), lon1e7: cur.lon1e7, alt1e1: cur.alt1e1) } else { ok = false }
-                }
-                if ok && (flags & 0x02) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp, lat1e7: cur.lat1e7, lon1e7: cur.lon1e7 &+ (d &* 100), alt1e1: cur.alt1e1) } else { ok = false }
-                }
-                if ok && (flags & 0x01) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp, lat1e7: cur.lat1e7, lon1e7: cur.lon1e7, alt1e1: cur.alt1e1 &+ d) } else { ok = false }
-                }
-                if !ok { break }
-                prevV1 = cur
-                points.append(cur)
-            } else if (header & 0xF0) == 0x10, version == 2, var cur = prevV2 {
-                let flags = header & 0x0F
-                var ok = true
-                if (flags & 0x08) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp &+ UInt32(bitPattern: d), lat1e7: cur.lat1e7, lon1e7: cur.lon1e7, alt1e1: cur.alt1e1) } else { ok = false }
-                }
-                if ok && (flags & 0x04) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp, lat1e7: cur.lat1e7 &+ d, lon1e7: cur.lon1e7, alt1e1: cur.alt1e1) } else { ok = false }
-                }
-                if ok && (flags & 0x02) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp, lat1e7: cur.lat1e7, lon1e7: cur.lon1e7 &+ d, alt1e1: cur.alt1e1) } else { ok = false }
-                }
-                if ok && (flags & 0x01) != 0 {
-                    if let d = readVarintS32() { cur = GpsPoint(timestamp: cur.timestamp, lat1e7: cur.lat1e7, lon1e7: cur.lon1e7, alt1e1: cur.alt1e1 &+ d) } else { ok = false }
-                }
-                if !ok { break }
-                prevV2 = cur
-                points.append(cur)
-            } else {
-                offset = start + 1
-            }
-        }
-        return points
+        (try? RustEtlBridge.decodeGpz(data)) ?? []
     }
 
     static func computeStats(_ points: [GpsPoint]) -> TrackStats {
-        guard let first = points.first, let last = points.last else {
+        guard !points.isEmpty else {
             return TrackStats(pointCount: 0, distanceMeters: 0, durationSeconds: 0, elevationGainMeters: 0, startTimestamp: nil, endTimestamp: nil)
         }
-        var dist = 0.0
-        var elevGain = 0.0
-        for i in 1..<points.count {
-            let a = points[i - 1]
-            let b = points[i]
-            let seg = haversineMeters(lat1: a.latitude, lon1: a.longitude, lat2: b.latitude, lon2: b.longitude)
-            if seg < 50_000 {
-                dist += seg
-            }
-            let dAlt = b.altitudeM - a.altitudeM
-            if dAlt > 0.5 && dAlt < 500 {
-                elevGain += dAlt
-            }
+        if let summary = try? RustEtlBridge.computeSummary(points) {
+            return TrackStats(
+                pointCount: summary.pointCount,
+                distanceMeters: summary.distanceM,
+                durationSeconds: UInt32(max(0, summary.durationS)),
+                elevationGainMeters: summary.elevGainM,
+                startTimestamp: UInt32(max(0, summary.startTime)),
+                endTimestamp: UInt32(max(0, summary.endTime))
+            )
+        }
+        guard let first = points.first, let last = points.last else {
+            return TrackStats(pointCount: 0, distanceMeters: 0, durationSeconds: 0, elevationGainMeters: 0, startTimestamp: nil, endTimestamp: nil)
         }
         let duration = last.timestamp >= first.timestamp ? (last.timestamp - first.timestamp) : 0
         return TrackStats(
             pointCount: points.count,
-            distanceMeters: dist,
+            distanceMeters: 0,
             durationSeconds: duration,
-            elevationGainMeters: elevGain,
+            elevationGainMeters: 0,
             startTimestamp: first.timestamp,
             endTimestamp: last.timestamp
         )

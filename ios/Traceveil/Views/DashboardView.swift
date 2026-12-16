@@ -3,52 +3,64 @@ import SwiftUI
 struct DashboardView: View {
     @EnvironmentObject private var ble: BleManager
     @Binding var showDevicePicker: Bool
+    var embeddedInHub: Bool = false
 
     @State private var busyAction: String?
     @State private var actionFeedback: String?
     @State private var showLiveMap = false
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    if let dl = ble.activeDownloadProgress {
-                        TransferProgressBanner(progress: dl) {
-                            Task { await ble.abortDownload() }
+        if embeddedInHub {
+            dashboardScrollContent
+                .sheet(isPresented: $showLiveMap) {
+                    LiveTrackerMapSheet()
+                }
+        } else {
+            NavigationStack {
+                dashboardScrollContent
+                    .navigationTitle("Traceveil")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ConnectionPillButton(phase: ble.phase) {
+                                showDevicePicker = true
+                            }
                         }
                     }
-                    if let up = ble.activeUploadProgress {
-                        TransferProgressBanner(progress: up)
+                    .sheet(isPresented: $showLiveMap) {
+                        LiveTrackerMapSheet()
                     }
-
-                    if !ble.phase.isConnected {
-                        disconnectedHero
-                    } else {
-                        connectedHeroCard
-                        telemetryGrid
-                        coordinatesCard
-                        quickControlsCard
-                        if let hello = ble.helloInfo {
-                            capabilitiesFooter(hello)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            }
-            .background(TVTheme.groupedBg)
-            .navigationTitle("Traceveil")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    ConnectionPillButton(phase: ble.phase) {
-                        showDevicePicker = true
-                    }
-                }
-            }
-            .sheet(isPresented: $showLiveMap) {
-                LiveTrackerMapSheet()
             }
         }
+    }
+
+    private var dashboardScrollContent: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                if let dl = ble.activeDownloadProgress {
+                    TransferProgressBanner(progress: dl) {
+                        Task { await ble.abortDownload() }
+                    }
+                }
+                if let up = ble.activeUploadProgress {
+                    TransferProgressBanner(progress: up)
+                }
+
+                if !ble.phase.isConnected {
+                    disconnectedHero
+                } else {
+                    connectedHeroCard
+                    telemetryGrid
+                    coordinatesCard
+                    quickControlsCard
+                    if let hello = ble.helloInfo {
+                        capabilitiesFooter(hello)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(TVTheme.groupedBg)
     }
 
     // MARK: - Disconnected State
