@@ -9,3 +9,4 @@ crate-type = ["staticlib"]
 
 [dependencies]
 gpsl0-core = { path = "../gpsl0-core" }
+traceveil-etl = { path = "../traceveil-etl" }

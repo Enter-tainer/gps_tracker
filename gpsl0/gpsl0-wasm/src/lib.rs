@@ -261,3 +261,236 @@ pub extern "C" fn gpsl0_inspect_header(bytes_ptr: *const u8, bytes_len: u32) -> 
         Err(e) => make_error_buf(&e.to_string()),
     }
 }
+
+// MARK: - Traceveil Shared ETL Exports (`traceveil-etl`)
+
+fn make_bytes_ok(bytes: &[u8]) -> *mut u8 {
+    make_result_buf(8 + bytes.len(), |body| {
+        write_u32(body, 0, 0);
+        write_u32(body, 4, bytes.len() as u32);
+        body[8..8 + bytes.len()].copy_from_slice(bytes);
+    })
+}
+
+unsafe fn slice_i32<'a>(ptr: *const i32, len: usize) -> Result<&'a [i32], &'static str> {
+    if len == 0 {
+        Ok(&[])
+    } else if ptr.is_null() {
+        Err("null i32 pointer")
+    } else {
+        Ok(core::slice::from_raw_parts(ptr, len))
+    }
+}
+
+unsafe fn slice_u8<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], &'static str> {
+    if len == 0 {
+        Ok(&[])
+    } else if ptr.is_null() {
+        Err("null u8 pointer")
+    } else {
+        Ok(core::slice::from_raw_parts(ptr, len))
+    }
+}
+
+unsafe fn slice_u32<'a>(ptr: *const u32, len: usize) -> Result<&'a [u32], &'static str> {
+    if len == 0 {
+        Ok(&[])
+    } else if ptr.is_null() {
+        Err("null u32 pointer")
+    } else {
+        Ok(core::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tv_decode_gpz(bytes_ptr: *const u8, bytes_len: u32) -> *mut u8 {
+    let bytes = match unsafe { slice_u8(bytes_ptr, bytes_len as usize) } {
+        Ok(b) => b,
+        Err(e) => return make_error_buf(e),
+    };
+    let pts = traceveil_etl::track::decode_gpz(bytes);
+    let n = pts.len();
+    make_result_buf(8 + n * 16, |body| {
+        write_u32(body, 0, 0);
+        write_u32(body, 4, n as u32);
+        let mut off = 8;
+        for p in &pts {
+            body[off..off + 4].copy_from_slice(&(p.timestamp as i32).to_le_bytes());
+            off += 4;
+        }
+        for p in &pts {
+            body[off..off + 4].copy_from_slice(&p.lat_1e7.to_le_bytes());
+            off += 4;
+        }
+        for p in &pts {
+            body[off..off + 4].copy_from_slice(&p.lon_1e7.to_le_bytes());
+            off += 4;
+        }
+        for p in &pts {
+            body[off..off + 4].copy_from_slice(&p.alt_1e1.to_le_bytes());
+            off += 4;
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tv_encode_gpz_v2(
+    t_ptr: *const i32,
+    lat_ptr: *const i32,
+    lon_ptr: *const i32,
+    alt_ptr: *const i32,
+    n_points: u32,
+) -> *mut u8 {
+    let n = n_points as usize;
+    let (t, lat, lon, alt) = match unsafe {
+        (
+            slice_i32(t_ptr, n),
+            slice_i32(lat_ptr, n),
+            slice_i32(lon_ptr, n),
+            slice_i32(alt_ptr, n),
+        )
+    } {
+        (Ok(t), Ok(lat), Ok(lon), Ok(alt)) => (t, lat, lon, alt),
+        _ => return make_error_buf("tv_encode_gpz_v2: null input pointer"),
+    };
+    let pts = traceveil_etl::bridge::points_from_soa(t, lat, lon, alt);
+    let encoded = traceveil_etl::track::encode_gpz_v2(&pts);
+    make_bytes_ok(&encoded)
+}
+
+#[no_mangle]
+pub extern "C" fn tv_compute_summary_json(
+    t_ptr: *const i32,
+    lat_ptr: *const i32,
+    lon_ptr: *const i32,
+    alt_ptr: *const i32,
+    n_points: u32,
+) -> *mut u8 {
+    let n = n_points as usize;
+    let (t, lat, lon, alt) = match unsafe {
+        (
+            slice_i32(t_ptr, n),
+            slice_i32(lat_ptr, n),
+            slice_i32(lon_ptr, n),
+            slice_i32(alt_ptr, n),
+        )
+    } {
+        (Ok(t), Ok(lat), Ok(lon), Ok(alt)) => (t, lat, lon, alt),
+        _ => return make_error_buf("tv_compute_summary_json: null input pointer"),
+    };
+    match traceveil_etl::bridge::compute_summary_json(t, lat, lon, alt) {
+        Ok(json) => make_bytes_ok(&json),
+        Err(e) => make_error_buf(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tv_rasterize_track_fog(
+    t_ptr: *const i32,
+    lat_ptr: *const i32,
+    lon_ptr: *const i32,
+    alt_ptr: *const i32,
+    n_points: u32,
+) -> *mut u8 {
+    let n = n_points as usize;
+    let (t, lat, lon, alt) = match unsafe {
+        (
+            slice_i32(t_ptr, n),
+            slice_i32(lat_ptr, n),
+            slice_i32(lon_ptr, n),
+            slice_i32(alt_ptr, n),
+        )
+    } {
+        (Ok(t), Ok(lat), Ok(lon), Ok(alt)) => (t, lat, lon, alt),
+        _ => return make_error_buf("tv_rasterize_track_fog: null input pointer"),
+    };
+    let bin = traceveil_etl::bridge::rasterize_track_fog_bin(t, lat, lon, alt);
+    make_bytes_ok(&bin)
+}
+
+#[no_mangle]
+pub extern "C" fn tv_merge_fog_pack(
+    base_fog_ptr: *const u8,
+    base_fog_len: u32,
+    track_tiles_ptr: *const u8,
+    track_tiles_len: u32,
+    inc_visit: u32,
+) -> *mut u8 {
+    let (base, tiles) = match unsafe {
+        (
+            slice_u8(base_fog_ptr, base_fog_len as usize),
+            slice_u8(track_tiles_ptr, track_tiles_len as usize),
+        )
+    } {
+        (Ok(b), Ok(t)) => (b, t),
+        _ => return make_error_buf("tv_merge_fog_pack: null pointer"),
+    };
+    match traceveil_etl::bridge::merge_fog_pack_bin(base, tiles, inc_visit != 0) {
+        Ok(out) => make_bytes_ok(&out),
+        Err(e) => make_error_buf(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tv_classify_mvt_tile(
+    mvt_ptr: *const u8,
+    mvt_len: u32,
+    keys_ptr: *const u32,
+    keys_len: u32,
+) -> *mut u8 {
+    let (mvt, keys) = match unsafe {
+        (
+            slice_u8(mvt_ptr, mvt_len as usize),
+            slice_u32(keys_ptr, keys_len as usize),
+        )
+    } {
+        (Ok(m), Ok(k)) => (m, k),
+        _ => return make_error_buf("tv_classify_mvt_tile: null pointer"),
+    };
+    let bin = traceveil_etl::bridge::classify_mvt_tile_bin(mvt, keys);
+    make_bytes_ok(&bin)
+}
+
+#[no_mangle]
+pub extern "C" fn tv_classify_track_regions_json(
+    req_ptr: *const u8,
+    req_len: u32,
+    track_tiles_ptr: *const u8,
+    track_tiles_len: u32,
+) -> *mut u8 {
+    let (req, tiles) = match unsafe {
+        (
+            slice_u8(req_ptr, req_len as usize),
+            slice_u8(track_tiles_ptr, track_tiles_len as usize),
+        )
+    } {
+        (Ok(r), Ok(t)) => (r, t),
+        _ => return make_error_buf("tv_classify_track_regions_json: null pointer"),
+    };
+    match traceveil_etl::bridge::classify_track_regions_json(req, tiles) {
+        Ok(out) => make_bytes_ok(&out),
+        Err(e) => make_error_buf(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tv_rebuild_visited_regions_json(
+    req_ptr: *const u8,
+    req_len: u32,
+    fog_ptr: *const u8,
+    fog_len: u32,
+) -> *mut u8 {
+    let (req, fog) = match unsafe {
+        (
+            slice_u8(req_ptr, req_len as usize),
+            slice_u8(fog_ptr, fog_len as usize),
+        )
+    } {
+        (Ok(r), Ok(f)) => (r, f),
+        _ => return make_error_buf("tv_rebuild_visited_regions_json: null pointer"),
+    };
+    match traceveil_etl::bridge::rebuild_visited_regions_json(req, fog) {
+        Ok(out) => make_bytes_ok(&out),
+        Err(e) => make_error_buf(&e),
+    }
+}
