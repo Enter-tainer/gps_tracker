@@ -7,7 +7,6 @@ struct DeviceHubView: View {
     enum SubTab: String, CaseIterable {
         case overview = "概览"
         case signal = "GNSS 信号"
-        case agnss = "A-GNSS"
     }
 
     @State private var subTab: SubTab = .overview
@@ -25,17 +24,14 @@ struct DeviceHubView: View {
                 .padding(.vertical, 10)
                 .background(TVTheme.groupedBg)
 
-                switch subTab {
-                case .overview:
+                if subTab == .overview {
                     DashboardView(showDevicePicker: $showDevicePicker, embeddedInHub: true)
-                case .signal:
+                } else {
                     GnssSignalView(sky: ble.skyModel, showDevicePicker: $showDevicePicker, embeddedInHub: true)
-                case .agnss:
-                    DeviceAgnssPanelView()
                 }
             }
             .background(TVTheme.groupedBg)
-            .navigationTitle(navigationTitle)
+            .navigationTitle(subTab == .overview ? "追踪器" : "GNSS 信号")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     ConnectionPillButton(phase: ble.phase) {
@@ -45,19 +41,11 @@ struct DeviceHubView: View {
             }
         }
     }
-
-    private var navigationTitle: String {
-        switch subTab {
-        case .overview: return "追踪器"
-        case .signal: return "GNSS 信号"
-        case .agnss: return "A-GNSS 星历"
-        }
-    }
 }
 
-// MARK: - Device A-GNSS (EPO) Panel
+// MARK: - Device A-GNSS (EPO) Card (Embedded at Bottom of Overview)
 
-struct DeviceAgnssPanelView: View {
+struct DeviceAgnssCard: View {
     @EnvironmentObject private var ble: BleManager
 
     @State private var selectedProfile: EpoProfile = .threeDay
@@ -70,32 +58,6 @@ struct DeviceAgnssPanelView: View {
     private let locationHelper = PhoneLocationHelper()
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                if let up = ble.activeUploadProgress {
-                    TransferProgressBanner(progress: up)
-                }
-
-                agnssCard
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-        .background(TVTheme.groupedBg)
-        .onAppear {
-            cachedEpo = EpoCacheManager.shared.loadCached()
-            if ble.phase.isConnected {
-                refreshAgnssStatus()
-            }
-        }
-        .onChange(of: ble.phase) { _, newPhase in
-            if newPhase.isConnected {
-                refreshAgnssStatus()
-            }
-        }
-    }
-
-    private var agnssCard: some View {
         TVCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -113,7 +75,6 @@ struct DeviceAgnssPanelView: View {
                     }
                 }
 
-                // Offline cache status
                 HStack(spacing: 10) {
                     Image(systemName: cachedEpo != nil ? "checkmark.icloud.fill" : "icloud.slash")
                         .foregroundStyle(cachedEpo != nil ? TVTheme.emerald : .secondary)
@@ -202,6 +163,17 @@ struct DeviceAgnssPanelView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+        }
+        .onAppear {
+            cachedEpo = EpoCacheManager.shared.loadCached()
+            if ble.phase.isConnected {
+                refreshAgnssStatus()
+            }
+        }
+        .onChange(of: ble.phase) { _, newPhase in
+            if newPhase.isConnected {
+                refreshAgnssStatus()
             }
         }
     }
