@@ -34,6 +34,7 @@ type SdVolumeManager = VolumeManager<SdCard<SdSpiDevice, Delay>, GpsTimeSource, 
 
 static GPSL0_ENCODER: ConstStaticCell<StreamingEncoderV3> =
     ConstStaticCell::new(StreamingEncoderV3::new_unconfigured());
+static COMPACT_READ_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
 static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
 static TODAY_YMD_PACKED: AtomicU32 = AtomicU32::new(0);
 static COMPACT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -313,7 +314,7 @@ pub async fn open_file(path: &[u8]) -> Option<u32> {
     logger.open_transfer_file(path)
 }
 
-pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
+pub async fn open_file_compressed(path: &[u8]) -> Option<(u32, bool)> {
     if path.is_empty() || path.len() >= MAX_PATH_LENGTH {
         return None;
     }
@@ -373,7 +374,7 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
                                 .iter()
                                 .position(|&b| b == 0)
                                 .unwrap_or(sib_cpath.len());
-                            return logger.open_transfer_file(&sib_cpath[..len]);
+                            return logger.open_transfer_file(&sib_cpath[..len]).map(|sz| (sz, true));
                         }
                     }
                 }
@@ -411,7 +412,7 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
                             src_size,
                             expected_out
                         );
-                        return Some(expected_out);
+                        return Some((expected_out, true));
                     }
                     let _ = logger.volume_mgr.close_file(file);
                 }
@@ -419,7 +420,7 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
         }
 
         if !should_compact_on_demand(is_gpz, crate::battery::is_low_battery(), src_size, None) {
-            return logger.open_transfer_file(path);
+            return logger.open_transfer_file(path).map(|sz| (sz, false));
         }
 
         if logger.compacting_ymd.is_some() {
@@ -467,18 +468,18 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<u32> {
                     });
                     logger.transfer.open_file = Some(file);
                     logger.transfer.open_ymd = ymd_opt;
-                    return Some(out_size);
+                    return Some((out_size, true));
                 }
                 let _ = logger.volume_mgr.close_file(file);
             }
-            logger.open_transfer_file(path)
+            logger.open_transfer_file(path).map(|sz| (sz, false))
         }
         Err(e) => {
             defmt::warn!(
                 "SD on-demand GPSL0 failed ({:?}), falling back to raw GPZ",
                 defmt::Debug2Format(&e)
             );
-            open_file(path).await
+            open_file(path).await.map(|sz| (sz, false))
         }
     }
 }
@@ -1796,10 +1797,12 @@ impl CompactFs for SdCompactFs {
         let _ = logger.volume_mgr.delete_file_in_dir(tmp_dir, tmp_out_name);
         logger.close_dir_if_needed(tmp_dir, tmp_is_root);
 
-        if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
-            if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
-                let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
-                logger.close_dir_if_needed(pay_dir, pay_is_root);
+        if !tmp_pay_cstr.is_empty() {
+            if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
+                if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
+                    let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+                    logger.close_dir_if_needed(pay_dir, pay_is_root);
+                }
             }
         }
         Ok(())
@@ -1819,6 +1822,20 @@ impl CompactFs for SdCompactFs {
         }
         let _ = logger.flush_cache();
         logger.close_current_file();
+
+        if tmp_out_cstr == dst_tmp_cstr {
+            if !tmp_pay_cstr.is_empty() {
+                if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
+                    if let Ok((pay_dir, pay_is_root)) =
+                        logger.open_dir_from_path(pay_dir_path.as_bytes())
+                    {
+                        let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+                        logger.close_dir_if_needed(pay_dir, pay_is_root);
+                    }
+                }
+            }
+            return Ok(());
+        }
 
         let (tmp_out_dir_path, tmp_out_name) = split_cstr_dir_and_name(tmp_out_cstr)?;
         let (dst_dir_path, dst_name) = split_cstr_dir_and_name(dst_tmp_cstr)?;
@@ -1897,10 +1914,12 @@ impl CompactFs for SdCompactFs {
         let _ = logger.volume_mgr.delete_file_in_dir(tmp_dir, tmp_out_name);
         logger.close_dir_if_needed(tmp_dir, tmp_is_root);
 
-        if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
-            if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
-                let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
-                logger.close_dir_if_needed(pay_dir, pay_is_root);
+        if !tmp_pay_cstr.is_empty() {
+            if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
+                if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
+                    let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+                    logger.close_dir_if_needed(pay_dir, pay_is_root);
+                }
             }
         }
         Ok(())
@@ -1924,6 +1943,7 @@ impl CompactFs for SdCompactFs {
 async fn run_on_demand_job(
     req: OnDemandReq,
     encoder: &mut StreamingEncoderV3,
+    read_buf: &mut [u8; 4096],
     stage_buf: &mut [u8; 4096],
 ) {
     let t0 = Instant::now();
@@ -1931,6 +1951,7 @@ async fn run_on_demand_job(
     let res = compact_gpz_snapshot_to_tmp(
         &mut fs,
         encoder,
+        read_buf,
         stage_buf,
         &req.src_cpath[..req.src_cpath_len + 1],
         COMP_DL_TMP,
@@ -1982,6 +2003,7 @@ async fn run_on_demand_job(
 #[embassy_executor::task]
 pub async fn compaction_task() {
     let encoder = GPSL0_ENCODER.take();
+    let read_buf = COMPACT_READ_BUF.take();
     let stage_buf = COMPACT_STAGE_BUF.take();
     let mut fs = SdCompactFs { on_demand: false };
     let mut failed_after_ymd: Option<(u16, u8, u8)> = None;
@@ -1990,7 +2012,7 @@ pub async fn compaction_task() {
     loop {
         match select(ON_DEMAND_REQ.wait(), COMPACT_SIGNAL.wait()).await {
             Either::First(req) => {
-                run_on_demand_job(req, encoder, stage_buf).await;
+                run_on_demand_job(req, encoder, read_buf, stage_buf).await;
                 continue;
             }
             Either::Second(()) => {}
@@ -1998,7 +2020,7 @@ pub async fn compaction_task() {
 
         loop {
             if let Some(req) = ON_DEMAND_REQ.try_take() {
-                run_on_demand_job(req, encoder, stage_buf).await;
+                run_on_demand_job(req, encoder, read_buf, stage_buf).await;
                 continue;
             }
 
@@ -2049,7 +2071,7 @@ pub async fn compaction_task() {
 
             defmt::info!("Compacting SD {:04}-{:02}-{:02}.gpz -> .gl0", y, m, d);
             let t0 = Instant::now();
-            let res = compact_gpz_file_with_ext(&mut fs, encoder, stage_buf, y, m, d, b"gl0").await;
+            let res = compact_gpz_file_with_ext(&mut fs, encoder, read_buf, stage_buf, y, m, d, b"gl0").await;
             let elapsed_ms = t0.elapsed().as_millis();
 
             {
@@ -2082,7 +2104,7 @@ pub async fn compaction_task() {
                     defmt::debug!("SD GPSL0 compaction aborted/preempted; will retry later");
                     match select(ON_DEMAND_REQ.wait(), Timer::after_secs(5)).await {
                         Either::First(req) => {
-                            run_on_demand_job(req, encoder, stage_buf).await;
+                            run_on_demand_job(req, encoder, read_buf, stage_buf).await;
                         }
                         Either::Second(()) => {}
                     }

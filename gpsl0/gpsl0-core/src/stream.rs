@@ -219,6 +219,22 @@ impl Default for StreamV3Options {
 }
 
 impl StreamV3Options {
+    /// Frozen GPSL0 v3 options for GPZ v1 tracks (`1e-5 deg` coordinates, `0.1 m` altitude
+    /// rounded to `1 m`). Avoids a full-file `QuantumScanner` pre-pass on MCUs.
+    #[inline]
+    pub const fn for_gpz_v1() -> Self {
+        Self {
+            coord_quantum: 100,
+            coord_exact: true,
+            alt_quantum: 10,
+            alt_exact: false,
+            block_points: 32768,
+            sync_blocks: 0,
+            coord_mode: CoordMode::TnClamped,
+            alt_mode: AltMode::D1,
+        }
+    }
+
     #[inline]
     pub fn from_scan(scan: &QuantumScanner) -> Self {
         Self {
@@ -409,11 +425,14 @@ fn quantize_coord_scalar(val: i32, q: u32, exact: bool) -> Result<i32, &'static 
         return Ok(val);
     }
     if exact {
-        let qq = q as i64;
-        if (val as i64) % qq != 0 {
+        // `validate()` enforces `1 <= q <= 10_000_000`, so `q` always fits in `i32`
+        // (uses 32-bit hardware `SDIV` on Cortex-M4 instead of 64-bit `__aeabi_ldivmod`).
+        let qq = q as i32;
+        let quot = val / qq;
+        if val - quot * qq != 0 {
             return Err("coordinate value is not a multiple of coord_quantum");
         }
-        Ok(((val as i64) / qq) as i32)
+        Ok(quot)
     } else {
         Ok(round_div_half_up_pos(val, q))
     }
@@ -425,11 +444,12 @@ fn quantize_alt_scalar(val: i32, q: u32, exact: bool) -> Result<i32, &'static st
         return Ok(val);
     }
     if exact {
-        let qq = q as i64;
-        if (val as i64) % qq != 0 {
+        let qq = q as i32;
+        let quot = val / qq;
+        if val - quot * qq != 0 {
             return Err("altitude value is not a multiple of alt_quantum");
         }
-        Ok(((val as i64) / qq) as i32)
+        Ok(quot)
     } else {
         Ok(round_div_half_up_pos(val, q))
     }
@@ -592,19 +612,19 @@ fn encode_residual_stream<S: ByteSink>(
 ) -> Result<(), StreamError<S::Error>> {
     if e == 0 {
         if !force_nonzero {
-            rc.encode_bit_packed(sink, cells, zero_idx, 0, zero_kind)?;
+            rc.encode_bit_packed_v3(sink, cells, zero_idx, 0, zero_kind)?;
         }
         return Ok(());
     }
     if !force_nonzero {
-        rc.encode_bit_packed(sink, cells, zero_idx, 1, zero_kind)?;
+        rc.encode_bit_packed_v3(sink, cells, zero_idx, 1, zero_kind)?;
     }
 
     let u = e.unsigned_abs();
     let m = (31 - u.leading_zeros()) as usize;
     if m >= UNARY_SLOTS {
         for t in 0..UNARY_SLOTS {
-            rc.encode_bit_packed(sink, cells, mag_base + t, 1, SlotKind::MagSign)?;
+            rc.encode_bit_packed_v3(sink, cells, mag_base + t, 1, SlotKind::MagSign)?;
         }
         for k in (0..32).rev() {
             rc.encode_direct(sink, ((u >> k) & 1) as u8)
@@ -612,13 +632,13 @@ fn encode_residual_stream<S: ByteSink>(
         }
     } else {
         for t in 0..m {
-            rc.encode_bit_packed(sink, cells, mag_base + t, 1, SlotKind::MagSign)?;
+            rc.encode_bit_packed_v3(sink, cells, mag_base + t, 1, SlotKind::MagSign)?;
         }
-        rc.encode_bit_packed(sink, cells, mag_base + m, 0, SlotKind::MagSign)?;
+        rc.encode_bit_packed_v3(sink, cells, mag_base + m, 0, SlotKind::MagSign)?;
 
         if m == 1 {
             let bit = (u & 1) as u8;
-            rc.encode_bit_packed(sink, cells, mag_base + M1_SLOT, bit, SlotKind::MagSign)?;
+            rc.encode_bit_packed_v3(sink, cells, mag_base + M1_SLOT, bit, SlotKind::MagSign)?;
         } else {
             let mut prefix = 0usize;
             for step in 0..m {
@@ -626,10 +646,10 @@ fn encode_residual_stream<S: ByteSink>(
                 let bit = ((u >> k) & 1) as u8;
                 if step < TREE_BITS {
                     let node = TREE_BASE + ((1usize << step) - 1) + prefix;
-                    rc.encode_bit_packed(sink, cells, mag_base + node, bit, SlotKind::MagSign)?;
+                    rc.encode_bit_packed_v3(sink, cells, mag_base + node, bit, SlotKind::MagSign)?;
                     prefix = (prefix << 1) | (bit as usize);
                 } else {
-                    rc.encode_bit_packed(
+                    rc.encode_bit_packed_v3(
                         sink,
                         cells,
                         mag_base + FLAT_BASE + (step - TREE_BITS),
@@ -654,7 +674,7 @@ fn encode_residual_stream<S: ByteSink>(
         last_nz_is1,
         zero_gap,
     );
-    rc.encode_bit_packed(sink, cells, sign_slot, sign_bit, SlotKind::MagSign)?;
+    rc.encode_bit_packed_v3(sink, cells, sign_slot, sign_bit, SlotKind::MagSign)?;
     Ok(())
 }
 
@@ -761,13 +781,44 @@ impl StreamCoreV3 {
         if !self.configured {
             return Err(StreamError::InvalidInput("encoder must be reset before use"));
         }
-        let layout = layout_for(opts.coord_quantum);
         let lat_q = quantize_coord_scalar(lat, opts.coord_quantum, opts.coord_exact)
             .map_err(StreamError::InvalidInput)?;
         let lon_q = quantize_coord_scalar(lon, opts.coord_quantum, opts.coord_exact)
             .map_err(StreamError::InvalidInput)?;
         let alt_q = quantize_alt_scalar(alt, opts.alt_quantum, opts.alt_exact)
             .map_err(StreamError::InvalidInput)?;
+        self.push_point_quantized_inner(cells, opts, t, lat_q, lon_q, alt_q, sink)
+    }
+
+    fn push_point_quantized<S: ByteSink>(
+        &mut self,
+        cells: &mut [u16],
+        t: i32,
+        lat_q: i32,
+        lon_q: i32,
+        alt_q: i32,
+        sink: &mut S,
+    ) -> Result<Option<Gpsl0BlockEntry>, StreamError<S::Error>> {
+        let Some(opts) = self.opts else {
+            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+        };
+        if !self.configured {
+            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+        }
+        self.push_point_quantized_inner(cells, opts, t, lat_q, lon_q, alt_q, sink)
+    }
+
+    fn push_point_quantized_inner<S: ByteSink>(
+        &mut self,
+        cells: &mut [u16],
+        opts: StreamV3Options,
+        t: i32,
+        lat_q: i32,
+        lon_q: i32,
+        alt_q: i32,
+        sink: &mut S,
+    ) -> Result<Option<Gpsl0BlockEntry>, StreamError<S::Error>> {
+        let layout = layout_for(opts.coord_quantum);
 
         if self.block_pos == 0 {
             let sync = self.block_idx == 0
@@ -976,6 +1027,21 @@ impl StreamingEncoderV3 {
             .push_point(&mut self.cells, t, lat, lon, alt, sink)
     }
 
+    /// Push one pre-quantized GPS sample `(t, lat_q, lon_q, alt_q)` directly, skipping
+    /// per-point quantization division when the caller already holds quantized integers
+    /// (e.g. GPZ v1 `1e-5 deg` coordinates with `coord_quantum = 100`).
+    pub fn push_point_quantized<S: ByteSink>(
+        &mut self,
+        t: i32,
+        lat_q: i32,
+        lon_q: i32,
+        alt_q: i32,
+        sink: &mut S,
+    ) -> Result<Option<Gpsl0BlockEntry>, StreamError<S::Error>> {
+        self.core
+            .push_point_quantized(&mut self.cells, t, lat_q, lon_q, alt_q, sink)
+    }
+
     /// Flush the final partial block (if any points were pushed since the last block boundary).
     pub fn finish<S: ByteSink>(
         &mut self,
@@ -1047,7 +1113,7 @@ fn encode_point_step<S: ByteSink>(
 
     let az3 = u8::from(e_lat == 0 && e_lon == 0 && e_alt == 0);
     let az_slot = layout.all_zero_base + (run_bucket4(state.zero_run) * 2 + stationary) * 2 + dchg;
-    rc.encode_bit_packed(sink, cells, az_slot, az3, SlotKind::SlowZero)?;
+    rc.encode_bit_packed_v3(sink, cells, az_slot, az3, SlotKind::SlowZero)?;
 
     if az3 == 1 {
         state.zero_run = state.zero_run.saturating_add(1);

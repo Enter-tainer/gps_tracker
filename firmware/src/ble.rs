@@ -784,12 +784,18 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
                 }
                 return;
             }
-            let opened_size = if req.prefer_compressed {
+            // Switch BLE to ConnProfile::Fast *before* opening / on-demand compressing
+            // so connection-parameter negotiation overlaps with compression for free.
+            set_bulk_down_active(true);
+            let opened = if req.prefer_compressed {
                 crate::storage::open_file_compressed(req.path).await
             } else {
-                crate::storage::open_file(req.path).await
+                crate::storage::open_file(req.path)
+                    .await
+                    .map(|sz| (sz, false))
             };
-            let Some(total_size) = opened_size else {
+            let Some((total_size, is_compressed)) = opened else {
+                set_bulk_down_active(false);
                 if let Some(n) = encode_err_frame(
                     CH_BULK_DOWN,
                     FLAG_RESP,
@@ -805,7 +811,7 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
 
             let mut rsp = [0u8; 5];
             rsp[0..4].copy_from_slice(&total_size.to_le_bytes());
-            rsp[4] = if req.prefer_compressed {
+            rsp[4] = if is_compressed {
                 DOWN_FLAG_PREFER_COMPRESSED
             } else {
                 0
@@ -822,7 +828,6 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
                 cell.borrow_mut()
                     .start(hdr.seq, req.start_offset, total_size, req.initial_credit);
             });
-            set_bulk_down_active(true);
             DOWN_WAKE.signal(());
         }
         DOWN_CREDIT => {

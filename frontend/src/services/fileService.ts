@@ -1,4 +1,5 @@
 ﻿import type { Logger } from "../hooks/useLogger";
+import { DOWN_FLAG_PREFER_COMPRESSED } from "./bleMux";
 import { createGpsDecoder } from "./gpsDecoder";
 import { decodeGpsl0ToPoints, initGpsl0Wasm, isGpsl0Buffer } from "./gpsl0/index";
 import { createGpxConverter } from "./gpxConverter";
@@ -59,11 +60,19 @@ export function createFileService(
     const result = await bleService.downloadFileStream(filePath, {
       preferCompressed,
       startOffset: 0,
-      onMeta: (totalSize) => {
+      onMeta: (totalSize, actualFlags) => {
+        const isCompressed = (actualFlags & DOWN_FLAG_PREFER_COMPRESSED) !== 0;
         if (expectedSize !== null && totalSize !== expectedSize) {
-          logger.log(
-            `Opened size (${totalSize} B) differs from listed size (${expectedSize} B); using opened size.`
-          );
+          if (isCompressed && totalSize < expectedSize) {
+            const ratio = expectedSize / Math.max(1, totalSize);
+            logger.log(
+              `GPSL0 compressed on device: ${expectedSize} B -> ${totalSize} B (${ratio.toFixed(1)}x).`
+            );
+          } else {
+            logger.log(
+              `Opened size (${totalSize} B) differs from listed size (${expectedSize} B); using opened size.`
+            );
+          }
         }
         logger.log(`File opened: ${filePath}, Effective Size: ${totalSize} bytes.`);
       },
