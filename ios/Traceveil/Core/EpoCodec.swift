@@ -571,6 +571,24 @@ final class PhoneLocationHelper: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    /// Fetch a location fix ONLY if already authorized — never triggers a permission prompt.
+    func requestSilentOneShot(timeout: TimeInterval = 2.0) async -> CLLocation? {
+        if let cached = manager.location, abs(cached.timestamp.timeIntervalSinceNow) < 300 {
+            return cached
+        }
+        let status = manager.authorizationStatus
+        guard status == .authorizedWhenInUse || status == .authorizedAlways else {
+            return nil
+        }
+        return await withCheckedContinuation { cont in
+            self.continuation = cont
+            manager.requestLocation()
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                self?.finish(with: nil)
+            }
+        }
+    }
+
     private func finish(with loc: CLLocation?) {
         guard let cont = continuation else { return }
         continuation = nil

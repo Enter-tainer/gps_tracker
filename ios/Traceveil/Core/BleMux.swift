@@ -260,7 +260,7 @@ enum AgnssStateKind: UInt8, Sendable {
     }
 }
 
-struct AgnssInfo: Sendable {
+struct AgnssInfo: Sendable, Equatable {
     let version: UInt8
     let protocolId: UInt8
     let state: AgnssStateKind
@@ -271,9 +271,120 @@ struct AgnssInfo: Sendable {
     let verifiedGlonass: UInt16
     let verifiedGalileo: UInt16
     let verifiedBds: UInt16
+    /// Start of LC76G `$PAIR470` Flash EPO validity window (Unix UTC seconds, 0 = unknown / v1 firmware).
+    let startUtc: UInt32
+    /// End of LC76G `$PAIR470` Flash EPO validity window (Unix UTC seconds, 0 = unknown / v1 firmware).
+    let expiresUtc: UInt32
+
+    enum ValidityStatus: Equatable, Sendable {
+        case injecting
+        case failed
+        case empty
+        case expired
+        case expiringSoon(TimeInterval)
+        case valid(TimeInterval)
+        case verifiedNoTimestamp
+    }
 
     var protocolName: String {
         protocolId == 1 ? "LC76G Flash EPO" : "CASIC"
+    }
+
+    var totalVerifiedSets: Int {
+        Int(verifiedGps) + Int(verifiedGlonass) + Int(verifiedGalileo) + Int(verifiedBds)
+    }
+
+    var hasVerifiedSets: Bool {
+        totalVerifiedSets > 0
+    }
+
+    var startDate: Date? {
+        startUtc > 0 ? Date(timeIntervalSince1970: TimeInterval(startUtc)) : nil
+    }
+
+    var expiresDate: Date? {
+        expiresUtc > 0 ? Date(timeIntervalSince1970: TimeInterval(expiresUtc)) : nil
+    }
+
+    func remainingSeconds(now: Date = Date()) -> TimeInterval? {
+        expiresDate.map { $0.timeIntervalSince(now) }
+    }
+
+    func validityStatus(now: Date = Date(), soonThresholdSeconds: TimeInterval = 24 * 3600) -> ValidityStatus {
+        if state == .uploading || state == .injecting {
+            return .injecting
+        }
+        if state == .failed && !hasVerifiedSets {
+            return .failed
+        }
+        guard hasVerifiedSets else {
+            return .empty
+        }
+        if let rem = remainingSeconds(now: now) {
+            if rem <= 0 {
+                return .expired
+            }
+            if rem < soonThresholdSeconds {
+                return .expiringSoon(rem)
+            }
+            return .valid(rem)
+        }
+        return .verifiedNoTimestamp
+    }
+
+    func needsAutoRenew(now: Date = Date(), thresholdSeconds: TimeInterval = 24 * 3600) -> Bool {
+        switch validityStatus(now: now, soonThresholdSeconds: thresholdSeconds) {
+        case .empty, .expired, .expiringSoon:
+            return true
+        case .injecting, .failed, .valid, .verifiedNoTimestamp:
+            return false
+        }
+    }
+
+    func headlineSummary(now: Date = Date()) -> String {
+        switch validityStatus(now: now) {
+        case .injecting:
+            if totalRecords > 0 {
+                return "正在写入模块 (\(sentRecords)/\(totalRecords))"
+            }
+            return "正在写入星历…"
+        case .failed:
+            return "星历写入失败 (错误码 \(lastError))"
+        case .empty:
+            return "未注入星历"
+        case .expired:
+            return "星历已过期"
+        case .expiringSoon(let rem):
+            return "即将过期 · 剩余 \(Self.formatRemainingDuration(rem))"
+        case .valid(let rem):
+            return "星历有效 · 剩余 \(Self.formatRemainingDuration(rem))"
+        case .verifiedNoTimestamp:
+            return "星历已生效（旧版固件无到期时间）"
+        }
+    }
+
+    static func formatRemainingDuration(_ seconds: TimeInterval) -> String {
+        let totalMinutes = max(0, Int(seconds / 60))
+        let days = totalMinutes / (24 * 60)
+        let hours = (totalMinutes % (24 * 60)) / 60
+        let minutes = totalMinutes % 60
+        if days > 0 {
+            return hours > 0 ? "\(days) 天 \(hours) 小时" : "\(days) 天"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours) 小时 \(minutes) 分" : "\(hours) 小时"
+        }
+        if minutes > 0 {
+            return "\(minutes) 分钟"
+        }
+        return "< 1 分钟"
+    }
+
+    static func formatExpiryDate(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "MM/dd HH:mm"
+        df.timeZone = .current
+        return df.string(from: date)
     }
 }
 
@@ -509,6 +620,8 @@ enum BleMuxCodec {
         guard payload.count >= 16 else {
             throw BleMuxError.malformedFrame("AGNSS info length \(payload.count)")
         }
+        let startUtc: UInt32 = payload.count >= 24 ? payload.readUInt32LE(at: 16) : 0
+        let expiresUtc: UInt32 = payload.count >= 24 ? payload.readUInt32LE(at: 20) : 0
         return AgnssInfo(
             version: payload[payload.startIndex],
             protocolId: payload[payload.startIndex + 1],
@@ -519,7 +632,9 @@ enum BleMuxCodec {
             verifiedGps: payload.readUInt16LE(at: 8),
             verifiedGlonass: payload.readUInt16LE(at: 10),
             verifiedGalileo: payload.readUInt16LE(at: 12),
-            verifiedBds: payload.readUInt16LE(at: 14)
+            verifiedBds: payload.readUInt16LE(at: 14),
+            startUtc: startUtc,
+            expiresUtc: expiresUtc
         )
     }
 

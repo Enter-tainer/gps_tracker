@@ -49,6 +49,10 @@ export type AgnssInfo = {
     galileo: number;
     bds: number;
   };
+  /** Start of LC76G $PAIR470 Flash EPO validity window (Unix UTC seconds, 0 = unknown). */
+  startUtc: number;
+  /** End of LC76G $PAIR470 Flash EPO validity window (Unix UTC seconds, 0 = unknown). */
+  expiresUtc: number;
 };
 
 export type HelloInfo = {

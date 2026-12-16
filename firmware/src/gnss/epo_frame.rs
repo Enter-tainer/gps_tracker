@@ -690,6 +690,59 @@ pub fn parse_pair470(raw: &[u8]) -> Option<Pair470Status> {
     })
 }
 
+/// Convert a single `$PAIR470` status into `(start_utc, expires_utc)` Unix timestamps (seconds).
+/// Each EPO set covers 6 hours (`21600` s) starting at `(wn, tow)`.
+pub fn pair470_validity_utc(status: &Pair470Status) -> Option<(u32, u32)> {
+    const GPS_EPOCH_UNIX: u64 = 315_964_800; // 1980-01-06T00:00:00Z
+    const GPS_LEAP_SECS: u64 = 18;
+    const SECS_PER_WEEK: u64 = 604_800;
+    const SET_DURATION_SECS: u64 = 6 * 3_600;
+
+    if status.set_count == 0 || status.lwn < 2_000 {
+        return None;
+    }
+    let start_gps = GPS_EPOCH_UNIX
+        .saturating_add((status.fwn as u64).saturating_mul(SECS_PER_WEEK))
+        .saturating_add((status.ftow as u64).min(SECS_PER_WEEK));
+    let end_gps = GPS_EPOCH_UNIX
+        .saturating_add((status.lwn as u64).saturating_mul(SECS_PER_WEEK))
+        .saturating_add((status.ltow as u64).min(SECS_PER_WEEK))
+        .saturating_add(SET_DURATION_SECS);
+    let start_utc = start_gps.saturating_sub(GPS_LEAP_SECS).min(u32::MAX as u64) as u32;
+    let expires_utc = end_gps.saturating_sub(GPS_LEAP_SECS).min(u32::MAX as u64) as u32;
+    if expires_utc <= start_utc {
+        return None;
+    }
+    Some((start_utc, expires_utc))
+}
+
+/// Aggregate `(start_utc, expires_utc)` across the 4 `$PAIR470` constellation statuses
+/// `[GPS, GLONASS, GALILEO, BDS]`. Uses GPS expiry when available (avoiding BDS's 3-day
+/// hardware cap masking a 7/14-day GPS+GLONASS injection), otherwise max across valid systems.
+pub fn aggregate_pair470_validity(statuses: &[Option<Pair470Status>; 4]) -> (u32, u32) {
+    let mut min_start: u32 = u32::MAX;
+    let mut max_expires: u32 = 0;
+    let mut gps_expires: Option<u32> = None;
+
+    for (idx, st_opt) in statuses.iter().enumerate() {
+        let Some(st) = st_opt else { continue };
+        let Some((s, e)) = pair470_validity_utc(st) else { continue };
+        if s < min_start {
+            min_start = s;
+        }
+        if e > max_expires {
+            max_expires = e;
+        }
+        if idx == 0 {
+            gps_expires = Some(e);
+        }
+    }
+
+    let final_expires = gps_expires.unwrap_or(max_expires);
+    let final_start = if min_start == u32::MAX { 0 } else { min_start };
+    (final_start, final_expires)
+}
+
 /// Estimate 4 KiB Flash sectors occupied by one constellation's EPO stream on LC76G.
 #[inline]
 pub const fn flash_epo_sectors_for(sets: u16, svs_per_set: u16, has_header: bool) -> u16 {

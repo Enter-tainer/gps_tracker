@@ -17,8 +17,8 @@ use super::agnss::{
 };
 use super::epo_codec::EpocV1Decoder;
 use super::epo_frame::{
-    build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
-    flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
+    aggregate_pair470_validity, build_sv_bitmask_header, encode_data_frame, encode_end_frame,
+    encode_start_frame, flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
     format_pair470_query, format_pair472_erase, format_pair590_utc, format_pair600_pos,
     parse_pair470, plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record,
     verify_pair470_against_sent, BinaryAckParser, EpoConstellation, Pair470Status,
@@ -105,6 +105,9 @@ struct Lc76gAgnssState {
     total_records: u16,
     sent_records: u16,
     verified_sets: [u16; 4],
+    start_utc: u32,
+    expires_utc: u32,
+    probed_since_boot: bool,
     ref_utc_anchor: Option<(u64, u64)>, // (unix_s, Instant::as_millis)
     ref_pos: Option<(i32, i32, i32, u32)>, // (lat_e7, lon_e7, alt_dm, acc_m)
 }
@@ -124,6 +127,9 @@ impl Lc76gAgnssState {
             total_records: 0,
             sent_records: 0,
             verified_sets: [0; 4],
+            start_utc: 0,
+            expires_utc: 0,
+            probed_since_boot: false,
             ref_utc_anchor: None,
             ref_pos: None,
         }
@@ -138,6 +144,8 @@ impl Lc76gAgnssState {
             total_records: self.total_records,
             sent_records: self.sent_records,
             verified_sets: self.verified_sets,
+            start_utc: self.start_utc,
+            expires_utc: self.expires_utc,
         }
     }
 }
@@ -668,8 +676,9 @@ async fn query_all_pair470<U: EpoUart>(
     uart: &mut U,
     line_buf: &mut NmeaLineBuffer,
     stage: &str,
-) -> [u16; 4] {
+) -> ([u16; 4], [Option<Pair470Status>; 4]) {
     let mut readback_sets = [0u16; 4];
+    let mut statuses = [None; 4];
     for sys in EpoConstellation::ALL {
         let mut status = query_pair470(uart, line_buf, sys, PAIR470_QUERY_TIMEOUT_MS).await;
         if status.is_none() {
@@ -677,6 +686,7 @@ async fn query_all_pair470<U: EpoUart>(
         }
         if let Some(s) = status {
             readback_sets[sys.index()] = s.set_count;
+            statuses[sys.index()] = Some(s);
             defmt::info!(
                 "LC76G {} $PAIR470 sys={} sets={} fwn={}..lwn={}",
                 stage,
@@ -693,7 +703,35 @@ async fn query_all_pair470<U: EpoUart>(
             );
         }
     }
-    readback_sets
+    (readback_sets, statuses)
+}
+
+/// Query LC76G's internal Flash EPO status (`$PAIR470`) at most once after boot,
+/// piggybacking on a normal LC76G power-on (zero extra wakeups, zero LittleFS writes).
+#[allow(dead_code)]
+pub(super) async fn probe_once_after_boot<U: EpoUart>(
+    uart: &mut U,
+    line_buf: &mut NmeaLineBuffer,
+) {
+    {
+        let st = LC76G_AGNSS.lock().await;
+        if st.probed_since_boot || st.injecting || st.pending_injection || st.state != AGNSS_STATE_IDLE {
+            return;
+        }
+    }
+    let (sets, statuses) = query_all_pair470(uart, line_buf, "boot-probe").await;
+    let (start_utc, expires_utc) = aggregate_pair470_validity(&statuses);
+    let mut st = LC76G_AGNSS.lock().await;
+    st.probed_since_boot = true;
+    if !st.injecting && !st.pending_injection && st.state == AGNSS_STATE_IDLE {
+        st.verified_sets = sets;
+        st.start_utc = start_utc;
+        st.expires_utc = expires_utc;
+        if sets.iter().any(|&c| c > 0) {
+            st.state = AGNSS_STATE_VERIFIED_OK;
+            st.last_error = AGNSS_ERR_NONE;
+        }
+    }
 }
 
 async fn finish_injection_error(err: u8) {
@@ -1166,7 +1204,8 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
     );
 
     // 4. Closed-loop $PAIR470 readback immediately after 1202 (per Quectel AGNSS Note §3.1.3 & §6.1)
-    let mut readback_sets = query_all_pair470(uart, line_buf, "post-EPO").await;
+    let (mut readback_sets, mut readback_statuses) =
+        query_all_pair470(uart, line_buf, "post-EPO").await;
     let mut verified = verify_pair470_against_sent(&sent_sets, &readback_sets);
 
     // 5. Restart GNSS subsystem ($PAIR003 -> $PAIR002) per Quectel AGNSS Note §3.1.3
@@ -1185,20 +1224,30 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
 
     // Fallback: if immediate pre-restart $PAIR470 didn't pass, re-check once after restart.
     if !verified {
-        readback_sets = query_all_pair470(uart, line_buf, "post-restart").await;
+        (readback_sets, readback_statuses) =
+            query_all_pair470(uart, line_buf, "post-restart").await;
         verified = verify_pair470_against_sent(&sent_sets, &readback_sets);
     }
 
+    let (start_utc, expires_utc) = aggregate_pair470_validity(&readback_statuses);
     storage::epo_remove_staged().await;
 
     let mut st = LC76G_AGNSS.lock().await;
     st.injecting = false;
+    st.probed_since_boot = true;
     st.verified_sets = readback_sets;
+    st.start_utc = start_utc;
+    st.expires_utc = expires_utc;
     st.sent_records = total_sent.min(u16::MAX as u32) as u16;
     if verified {
         st.state = AGNSS_STATE_VERIFIED_OK;
         st.last_error = AGNSS_ERR_NONE;
-        defmt::info!("LC76G Flash EPO verified OK: {:?}", readback_sets);
+        defmt::info!(
+            "LC76G Flash EPO verified OK: {:?} validity={}..{}",
+            readback_sets,
+            start_utc,
+            expires_utc
+        );
     } else {
         st.state = AGNSS_STATE_FAILED;
         st.last_error = AGNSS_ERR_VERIFY_MISMATCH;

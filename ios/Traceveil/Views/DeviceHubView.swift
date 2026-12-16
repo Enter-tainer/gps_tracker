@@ -48,33 +48,68 @@ struct DeviceHubView: View {
 struct DeviceAgnssCard: View {
     @EnvironmentObject private var ble: BleManager
 
-    @State private var selectedProfile: EpoProfile = .threeDay
+    @AppStorage(BleManager.agnssProfileKey) private var selectedProfileRaw: String = EpoProfile.threeDay.rawValue
     @State private var cachedEpo: CachedEpoBundle? = EpoCacheManager.shared.loadCached()
-    @State private var agnssInfo: AgnssInfo?
     @State private var epoBusy = false
     @State private var isRefreshingStatus = false
     @State private var epoMessage: String?
 
     private let locationHelper = PhoneLocationHelper()
 
+    private var selectedProfile: Binding<EpoProfile> {
+        Binding(
+            get: { EpoProfile(rawValue: selectedProfileRaw) ?? .threeDay },
+            set: { selectedProfileRaw = $0.rawValue }
+        )
+    }
+
+    private var isBusy: Bool {
+        epoBusy || ble.agnssAutoRenewing
+    }
+
     var body: some View {
         TVCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label("A-GNSS 星历加速 (EPO)", systemImage: "sparkles.tv.fill")
+                    Label("A-GNSS 星历加速", systemImage: "sparkles.tv.fill")
                         .font(.headline)
                         .foregroundStyle(TVTheme.indigo)
                     Spacer()
-                    if let info = agnssInfo {
-                        Text(info.state.label)
+                    if let info = ble.agnssInfo {
+                        let pill = statusPill(for: info)
+                        Text(pill.text)
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Capsule().fill(TVTheme.indigo.opacity(0.15)))
-                            .foregroundStyle(TVTheme.indigo)
+                            .background(Capsule().fill(pill.color.opacity(0.15)))
+                            .foregroundStyle(pill.color)
                     }
                 }
 
+                // Device chip-verified validity summary
+                if ble.phase.isConnected, let info = ble.agnssInfo {
+                    validityBanner(for: info)
+                }
+
+                // Auto-renew toggle
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动续期星历")
+                            .font(.subheadline.weight(.medium))
+                        Text("连接设备且剩余不足 24 小时、电量 ≥ 20% 时静默推送")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $ble.autoRenewAgnss)
+                        .labelsHidden()
+                        .tint(TVTheme.indigo)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+
+                // Local offline EPO cache
                 HStack(spacing: 10) {
                     Image(systemName: cachedEpo != nil ? "checkmark.icloud.fill" : "icloud.slash")
                         .foregroundStyle(cachedEpo != nil ? TVTheme.emerald : .secondary)
@@ -102,25 +137,26 @@ struct DeviceAgnssCard: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(epoBusy)
+                    .disabled(isBusy)
                 }
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
 
-                Picker("推送周期", selection: $selectedProfile) {
+                Picker("推送周期", selection: selectedProfile) {
                     ForEach(EpoProfile.allCases) { p in
                         Text(p.title).tag(p)
                     }
                 }
                 .pickerStyle(.segmented)
+                .disabled(isBusy)
 
                 HStack(spacing: 10) {
                     Button {
                         pushEpoToDevice()
                     } label: {
                         HStack(spacing: 6) {
-                            if epoBusy { ProgressView().controlSize(.small) }
-                            Label("推送星历到设备", systemImage: "arrow.up.circle.fill")
+                            if isBusy { ProgressView().controlSize(.small) }
+                            Label(ble.agnssAutoRenewing ? "自动续期中…" : "推送星历到设备", systemImage: "arrow.up.circle.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
                         }
@@ -129,7 +165,7 @@ struct DeviceAgnssCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(TVTheme.indigo)
-                    .disabled(!ble.phase.isConnected || epoBusy || cachedEpo == nil)
+                    .disabled(!ble.phase.isConnected || isBusy || cachedEpo == nil)
 
                     Button {
                         refreshAgnssStatus(userInitiated: true)
@@ -145,21 +181,12 @@ struct DeviceAgnssCard: View {
                         .frame(width: 32, height: 32)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!ble.phase.isConnected || epoBusy || isRefreshingStatus)
+                    .disabled(!ble.phase.isConnected || isBusy || isRefreshingStatus)
                     .accessibilityLabel("查询设备星历状态")
                 }
 
-                if let info = agnssInfo, (info.verifiedGps + info.verifiedGlonass + info.verifiedGalileo + info.verifiedBds) > 0 {
-                    HStack(spacing: 8) {
-                        verifiedBadge("GPS", info.verifiedGps, ConstellationId.gp.color)
-                        verifiedBadge("BDS", info.verifiedBds, ConstellationId.gb.color)
-                        verifiedBadge("GAL", info.verifiedGalileo, ConstellationId.ga.color)
-                        verifiedBadge("GLO", info.verifiedGlonass, ConstellationId.gl.color)
-                    }
-                }
-
-                if let epoMessage {
-                    Text(epoMessage)
+                if let note = epoMessage ?? ble.agnssStatusNote {
+                    Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -167,15 +194,107 @@ struct DeviceAgnssCard: View {
         }
         .onAppear {
             cachedEpo = EpoCacheManager.shared.loadCached()
-            if ble.phase.isConnected {
+            if ble.phase.isConnected && ble.agnssInfo == nil {
                 refreshAgnssStatus()
             }
         }
         .onChange(of: ble.phase) { _, newPhase in
-            if newPhase.isConnected {
+            if newPhase.isConnected && ble.agnssInfo == nil {
                 refreshAgnssStatus()
             }
         }
+        .onChange(of: ble.agnssAutoRenewing) { _, renewing in
+            if !renewing {
+                cachedEpo = EpoCacheManager.shared.loadCached()
+            }
+        }
+    }
+
+    private func statusPill(for info: AgnssInfo) -> (text: String, color: Color) {
+        switch info.validityStatus() {
+        case .injecting:
+            return ("写入中", TVTheme.indigo)
+        case .failed:
+            return ("写入失败", TVTheme.rose)
+        case .empty:
+            return ("未注入", .secondary)
+        case .expired:
+            return ("已过期", TVTheme.rose)
+        case .expiringSoon:
+            return ("即将过期", TVTheme.amber)
+        case .valid:
+            return ("有效", TVTheme.emerald)
+        case .verifiedNoTimestamp:
+            return ("已生效", TVTheme.emerald)
+        }
+    }
+
+    @ViewBuilder
+    private func validityBanner(for info: AgnssInfo) -> some View {
+        let status = info.validityStatus()
+        let accent: Color = {
+            switch status {
+            case .valid, .verifiedNoTimestamp: return TVTheme.emerald
+            case .expiringSoon: return TVTheme.amber
+            case .expired, .failed: return TVTheme.rose
+            case .injecting: return TVTheme.indigo
+            case .empty: return .secondary
+            }
+        }()
+        let icon: String = {
+            switch status {
+            case .valid, .verifiedNoTimestamp: return "checkmark.seal.fill"
+            case .expiringSoon: return "clock.badge.exclamationmark"
+            case .expired, .failed: return "exclamationmark.triangle.fill"
+            case .injecting: return "arrow.triangle.2.circlepath"
+            case .empty: return "moon.zzz"
+            }
+        }()
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if status == .injecting {
+                    ProgressView().controlSize(.small).tint(accent)
+                } else {
+                    Image(systemName: icon)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(info.headlineSummary())
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(status == .empty ? .secondary : .primary)
+                    if let exp = info.expiresDate {
+                        Text("有效期至 \(AgnssInfo.formatExpiryDate(exp)) · 芯片 Flash 已校验")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if status == .empty {
+                        Text("推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+
+            if info.hasVerifiedSets {
+                HStack(spacing: 6) {
+                    verifiedBadge("GPS", info.verifiedGps, ConstellationId.gp.color)
+                    verifiedBadge("BDS", info.verifiedBds, ConstellationId.gb.color)
+                    verifiedBadge("GAL", info.verifiedGalileo, ConstellationId.ga.color)
+                    verifiedBadge("GLO", info.verifiedGlonass, ConstellationId.gl.color)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(accent.opacity(status == .empty ? 0.05 : 0.09))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(accent.opacity(status == .empty ? 0.12 : 0.22), lineWidth: 1)
+                )
+        )
     }
 
     private func verifiedBadge(_ label: String, _ sets: UInt16, _ color: Color) -> some View {
@@ -184,7 +303,7 @@ struct DeviceAgnssCard: View {
             Text("\(sets) 组").font(.caption2.monospacedDigit())
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
+        .padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.1)))
     }
 
@@ -196,15 +315,9 @@ struct DeviceAgnssCard: View {
         Task {
             do {
                 let info = try await ble.getAgnssInfo()
-                agnssInfo = info
                 if userInitiated {
                     TVTheme.hapticSuccess()
-                    let total = Int(info.verifiedGps) + Int(info.verifiedBds) + Int(info.verifiedGalileo) + Int(info.verifiedGlonass)
-                    if total > 0 {
-                        epoMessage = "设备星历状态：\(info.state.label)（GPS \(info.verifiedGps) / BDS \(info.verifiedBds) / GAL \(info.verifiedGalileo) / GLO \(info.verifiedGlonass) 组）"
-                    } else {
-                        epoMessage = "设备星历状态：\(info.state.label)（当前暂无已校验星历组）"
-                    }
+                    epoMessage = "已刷新：\(info.headlineSummary())"
                 }
             } catch {
                 if userInitiated {
@@ -236,15 +349,16 @@ struct DeviceAgnssCard: View {
 
     private func pushEpoToDevice() {
         guard let cache = cachedEpo else { return }
+        let profile = selectedProfile.wrappedValue
         TVTheme.hapticLight()
         epoBusy = true
-        epoMessage = "正在准备 \(selectedProfile.title) 星历与参考时间/位置…"
+        epoMessage = "正在准备 \(profile.title) 星历与参考时间/位置…"
         Task {
             do {
-                let sel = try EpoCodec.selectProfile(rawData: cache.data, manifest: cache.manifest, profile: selectedProfile)
+                let sel = try EpoCodec.selectProfile(rawData: cache.data, manifest: cache.manifest, profile: profile)
                 let loc = await locationHelper.requestOneShot(timeout: 3.0)
                 let prepared = PreparedEpoUpload(
-                    profile: selectedProfile,
+                    profile: profile,
                     rawPayload: sel.payload,
                     recordCount: sel.recordCount,
                     setsBySystem: sel.setsBySystem,
@@ -255,10 +369,18 @@ struct DeviceAgnssCard: View {
                     refAltM: loc?.altitude
                 )
                 try await ble.uploadEpo(prepared)
-                epoMessage = "已推送 \(sel.recordCount) 条记录，等待 LC76G 校验…"
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                agnssInfo = try? await ble.getAgnssInfo()
-                TVTheme.hapticSuccess()
+                epoMessage = "已推送 \(sel.recordCount) 条记录，正在写入 LC76G Flash…"
+                let settled = await ble.pollAgnssUntilSettled(timeoutSeconds: 60.0)
+                if let settled, settled.state == .verifiedOk {
+                    TVTheme.hapticSuccess()
+                    epoMessage = "写入校验完成 · \(settled.headlineSummary())"
+                } else if let settled, settled.state == .failed {
+                    TVTheme.hapticError()
+                    epoMessage = "LC76G 写入校验失败 (错误码 \(settled.lastError))"
+                } else {
+                    TVTheme.hapticSuccess()
+                    epoMessage = "已下发至设备，请稍后点刷新确认结果"
+                }
             } catch {
                 TVTheme.hapticError()
                 epoMessage = "推送失败: \(error.localizedDescription)"

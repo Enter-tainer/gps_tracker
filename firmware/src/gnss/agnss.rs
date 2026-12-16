@@ -1,5 +1,5 @@
-pub const AGNSS_INFO_VERSION: u8 = 1;
-pub const AGNSS_INFO_SERIALIZED_LEN: usize = 16;
+pub const AGNSS_INFO_VERSION: u8 = 2;
+pub const AGNSS_INFO_SERIALIZED_LEN: usize = 24;
 
 #[allow(dead_code)]
 pub const AGNSS_PROTOCOL_CASIC: u8 = 0;
@@ -39,6 +39,8 @@ pub struct AgnssInfoSnapshot {
     pub total_records: u16,
     pub sent_records: u16,
     pub verified_sets: [u16; 4],
+    pub start_utc: u32,
+    pub expires_utc: u32,
 }
 
 impl AgnssInfoSnapshot {
@@ -51,6 +53,8 @@ impl AgnssInfoSnapshot {
             total_records: 0,
             sent_records: 0,
             verified_sets: [0; 4],
+            start_utc: 0,
+            expires_utc: 0,
         }
     }
 
@@ -65,6 +69,8 @@ impl AgnssInfoSnapshot {
         out[10..12].copy_from_slice(&self.verified_sets[1].to_le_bytes());
         out[12..14].copy_from_slice(&self.verified_sets[2].to_le_bytes());
         out[14..16].copy_from_slice(&self.verified_sets[3].to_le_bytes());
+        out[16..20].copy_from_slice(&self.start_utc.to_le_bytes());
+        out[20..24].copy_from_slice(&self.expires_utc.to_le_bytes());
         AGNSS_INFO_SERIALIZED_LEN
     }
 }
