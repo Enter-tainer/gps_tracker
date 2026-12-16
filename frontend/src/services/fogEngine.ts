@@ -2,10 +2,9 @@ import type { FogPackData, FogTileEntry, GpsPoint } from "../types/track.ts";
 import {
   cellAreaKm2AtTileY,
   decodeTileKey,
-  encodeTileKey,
-  haversineMeters,
-  latLonToTileFractional
+  encodeTileKey
 } from "../utils/coordTransform.ts";
+import { rustRasterizeTrackFog } from "./rustEtl.ts";
 
 export const FOG_TILE_ZOOM = 15;
 export const FOG_SUBGRID_BITS = 6; // 64 x 64 cells per Z15 tile
@@ -26,116 +25,10 @@ export type RasterizedTrackTile = {
   lastTs: number;
 };
 
-function setGlobalCell(
-  tiles: Map<number, RasterizedTrackTile>,
-  gx: number,
-  gy: number,
-  ts: number,
-  countHit: boolean
-): void {
-  const maxCell = (1 << FOG_CELL_ZOOM) - 1;
-  if (gx < 0 || gx > maxCell || gy < 0 || gy > maxCell) return;
-
-  const tx = gx >> FOG_SUBGRID_BITS;
-  const ty = gy >> FOG_SUBGRID_BITS;
-  const lx = gx & (FOG_SUBGRID_SIZE - 1);
-  const ly = gy & (FOG_SUBGRID_SIZE - 1);
-  const key = encodeTileKey(tx, ty);
-
-  let entry = tiles.get(key);
-  if (!entry) {
-    entry = {
-      tx,
-      ty,
-      tileKey: key,
-      bitmask: new Uint8Array(FOG_BITMASK_BYTES),
-      pointCount: 0,
-      firstTs: ts,
-      lastTs: ts
-    };
-    tiles.set(key, entry);
-  }
-
-  const bitIdx = ly * FOG_SUBGRID_SIZE + lx;
-  entry.bitmask[bitIdx >> 3] |= 1 << (bitIdx & 7);
-  if (countHit) {
-    entry.pointCount++;
-    if (ts < entry.firstTs) entry.firstTs = ts;
-    if (ts > entry.lastTs) entry.lastTs = ts;
-  }
-}
-
 export function rasterizeTrackToFogTiles(
   points: GpsPoint[]
 ): Map<number, RasterizedTrackTile> {
-  const tiles = new Map<number, RasterizedTrackTile>();
-  if (points.length === 0) return tiles;
-
-  const nCells = 1 << FOG_CELL_ZOOM;
-  let prevLat = 0;
-  let prevLon = 0;
-  let prevGx = -1;
-  let prevGy = -1;
-
-  for (let i = 0; i < points.length; i++) {
-    const pt = points[i];
-    const lat = pt.latitude_scaled_1e7 / 1e7;
-    const lon = pt.longitude_scaled_1e7 / 1e7;
-    const ts = pt.timestamp >>> 0;
-
-    if (lat < -85.0511 || lat > 85.0511 || lon < -180 || lon > 180) {
-      prevGx = -1;
-      continue;
-    }
-
-    const frac = latLonToTileFractional(lat, lon, FOG_CELL_ZOOM);
-    const gx = Math.min(nCells - 1, Math.max(0, Math.floor(frac.fx)));
-    const gy = Math.min(nCells - 1, Math.max(0, Math.floor(frac.fy)));
-
-    setGlobalCell(tiles, gx, gy, ts, true);
-
-    if (prevGx >= 0) {
-      const distM = haversineMeters(prevLat, prevLon, lat, lon);
-      if (distM <= FOG_MAX_SEGMENT_METERS && (gx !== prevGx || gy !== prevGy)) {
-        // 4-connected integer Bresenham line so diagonal tracks never skip cells
-        let x = prevGx;
-        let y = prevGy;
-        const dx = Math.abs(gx - prevGx);
-        const dy = Math.abs(gy - prevGy);
-        const sx = prevGx < gx ? 1 : -1;
-        const sy = prevGy < gy ? 1 : -1;
-        let err = dx - dy;
-
-        let safety = 0;
-        while ((x !== gx || y !== gy) && safety < 256) {
-          safety++;
-          const e2 = 2 * err;
-          const prevX = x;
-          let steppedX = false;
-          if (e2 > -dy) {
-            err -= dy;
-            x += sx;
-            steppedX = true;
-          }
-          if (e2 < dx) {
-            if (steppedX) {
-              setGlobalCell(tiles, prevX, y + sy, ts, false);
-            }
-            err += dx;
-            y += sy;
-          }
-          setGlobalCell(tiles, x, y, ts, false);
-        }
-      }
-    }
-
-    prevLat = lat;
-    prevLon = lon;
-    prevGx = gx;
-    prevGy = gy;
-  }
-
-  return tiles;
+  return rustRasterizeTrackFog(points);
 }
 
 export function countSetBitsInMask(bitmask: Uint8Array): number {

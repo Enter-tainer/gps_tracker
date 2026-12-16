@@ -1,5 +1,5 @@
 [workspace]
-members = ["gpsl0-core", "gpsl0-wasm", "gpsl0-ffi"]
+members = ["gpsl0-core", "traceveil-etl", "gpsl0-wasm", "gpsl0-ffi"]
 resolver = "2"
 
 [profile.release]

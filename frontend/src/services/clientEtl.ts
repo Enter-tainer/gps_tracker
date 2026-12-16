@@ -144,7 +144,8 @@ export async function runBrowserTrackEtl(
   const fileName = file.name || `track-${Date.now()}.gpz`;
   const lowerName = fileName.toLowerCase();
 
-  onStage?.("浏览器解析轨迹...");
+  onStage?.("解析轨迹...");
+  await initGpsl0Wasm();
   let points: GpsPoint[];
   let preencodedGpsl0: Uint8Array | undefined;
   if (lowerName.endsWith(".gpsl0") || lowerName.endsWith(".gl0") || lowerName.endsWith(".gpz")) {
@@ -155,7 +156,6 @@ export async function runBrowserTrackEtl(
       lowerName.endsWith(".gl0") ||
       isGpsl0Buffer(rawBytes)
     ) {
-      await initGpsl0Wasm();
       points = decodeGpsl0ToPoints(rawBytes);
       preencodedGpsl0 = rawBytes;
     } else {
@@ -175,10 +175,7 @@ export async function runBrowserTrackEtl(
     throw new Error("文件中未解析出有效 GPS 轨迹点");
   }
 
-  onStage?.("浏览器压缩 GPSL0 & 计算统计...");
-  if (!preencodedGpsl0) {
-    await initGpsl0Wasm();
-  }
+  onStage?.("压缩 GPSL0 & 计算统计...");
   const inferred = inferTrackIdentity(fileName, points, customTitle, customDate);
   const trackId =
     customId && customId.trim() ? sanitizeTrackId(customId) : inferred.id;

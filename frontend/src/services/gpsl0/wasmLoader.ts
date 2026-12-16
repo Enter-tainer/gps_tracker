@@ -31,6 +31,53 @@ export interface Gpsl0WasmExports {
     len: number
   ): number;
   gpsl0_inspect_header(bytesPtr: number, bytesLen: number): number;
+  tv_decode_gpz(bytesPtr: number, bytesLen: number): number;
+  tv_encode_gpz_v2(
+    tPtr: number,
+    latPtr: number,
+    lonPtr: number,
+    altPtr: number,
+    nPoints: number
+  ): number;
+  tv_compute_summary_json(
+    tPtr: number,
+    latPtr: number,
+    lonPtr: number,
+    altPtr: number,
+    nPoints: number
+  ): number;
+  tv_rasterize_track_fog(
+    tPtr: number,
+    latPtr: number,
+    lonPtr: number,
+    altPtr: number,
+    nPoints: number
+  ): number;
+  tv_merge_fog_pack(
+    baseFogPtr: number,
+    baseFogLen: number,
+    trackTilesPtr: number,
+    trackTilesLen: number,
+    incVisit: number
+  ): number;
+  tv_classify_mvt_tile(
+    mvtPtr: number,
+    mvtLen: number,
+    keysPtr: number,
+    keysLen: number
+  ): number;
+  tv_classify_track_regions_json(
+    reqPtr: number,
+    reqLen: number,
+    trackTilesPtr: number,
+    trackTilesLen: number
+  ): number;
+  tv_rebuild_visited_regions_json(
+    reqPtr: number,
+    reqLen: number,
+    fogPtr: number,
+    fogLen: number
+  ): number;
 }
 
 const WASM_URL = new URL("./gpsl0_wasm.wasm", import.meta.url);
