@@ -3,6 +3,8 @@ import SwiftUI
 struct FilesView: View {
     @EnvironmentObject private var ble: BleManager
     @EnvironmentObject private var trackStore: LocalTrackStore
+    @EnvironmentObject private var cloudAuth: CloudAuthManager
+    @EnvironmentObject private var cloudSync: CloudSyncStore
     @Binding var showDevicePicker: Bool
 
     enum SourceTab: String, CaseIterable {
@@ -35,6 +37,22 @@ struct FilesView: View {
                     TransferProgressBanner(progress: dl) {
                         Task { await ble.abortDownload() }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+
+                if let stage = cloudSync.activeIngestStage {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(stage)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(TVTheme.sky.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
                 }
@@ -80,7 +98,7 @@ struct FilesView: View {
                 }
             }
             .background(TVTheme.groupedBg)
-            .navigationTitle("轨迹文件")
+            .navigationTitle("同步与轨迹")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     ConnectionPillButton(phase: ble.phase) {
@@ -233,8 +251,12 @@ struct FilesView: View {
                     description: Text("从「设备 Flash」下载轨迹后，会自动解码并生成 GPX 保存在本机（亦可在系统「文件」App 中访问）")
                 )
             } else {
+                let pendingCount = trackStore.tracks.filter { !$0.isUploaded }.count
                 ScrollView {
                     LazyVStack(spacing: 12) {
+                        if pendingCount > 0 {
+                            cloudBatchBar(pendingCount: pendingCount)
+                        }
                         ForEach(trackStore.tracks) { rec in
                             TVCard {
                                 VStack(alignment: .leading, spacing: 10) {
@@ -252,6 +274,16 @@ struct FilesView: View {
                                                         .padding(.vertical, 2)
                                                         .background(TVTheme.indigo.opacity(0.16))
                                                         .foregroundStyle(TVTheme.indigo)
+                                                        .clipShape(Capsule())
+                                                        .fixedSize()
+                                                }
+                                                if rec.isUploaded {
+                                                    Label("已入库", systemImage: "checkmark.icloud.fill")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(TVTheme.emerald.opacity(0.16))
+                                                        .foregroundStyle(TVTheme.emerald)
                                                         .clipShape(Capsule())
                                                         .fixedSize()
                                                 }
@@ -318,14 +350,36 @@ struct FilesView: View {
                                             .fill(Color.primary.opacity(0.04))
                                     )
 
-                                    HStack(spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        let isUploading = cloudSync.ingestingRecordIds.contains(rec.id)
+                                        Button {
+                                            ingestRecord(rec)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                if isUploading {
+                                                    ProgressView().controlSize(.mini)
+                                                } else {
+                                                    Image(systemName: rec.isUploaded ? "arrow.clockwise.icloud" : "icloud.and.arrow.up.fill")
+                                                }
+                                                Text(isUploading ? "入库中" : (rec.isUploaded ? "重新入库" : "云端入库"))
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity)
+                                            .frame(height: 24)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(rec.isUploaded ? TVTheme.indigo : TVTheme.sky)
+                                        .controlSize(.small)
+                                        .disabled(isUploading || !cloudSync.ingestingRecordIds.isEmpty)
+
                                         if rec.previewCoords.count >= 2 {
                                             Button {
                                                 TVTheme.hapticLight()
                                                 mapTrack = rec
                                             } label: {
-                                                Label("地图回放", systemImage: "map.fill")
-                                                    .font(.subheadline.weight(.semibold))
+                                                Label("回放", systemImage: "map.fill")
+                                                    .font(.caption.weight(.semibold))
                                                     .lineLimit(1)
                                                     .frame(maxWidth: .infinity)
                                                     .frame(height: 24)
@@ -336,13 +390,13 @@ struct FilesView: View {
                                         }
                                         if let gpxURL = trackStore.gpxURL(for: rec) {
                                             ShareLink(item: gpxURL) {
-                                                Label("导出 GPX", systemImage: "square.and.arrow.up")
-                                                    .font(.subheadline.weight(.semibold))
+                                                Label("GPX", systemImage: "square.and.arrow.up")
+                                                    .font(.caption.weight(.semibold))
                                                     .lineLimit(1)
                                                     .frame(maxWidth: .infinity)
                                                     .frame(height: 24)
                                             }
-                                            .buttonStyle(.borderedProminent)
+                                            .buttonStyle(.bordered)
                                             .tint(TVTheme.emerald)
                                             .controlSize(.small)
                                         }
@@ -407,6 +461,75 @@ struct FilesView: View {
             } catch {
                 TVTheme.hapticError()
                 errorMessage = "下载失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cloudBatchBar(pendingCount: Int) -> some View {
+        TVCard {
+            HStack(spacing: 10) {
+                Image(systemName: cloudAuth.isSignedIn ? "icloud.and.arrow.up.fill" : "icloud.slash")
+                    .font(.title3)
+                    .foregroundStyle(cloudAuth.isSignedIn ? TVTheme.sky : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cloudAuth.isSignedIn ? "有 \(pendingCount) 条本地轨迹尚未入库" : "登录云端即可一键入库")
+                        .font(.subheadline.weight(.semibold))
+                    Text(cloudAuth.isSignedIn ? "本机 Rust 自动完成 GPSL0 压缩、迷雾合并与行政区匹配" : "请前往「工具」页使用 Cloudflare Access 登录")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if cloudAuth.isSignedIn {
+                    Button {
+                        ingestAllPending()
+                    } label: {
+                        Text("全部入库")
+                            .font(.caption.weight(.semibold))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(TVTheme.sky)
+                    .controlSize(.small)
+                    .disabled(!cloudSync.ingestingRecordIds.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func ingestRecord(_ rec: StoredTrackRecord) {
+        guard cloudAuth.isSignedIn else {
+            errorMessage = "尚未登录云端账号，请先前往「工具」页完成 Cloudflare Access 登录"
+            TVTheme.hapticError()
+            return
+        }
+        TVTheme.hapticLight()
+        errorMessage = nil
+        statusBanner = nil
+        Task {
+            do {
+                let uploaded = try await cloudSync.ingestLocalTrack(rec, trackStore: trackStore)
+                TVTheme.hapticSuccess()
+                statusBanner = "已入库 \(uploaded.title)（\(uploaded.point_count) 点 · \(Formatters.distance(uploaded.distance_m))）"
+            } catch {
+                TVTheme.hapticError()
+                errorMessage = "入库失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func ingestAllPending() {
+        TVTheme.hapticLight()
+        errorMessage = nil
+        statusBanner = nil
+        Task {
+            let res = await cloudSync.ingestAllPending(trackStore: trackStore)
+            if res.failed == 0 {
+                TVTheme.hapticSuccess()
+                statusBanner = "全部入库完成：成功 \(res.succeeded) 条轨迹"
+            } else {
+                TVTheme.hapticError()
+                errorMessage = "入库完成：成功 \(res.succeeded) 条，失败 \(res.failed) 条（\(res.lastError ?? "")）"
             }
         }
     }

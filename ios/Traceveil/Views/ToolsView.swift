@@ -2,6 +2,9 @@ import SwiftUI
 
 struct ToolsView: View {
     @EnvironmentObject private var ble: BleManager
+    @EnvironmentObject private var trackStore: LocalTrackStore
+    @EnvironmentObject private var cloudAuth: CloudAuthManager
+    @EnvironmentObject private var cloudSync: CloudSyncStore
     @Binding var showDevicePicker: Bool
 
     @State private var selectedProfile: EpoProfile = .threeDay
@@ -26,6 +29,7 @@ struct ToolsView: View {
                         TransferProgressBanner(progress: up)
                     }
 
+                    cloudSyncCard
                     agnssCard
                     findMyCard
                     consoleLogsCard
@@ -34,7 +38,13 @@ struct ToolsView: View {
                 .padding(.vertical, 12)
             }
             .background(TVTheme.groupedBg)
-            .navigationTitle("设备工具")
+            .navigationTitle("工具与云端")
+            .sheet(item: $cloudAuth.activeSafariAuth) { authItem in
+                SafariAuthSheet(url: authItem.url) {
+                    cloudAuth.cancelLogin()
+                }
+                .ignoresSafeArea()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     ConnectionPillButton(phase: ble.phase) {
@@ -62,6 +72,163 @@ struct ToolsView: View {
                 }
             } message: {
                 Text("将覆盖设备上的 Find My 密钥。请务必先导出 JSON 备份，否则将无法解密历史位置报告。")
+            }
+        }
+    }
+
+    // MARK: - Cloud Sync / Cloudflare Access OAuth Card
+
+    private var cloudSyncCard: some View {
+        TVCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("Traceveil 云端同步", systemImage: "icloud.and.arrow.up.fill")
+                        .font(.headline)
+                        .foregroundStyle(TVTheme.sky)
+                    Spacer()
+                    if cloudAuth.isSignedIn {
+                        Text("已登录")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(TVTheme.emerald.opacity(0.16)))
+                            .foregroundStyle(TVTheme.emerald)
+                    } else {
+                        Text("未登录")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let creds = cloudAuth.credentials {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .foregroundStyle(TVTheme.emerald)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(creds.email ?? (creds.localDev ? "本地开发模式" : "Cloudflare Access 已授权"))
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(creds.url)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                        }
+
+                        if let stats = cloudSync.stats {
+                            HStack(spacing: 12) {
+                                Label("\(stats.trackCount) 条轨迹", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                                Label(String(format: "%.1f km² 迷雾", stats.exploredAreaKm2), systemImage: "cloud.fog.fill")
+                                Label("\(cloudSync.visitedRegions.count) 区域", systemImage: "globe.asia.australia.fill")
+                            }
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        }
+
+                        if let synced = cloudSync.lastSyncedAt {
+                            Text("上次同步：\(synced.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+
+                    HStack(spacing: 10) {
+                        Button {
+                            TVTheme.hapticLight()
+                            Task { await cloudSync.refreshFromCloud(trackStore: trackStore) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if cloudSync.isRefreshing { ProgressView().controlSize(.small) }
+                                Label("刷新云端数据", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TVTheme.sky)
+                        .disabled(cloudSync.isRefreshing)
+
+                        Button(role: .destructive) {
+                            TVTheme.hapticLight()
+                            Task {
+                                await cloudAuth.logout()
+                                cloudSync.clearOfflineCache()
+                            }
+                        } label: {
+                            Text("退出")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(height: 32)
+                                .padding(.horizontal, 6)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("服务器地址")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("https://your-traceveil.example.com", text: $cloudAuth.serverUrlInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .font(.subheadline.monospaced())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+
+                        Text("通过 Cloudflare Access Managed OAuth 登录（与 CLI 相同机制，Token 安全存于系统钥匙串）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                        Button {
+                            TVTheme.hapticLight()
+                            Task {
+                                do {
+                                    _ = try await cloudAuth.startLogin()
+                                    TVTheme.hapticSuccess()
+                                    await cloudSync.refreshFromCloud(trackStore: trackStore)
+                                } catch CloudAuthError.cancelled {
+                                    cloudAuth.authStatusMessage = nil
+                                } catch {
+                                    TVTheme.hapticError()
+                                    cloudAuth.authError = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if cloudAuth.isAuthenticating { ProgressView().controlSize(.small) }
+                                Label(cloudAuth.isAuthenticating ? "正在授权…" : "Cloudflare Access 登录", systemImage: "lock.shield.fill")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 34)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TVTheme.sky)
+                        .disabled(cloudAuth.isAuthenticating || cloudAuth.serverUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if let msg = cloudAuth.authStatusMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let err = cloudAuth.authError ?? cloudSync.syncError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(TVTheme.rose)
+                }
             }
         }
     }

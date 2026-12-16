@@ -3,28 +3,33 @@ import SwiftUI
 struct RootTabView: View {
     @EnvironmentObject private var ble: BleManager
     @EnvironmentObject private var trackStore: LocalTrackStore
+    @EnvironmentObject private var cloudAuth: CloudAuthManager
+    @EnvironmentObject private var cloudSync: CloudSyncStore
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTab = 0
     @State private var showDevicePicker = false
+    @State private var didInitialCloudRefresh = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            DashboardView(showDevicePicker: $showDevicePicker)
-                .tabItem {
-                    Label("仪表盘", systemImage: "gauge.with.dots.needle.67percent")
-                }
-                .tag(0)
+            ExploreMapView(showDevicePicker: $showDevicePicker) {
+                selectedTab = 3
+            }
+            .tabItem {
+                Label("探索", systemImage: "map.fill")
+            }
+            .tag(0)
 
-            GnssSignalView(sky: ble.skyModel, showDevicePicker: $showDevicePicker)
+            DeviceHubView(showDevicePicker: $showDevicePicker)
                 .tabItem {
-                    Label("信号", systemImage: "antenna.radiowaves.left.and.right")
+                    Label("设备", systemImage: "antenna.radiowaves.left.and.right")
                 }
                 .tag(1)
 
             FilesView(showDevicePicker: $showDevicePicker)
                 .tabItem {
-                    Label("文件", systemImage: "folder.fill")
+                    Label("同步", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                 }
                 .tag(2)
 
@@ -45,6 +50,10 @@ struct RootTabView: View {
                 appInForeground: scenePhase != .background,
                 liveTabVisible: selectedTab == 0 || selectedTab == 1
             )
+            if !didInitialCloudRefresh && cloudAuth.isSignedIn {
+                didInitialCloudRefresh = true
+                Task { await cloudSync.refreshFromCloud(trackStore: trackStore) }
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
