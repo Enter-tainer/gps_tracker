@@ -8,6 +8,7 @@ import type {
   FileEntry,
   HelloInfo,
   SysInfo,
+  TelemetryDemand,
   TelemetryConfig,
   TelemetryStatus
 } from "../types/ble";
@@ -130,6 +131,12 @@ export function createBleService(logger: Logger) {
   let mtuSize: number = CONSTANTS.DEFAULT_MTU_SIZE;
   let maxPayload: number = 20;
   let capabilities = 0;
+  let telemetryStatus: TelemetryStatus | null = null;
+  let telemetryDemand = {
+    appInForeground: true,
+    liveTabVisible: true
+  };
+  let telemetrySyncChain: Promise<void> = Promise.resolve();
 
   let connectionChangedCallback: ConnectionChangedCallback | null = null;
   const sysInfoListeners = new Set<(info: SysInfo) => void>();
@@ -188,6 +195,7 @@ export function createBleService(logger: Logger) {
     mtuSize = CONSTANTS.DEFAULT_MTU_SIZE;
     maxPayload = 20;
     capabilities = 0;
+    telemetryStatus = null;
     telemSysInfoFrags = [];
     nmeaLineBuffer = "";
     writeChain = Promise.resolve();
@@ -545,7 +553,76 @@ export function createBleService(logger: Logger) {
 
   async function setTelemetry(cfg: TelemetryConfig): Promise<TelemetryStatus> {
     const rsp = await rpc(OP_SET_TELEMETRY, encodeTelemetryPayload(cfg), 5000);
-    return parseTelemetryStatus(rsp);
+    const status = parseTelemetryStatus(rsp);
+    telemetryStatus = status;
+    return status;
+  }
+
+  function passiveTelemetryConfig(): TelemetryConfig {
+    const wants = telemetryDemand.appInForeground && telemetryDemand.liveTabVisible;
+    return {
+      sysinfoIntervalDs: wants ? 10 : 0,
+      nmeaMask: wants ? CONSTANTS.NMEA_MASK.DEFAULT : 0,
+      nmeaWakeS: 0
+    };
+  }
+
+  /**
+   * Serialize demand updates so rapid route/tab/visibility changes converge on
+   * the latest desired state in request order. A failed SET_TELEMETRY only logs;
+   * the next demand update retries it.
+   */
+  function enqueueTelemetrySync(force: boolean): Promise<void> {
+    const run = telemetrySyncChain
+      .catch(() => {})
+      .then(async () => {
+        if (!isConnected) return;
+        const cfg = passiveTelemetryConfig();
+        const cur = telemetryStatus;
+        if (
+          !force &&
+          cur &&
+          cur.sysinfoIntervalDs === cfg.sysinfoIntervalDs &&
+          cur.nmeaMask === cfg.nmeaMask
+        ) {
+          return;
+        }
+        try {
+          const prevInterval = cur?.sysinfoIntervalDs;
+          const status = await setTelemetry(cfg);
+          if (prevInterval === 0 && status.sysinfoIntervalDs !== 0) {
+            logger.log("已恢复 1 Hz 遥测推送（SysInfo + NMEA）");
+          } else if (
+            prevInterval !== undefined &&
+            prevInterval !== 0 &&
+            status.sysinfoIntervalDs === 0
+          ) {
+            logger.log("已暂停 1 Hz 遥测推送（后台/非监控页省电）");
+          }
+        } catch (e) {
+          if (isConnected) {
+            logger.error(`切换遥测推送状态失败: ${e}`);
+          }
+        }
+      });
+    telemetrySyncChain = run;
+    return run;
+  }
+
+  /**
+   * Mirror the iOS companion app: pause 1 Hz SysInfo + passive NMEA pushes when
+   * the browser tab is backgrounded or the visible route/tab does not need live
+   * telemetry. The BLE link stays connected; firmware then uses its PowerSave
+   * connection profile. `nmeaWakeS` is always 0, so this never wakes the GPS.
+   */
+  function updateTelemetryDemand(next: TelemetryDemand): Promise<void> {
+    if (typeof next.appInForeground === "boolean") {
+      telemetryDemand.appInForeground = next.appInForeground;
+    }
+    if (typeof next.liveTabVisible === "boolean") {
+      telemetryDemand.liveTabVisible = next.liveTabVisible;
+    }
+    return enqueueTelemetrySync(false);
   }
 
   async function connect(): Promise<boolean> {
@@ -588,16 +665,16 @@ export function createBleService(logger: Logger) {
         `Mux v${info.protoVersion} ready · ATT_MTU=${info.attMtu} (maxPayload=${info.maxPayload}B) · caps=0x${info.capabilities.toString(16)}`
       );
 
-      // Default telemetry: 1.0s live SysInfo push + passive NMEA forwarding (never wakes GPS).
+      // Demand-driven telemetry: 1.0s live SysInfo push + passive NMEA forwarding
+      // on visible live tabs, off on background/non-live tabs (never wakes GPS).
       try {
-        await setTelemetry({
-          sysinfoIntervalDs: 10,
-          nmeaMask: CONSTANTS.NMEA_MASK.DEFAULT,
-          nmeaWakeS: 0
-        });
+        await setTelemetry(passiveTelemetryConfig());
       } catch (e) {
-        logger.error(`Failed to arm default telemetry: ${e}`);
+        logger.error(`Failed to configure telemetry: ${e}`);
       }
+      // Critical: re-apply the latest demand if the tab/route changed during the
+      // Web Bluetooth chooser or the HELLO handshake.
+      await updateTelemetryDemand({});
 
       connectionChangedCallback?.(true, bleDevice.name || bleDevice.id);
       return true;
@@ -942,6 +1019,7 @@ export function createBleService(logger: Logger) {
       };
     },
     setTelemetry,
+    updateTelemetryDemand,
     getSysInfo,
     getAgnssInfo,
     listDirectory,

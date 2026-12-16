@@ -73,6 +73,13 @@ export type TelemetryStatus = {
   wakeActive: boolean;
 };
 
+export type TelemetryDemand = {
+  /** Browser tab is visible (not hidden / minimized). */
+  appInForeground?: boolean;
+  /** Current route + tab wants live SysInfo/NMEA telemetry. */
+  liveTabVisible?: boolean;
+};
+
 export type BulkDownloadOptions = {
   preferCompressed?: boolean;
   startOffset?: number;

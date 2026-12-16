@@ -230,6 +230,7 @@ export default function App() {
         <DeviceSyncModal
           variant="page"
           staticMode={IS_STATIC_MODE}
+          isRouteVisible={route === "/"}
           onOpenMap={
             IS_STATIC_MODE
               ? tracks.length > 0

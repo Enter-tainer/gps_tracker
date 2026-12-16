@@ -626,6 +626,75 @@ test("connect handshakes real MTU (23, 185, 247), arms default telemetry, and ha
   }
 });
 
+test("telemetry demand pauses 1 Hz SysInfo/NMEA on hidden or non-live tabs and resumes", async () => {
+  const mock = createMockMuxDevice({ attMtu: 247 });
+  mock.install();
+  const logger = createMockLogger();
+  const ble = createBleService(logger);
+
+  assert.equal(await ble.connect(), true);
+  assert.deepEqual(mock.getTelemetryConfig(), {
+    sysinfoIntervalDs: 10,
+    nmeaMask: 0x17,
+    nmeaWakeS: 0
+  });
+
+  try {
+    // Browser tab hidden / app backgrounded.
+    await ble.updateTelemetryDemand({ appInForeground: false });
+    assert.deepEqual(mock.getTelemetryConfig(), {
+      sysinfoIntervalDs: 0,
+      nmeaMask: 0,
+      nmeaWakeS: 0
+    });
+
+    // Visible again, but on a non-live tab (upload / Find My / logs).
+    await ble.updateTelemetryDemand({ appInForeground: true, liveTabVisible: false });
+    assert.deepEqual(mock.getTelemetryConfig(), {
+      sysinfoIntervalDs: 0,
+      nmeaMask: 0,
+      nmeaWakeS: 0
+    });
+
+    // Back on the BLE dashboard or GNSS signal tab.
+    await ble.updateTelemetryDemand({ appInForeground: true, liveTabVisible: true });
+    assert.deepEqual(mock.getTelemetryConfig(), {
+      sysinfoIntervalDs: 10,
+      nmeaMask: 0x17,
+      nmeaWakeS: 0
+    });
+  } finally {
+    ble.disconnect();
+  }
+});
+
+test("telemetry demand is remembered across connect and never wakes GPS", async () => {
+  const mock = createMockMuxDevice({ attMtu: 247 });
+  mock.install();
+  const logger = createMockLogger();
+  const ble = createBleService(logger);
+
+  // Page is on /map or a non-live tab when the device connects.
+  await ble.updateTelemetryDemand({ appInForeground: true, liveTabVisible: false });
+  assert.equal(await ble.connect(), true);
+  assert.deepEqual(mock.getTelemetryConfig(), {
+    sysinfoIntervalDs: 0,
+    nmeaMask: 0,
+    nmeaWakeS: 0
+  });
+
+  try {
+    await ble.updateTelemetryDemand({ liveTabVisible: true });
+    assert.deepEqual(mock.getTelemetryConfig(), {
+      sysinfoIntervalDs: 10,
+      nmeaMask: 0x17,
+      nmeaWakeS: 0
+    });
+  } finally {
+    ble.disconnect();
+  }
+});
+
 test("zero deadlocks under 20 concurrent RPCs + 128 KiB download + live SysInfo & NMEA push", async () => {
   const bigFile = makePatternBytes(128 * 1024 + 333);
   const dirEntries = Array.from({ length: 40 }, (_, i) => ({
