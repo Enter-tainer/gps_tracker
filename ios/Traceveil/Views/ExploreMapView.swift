@@ -563,7 +563,7 @@ struct ExploreMapView: View {
     // MARK: - 3-Detent Draggable Bottom Drawer
 
     private func bottomDrawer(totalHeight: CGFloat) -> some View {
-        let miniH: CGFloat = selectedTrack != nil ? 196 : 114
+        let miniH: CGFloat = selectedTrack != nil ? 168 : 78
         let mediumH: CGFloat = max(290, min(380, totalHeight * 0.44))
         let expandedH: CGFloat = max(440, totalHeight * 0.78)
 
@@ -1233,6 +1233,6 @@ private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
         }
         .frame(height: sheetHeight, alignment: .bottom)
         .padding(.horizontal, 10)
-        .padding(.bottom, 8)
+        .padding(.bottom, 2)
     }
 }
