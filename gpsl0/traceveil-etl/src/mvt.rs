@@ -690,8 +690,14 @@ fn fill_polygon_replace(
         return;
     }
 
-    let y0 = (min_y.floor() as i32).max(0) as usize;
-    let y1 = (max_y.ceil() as i32).min(dim as i32 - 1) as usize;
+    let dim_i = dim as i32;
+    let y0_i = (min_y.floor() as i32).max(0);
+    let y1_i = (max_y.ceil() as i32).min(dim_i - 1);
+    if y0_i > y1_i {
+        return;
+    }
+    let y0 = y0_i as usize;
+    let y1 = y1_i as usize;
     let mut xs: Vec<f32> = Vec::with_capacity(32);
 
     for py in y0..=y1 {
@@ -706,7 +712,10 @@ fn fill_polygon_replace(
                 let (x2, y_b) = ring[i + 1];
                 if (y_a <= sy && y_b > sy) || (y_b <= sy && y_a > sy) {
                     let t = (sy - y_a) / (y_b - y_a);
-                    xs.push(x1 + t * (x2 - x1));
+                    let x_hit = x1 + t * (x2 - x1);
+                    if x_hit.is_finite() {
+                        xs.push(x_hit);
+                    }
                 }
             }
         }
@@ -717,10 +726,10 @@ fn fill_polygon_replace(
         let row_base = py * dim * 4;
         let mut idx = 0;
         while idx + 1 < xs.len() {
-            let lx = (xs[idx].ceil() as i32).max(0) as usize;
-            let rx = (xs[idx + 1].floor() as i32).min(dim as i32 - 1) as usize;
-            if lx <= rx {
-                for px in lx..=rx {
+            let lx_i = (xs[idx].ceil() as i32).max(0);
+            let rx_i = (xs[idx + 1].floor() as i32).min(dim_i - 1);
+            if lx_i <= rx_i && lx_i < dim_i && rx_i >= 0 {
+                for px in (lx_i as usize)..=(rx_i as usize) {
                     let off = row_base + px * 4;
                     rgba[off] = pr;
                     rgba[off + 1] = pg;
@@ -733,7 +742,7 @@ fn fill_polygon_replace(
     }
 }
 
-/// Draw a thick anti-aliased line segment over premultiplied RGBA.
+/// Draw a thick anti-aliased line segment over premultiplied RGBA (clipped & O(length * width)).
 fn stroke_segment(
     rgba: &mut [u8],
     dim: usize,
@@ -747,40 +756,92 @@ fn stroke_segment(
     b: u8,
     alpha: u8,
 ) {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return;
+    }
+    let dim_f = dim as f32;
+    let dim_i = dim as i32;
     let margin = half_width + 1.5;
-    let min_x = x0.min(x1) - margin;
-    let max_x = x0.max(x1) + margin;
-    let min_y = y0.min(y1) - margin;
-    let max_y = y0.max(y1) + margin;
-    if max_x < 0.0 || min_x >= dim as f32 || max_y < 0.0 || min_y >= dim as f32 {
+
+    // Liang-Barsky clip segment to [-margin, dim + margin] so huge off-tile edges stay O(visible_len)
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let clip_edge = |p: f32, q: f32, t0: &mut f32, t1: &mut f32| -> bool {
+        if p.abs() < 1e-6 {
+            return q >= 0.0;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            if r > *t1 { return false; }
+            if r > *t0 { *t0 = r; }
+        } else {
+            if r < *t0 { return false; }
+            if r < *t1 { *t1 = r; }
+        }
+        true
+    };
+    if !clip_edge(-dx, x0 + margin, &mut t0, &mut t1)
+        || !clip_edge(dx, dim_f + margin - x0, &mut t0, &mut t1)
+        || !clip_edge(-dy, y0 + margin, &mut t0, &mut t1)
+        || !clip_edge(dy, dim_f + margin - y0, &mut t0, &mut t1)
+    {
         return;
     }
 
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let len_sq = dx * dx + dy * dy;
+    let cx0 = x0 + t0 * dx;
+    let cy0 = y0 + t0 * dy;
+    let cx1 = x0 + t1 * dx;
+    let cy1 = y0 + t1 * dy;
+
+    let cdx = cx1 - cx0;
+    let cdy = cy1 - cy0;
+    let len_sq = cdx * cdx + cdy * cdy;
     if len_sq < 1e-4 {
         return;
     }
     let inv_len_sq = 1.0 / len_sq;
-
-    let ix0 = (min_x.floor() as i32).max(0) as usize;
-    let ix1 = (max_x.ceil() as i32).min(dim as i32 - 1) as usize;
-    let iy0 = (min_y.floor() as i32).max(0) as usize;
-    let iy1 = (max_y.ceil() as i32).min(dim as i32 - 1) as usize;
-
     let outer = half_width + 0.75;
     let outer_sq = outer * outer;
 
-    for py in iy0..=iy1 {
+    // Scan by row with tight horizontal span around the line (O(length * width) instead of O(dx * dy))
+    let iy0 = ((cy0.min(cy1) - outer).floor() as i32).max(0);
+    let iy1 = ((cy0.max(cy1) + outer).ceil() as i32).min(dim_i - 1);
+    if iy0 > iy1 {
+        return;
+    }
+
+    let seg_min_x = cx0.min(cx1) - outer;
+    let seg_max_x = cx0.max(cx1) + outer;
+    let use_slope = cdy.abs() > 0.25;
+    let inv_cdy = if use_slope { 1.0 / cdy } else { 0.0 };
+    let x_half_span = if use_slope {
+        outer * (1.0 + (cdx * inv_cdy).abs()) + 1.0
+    } else {
+        0.0
+    };
+
+    for py in (iy0 as usize)..=(iy1 as usize) {
         let cy = py as f32 + 0.5;
+        let (row_x0, row_x1) = if use_slope {
+            let x_mid = cx0 + (cy - cy0) * inv_cdy * cdx;
+            let lo = (x_mid - x_half_span).max(seg_min_x);
+            let hi = (x_mid + x_half_span).min(seg_max_x);
+            ((lo.floor() as i32).max(0), (hi.ceil() as i32).min(dim_i - 1))
+        } else {
+            ((seg_min_x.floor() as i32).max(0), (seg_max_x.ceil() as i32).min(dim_i - 1))
+        };
+        if row_x0 > row_x1 {
+            continue;
+        }
         let row_base = py * dim * 4;
-        for px in ix0..=ix1 {
+        for px in (row_x0 as usize)..=(row_x1 as usize) {
             let cx = px as f32 + 0.5;
-            let t = ((cx - x0) * dx + (cy - y0) * dy) * inv_len_sq;
+            let t = ((cx - cx0) * cdx + (cy - cy0) * cdy) * inv_len_sq;
             let tc = t.clamp(0.0, 1.0);
-            let qx = x0 + tc * dx;
-            let qy = y0 + tc * dy;
+            let qx = cx0 + tc * cdx;
+            let qy = cy0 + tc * cdy;
             let dist_sq = (cx - qx) * (cx - qx) + (cy - qy) * (cy - qy);
             if dist_sq >= outer_sq {
                 continue;

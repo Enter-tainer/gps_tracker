@@ -149,6 +149,31 @@ struct CloudVisitedRegion: Codable, Identifiable, Hashable, Sendable {
         default: return "区/县"
         }
     }
+
+    /// Explicitly encode `parentRid: null` (Swift's default `encodeIfPresent` omits `nil`,
+    /// which becomes `undefined` in Cloudflare Worker D1 bindings and throws `D1_TYPE_ERROR`).
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(rid, forKey: .rid)
+        try c.encode(level, forKey: .level)
+        try c.encode(parentRid, forKey: .parentRid)
+        try c.encode(country, forKey: .country)
+        try c.encode(nameZh, forKey: .nameZh)
+        try c.encode(nameEn, forKey: .nameEn)
+        try c.encode(directChildCount, forKey: .directChildCount)
+        try c.encode(leafChildCount, forKey: .leafChildCount)
+        try c.encode(litDirectChildren, forKey: .litDirectChildren)
+        try c.encode(litLeafChildren, forKey: .litLeafChildren)
+        try c.encode(areaKm2, forKey: .areaKm2)
+        try c.encode(exploredCells, forKey: .exploredCells)
+        try c.encode(exploredAreaKm2, forKey: .exploredAreaKm2)
+        try c.encode(visitDays, forKey: .visitDays)
+        try c.encode(trackCount, forKey: .trackCount)
+        try c.encode(heat, forKey: .heat)
+        try c.encode(firstTs, forKey: .firstTs)
+        try c.encode(lastTs, forKey: .lastTs)
+        try c.encode(bbox, forKey: .bbox)
+    }
 }
 
 struct CloudBootstrapResponse: Codable, Sendable {

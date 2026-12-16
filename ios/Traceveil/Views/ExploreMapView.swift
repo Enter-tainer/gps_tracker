@@ -55,7 +55,6 @@ struct ExploreMapView: View {
 
     @State private var mode: ExploreMode = .fog
     @State private var detent: DrawerDetent = .mini
-    @State private var dragTranslation: CGFloat = 0
     @State private var showFogPopover = false
     @State private var searchText = ""
     @State private var currentMapZoom: Double = 5.0
@@ -563,55 +562,18 @@ struct ExploreMapView: View {
 
     // MARK: - 3-Detent Draggable Bottom Drawer
 
-    private func drawerHeight(for detent: DrawerDetent, totalHeight: CGFloat) -> CGFloat {
-        switch detent {
-        case .mini:
-            return selectedTrack != nil ? 176 : 114
-        case .medium:
-            return max(290, min(380, totalHeight * 0.44))
-        case .expanded:
-            return max(440, totalHeight * 0.78)
-        }
-    }
-
     private func bottomDrawer(totalHeight: CGFloat) -> some View {
-        let baseH = drawerHeight(for: detent, totalHeight: totalHeight)
-        let currentH = max(96, min(totalHeight * 0.84, baseH - dragTranslation))
+        let miniH: CGFloat = selectedTrack != nil ? 196 : 114
+        let mediumH: CGFloat = max(290, min(380, totalHeight * 0.44))
+        let expandedH: CGFloat = max(440, totalHeight * 0.78)
 
-        return VStack(spacing: 0) {
-            // Drag Handle
-            VStack(spacing: 6) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.4))
-                    .frame(width: 38, height: 4.5)
-                    .padding(.top, 8)
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                    detent = detent == .mini ? .medium : (detent == .medium ? .expanded : .mini)
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 6)
-                    .onChanged { val in
-                        dragTranslation = val.translation.height
-                    }
-                    .onEnded { val in
-                        let projected = baseH - val.predictedEndTranslation.height
-                        let targets: [(DrawerDetent, CGFloat)] = DrawerDetent.allCases.map {
-                            ($0, drawerHeight(for: $0, totalHeight: totalHeight))
-                        }
-                        let nearest = targets.min { abs($0.1 - projected) < abs($1.1 - projected) }?.0 ?? .mini
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                            detent = nearest
-                            dragTranslation = 0
-                        }
-                    }
-            )
-
-            // Drawer Content
+        return ExploreDrawerShell(
+            detent: $detent,
+            miniHeight: miniH,
+            mediumHeight: mediumH,
+            expandedHeight: expandedH,
+            maxHeight: totalHeight * 0.84
+        ) {
             if !cloudAuth.isSignedIn && cloudSync.tracks.isEmpty {
                 unsignedHeroPrompt
                     .padding(.horizontal, 16)
@@ -619,7 +581,7 @@ struct ExploreMapView: View {
             } else {
                 drawerHeaderStats
                     .padding(.horizontal, 16)
-                    .padding(.top, 6)
+                    .padding(.top, 4)
                     .padding(.bottom, 8)
 
                 if let sel = selectedTrack {
@@ -627,22 +589,13 @@ struct ExploreMapView: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 8)
                 }
-
-                if detent != .mini {
-                    Divider()
-                    drawerExpandedContent
-                }
             }
-
-            Spacer(minLength: 0)
+        } expandedBody: {
+            if cloudAuth.isSignedIn || !cloudSync.tracks.isEmpty {
+                Divider()
+                drawerExpandedContent
+            }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: currentH, alignment: .top)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 14, y: -2)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 6)
     }
 
     private var unsignedHeroPrompt: some View {
@@ -1171,5 +1124,83 @@ struct ExploreMapView: View {
             }
             isQueryingSpatial = false
         }
+    }
+}
+
+// MARK: - Isolated Flicker-Free 3-Detent Drawer Container (Global Coordinate Space)
+
+private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
+    @Binding var detent: DrawerDetent
+    let miniHeight: CGFloat
+    let mediumHeight: CGFloat
+    let expandedHeight: CGFloat
+    let maxHeight: CGFloat
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let expandedBody: () -> ExpandedBody
+
+    @GestureState private var dragDeltaY: CGFloat = 0
+
+    private func height(for d: DrawerDetent) -> CGFloat {
+        switch d {
+        case .mini: return miniHeight
+        case .medium: return mediumHeight
+        case .expanded: return expandedHeight
+        }
+    }
+
+    var body: some View {
+        let baseH = height(for: detent)
+        let currentH = max(miniHeight * 0.88, min(maxHeight, baseH - dragDeltaY))
+        let showExpanded = detent != .mini || dragDeltaY < -28
+
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.4))
+                    .frame(width: 38, height: 4.5)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+
+                header()
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    detent = detent == .mini ? .medium : (detent == .medium ? .expanded : .mini)
+                }
+            }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                    .updating($dragDeltaY) { val, state, _ in
+                        state = val.translation.height
+                    }
+                    .onEnded { val in
+                        let projected = baseH - val.predictedEndTranslation.height
+                        let targets: [(DrawerDetent, CGFloat)] = [
+                            (.mini, miniHeight),
+                            (.medium, mediumHeight),
+                            (.expanded, expandedHeight),
+                        ]
+                        let nearest = targets.min { abs($0.1 - projected) < abs($1.1 - projected) }?.0 ?? .mini
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            detent = nearest
+                        }
+                    }
+            )
+
+            if showExpanded {
+                expandedBody()
+            }
+
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: currentH, alignment: .top)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 14, y: -2)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 }

@@ -93,4 +93,19 @@ final class RustEtlTests: XCTestCase {
         XCTAssertEqual(CloudAuthManager.normalizeBaseUrl("http://127.0.0.1:8787/"), "http://127.0.0.1:8787")
         XCTAssertNil(CloudAuthManager.normalizeBaseUrl("   "))
     }
+
+    func testVisitedRegionEncodesExplicitNullParentRid() throws {
+        let country = CloudVisitedRegion(
+            rid: 1, level: 0, parentRid: nil, country: "CN",
+            nameZh: "中国", nameEn: "China",
+            directChildCount: 34, leafChildCount: 2800,
+            litDirectChildren: 5, litLeafChildren: 42,
+            areaKm2: 9600000, exploredCells: 1200, exploredAreaKm2: 0.3,
+            visitDays: 10, trackCount: 8, heat: 0.4,
+            firstTs: 1700000000, lastTs: 1710000000, bbox: [73, 18, 135, 53]
+        )
+        let data = try JSONEncoder().encode(country)
+        let json = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(json.contains("\"parentRid\":null"), "parentRid must encode explicitly as null, got: \(json)")
+    }
 }
