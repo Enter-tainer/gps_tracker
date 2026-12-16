@@ -49,7 +49,7 @@ struct RootTabView: View {
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
-                ble.updateTelemetryDemand(appInForeground: true)
+                ble.updateTelemetryDemand(appInForeground: true, force: true)
             case .background:
                 ble.updateTelemetryDemand(appInForeground: false)
             case .inactive:
