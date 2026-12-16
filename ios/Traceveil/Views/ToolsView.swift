@@ -7,30 +7,17 @@ struct ToolsView: View {
     @EnvironmentObject private var cloudSync: CloudSyncStore
     @Binding var showDevicePicker: Bool
 
-    @State private var selectedProfile: EpoProfile = .threeDay
-    @State private var cachedEpo: CachedEpoBundle? = EpoCacheManager.shared.loadCached()
-    @State private var agnssInfo: AgnssInfo?
-    @State private var epoBusy = false
-    @State private var epoMessage: String?
-
     @State private var findMyEnabled: Bool?
     @State private var findMyBundle: FindMyKeyBundle?
     @State private var findMyBusy = false
     @State private var findMyMessage: String?
     @State private var showConfirmProvision = false
 
-    private let locationHelper = PhoneLocationHelper()
-
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    if let up = ble.activeUploadProgress {
-                        TransferProgressBanner(progress: up)
-                    }
-
                     cloudSyncCard
-                    agnssCard
                     findMyCard
                     consoleLogsCard
                 }
@@ -53,7 +40,6 @@ struct ToolsView: View {
                 }
             }
             .onAppear {
-                cachedEpo = EpoCacheManager.shared.loadCached()
                 if ble.phase.isConnected {
                     refreshDeviceToolStates()
                 }
@@ -233,122 +219,6 @@ struct ToolsView: View {
         }
     }
 
-    // MARK: - A-GNSS / LC76G EPO Card
-
-    private var agnssCard: some View {
-        TVCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("A-GNSS 星历加速 (EPO)", systemImage: "sparkles.tv.fill")
-                        .font(.headline)
-                        .foregroundStyle(TVTheme.indigo)
-                    Spacer()
-                    if let info = agnssInfo {
-                        Text(info.state.label)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(TVTheme.indigo.opacity(0.15)))
-                            .foregroundStyle(TVTheme.indigo)
-                    }
-                }
-
-                // Offline cache status
-                HStack(spacing: 10) {
-                    Image(systemName: cachedEpo != nil ? "checkmark.icloud.fill" : "icloud.slash")
-                        .foregroundStyle(cachedEpo != nil ? TVTheme.emerald : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let cache = cachedEpo {
-                            Text("离线星历已缓存 · \(Formatters.bytes(cache.data.count))")
-                                .font(.caption.weight(.semibold))
-                            Text("缓存时间: \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("本机暂无离线星历缓存")
-                                .font(.caption.weight(.semibold))
-                            Text("有网时点「更新星历」缓存到本地，断网也能推给设备")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        fetchEpoToCache()
-                    } label: {
-                        Text("更新星历")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(epoBusy)
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
-
-                Picker("推送周期", selection: $selectedProfile) {
-                    ForEach(EpoProfile.allCases) { p in
-                        Text(p.title).tag(p)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                HStack(spacing: 10) {
-                    Button {
-                        pushEpoToDevice()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if epoBusy { ProgressView().controlSize(.small) }
-                            Label("推送星历到设备", systemImage: "arrow.up.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(TVTheme.indigo)
-                    .disabled(!ble.phase.isConnected || epoBusy || cachedEpo == nil)
-
-                    Button {
-                        refreshAgnssStatus()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!ble.phase.isConnected || epoBusy)
-                }
-
-                if let info = agnssInfo, (info.verifiedGps + info.verifiedGlonass + info.verifiedGalileo + info.verifiedBds) > 0 {
-                    HStack(spacing: 8) {
-                        verifiedBadge("GPS", info.verifiedGps, ConstellationId.gp.color)
-                        verifiedBadge("BDS", info.verifiedBds, ConstellationId.gb.color)
-                        verifiedBadge("GAL", info.verifiedGalileo, ConstellationId.ga.color)
-                        verifiedBadge("GLO", info.verifiedGlonass, ConstellationId.gl.color)
-                    }
-                }
-
-                if let epoMessage {
-                    Text(epoMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private func verifiedBadge(_ label: String, _ sets: UInt16, _ color: Color) -> some View {
-        VStack(spacing: 2) {
-            Text(label).font(.system(size: 10, weight: .bold)).foregroundStyle(color)
-            Text("\(sets) 组").font(.caption2.monospacedDigit())
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.1)))
-    }
-
     // MARK: - Find My Card
 
     private var findMyCard: some View {
@@ -495,70 +365,10 @@ struct ToolsView: View {
     // MARK: - Actions
 
     private func refreshDeviceToolStates() {
-        refreshAgnssStatus()
         Task {
             if let enabled = try? await ble.getFindMyStatus() {
                 findMyEnabled = enabled
             }
-        }
-    }
-
-    private func refreshAgnssStatus() {
-        Task {
-            if let info = try? await ble.getAgnssInfo() {
-                agnssInfo = info
-            }
-        }
-    }
-
-    private func fetchEpoToCache() {
-        TVTheme.hapticLight()
-        epoBusy = true
-        epoMessage = "正在从 agnss.mgt.moe 下载星历包…"
-        Task {
-            do {
-                let bundle = try await EpoCacheManager.shared.fetchAndCache()
-                cachedEpo = bundle
-                TVTheme.hapticSuccess()
-                epoMessage = "星历已缓存 (\(bundle.manifest.records) 条记录)，后续可完全离线推送"
-            } catch {
-                TVTheme.hapticError()
-                epoMessage = "下载失败: \(error.localizedDescription)"
-            }
-            epoBusy = false
-        }
-    }
-
-    private func pushEpoToDevice() {
-        guard let cache = cachedEpo else { return }
-        TVTheme.hapticLight()
-        epoBusy = true
-        epoMessage = "正在准备 \(selectedProfile.title) 星历与参考时间/位置…"
-        Task {
-            do {
-                let sel = try EpoCodec.selectProfile(rawData: cache.data, manifest: cache.manifest, profile: selectedProfile)
-                let loc = await locationHelper.requestOneShot(timeout: 3.0)
-                let prepared = PreparedEpoUpload(
-                    profile: selectedProfile,
-                    rawPayload: sel.payload,
-                    recordCount: sel.recordCount,
-                    setsBySystem: sel.setsBySystem,
-                    manifest: cache.manifest,
-                    refUtcSec: UInt64(Date().timeIntervalSince1970),
-                    refLat: loc?.coordinate.latitude,
-                    refLon: loc?.coordinate.longitude,
-                    refAltM: loc?.altitude
-                )
-                try await ble.uploadEpo(prepared)
-                epoMessage = "已推送 \(sel.recordCount) 条记录，等待 LC76G 校验…"
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                agnssInfo = try? await ble.getAgnssInfo()
-                TVTheme.hapticSuccess()
-            } catch {
-                TVTheme.hapticError()
-                epoMessage = "推送失败: \(error.localizedDescription)"
-            }
-            epoBusy = false
         }
     }
 
