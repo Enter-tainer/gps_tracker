@@ -110,6 +110,7 @@ final class BleManager: NSObject, ObservableObject {
     private var isAppInForeground: Bool = true
     private var isLiveTelemetryTabVisible: Bool = true
     private var telemetrySyncTask: Task<Void, Never>?
+    private var telemetrySyncGen: UInt64 = 0
 
     var wantsPassiveTelemetry: Bool {
         isAppInForeground && isLiveTelemetryTabVisible
@@ -263,6 +264,7 @@ final class BleManager: NSObject, ObservableObject {
         handshakeTask = nil
         telemetrySyncTask?.cancel()
         telemetrySyncTask = nil
+        telemetrySyncGen &+= 1
 
         if let p = activePeripheral, p.state == .connected || p.state == .connecting {
             central.cancelPeripheralConnection(p)
@@ -415,9 +417,24 @@ final class BleManager: NSObject, ObservableObject {
 
     /// Pause 1 Hz SysInfo + passive NMEA pushes when the app is backgrounded or on non-live tabs
     /// (Files / Tools), and resume them automatically when returning to Dashboard / Signal.
-    func updateTelemetryDemand(appInForeground: Bool? = nil, liveTabVisible: Bool? = nil) {
+    ///
+    /// Pass `force: true` on foreground resume so we never trust cached `telemetryStatus`
+    /// after iOS background suspension (where an in-flight pause RPC may have reached the
+    /// tracker while its response was dropped/frozen before updating `telemetryStatus`).
+    func updateTelemetryDemand(appInForeground: Bool? = nil, liveTabVisible: Bool? = nil, force: Bool = false) {
         if let fg = appInForeground { isAppInForeground = fg }
         if let tab = liveTabVisible { isLiveTelemetryTabVisible = tab }
+
+        // If returning to foreground and CoreBluetooth silently dropped the link while suspended,
+        // clean up local state and trigger auto-reconnect instead of leaving UI stuck.
+        if appInForeground == true, phase.isConnected, activePeripheral?.state != .connected {
+            log("返回前台时检测到蓝牙连接已断开", level: .warn)
+            disconnectInternal(reason: "后台期间连接已断开", userInitiated: false)
+            if autoReconnect {
+                reconnectLastDevice()
+            }
+            return
+        }
 
         guard phase.isConnected else { return }
 
@@ -425,12 +442,21 @@ final class BleManager: NSObject, ObservableObject {
         let desiredDs: UInt8 = wants ? 10 : 0
         let desiredMask: UInt8 = wants ? BleConstants.NmeaMask.default : 0
 
-        if telemetryStatus?.sysinfoIntervalDs == desiredDs && telemetryStatus?.nmeaMask == desiredMask {
+        if !force,
+           telemetrySyncTask == nil,
+           telemetryStatus?.sysinfoIntervalDs == desiredDs,
+           telemetryStatus?.nmeaMask == desiredMask {
             return
         }
 
         let enteringBackground = (appInForeground == false)
         telemetrySyncTask?.cancel()
+        telemetrySyncGen &+= 1
+        let myGen = telemetrySyncGen
+        // Invalidate cached status immediately so a later foreground resume never
+        // skips re-enabling telemetry due to an unacknowledged in-flight pause RPC.
+        telemetryStatus = nil
+
         telemetrySyncTask = Task { [weak self] in
             guard let self else { return }
             var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -443,25 +469,35 @@ final class BleManager: NSObject, ObservableObject {
                 }
             }
             defer {
+                if self.telemetrySyncGen == myGen {
+                    self.telemetrySyncTask = nil
+                }
                 if bgTaskId != .invalid {
                     UIApplication.shared.endBackgroundTask(bgTaskId)
                 }
             }
 
-            do {
-                guard !Task.isCancelled, self.phase.isConnected else { return }
-                let st = try await self.setTelemetry(
-                    sysinfoIntervalDs: desiredDs,
-                    nmeaMask: desiredMask,
-                    nmeaWakeS: 0
-                )
-                if st.sysinfoIntervalDs == 0 {
-                    self.log("已暂停 1 Hz 遥测推送（后台/非监控页省电）", level: .info)
-                } else {
-                    self.log("已恢复 1 Hz 遥测推送（SysInfo + NMEA）", level: .info)
-                }
-            } catch {
-                if !Task.isCancelled {
+            let maxAttempts = wants ? 2 : 1
+            for attempt in 1...maxAttempts {
+                guard !Task.isCancelled, self.telemetrySyncGen == myGen, self.phase.isConnected else { return }
+                do {
+                    let cfg = TelemetryConfig(sysinfoIntervalDs: desiredDs, nmeaMask: desiredMask, nmeaWakeS: 0)
+                    let rsp = try await self.rpc(.setTelemetry, payload: BleMuxCodec.encodeTelemetryPayload(cfg))
+                    let st = try BleMuxCodec.parseTelemetryStatus(rsp)
+                    guard self.telemetrySyncGen == myGen else { return }
+                    self.telemetryStatus = st
+                    if st.sysinfoIntervalDs == 0 {
+                        self.log("已暂停 1 Hz 遥测推送（后台/非监控页省电）", level: .info)
+                    } else {
+                        self.log("已恢复 1 Hz 遥测推送（SysInfo + NMEA）", level: .info)
+                    }
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.telemetrySyncGen == myGen else { return }
+                    if attempt < maxAttempts {
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        continue
+                    }
                     self.log("切换遥测推送状态失败: \(error.localizedDescription)", level: .warn)
                 }
             }
