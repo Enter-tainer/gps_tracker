@@ -252,6 +252,9 @@ struct ExploreMapView: View {
                     regionHandle: cloudSync.regionHandle,
                     regionRevision: cloudSync.regionRevision,
                     selectedRegionRid: mode == .regions ? selectedRegionRid : 0,
+                    mvtSyncCache: { [cloudSync] z, x, y in
+                        cloudSync.cachedRegionMvtTileSync(z: z, x: x, y: y)
+                    },
                     mvtFetcher: { [cloudSync] z, x, y in
                         await cloudSync.fetchRegionMvtTile(z: z, x: x, y: y)
                     },

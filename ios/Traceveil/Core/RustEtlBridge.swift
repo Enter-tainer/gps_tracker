@@ -230,15 +230,15 @@ final class FogRendererHandle: @unchecked Sendable {
         }
     }
 
-    /// Render a 256×256 premultiplied RGBA fog tile as PNG data for `MKTileOverlay`.
-    func renderTilePNG(
+    /// Render a 256×256 premultiplied RGBA fog tile directly as a `CGImage` (zero PNG encode/decode overhead).
+    func renderTileCGImage(
         z: Int,
         x: Int,
         y: Int,
         useGcj02: Bool,
         style: FogRenderStyle,
         opacity: UInt8
-    ) -> Data? {
+    ) -> CGImage? {
         guard let h = rawHandle, z >= 0, x >= 0, y >= 0 else { return nil }
         guard let resPtr = tv_fog_handle_render_tile(
             h,
@@ -260,7 +260,7 @@ final class FogRendererHandle: @unchecked Sendable {
         guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        guard let cgImage = CGImage(
+        return CGImage(
             width: 256,
             height: 256,
             bitsPerComponent: 8,
@@ -270,12 +270,24 @@ final class FogRendererHandle: @unchecked Sendable {
             bitmapInfo: bitmapInfo,
             provider: provider,
             decode: nil,
-            shouldInterpolate: false,
+            shouldInterpolate: true,
             intent: .defaultIntent
-        ) else {
+        )
+    }
+
+    /// Render a 256×256 premultiplied RGBA fog tile as PNG data.
+    func renderTilePNG(
+        z: Int,
+        x: Int,
+        y: Int,
+        useGcj02: Bool,
+        style: FogRenderStyle,
+        opacity: UInt8
+    ) -> Data? {
+        guard let cg = renderTileCGImage(z: z, x: x, y: y, useGcj02: useGcj02, style: style, opacity: opacity) else {
             return nil
         }
-        return UIImage(cgImage: cgImage).pngData()
+        return UIImage(cgImage: cg).pngData()
     }
 }
 
@@ -304,9 +316,9 @@ final class RegionRendererHandle: @unchecked Sendable {
         }
     }
 
-    /// Render an administrative region MVT tile to premultiplied RGBA PNG (`outSize` = 256 or 512).
+    /// Render an administrative region MVT tile directly to a premultiplied RGBA `CGImage` (`outSize` = 256 or 512).
     /// Pass empty `mvtData` for ocean/empty tiles to emit the uniform dark shroud.
-    func renderRegionTilePNG(
+    func renderRegionTileCGImage(
         mvtData: Data,
         layerId: UInt32,
         tileZ: Int,
@@ -319,7 +331,7 @@ final class RegionRendererHandle: @unchecked Sendable {
         shroudAlpha: UInt8,
         selectedRid: UInt32,
         outSize: Int = 512
-    ) -> Data? {
+    ) -> CGImage? {
         guard let h = rawHandle, tileZ >= 0, tileX >= 0, tileY >= 0, mvtZ >= 0, mvtX >= 0, mvtY >= 0 else {
             return nil
         }
@@ -350,7 +362,7 @@ final class RegionRendererHandle: @unchecked Sendable {
         guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        guard let cgImage = CGImage(
+        return CGImage(
             width: dim,
             height: dim,
             bitsPerComponent: 8,
@@ -362,10 +374,41 @@ final class RegionRendererHandle: @unchecked Sendable {
             decode: nil,
             shouldInterpolate: true,
             intent: .defaultIntent
+        )
+    }
+
+    /// Render an administrative region MVT tile to premultiplied RGBA PNG (`outSize` = 256 or 512).
+    func renderRegionTilePNG(
+        mvtData: Data,
+        layerId: UInt32,
+        tileZ: Int,
+        tileX: Int,
+        tileY: Int,
+        mvtZ: Int,
+        mvtX: Int,
+        mvtY: Int,
+        useGcj02: Bool,
+        shroudAlpha: UInt8,
+        selectedRid: UInt32,
+        outSize: Int = 512
+    ) -> Data? {
+        guard let cg = renderRegionTileCGImage(
+            mvtData: mvtData,
+            layerId: layerId,
+            tileZ: tileZ,
+            tileX: tileX,
+            tileY: tileY,
+            mvtZ: mvtZ,
+            mvtX: mvtX,
+            mvtY: mvtY,
+            useGcj02: useGcj02,
+            shroudAlpha: shroudAlpha,
+            selectedRid: selectedRid,
+            outSize: outSize
         ) else {
             return nil
         }
-        return UIImage(cgImage: cgImage).pngData()
+        return UIImage(cgImage: cg).pngData()
     }
 }
 

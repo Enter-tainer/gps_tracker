@@ -36,6 +36,26 @@ private struct RegionTileVersionResponse: Decodable {
     let version: String?
 }
 
+private final class MvtTileMemoryCache: @unchecked Sendable {
+    private let cache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.countLimit = 256
+        return c
+    }()
+
+    func get(_ key: String) -> Data? {
+        cache.object(forKey: key as NSString) as Data?
+    }
+
+    func set(_ data: Data, forKey key: String) {
+        cache.setObject(data as NSData, forKey: key as NSString)
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
 @MainActor
 final class CloudSyncStore: ObservableObject {
     @Published private(set) var stats: CloudBootstrapStats?
@@ -57,7 +77,7 @@ final class CloudSyncStore: ObservableObject {
     private var cachedFogBytes: Data = Data()
     private var cachedFogEtag: String?
     private var cachedMvtVersion: String?
-    private let mvtMemCache = NSCache<NSString, NSData>()
+    private nonisolated let mvtMemCache = MvtTileMemoryCache()
     private var inFlightMvtTasks: [String: Task<Data, Never>] = [:]
 
     private var cacheDir: URL {
@@ -88,7 +108,6 @@ final class CloudSyncStore: ObservableObject {
         self.auth = auth
         self.fogHandle = FogRendererHandle(fogPackData: Data())
         self.regionHandle = RegionRendererHandle(visitedRegions: [])
-        self.mvtMemCache.countLimit = 256
         loadOfflineCache()
     }
 
@@ -132,7 +151,7 @@ final class CloudSyncStore: ObservableObject {
         fogRevision &+= 1
         regionHandle = RegionRendererHandle(visitedRegions: [])
         regionRevision &+= 1
-        mvtMemCache.removeAllObjects()
+        mvtMemCache.removeAll()
         inFlightMvtTasks.values.forEach { $0.cancel() }
         inFlightMvtTasks.removeAll()
         lastSyncedAt = nil
@@ -494,6 +513,14 @@ final class CloudSyncStore: ObservableObject {
         return "v1"
     }
 
+    /// Fast synchronous memory-cache lookup for region MVT tiles (safe from background render queues).
+    nonisolated func cachedRegionMvtTileSync(z: Int, x: Int, y: Int) -> Data? {
+        let clampedZ = max(0, min(10, z))
+        let maxIdx = (1 << clampedZ) - 1
+        guard x >= 0, x <= maxIdx, y >= 0, y <= maxIdx else { return Data() }
+        return mvtMemCache.get("\(clampedZ)_\(x)_\(y)")
+    }
+
     /// Fetch any administrative region MVT tile (`z = 0..10`) with memory cache, disk cache, and in-flight deduplication.
     /// Returns empty `Data()` for ocean/empty tiles or when offline without cache.
     func fetchRegionMvtTile(z: Int, x: Int, y: Int) async -> Data {
@@ -502,8 +529,8 @@ final class CloudSyncStore: ObservableObject {
         guard x >= 0, x <= maxIdx, y >= 0, y <= maxIdx else { return Data() }
 
         let key = "\(clampedZ)_\(x)_\(y)"
-        if let mem = mvtMemCache.object(forKey: key as NSString) {
-            return mem as Data
+        if let mem = mvtMemCache.get(key) {
+            return mem
         }
         if let existingTask = inFlightMvtTasks[key] {
             return await existingTask.value
@@ -514,7 +541,7 @@ final class CloudSyncStore: ObservableObject {
             let verPrefix = (cachedMvtVersion ?? "v1").replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
             let diskFile = mvtCacheDir.appendingPathComponent("\(verPrefix)_\(clampedZ)_\(x)_\(y).mvt")
             if let cached = try? Data(contentsOf: diskFile) {
-                mvtMemCache.setObject(cached as NSData, forKey: key as NSString)
+                mvtMemCache.set(cached, forKey: key)
                 return cached
             }
 
@@ -525,7 +552,7 @@ final class CloudSyncStore: ObservableObject {
             let safeVer = version.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
             let verDiskFile = mvtCacheDir.appendingPathComponent("\(safeVer)_\(clampedZ)_\(x)_\(y).mvt")
             if let cached = try? Data(contentsOf: verDiskFile) {
-                mvtMemCache.setObject(cached as NSData, forKey: key as NSString)
+                mvtMemCache.set(cached, forKey: key)
                 return cached
             }
 
@@ -539,12 +566,12 @@ final class CloudSyncStore: ObservableObject {
             }
             if resp.statusCode == 204 || resp.statusCode == 404 {
                 try? Data().write(to: verDiskFile, options: .atomic)
-                mvtMemCache.setObject(Data() as NSData, forKey: key as NSString)
+                mvtMemCache.set(Data(), forKey: key)
                 return Data()
             }
             if (200..<300).contains(resp.statusCode), !data.isEmpty {
                 try? data.write(to: verDiskFile, options: .atomic)
-                mvtMemCache.setObject(data as NSData, forKey: key as NSString)
+                mvtMemCache.set(data, forKey: key)
                 return data
             }
             return Data()

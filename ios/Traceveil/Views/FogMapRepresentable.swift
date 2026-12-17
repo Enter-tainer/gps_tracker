@@ -75,126 +75,437 @@ enum MapOverlayStrategy: String, Equatable {
     case none
 }
 
-// MARK: - Unified Rust-Backed Fog + Administrative Regions Tile Overlay
+// MARK: - Smooth Flicker-Free Rust Fog + Administrative Regions Overlay & Renderer
 
-final class RustFogTileOverlay: MKTileOverlay {
-    private static let renderQueue = DispatchQueue(
-        label: "moe.mgt.traceveil.fog.render",
-        qos: .userInteractive,
-        attributes: .concurrent
-    )
-
+struct SmoothFogRenderConfig: @unchecked Sendable {
     let strategy: MapOverlayStrategy
     let fogHandle: FogRendererHandle
     let regionHandle: RegionRendererHandle
+    let mvtSyncCache: @Sendable (Int, Int, Int) -> Data?
     let mvtFetcher: @Sendable (Int, Int, Int) async -> Data
     let useGcj02: Bool
     let fogStyle: FogRenderStyle
     let fogOpacity: UInt8
     let selectedRegionRid: UInt32
 
-    init(
-        strategy: MapOverlayStrategy,
-        fogHandle: FogRendererHandle,
-        regionHandle: RegionRendererHandle,
-        mvtFetcher: @escaping @Sendable (Int, Int, Int) async -> Data,
-        useGcj02: Bool,
-        style: FogRenderStyle,
-        opacity: UInt8,
-        selectedRegionRid: UInt32
-    ) {
-        self.strategy = strategy
-        self.fogHandle = fogHandle
-        self.regionHandle = regionHandle
-        self.mvtFetcher = mvtFetcher
-        self.useGcj02 = useGcj02
-        self.fogStyle = style
-        self.fogOpacity = opacity
-        self.selectedRegionRid = selectedRegionRid
-        super.init(urlTemplate: nil)
-        self.tileSize = CGSize(width: 256, height: 256)
-        self.canReplaceMapContent = false
-        self.isGeometryFlipped = false
-        self.minimumZ = 0
-        self.maximumZ = 19
+    func shouldRenderRegion(atZoom z: Int) -> Bool {
+        switch strategy {
+        case .none: return false
+        case .fineOnly: return false
+        case .regionsOnly: return true
+        case .hybrid:
+            // Web-aligned smart LOD: countries/provinces/cities/districts at z <= 10,
+            // smooth bilinear Z21 street fog at z >= 11.
+            return z <= 10
+        }
     }
 
-    private static func regionLayerId(forZoom z: Int) -> UInt32 {
+    static func regionLayerId(forZoom z: Int) -> UInt32 {
         if z <= 3 { return 0 }      // l0: country
         if z <= 5 { return 1 }      // l1: province / state
         if z <= 7 { return 2 }      // l2: city / prefecture
         return 3                    // l3: district / county
     }
 
-    override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
-        let z = path.z
-        let x = path.x
-        let y = path.y
-        let useGcj = self.useGcj02
-        let opacity = self.fogOpacity
+    func fallbackShroudColor(atZoom z: Int) -> CGColor {
+        let isRegion = shouldRenderRegion(atZoom: z)
+        if !isRegion {
+            let alpha = CGFloat(fogOpacity) / 255.0
+            switch fogStyle {
+            case .dark:
+                return UIColor(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: alpha).cgColor
+            case .midnight:
+                return UIColor(red: 10.0 / 255.0, green: 25.0 / 255.0, blue: 55.0 / 255.0, alpha: alpha).cgColor
+            case .paper:
+                return UIColor(red: 238.0 / 255.0, green: 232.0 / 255.0, blue: 218.0 / 255.0, alpha: alpha).cgColor
+            }
+        }
+        let factor: Double = (strategy == .regionsOnly) ? 0.68 : 0.86
+        let alpha = CGFloat(min(235.0, max(40.0, Double(fogOpacity) * factor))) / 255.0
+        return UIColor(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: alpha).cgColor
+    }
+}
 
-        let shouldRenderRegion: Bool
-        switch strategy {
-        case .none:
-            result(nil, nil)
-            return
-        case .fineOnly:
-            shouldRenderRegion = false
-        case .regionsOnly:
-            shouldRenderRegion = true
-        case .hybrid:
-            // Web-aligned smart LOD: countries/provinces/cities/districts at z <= 10,
-            // smooth bilinear Z21 street fog at z >= 11.
-            shouldRenderRegion = (z <= 10)
+final class SmoothFogOverlay: NSObject, MKOverlay {
+    let coordinate = CLLocationCoordinate2D(latitude: 0, longitude: 0)
+    let boundingMapRect = MKMapRect.world
+
+    private let lock = NSLock()
+    private var _config: SmoothFogRenderConfig
+
+    init(config: SmoothFogRenderConfig) {
+        self._config = config
+        super.init()
+    }
+
+    var config: SmoothFogRenderConfig {
+        lock.lock()
+        defer { lock.unlock() }
+        return _config
+    }
+
+    func setConfig(_ newConfig: SmoothFogRenderConfig) {
+        lock.lock()
+        _config = newConfig
+        lock.unlock()
+    }
+}
+
+/// Custom `MKOverlayRenderer` with in-memory `CGImage` LRU caching (zero PNG encode/decode)
+/// and automatic parent/child cross-zoom fallback drawing so zooming never blanks out the overlay.
+final class SmoothFogOverlayRenderer: MKOverlayRenderer {
+    private static let renderQueue = DispatchQueue(
+        label: "moe.mgt.traceveil.fog.render",
+        qos: .userInteractive,
+        attributes: .concurrent
+    )
+
+    private final class TileImageBox: NSObject {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 1
+    private var config: SmoothFogRenderConfig
+    private var currentCache: NSCache<NSString, TileImageBox>
+    private var previousCache: NSCache<NSString, TileImageBox>?
+    private var inFlight = Set<String>()
+
+    init(overlay: SmoothFogOverlay) {
+        self.config = overlay.config
+        self.currentCache = Self.makeCache()
+        super.init(overlay: overlay)
+    }
+
+    private static func makeCache() -> NSCache<NSString, TileImageBox> {
+        let cache = NSCache<NSString, TileImageBox>()
+        cache.countLimit = 320
+        cache.totalCostLimit = 80 * 1024 * 1024 // 80 MB raw CGImage budget
+        return cache
+    }
+
+    func updateConfig(_ newConfig: SmoothFogRenderConfig) {
+        lock.lock()
+        generation &+= 1
+        config = newConfig
+        // Keep previous generation's rendered tiles as seamless bridge while new config renders
+        previousCache = currentCache
+        currentCache = Self.makeCache()
+        inFlight.removeAll()
+        lock.unlock()
+        setNeedsDisplay()
+    }
+
+    override func canDraw(_ mapRect: MKMapRect, zoomScale: MKZoomScale) -> Bool {
+        true
+    }
+
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        lock.lock()
+        let gen = generation
+        let cfg = config
+        let curCache = currentCache
+        let prevCache = previousCache
+        lock.unlock()
+
+        guard cfg.strategy != .none, zoomScale > 0 else { return }
+
+        let worldSize = MKMapSize.world.width // 2^28 = 268,435,456 map points
+        var z = max(0, min(19, Int(round(20.0 + log2(Double(zoomScale))))))
+
+        var n = 1 << z
+        var tileSize = worldSize / Double(n)
+        var minX = max(0, Int(floor(mapRect.minX / tileSize)))
+        var maxX = min(n - 1, Int(floor((mapRect.maxX - 1e-6) / tileSize)))
+        var minY = max(0, Int(floor(mapRect.minY / tileSize)))
+        var maxY = min(n - 1, Int(floor((mapRect.maxY - 1e-6) / tileSize)))
+
+        while z > 0 && (maxX - minX + 1) * (maxY - minY + 1) > 64 {
+            z -= 1
+            n = 1 << z
+            tileSize = worldSize / Double(n)
+            minX = max(0, Int(floor(mapRect.minX / tileSize)))
+            maxX = min(n - 1, Int(floor((mapRect.maxX - 1e-6) / tileSize)))
+            minY = max(0, Int(floor(mapRect.minY / tileSize)))
+            maxY = min(n - 1, Int(floor((mapRect.maxY - 1e-6) / tileSize)))
         }
 
-        if !shouldRenderRegion {
-            let handle = self.fogHandle
-            let style = self.fogStyle
+        guard minX <= maxX, minY <= maxY else { return }
+
+        context.interpolationQuality = .medium
+
+        for ty in minY...maxY {
+            for tx in minX...maxX {
+                let tileRect = MKMapRect(
+                    x: Double(tx) * tileSize,
+                    y: Double(ty) * tileSize,
+                    width: tileSize,
+                    height: tileSize
+                )
+                let drawRect = self.rect(for: tileRect)
+                let key = "\(z)_\(tx)_\(ty)" as NSString
+
+                if let cached = curCache.object(forKey: key) {
+                    drawTileImage(cached.image, in: drawRect, context: context)
+                } else {
+                    // Draw immediate cross-zoom / previous-generation fallback so the overlay never blanks out
+                    drawFallback(
+                        z: z,
+                        tx: tx,
+                        ty: ty,
+                        drawRect: drawRect,
+                        curCache: curCache,
+                        prevCache: prevCache,
+                        cfg: cfg,
+                        context: context
+                    )
+                    scheduleTileRender(gen: gen, z: z, x: tx, y: ty, tileRect: tileRect, cfg: cfg)
+                }
+            }
+        }
+    }
+
+    private func drawTileImage(_ image: CGImage, in drawRect: CGRect, context: CGContext) {
+        context.saveGState()
+        // MapKit's CGContext has top-left origin (+Y down), whereas CGContext.draw uses bottom-left origin.
+        context.translateBy(x: drawRect.minX, y: drawRect.maxY)
+        context.scaleBy(x: 1.0, y: -1.0)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: drawRect.width, height: drawRect.height))
+        context.restoreGState()
+    }
+
+    private func drawFallback(
+        z: Int,
+        tx: Int,
+        ty: Int,
+        drawRect: CGRect,
+        curCache: NSCache<NSString, TileImageBox>,
+        prevCache: NSCache<NSString, TileImageBox>?,
+        cfg: SmoothFogRenderConfig,
+        context: CGContext
+    ) {
+        // 1. Zooming OUT: check if direct children at (z + 1) are already in current cache
+        if z < 19, drawChildrenFallback(z: z, tx: tx, ty: ty, drawRect: drawRect, cache: curCache, fallbackCache: prevCache, cfg: cfg, context: context) {
+            return
+        }
+
+        // 2. Zooming IN: stretch nearest cached ancestor in current cache (up to 8 levels up)
+        if drawAncestorFallback(z: z, tx: tx, ty: ty, drawRect: drawRect, cache: curCache, context: context) {
+            return
+        }
+
+        // 3. Config update bridge (e.g. opacity/highlight/mode change): check previous generation cache
+        if let prevCache {
+            let exactKey = "\(z)_\(tx)_\(ty)" as NSString
+            if let prevExact = prevCache.object(forKey: exactKey) {
+                drawTileImage(prevExact.image, in: drawRect, context: context)
+                return
+            }
+            if z < 19, drawChildrenFallback(z: z, tx: tx, ty: ty, drawRect: drawRect, cache: prevCache, fallbackCache: nil, cfg: cfg, context: context) {
+                return
+            }
+            if drawAncestorFallback(z: z, tx: tx, ty: ty, drawRect: drawRect, cache: prevCache, context: context) {
+                return
+            }
+        }
+
+        // 4. Cold-start first frame before any tile exists: subtle matching shroud fill
+        context.saveGState()
+        context.setFillColor(cfg.fallbackShroudColor(atZoom: z))
+        context.fill(drawRect)
+        context.restoreGState()
+    }
+
+    private func drawChildrenFallback(
+        z: Int,
+        tx: Int,
+        ty: Int,
+        drawRect: CGRect,
+        cache: NSCache<NSString, TileImageBox>,
+        fallbackCache: NSCache<NSString, TileImageBox>?,
+        cfg: SmoothFogRenderConfig,
+        context: CGContext
+    ) -> Bool {
+        let cz = z + 1
+        var hits = [TileImageBox?](repeating: nil, count: 4)
+        var hitCount = 0
+        for dy in 0...1 {
+            for dx in 0...1 {
+                let key = "\(cz)_\(tx * 2 + dx)_\(ty * 2 + dy)" as NSString
+                if let box = cache.object(forKey: key) {
+                    hits[dy * 2 + dx] = box
+                    hitCount += 1
+                }
+            }
+        }
+        guard hitCount > 0 else { return false }
+
+        let halfW = drawRect.width * 0.5
+        let halfH = drawRect.height * 0.5
+        for dy in 0...1 {
+            for dx in 0...1 {
+                let quadRect = CGRect(
+                    x: drawRect.minX + CGFloat(dx) * halfW,
+                    y: drawRect.minY + CGFloat(dy) * halfH,
+                    width: halfW,
+                    height: halfH
+                )
+                if let box = hits[dy * 2 + dx] {
+                    drawTileImage(box.image, in: quadRect, context: context)
+                } else if !drawAncestorFallback(z: cz, tx: tx * 2 + dx, ty: ty * 2 + dy, drawRect: quadRect, cache: cache, context: context) {
+                    if let fallbackCache,
+                       drawAncestorFallback(z: cz, tx: tx * 2 + dx, ty: ty * 2 + dy, drawRect: quadRect, cache: fallbackCache, context: context) {
+                        continue
+                    }
+                    context.saveGState()
+                    context.setFillColor(cfg.fallbackShroudColor(atZoom: z))
+                    context.fill(quadRect)
+                    context.restoreGState()
+                }
+            }
+        }
+        return true
+    }
+
+    private func drawAncestorFallback(
+        z: Int,
+        tx: Int,
+        ty: Int,
+        drawRect: CGRect,
+        cache: NSCache<NSString, TileImageBox>,
+        context: CGContext
+    ) -> Bool {
+        guard z > 0 else { return false }
+        let maxDelta = min(8, z)
+        for dz in 1...maxDelta {
+            let pz = z - dz
+            let px = tx >> dz
+            let py = ty >> dz
+            let pKey = "\(pz)_\(px)_\(py)" as NSString
+            guard let parentBox = cache.object(forKey: pKey) else { continue }
+
+            let parentImg = parentBox.image
+            let scale = Double(1 << dz)
+            let subX = Double(tx - (px << dz))
+            let subY = Double(ty - (py << dz))
+            let cropW = Double(parentImg.width) / scale
+            let cropH = Double(parentImg.height) / scale
+            guard cropW >= 1.0, cropH >= 1.0 else { continue }
+
+            let cropRect = CGRect(
+                x: subX * cropW,
+                y: subY * cropH,
+                width: cropW,
+                height: cropH
+            )
+            if let cropped = parentImg.cropping(to: cropRect) {
+                drawTileImage(cropped, in: drawRect, context: context)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func scheduleTileRender(
+        gen: UInt64,
+        z: Int,
+        x: Int,
+        y: Int,
+        tileRect: MKMapRect,
+        cfg: SmoothFogRenderConfig
+    ) {
+        let flightKey = "\(gen)_\(z)_\(x)_\(y)"
+        lock.lock()
+        guard generation == gen, !inFlight.contains(flightKey) else {
+            lock.unlock()
+            return
+        }
+        inFlight.insert(flightKey)
+        lock.unlock()
+
+        let finish: @Sendable (CGImage?) -> Void = { [weak self] image in
+            guard let self else { return }
+            self.lock.lock()
+            self.inFlight.remove(flightKey)
+            let isCurrent = (self.generation == gen)
+            if isCurrent, let image {
+                let cost = image.width * image.height * 4
+                self.currentCache.setObject(TileImageBox(image), forKey: "\(z)_\(x)_\(y)" as NSString, cost: cost)
+            }
+            self.lock.unlock()
+
+            if isCurrent, image != nil {
+                self.setNeedsDisplay(tileRect)
+            }
+        }
+
+        if !cfg.shouldRenderRegion(atZoom: z) {
             Self.renderQueue.async {
-                let png = handle.renderTilePNG(
+                let img = cfg.fogHandle.renderTileCGImage(
                     z: z,
                     x: x,
                     y: y,
-                    useGcj02: useGcj,
-                    style: style,
-                    opacity: opacity
+                    useGcj02: cfg.useGcj02,
+                    style: cfg.fogStyle,
+                    opacity: cfg.fogOpacity
                 )
-                result(png, nil)
+                finish(img)
             }
             return
         }
 
-        let regHandle = self.regionHandle
-        let fetcher = self.mvtFetcher
-        let selRid = self.selectedRegionRid
-        let layerId = Self.regionLayerId(forZoom: z)
+        let layerId = SmoothFogRenderConfig.regionLayerId(forZoom: z)
         let mvtZ = min(10, max(0, z))
         let shift = max(0, z - mvtZ)
         let mvtX = x >> shift
         let mvtY = y >> shift
-        let shroudFactor: Double = (strategy == .regionsOnly) ? 0.68 : 0.86
-        let shroudAlpha = UInt8(min(235, max(50, Int((Double(opacity) * shroudFactor).rounded()))))
-        // Use 512px (@2x Retina) for crisp region borders; 256px at extreme zoom crops to stay snappy
+        let shroudFactor: Double = (cfg.strategy == .regionsOnly) ? 0.68 : 0.86
+        let shroudAlpha = UInt8(min(235, max(50, Int((Double(cfg.fogOpacity) * shroudFactor).rounded()))))
         let outSize = z <= 12 ? 512 : 256
 
+        // Fast path: if MVT is already in thread-safe memory cache, render directly on renderQueue with zero MainActor hop!
+        if let cachedMvt = cfg.mvtSyncCache(mvtZ, mvtX, mvtY) {
+            Self.renderQueue.async {
+                let img = cfg.regionHandle.renderRegionTileCGImage(
+                    mvtData: cachedMvt,
+                    layerId: layerId,
+                    tileZ: z,
+                    tileX: x,
+                    tileY: y,
+                    mvtZ: mvtZ,
+                    mvtX: mvtX,
+                    mvtY: mvtY,
+                    useGcj02: cfg.useGcj02,
+                    shroudAlpha: shroudAlpha,
+                    selectedRid: cfg.selectedRegionRid,
+                    outSize: outSize
+                )
+                finish(img)
+            }
+            return
+        }
+
+        // Slow path: fetch MVT asynchronously (disk cache or network), then rasterize on renderQueue
         Task.detached(priority: .userInitiated) {
-            let mvtData = await fetcher(mvtZ, mvtX, mvtY)
-            let png = regHandle.renderRegionTilePNG(
-                mvtData: mvtData,
-                layerId: layerId,
-                tileZ: z,
-                tileX: x,
-                tileY: y,
-                mvtZ: mvtZ,
-                mvtX: mvtX,
-                mvtY: mvtY,
-                useGcj02: useGcj,
-                shroudAlpha: shroudAlpha,
-                selectedRid: selRid,
-                outSize: outSize
-            )
-            result(png, nil)
+            let mvtData = await cfg.mvtFetcher(mvtZ, mvtX, mvtY)
+            Self.renderQueue.async {
+                let img = cfg.regionHandle.renderRegionTileCGImage(
+                    mvtData: mvtData,
+                    layerId: layerId,
+                    tileZ: z,
+                    tileX: x,
+                    tileY: y,
+                    mvtZ: mvtZ,
+                    mvtX: mvtX,
+                    mvtY: mvtY,
+                    useGcj02: cfg.useGcj02,
+                    shroudAlpha: shroudAlpha,
+                    selectedRid: cfg.selectedRegionRid,
+                    outSize: outSize
+                )
+                finish(img)
+            }
         }
     }
 }
@@ -208,6 +519,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
     let regionHandle: RegionRendererHandle
     let regionRevision: Int
     let selectedRegionRid: UInt32
+    let mvtSyncCache: @Sendable (Int, Int, Int) -> Data?
     let mvtFetcher: @Sendable (Int, Int, Int) async -> Data
     let fogStyle: FogRenderStyle
     let fogOpacity: UInt8
@@ -280,28 +592,40 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             }
         }
 
-        // 2. Update Unified Rust Fog + Region Choropleth Tile Overlay
+        // 2. Update Unified Smooth Rust Fog + Region Choropleth Overlay (in-place, zero flicker)
         let useGcjForOverlay = (gcjMode != .off)
         let overlaySig = "\(overlayStrategy.rawValue)|\(fogRevision)|\(regionRevision)|\(selectedRegionRid)|\(useGcjForOverlay)|\(fogStyle.rawValue)|\(fogOpacity)"
         if coord.lastFogSignature != overlaySig {
             coord.lastFogSignature = overlaySig
-            if let oldFog = coord.fogOverlay {
-                mapView.removeOverlay(oldFog)
-                coord.fogOverlay = nil
-            }
-            if overlayStrategy != .none {
-                let overlay = RustFogTileOverlay(
+            if overlayStrategy == .none {
+                if let oldFog = coord.fogOverlay {
+                    mapView.removeOverlay(oldFog)
+                    coord.fogOverlay = nil
+                    coord.fogRenderer = nil
+                }
+            } else {
+                let cfg = SmoothFogRenderConfig(
                     strategy: overlayStrategy,
                     fogHandle: fogHandle,
                     regionHandle: regionHandle,
+                    mvtSyncCache: mvtSyncCache,
                     mvtFetcher: mvtFetcher,
                     useGcj02: useGcjForOverlay,
-                    style: fogStyle,
-                    opacity: fogOpacity,
+                    fogStyle: fogStyle,
+                    fogOpacity: fogOpacity,
                     selectedRegionRid: selectedRegionRid
                 )
-                coord.fogOverlay = overlay
-                mapView.addOverlay(overlay, level: .aboveRoads)
+                if let existingOverlay = coord.fogOverlay {
+                    existingOverlay.setConfig(cfg)
+                    if let renderer = coord.fogRenderer ?? (mapView.renderer(for: existingOverlay) as? SmoothFogOverlayRenderer) {
+                        coord.fogRenderer = renderer
+                        renderer.updateConfig(cfg)
+                    }
+                } else {
+                    let overlay = SmoothFogOverlay(config: cfg)
+                    coord.fogOverlay = overlay
+                    mapView.addOverlay(overlay, level: .aboveRoads)
+                }
             }
         }
 
@@ -517,7 +841,8 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         var lastLiveTrailSignature: String = ""
         var lastCameraToken: UUID?
 
-        var fogOverlay: RustFogTileOverlay?
+        var fogOverlay: SmoothFogOverlay?
+        weak var fogRenderer: SmoothFogOverlayRenderer?
         var overviewOverlays: [MKOverlay] = []
         var selectedOverlays: [MKOverlay] = []
         var liveTrailOverlay: MKOverlay?
@@ -560,6 +885,11 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let smoothFog = overlay as? SmoothFogOverlay {
+                let r = SmoothFogOverlayRenderer(overlay: smoothFog)
+                self.fogRenderer = r
+                return r
+            }
             if let tileOverlay = overlay as? MKTileOverlay {
                 return MKTileOverlayRenderer(tileOverlay: tileOverlay)
             }
