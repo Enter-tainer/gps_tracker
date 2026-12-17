@@ -208,6 +208,9 @@ struct DeviceAgnssCard: View {
                 cachedEpo = EpoCacheManager.shared.loadCached()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: EpoCacheManager.cacheDidUpdateNotification)) { _ in
+            cachedEpo = EpoCacheManager.shared.loadCached()
+        }
     }
 
     private func statusPill(for info: AgnssInfo) -> (text: String, color: Color) {

@@ -475,8 +475,11 @@ enum EpoCodec {
 
 final class EpoCacheManager {
     static let shared = EpoCacheManager()
+    static let cacheDidUpdateNotification = Notification.Name("traceveil.epoCacheDidUpdate")
 
     private let fm = FileManager.default
+    private let refreshLock = NSLock()
+    private var isRefreshing = false
     private var cacheDir: URL {
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("EpoCache", isDirectory: true)
@@ -502,6 +505,28 @@ final class EpoCacheManager {
             .flatMap { try? JSONDecoder().decode(Meta.self, from: $0).fetchedAt }
             ?? Date()
         return CachedEpoBundle(data: data, manifest: manifest, fetchedAt: fetchedAt)
+    }
+
+    /// Silently fetch the full ~310 KB EPO bundle if no cache exists or the cached copy is older than `maxAgeSeconds`.
+    /// Offline or transient network failures are silently ignored so offline usage is never disrupted.
+    @discardableResult
+    func refreshIfStale(maxAgeSeconds: TimeInterval = 12 * 3600) async -> CachedEpoBundle? {
+        if let existing = loadCached(), Date().timeIntervalSince(existing.fetchedAt) < maxAgeSeconds {
+            return existing
+        }
+        let acquired = refreshLock.withLock { () -> Bool in
+            if isRefreshing { return false }
+            isRefreshing = true
+            return true
+        }
+        guard acquired else { return loadCached() }
+        defer {
+            refreshLock.withLock { isRefreshing = false }
+        }
+        if let fresh = try? await fetchAndCache() {
+            return fresh
+        }
+        return loadCached()
     }
 
     func fetchAndCache() async throws -> CachedEpoBundle {
@@ -533,7 +558,11 @@ final class EpoCacheManager {
         let metaData = try JSONEncoder().encode(Meta(fetchedAt: now))
         try metaData.write(to: metaFileURL, options: .atomic)
 
-        return CachedEpoBundle(data: eData, manifest: manifest, fetchedAt: now)
+        let bundle = CachedEpoBundle(data: eData, manifest: manifest, fetchedAt: now)
+        await MainActor.run {
+            NotificationCenter.default.post(name: Self.cacheDidUpdateNotification, object: nil)
+        }
+        return bundle
     }
 }
 
