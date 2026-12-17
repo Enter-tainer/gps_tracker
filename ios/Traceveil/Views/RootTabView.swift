@@ -61,11 +61,14 @@ struct RootTabView: View {
                 didInitialCloudRefresh = true
                 Task { await cloudSync.refreshFromCloud(trackStore: trackStore) }
             }
+            Task { await EpoCacheManager.shared.refreshIfStale() }
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
                 ble.updateTelemetryDemand(appInForeground: true, force: true)
+                Task { await EpoCacheManager.shared.refreshIfStale() }
+                ble.handleForegroundResumeAgnssCheck()
             case .background:
                 ble.updateTelemetryDemand(appInForeground: false)
             case .inactive:

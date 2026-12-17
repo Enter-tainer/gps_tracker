@@ -180,7 +180,7 @@ final class BleManager: NSObject, ObservableObject {
 
     private var handshakeTask: Task<Void, Never>?
     private var agnssAutoRenewTask: Task<Void, Never>?
-    private var didAttemptAutoRenewThisSession = false
+    private var lastAutoRenewAttemptAt: Date?
     private let silentLocationHelper = PhoneLocationHelper()
 
     override init() {
@@ -299,7 +299,7 @@ final class BleManager: NSObject, ObservableObject {
         agnssInfo = nil
         agnssAutoRenewing = false
         agnssStatusNote = nil
-        didAttemptAutoRenewThisSession = false
+        lastAutoRenewAttemptAt = nil
         agnssAutoRenewTask?.cancel()
         agnssAutoRenewTask = nil
         maxPayload = 20
@@ -606,12 +606,26 @@ final class BleManager: NSObject, ObservableObject {
         return latest
     }
 
+    /// Called when the app returns to foreground while already connected:
+    /// refreshes chip A-GNSS status (zero GPS wakeup) and triggers auto-renew if any constellation dipped below 24h.
+    func handleForegroundResumeAgnssCheck() {
+        guard phase.isConnected,
+              helloInfo?.capabilities.contains(.lc76gEpo) == true,
+              !agnssAutoRenewing else {
+            return
+        }
+        scheduleAgnssCheckAndAutoRenew()
+    }
+
     private func scheduleAgnssCheckAndAutoRenew() {
         agnssAutoRenewTask?.cancel()
         agnssAutoRenewTask = Task { [weak self] in
             guard let self else { return }
             guard let info = try? await self.getAgnssInfo(), !Task.isCancelled else { return }
-            guard self.autoRenewAgnss, !self.didAttemptAutoRenewThisSession else { return }
+            guard self.autoRenewAgnss else { return }
+            if let last = self.lastAutoRenewAttemptAt, Date().timeIntervalSince(last) < 6 * 3600 {
+                return
+            }
             guard info.protocolId == 1, info.needsAutoRenew() else { return }
 
             // Wait briefly for first SysInfo packet if not yet received so we can check battery.
@@ -625,7 +639,7 @@ final class BleManager: NSObject, ObservableObject {
                 return
             }
 
-            self.didAttemptAutoRenewThisSession = true
+            self.lastAutoRenewAttemptAt = Date()
             self.agnssAutoRenewing = true
             self.agnssStatusNote = "检测到星历即将过期或缺失，正在自动续期…"
             self.log("A-GNSS 自动续期触发：\(info.headlineSummary())", level: .info)
