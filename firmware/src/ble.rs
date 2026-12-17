@@ -372,7 +372,13 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         defmt::info!("BLE client connected");
-        BLE_CONNECTED.store(true, Ordering::Release);
+        // Pause Find My advertising (Set 1) while a BLE client is connected:
+        // Set 0 stops automatically on connection, whereas Set 1 would otherwise
+        // keep broadcasting a frozen MAC/key in SDC until disconnect (never rotating
+        // on 15-min boundaries and triggering iOS unwanted-tracking alerts).
+        // The outer loop resumes Set 1 with the latest rotated key after disconnect.
+        let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
+
         let gatt_conn = match conn.with_attribute_server(server) {
             Ok(gc) => gc,
             Err(err) => {
@@ -382,6 +388,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         reset_connection_state().await;
+        BLE_CONNECTED.store(true, Ordering::Release);
 
         let gatt_fut = async {
             loop {
