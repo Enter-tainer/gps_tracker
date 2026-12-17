@@ -6,6 +6,7 @@ use ble_sim::dual_adv::{
 };
 use ble_sim::findmy_crypto::{derive_advertisement, derive_key_at, reconstruct_public_key_x};
 use ble_sim::sim_sdc::{create_sim_controller, AdvApiMode, SimController, SimSdcConfig};
+use bt_hci::cmd::le::LeSetExtAdvEnable;
 use bt_hci::param::{AddrKind, BdAddr};
 use trouble_host::prelude::*;
 
@@ -440,5 +441,129 @@ async fn test_nrf52840_controller_constraints_enforced() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             } => {}
         }
+    }
+}
+
+#[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
+struct PauseNusService {
+    #[characteristic(
+        uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+        write,
+        write_without_response
+    )]
+    rx: heapless::Vec<u8, 244>,
+}
+
+#[gatt_server]
+struct PauseTrackerServer {
+    _nus: PauseNusService,
+}
+
+#[tokio::test]
+async fn test_findmy_paused_during_gatt_connection_and_resumes_rotated_on_disconnect() {
+    let (controller, sim) = create_sim_controller(SimSdcConfig::default());
+    let mut resources: HostResources<DefaultPacketPool, 1, 2, 2> = HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources)
+        .set_random_address(Address::random(DEVICE_MAC))
+        .build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
+
+    let server = PauseTrackerServer::new_default(DEVICE_NAME).expect("PauseTrackerServer init");
+    let (nus_adv, nus_adv_len, nus_scan, nus_scan_len) = encode_nus_adv_and_scan_data();
+    let (fm_payload_0, fm_addr_0, _) = derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 0, 95);
+    let (fm_payload_1, fm_addr_1, fm_pub_1) =
+        derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 1, 95);
+    assert_ne!(fm_addr_0, fm_addr_1);
+
+    let sets_0 = build_dual_sets(
+        &nus_adv[..nus_adv_len],
+        &nus_scan[..nus_scan_len],
+        &fm_payload_0,
+        fm_addr_0,
+    );
+    let mut handles_0 = AdvertisementSet::handles(&sets_0);
+
+    tokio::select! {
+        r = runner.run() => {
+            panic!("runner exited unexpectedly: {r:?}");
+        }
+        _ = async {
+            let advertiser = peripheral
+                .advertise_ext(&sets_0, &mut handles_0)
+                .await
+                .expect("initial dual adv start");
+
+            let peer_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xC1];
+            let conn_handle = 0x0041u16;
+            sim.simulate_central_connect(0, conn_handle, peer_mac);
+
+            let conn = advertiser
+                .accept()
+                .await
+                .expect("accept simulated Central connection");
+
+            // Mirrors `firmware/src/ble.rs`: pause Find My Set 1 while BLE is connected.
+            stack
+                .command(LeSetExtAdvEnable::new(false, &[]))
+                .await
+                .expect("disable ext adv on connect");
+
+            let snap_connected = sim.snapshot_adv_sets();
+            assert!(!snap_connected.get(&0).unwrap().enabled, "Set 0 must be disabled");
+            assert!(
+                !snap_connected.get(&1).unwrap().enabled,
+                "Find My Set 1 must be paused while BLE is connected"
+            );
+
+            let gatt_conn = conn
+                .with_attribute_server(&server)
+                .expect("attach attribute server");
+
+            // Verify GATT link stays healthy while Set 1 is paused, then disconnect.
+            let gatt_loop = async {
+                loop {
+                    if let GattConnectionEvent::Disconnected { .. } = gatt_conn.next().await {
+                        break;
+                    }
+                }
+            };
+            let central_driver = async {
+                sim.inject_att_pdu(conn_handle, &[0x02, 0xF7, 0x00]);
+                let (_, mtu_rsp) = sim
+                    .wait_tx_att_pdu(Duration::from_secs(2))
+                    .await
+                    .expect("Exchange MTU Response while Find My paused");
+                assert_eq!(mtu_rsp[0], 0x03);
+                sim.simulate_disconnect(conn_handle, 0x13);
+            };
+            tokio::join!(gatt_loop, central_driver);
+            drop(gatt_conn);
+
+            // Resume after disconnect with newly rotated counter=1 key.
+            let sets_1 = build_dual_sets(
+                &nus_adv[..nus_adv_len],
+                &nus_scan[..nus_scan_len],
+                &fm_payload_1,
+                fm_addr_1,
+            );
+            let mut handles_1 = AdvertisementSet::handles(&sets_1);
+            let advertiser2 = peripheral
+                .advertise_ext(&sets_1, &mut handles_1)
+                .await
+                .expect("resume dual advertising with rotated key");
+
+            let snap_resumed = sim.snapshot_adv_sets();
+            let s0 = snap_resumed.get(&0).unwrap();
+            let s1 = snap_resumed.get(&1).unwrap();
+            assert!(s0.enabled && s1.enabled);
+            assert_eq!(s1.random_addr, Some(fm_addr_1));
+            let air_payload: [u8; 31] = s1.adv_data.as_slice().try_into().unwrap();
+            assert_eq!(air_payload[6], 0x00);
+            assert_eq!(reconstruct_public_key_x(&fm_addr_1, &air_payload), fm_pub_1);
+
+            drop(advertiser2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } => {}
     }
 }

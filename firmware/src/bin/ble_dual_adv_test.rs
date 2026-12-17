@@ -137,13 +137,13 @@ fn derive_findmy_adv(counter: u32, battery_pct: u8) -> ([u8; 31], [u8; 6], [u8; 
     pub_x.copy_from_slice(x_bytes);
 
     let status = if battery_pct > 80 {
-        0x10
+        0x00
     } else if battery_pct > 30 {
-        0x50
+        0x40
     } else if battery_pct > 10 {
-        0x90
+        0x80
     } else {
-        0xD0
+        0xC0
     };
 
     let mut payload = [0u8; 31];

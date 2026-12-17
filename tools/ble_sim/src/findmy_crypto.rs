@@ -101,16 +101,17 @@ pub fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) ->
     public_key_x
 }
 
-/// Map battery percentage to Apple Find My status byte.
+/// Map battery percentage to Apple Find My status byte (generic Apple device bits `0b00`,
+/// battery level in bits 7..6).
 pub fn battery_to_status(battery_percent: u8) -> u8 {
     if battery_percent > 80 {
-        0x10
+        0x00
     } else if battery_percent > 30 {
-        0x50
+        0x40
     } else if battery_percent > 10 {
-        0x90
+        0x80
     } else {
-        0xD0
+        0xC0
     }
 }
 
@@ -191,7 +192,11 @@ mod tests {
             let (payload, addr, pub_x) = derive_advertisement(&priv_key, &sk0, counter, 95);
             assert_eq!(addr[5] & 0xC0, 0xC0, "static random address MSBs must be 0b11");
             assert_eq!(payload[0..6], [0x1e, 0xff, 0x4c, 0x00, 0x12, 0x19]);
-            assert_eq!(payload[6], 0x10);
+            assert_eq!(payload[6], 0x00);
+            assert_eq!(battery_to_status(95), 0x00);
+            assert_eq!(battery_to_status(50), 0x40);
+            assert_eq!(battery_to_status(20), 0x80);
+            assert_eq!(battery_to_status(5), 0xC0);
             let reconstructed = reconstruct_public_key_x(&addr, &payload);
             assert_eq!(reconstructed, pub_x, "counter {counter} key reconstruction mismatch");
         }

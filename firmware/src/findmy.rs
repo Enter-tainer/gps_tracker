@@ -283,20 +283,21 @@ struct TimeAnchor {
 
 /// Map battery percentage to Apple Find My status byte.
 ///
-/// AirTag status byte encoding:
-/// - 0x10 = full (>80%)
-/// - 0x50 = medium (30-80%)
-/// - 0x90 = low (10-30%)
-/// - 0xD0 = very low (<10%)
+/// Uses generic Apple device type bits (`0b00` in bits 5..4, instead of AirTag's
+/// `0b01` / `0x10`) while preserving the 2-bit battery level in bits 7..6:
+/// - 0x00 = full (>80%)
+/// - 0x40 = medium (30-80%)
+/// - 0x80 = low (10-30%)
+/// - 0xC0 = very low (<10%)
 fn battery_to_status(battery_percent: u8) -> u8 {
     if battery_percent > 80 {
-        0x10
+        0x00
     } else if battery_percent > 30 {
-        0x50
+        0x40
     } else if battery_percent > 10 {
-        0x90
+        0x80
     } else {
-        0xD0
+        0xC0
     }
 }
 
