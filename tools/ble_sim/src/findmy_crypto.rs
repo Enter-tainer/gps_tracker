@@ -63,6 +63,53 @@ pub fn advance_sk(start_sk: &[u8; 32], start_counter: u32, target_counter: u32) 
     sk
 }
 
+/// P-224 curve order minus 1 (`q - 1`) in 4 little-endian `u64` limbs.
+/// `q     = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFF16A2_E0B8F03E_13DD2945_5C5C2A3D`
+/// `q - 1 = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFF16A2_E0B8F03E_13DD2945_5C5C2A3C`
+const P224_ORDER_MINUS_1: [u64; 4] = [
+    0x13DD_2945_5C5C_2A3C,
+    0xFFFF_16A2_E0B8_F03E,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+];
+
+fn u256_ge(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn u256_sub_assign(a: &mut [u64; 4], b: &[u64; 4]) {
+    let mut borrow = false;
+    for i in 0..4 {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        a[i] = d2;
+        borrow = b1 || b2;
+    }
+}
+
+fn u256_shl1_or(a: &mut [u64; 4], bit: u64) {
+    let mut carry = bit & 1;
+    for limb in a.iter_mut() {
+        let next_carry = *limb >> 63;
+        *limb = (*limb << 1) | carry;
+        carry = next_carry;
+    }
+}
+
+fn u256_add1(a: &mut [u64; 4]) {
+    let mut carry = 1u64;
+    for limb in a.iter_mut() {
+        let (sum, c) = limb.overflowing_add(carry);
+        *limb = sum;
+        carry = u64::from(c);
+    }
+}
+
 fn bytes_to_scalar(bytes: &[u8]) -> Scalar {
     let mut buf = FieldBytes::default();
     let copy_len = bytes.len().min(28);
@@ -70,13 +117,25 @@ fn bytes_to_scalar(bytes: &[u8]) -> Scalar {
     Scalar::reduce_bytes(&buf)
 }
 
-fn bytes_to_scalar_nonzero(bytes: &[u8]) -> Scalar {
-    let scalar = bytes_to_scalar(bytes);
-    if bool::from(scalar.is_zero()) {
-        Scalar::ONE
-    } else {
-        scalar
+/// Standard Apple Find My diversification scalar: `(int_be(bytes) mod (q - 1)) + 1`.
+pub fn diversify_scalar(bytes: &[u8]) -> Scalar {
+    let mut rem = [0u64; 4];
+    for &byte in bytes {
+        for shift in (0..8).rev() {
+            u256_shl1_or(&mut rem, u64::from((byte >> shift) & 1));
+            if u256_ge(&rem, &P224_ORDER_MINUS_1) {
+                u256_sub_assign(&mut rem, &P224_ORDER_MINUS_1);
+            }
+        }
     }
+    u256_add1(&mut rem);
+
+    let mut buf = FieldBytes::default();
+    buf[0..4].copy_from_slice(&(rem[3] as u32).to_be_bytes());
+    buf[4..12].copy_from_slice(&rem[2].to_be_bytes());
+    buf[12..20].copy_from_slice(&rem[1].to_be_bytes());
+    buf[20..28].copy_from_slice(&rem[0].to_be_bytes());
+    Scalar::reduce_bytes(&buf)
 }
 
 /// Derive the 28-byte P-224 public key X-coordinate for rolling interval `counter`.
@@ -87,8 +146,8 @@ pub fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) ->
     let v_bytes = &diversified[36..72];
 
     let d0 = bytes_to_scalar(master_private);
-    let u_i = bytes_to_scalar_nonzero(u_bytes);
-    let v_i = bytes_to_scalar_nonzero(v_bytes);
+    let u_i = diversify_scalar(u_bytes);
+    let v_i = diversify_scalar(v_bytes);
     let d_i = d0 * u_i + v_i;
 
     let p_i = ProjectivePoint::GENERATOR * d_i;
@@ -208,15 +267,15 @@ mod tests {
         let sk0 = [0x22u8; 32];
         // Generated via `tools/src/gps_tracker_tools/findmy.py` (`derive_key_at`, `ble_address_from_key`, `hashed_adv_key`)
         let expected_pub_x_hex = [
-            "7b3e27529c226c17b019748b2aac9342663f5116de3002926a205ca9",
-            "2c080f03d8786d27b84c8bb9fc49adc9ae3c16180ef7ad45ad02de00",
-            "7cdbe427a5aee514e1c92ee29bfc01d03cca7f4aae3ba32aad10d307",
+            "00388d700474597ac1deae4ac1f771337573d10ad93c7a652f21eba3",
+            "ac24de0019ccc253fc886d51b2fe9ece474c23872bf0ad9ca00afa01",
+            "cc2c92eec04ef95ad56dadbd062b37c4da73a81ae33d7c42be5db0d1",
         ];
         // Python outputs big-endian AA:BB:CC:DD:EE:FF; BLE HCI / BdAddr is LSB-first [FF, EE, DD, CC, BB, AA]
         let expected_addr_lsb: [[u8; 6]; 3] = [
-            [0x22, 0x9C, 0x52, 0x27, 0x3E, 0xFB], // FB:3E:27:52:9C:22
-            [0x78, 0xD8, 0x03, 0x0F, 0x08, 0xEC], // EC:08:0F:03:D8:78
-            [0xAE, 0xA5, 0x27, 0xE4, 0xDB, 0xFC], // FC:DB:E4:27:A5:AE
+            [0x74, 0x04, 0x70, 0x8D, 0x38, 0xC0], // C0:38:8D:70:04:74
+            [0xCC, 0x19, 0x00, 0xDE, 0x24, 0xEC], // EC:24:DE:00:19:CC
+            [0x4E, 0xC0, 0xEE, 0x92, 0x2C, 0xCC], // CC:2C:92:EE:C0:4E
         ];
 
         for (counter, (&expected_hex, expected_addr)) in expected_pub_x_hex
@@ -231,5 +290,47 @@ mod tests {
             let h = hashed_adv_key(&pub_x);
             assert_eq!(h.len(), 32);
         }
+    }
+
+    #[test]
+    fn diversify_scalar_matches_python_mod_q_minus_1_plus_1() {
+        let to_hex = |s: Scalar| -> String {
+            s.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        // 0 -> 1
+        assert_eq!(
+            to_hex(diversify_scalar(&[0u8; 36])),
+            "00000000000000000000000000000000000000000000000000000001"
+        );
+        // q - 2 -> q - 1
+        let mut q_minus_2 = [0u8; 36];
+        q_minus_2[8..].copy_from_slice(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x16, 0xa2, 0xe0, 0xb8, 0xf0, 0x3e, 0x13, 0xdd, 0x29, 0x45, 0x5c, 0x5c, 0x2a, 0x3b,
+        ]);
+        assert_eq!(
+            to_hex(diversify_scalar(&q_minus_2)),
+            "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3c"
+        );
+        // q - 1 -> 1
+        let mut q_minus_1 = q_minus_2;
+        q_minus_1[35] = 0x3c;
+        assert_eq!(
+            to_hex(diversify_scalar(&q_minus_1)),
+            "00000000000000000000000000000000000000000000000000000001"
+        );
+        // q -> 2
+        let mut q = q_minus_2;
+        q[35] = 0x3d;
+        assert_eq!(
+            to_hex(diversify_scalar(&q)),
+            "00000000000000000000000000000000000000000000000000000002"
+        );
+        // 0xFF * 36 (full 288-bit max value)
+        assert_eq!(
+            to_hex(diversify_scalar(&[0xFFu8; 36])),
+            "000000000000e95d1f470fc1ec22d6baa3a3d5c40000000000000000"
+        );
     }
 }
