@@ -96,7 +96,7 @@ struct DeviceAgnssCard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("自动续期星历")
                             .font(.subheadline.weight(.medium))
-                        Text("连接设备且剩余不足 24 小时、电量 ≥ 20% 时静默推送")
+                        Text("连上设备且任一星座剩余不足 24 小时、电量 ≥ 20% 时静默推送")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -220,6 +220,8 @@ struct DeviceAgnssCard: View {
             return ("未注入", .secondary)
         case .expired:
             return ("已过期", TVTheme.rose)
+        case .partialExpired:
+            return ("需续期", TVTheme.amber)
         case .expiringSoon:
             return ("即将过期", TVTheme.amber)
         case .valid:
@@ -235,7 +237,7 @@ struct DeviceAgnssCard: View {
         let accent: Color = {
             switch status {
             case .valid, .verifiedNoTimestamp: return TVTheme.emerald
-            case .expiringSoon: return TVTheme.amber
+            case .expiringSoon, .partialExpired: return TVTheme.amber
             case .expired, .failed: return TVTheme.rose
             case .injecting: return TVTheme.indigo
             case .empty: return .secondary
@@ -244,7 +246,7 @@ struct DeviceAgnssCard: View {
         let icon: String = {
             switch status {
             case .valid, .verifiedNoTimestamp: return "checkmark.seal.fill"
-            case .expiringSoon: return "clock.badge.exclamationmark"
+            case .expiringSoon, .partialExpired: return "clock.badge.exclamationmark"
             case .expired, .failed: return "exclamationmark.triangle.fill"
             case .injecting: return "arrow.triangle.2.circlepath"
             case .empty: return "moon.zzz"
@@ -264,12 +266,8 @@ struct DeviceAgnssCard: View {
                     Text(info.headlineSummary())
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(status == .empty ? .secondary : .primary)
-                    if let exp = info.expiresDate {
-                        Text("有效期至 \(AgnssInfo.formatExpiryDate(exp)) · 芯片 Flash 已校验")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else if status == .empty {
-                        Text("推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒")
+                    if let sub = info.sublineSummary() {
+                        Text(sub)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -278,11 +276,11 @@ struct DeviceAgnssCard: View {
             }
 
             if info.hasVerifiedSets {
+                let items = info.constellationValidities()
                 HStack(spacing: 6) {
-                    verifiedBadge("GPS", info.verifiedGps, ConstellationId.gp.color)
-                    verifiedBadge("BDS", info.verifiedBds, ConstellationId.gb.color)
-                    verifiedBadge("GAL", info.verifiedGalileo, ConstellationId.ga.color)
-                    verifiedBadge("GLO", info.verifiedGlonass, ConstellationId.gl.color)
+                    ForEach(items) { item in
+                        constellationBadge(item, baseColor: constellationColor(item.label))
+                    }
                 }
             }
         }
@@ -297,14 +295,31 @@ struct DeviceAgnssCard: View {
         )
     }
 
-    private func verifiedBadge(_ label: String, _ sets: UInt16, _ color: Color) -> some View {
-        VStack(spacing: 2) {
-            Text(label).font(.system(size: 10, weight: .bold)).foregroundStyle(color)
-            Text("\(sets) 组").font(.caption2.monospacedDigit())
+    private func constellationColor(_ label: String) -> Color {
+        switch label {
+        case "GPS": return ConstellationId.gp.color
+        case "BDS": return ConstellationId.gb.color
+        case "GAL": return ConstellationId.ga.color
+        default: return ConstellationId.gl.color
+        }
+    }
+
+    private func constellationBadge(_ item: AgnssInfo.ConstellationValidity, baseColor: Color) -> some View {
+        let tint: Color = item.isExpired ? TVTheme.rose : (item.isExpiringSoon ? TVTheme.amber : baseColor)
+        return VStack(spacing: 2) {
+            Text(item.label)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(tint)
+            Text(item.displayText)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(item.isExpired ? TVTheme.rose : (item.sets == 0 ? .secondary : .primary))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.1)))
+        .padding(.horizontal, 2)
+        .background(RoundedRectangle(cornerRadius: 8).fill(tint.opacity(0.11)))
     }
 
     private func refreshAgnssStatus(userInitiated: Bool = false) {

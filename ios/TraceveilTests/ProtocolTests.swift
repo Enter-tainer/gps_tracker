@@ -147,37 +147,46 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(parsedV1.validityStatus(), .verifiedNoTimestamp)
         XCTAssertFalse(parsedV1.needsAutoRenew())
 
-        // v2 (24-byte) with start_utc & expires_utc
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let startUtc: UInt32 = 1_799_900_000
-        let expiresValid: UInt32 = 1_800_000_000 + 2 * 86_400 + 5 * 3600
+        // v2 (24-byte) with start_utc & expires_utc (uniform 3-day: 12 sets = 72h each)
+        let startUtc: UInt32 = 1_800_000_000
+        let now = Date(timeIntervalSince1970: TimeInterval(startUtc + 19 * 3600)) // 19h elapsed -> 2d 5h left
+        let expires3d: UInt32 = startUtc + 12 * 21_600
         var v2 = v1
         v2[0] = 2
         v2.appendUInt32LE(startUtc)
-        v2.appendUInt32LE(expiresValid)
+        v2.appendUInt32LE(expires3d)
         let parsedV2 = try BleMuxCodec.parseAgnssInfoPayload(v2)
         XCTAssertEqual(parsedV2.version, 2)
         XCTAssertEqual(parsedV2.startUtc, startUtc)
-        XCTAssertEqual(parsedV2.expiresUtc, expiresValid)
+        XCTAssertEqual(parsedV2.expiresUtc, expires3d)
         XCTAssertFalse(parsedV2.needsAutoRenew(now: now))
-        XCTAssertEqual(parsedV2.headlineSummary(now: now), "星历有效 · 剩余 2 天 5 小时")
+        XCTAssertEqual(parsedV2.headlineSummary(now: now), "全星座有效 · 剩余 2 天 5 小时")
 
-        // Expiring soon (< 24h) triggers auto-renew
-        var v2Soon = v1
-        v2Soon[0] = 2
-        v2Soon.appendUInt32LE(startUtc)
-        v2Soon.appendUInt32LE(1_800_000_000 + 10 * 3600 + 30 * 60)
-        let parsedSoon = try BleMuxCodec.parseAgnssInfoPayload(v2Soon)
-        XCTAssertTrue(parsedSoon.needsAutoRenew(now: now))
-        XCTAssertEqual(parsedSoon.headlineSummary(now: now), "即将过期 · 剩余 10 小时 30 分")
+        // Mixed long-cycle (GPS 38 sets = 9.5d, GLO 38, GAL 28 = 7d, BDS 12 = 3d):
+        // At +54h (2d 6h elapsed): BDS has 18h left (< 24h) while GPS has 7d 6h left -> triggers auto-renew!
+        var v2Mixed = Data()
+        v2Mixed.append(2); v2Mixed.append(1); v2Mixed.append(3); v2Mixed.append(0)
+        v2Mixed.appendUInt16LE(3000); v2Mixed.appendUInt16LE(3000)
+        v2Mixed.appendUInt16LE(38) // gps
+        v2Mixed.appendUInt16LE(38) // glo
+        v2Mixed.appendUInt16LE(28) // gal
+        v2Mixed.appendUInt16LE(12) // bds
+        v2Mixed.appendUInt32LE(startUtc)
+        v2Mixed.appendUInt32LE(startUtc + 38 * 21_600)
+        let parsedMixed = try BleMuxCodec.parseAgnssInfoPayload(v2Mixed)
+        let earlyNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 16 * 3600))
+        XCTAssertFalse(parsedMixed.needsAutoRenew(now: earlyNow))
+        XCTAssertEqual(parsedMixed.headlineSummary(now: earlyNow), "全星座有效 · 最长剩 8 天 20 小时")
+        let bdsSoonNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 54 * 3600))
+        XCTAssertTrue(parsedMixed.needsAutoRenew(now: bdsSoonNow))
+        XCTAssertEqual(parsedMixed.headlineSummary(now: bdsSoonNow), "部分星座即将过期 · 最短剩 18 小时")
+        let bdsExpiredNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 80 * 3600))
+        XCTAssertTrue(parsedMixed.needsAutoRenew(now: bdsExpiredNow))
+        XCTAssertTrue(parsedMixed.headlineSummary(now: bdsExpiredNow).hasPrefix("部分星座已过期"))
 
-        // Expired triggers auto-renew
-        var v2Exp = v1
-        v2Exp[0] = 2
-        v2Exp.appendUInt32LE(startUtc)
-        v2Exp.appendUInt32LE(1_799_999_000)
-        let parsedExp = try BleMuxCodec.parseAgnssInfoPayload(v2Exp)
-        XCTAssertEqual(parsedExp.validityStatus(now: now), .expired)
-        XCTAssertTrue(parsedExp.needsAutoRenew(now: now))
+        // All expired triggers auto-renew
+        let allExpiredNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 40 * 21_600))
+        XCTAssertEqual(parsedMixed.validityStatus(now: allExpiredNow), .expired)
+        XCTAssertTrue(parsedMixed.needsAutoRenew(now: allExpiredNow))
     }
 }

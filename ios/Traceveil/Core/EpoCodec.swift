@@ -9,8 +9,8 @@ enum EpoProfile: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
     var profileCode: UInt8 { self == .threeDay ? 1 : 0 }
-    var title: String { self == .threeDay ? "3 天精简 (快速)" : "14 天完整" }
-    var subtitle: String { self == .threeDay ? "体积小，蓝牙推送约 5-10 秒" : "覆盖周期长，适合长途离线" }
+    var title: String { self == .threeDay ? "3 天精简 (快速)" : "长周期 (~9天)" }
+    var subtitle: String { self == .threeDay ? "体积小，蓝牙推送约 5-10 秒" : "四星座共享芯片空间：GPS/GLO 约 9 天 · GAL 7 天 · BDS 3 天" }
 }
 
 struct EpoManifestSource: Codable, Sendable {
