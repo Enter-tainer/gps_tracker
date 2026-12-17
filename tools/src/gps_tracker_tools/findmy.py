@@ -78,12 +78,12 @@ def kdf_x963(
 
 
 # ---------------------------------------------------------------------------
-# P-224 scalar arithmetic — matches firmware bytes_to_scalar / _nonzero
+# P-224 scalar arithmetic — matches firmware & Apple Find My spec
 # ---------------------------------------------------------------------------
 
 
 def bytes_to_scalar(data: bytes) -> int:
-    """Convert bytes to P-224 scalar: take first 28 bytes, big-endian, reduce mod q."""
+    """Convert 28-byte master private key to P-224 scalar mod q."""
     if len(data) >= 28:
         buf = data[:28]
     else:
@@ -91,8 +91,13 @@ def bytes_to_scalar(data: bytes) -> int:
     return int.from_bytes(buf, "big") % P224_ORDER
 
 
-def bytes_to_scalar_nonzero(data: bytes) -> int:
-    """Same as bytes_to_scalar but returns 1 if result is zero."""
+def diversify_scalar(data: bytes) -> int:
+    """Standard Apple Find My diversification scalar: (int_be(data) mod (q - 1)) + 1."""
+    return (int.from_bytes(data, "big") % (P224_ORDER - 1)) + 1
+
+
+def legacy_diversify_scalar(data: bytes) -> int:
+    """Legacy pre-spec behavior (truncate to 28B, mod q, map 0 -> 1)."""
     s = bytes_to_scalar(data)
     return s if s != 0 else 1
 
@@ -108,7 +113,11 @@ def counter_at(ts: int, epoch: int) -> int:
 
 
 def derive_key_at(
-    master_private: bytes, sk0: bytes, counter: int
+    master_private: bytes,
+    sk0: bytes,
+    counter: int,
+    *,
+    legacy_kdf: bool = False,
 ) -> tuple[int, bytes]:
     """Derive rolling key pair for time interval `counter`.
 
@@ -124,10 +133,11 @@ def derive_key_at(
     u_bytes = diversified[:36]
     v_bytes = diversified[36:72]
 
-    # Step 3: Scalar arithmetic — d_i = d0 * u_i + v_i (mod q)
+    # Step 3: Scalar arithmetic — d_i = d0 * u_i' + v_i' (mod q)
     d0 = bytes_to_scalar(master_private)
-    u_i = bytes_to_scalar_nonzero(u_bytes)
-    v_i = bytes_to_scalar_nonzero(v_bytes)
+    to_div = legacy_diversify_scalar if legacy_kdf else diversify_scalar
+    u_i = to_div(u_bytes)
+    v_i = to_div(v_bytes)
     d_i = (d0 * u_i + v_i) % P224_ORDER
 
     # Step 4: P_i = d_i * G
@@ -423,7 +433,7 @@ def cmd_keys(args):
     print()
 
     for i in range(counter_start, counter_end + 1):
-        d_i, x_i = derive_key_at(priv, sk0, i)
+        d_i, x_i = derive_key_at(priv, sk0, i, legacy_kdf=args.legacy_kdf)
         ts = (epoch // KEY_ROTATION_SECS + i) * KEY_ROTATION_SECS
         dt = datetime.datetime.fromtimestamp(
             ts, tz=datetime.timezone.utc
@@ -467,7 +477,7 @@ def cmd_fetch(args):
     # Derive all keys for the time range
     key_map: dict[str, tuple[int, int, bytes]] = {}
     for i in range(counter_start, counter_end + 1):
-        d_i, x_i = derive_key_at(priv, sk0, i)
+        d_i, x_i = derive_key_at(priv, sk0, i, legacy_kdf=args.legacy_kdf)
         h = hashed_adv_key(x_i)
         key_map[h] = (i, d_i, x_i)
 
@@ -574,6 +584,11 @@ def add_subcommands(subparsers) -> None:
         default=24,
         help="Hours to look back (default: 24)",
     )
+    p_keys.add_argument(
+        "--legacy-kdf",
+        action="store_true",
+        help="Use legacy 28-byte truncated u/v reduction (for pre-fix firmware reports)",
+    )
     p_keys.set_defaults(func=cmd_keys)
 
     # --- fetch ---
@@ -587,6 +602,11 @@ def add_subcommands(subparsers) -> None:
         type=int,
         default=24,
         help="Hours to look back (default: 24)",
+    )
+    p_fetch.add_argument(
+        "--legacy-kdf",
+        action="store_true",
+        help="Use legacy 28-byte truncated u/v reduction (for pre-fix firmware reports)",
     )
     p_fetch.add_argument(
         "--auth",

@@ -102,16 +102,63 @@ fn kdf_x963(input: &[u8], shared_info: &[u8], out: &mut [u8]) {
     }
 }
 
-fn bytes_to_scalar_nonzero(bytes: &[u8]) -> Scalar {
+const P224_ORDER_MINUS_1: [u64; 4] = [
+    0x13DD_2945_5C5C_2A3C,
+    0xFFFF_16A2_E0B8_F03E,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+];
+
+fn bytes_to_scalar(bytes: &[u8]) -> Scalar {
     let mut buf = FieldBytes::default();
     let copy_len = bytes.len().min(28);
     buf[28 - copy_len..].copy_from_slice(&bytes[..copy_len]);
-    let s = Scalar::reduce_bytes(&buf);
-    if bool::from(s.is_zero()) {
-        Scalar::ONE
-    } else {
-        s
+    Scalar::reduce_bytes(&buf)
+}
+
+fn diversify_scalar(bytes: &[u8]) -> Scalar {
+    let mut rem = [0u64; 4];
+    for &byte in bytes {
+        for shift in (0..8).rev() {
+            let mut carry = u64::from((byte >> shift) & 1);
+            for limb in rem.iter_mut() {
+                let next_carry = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next_carry;
+            }
+            let ge = (0..4)
+                .rev()
+                .find_map(|i| {
+                    if rem[i] != P224_ORDER_MINUS_1[i] {
+                        Some(rem[i] > P224_ORDER_MINUS_1[i])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(true);
+            if ge {
+                let mut borrow = false;
+                for i in 0..4 {
+                    let (d1, b1) = rem[i].overflowing_sub(P224_ORDER_MINUS_1[i]);
+                    let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+                    rem[i] = d2;
+                    borrow = b1 || b2;
+                }
+            }
+        }
     }
+    let mut carry = 1u64;
+    for limb in rem.iter_mut() {
+        let (sum, c) = limb.overflowing_add(carry);
+        *limb = sum;
+        carry = u64::from(c);
+    }
+    let mut buf = FieldBytes::default();
+    buf[0..4].copy_from_slice(&(rem[3] as u32).to_be_bytes());
+    buf[4..12].copy_from_slice(&rem[2].to_be_bytes());
+    buf[12..20].copy_from_slice(&rem[1].to_be_bytes());
+    buf[20..28].copy_from_slice(&rem[0].to_be_bytes());
+    Scalar::reduce_bytes(&buf)
 }
 
 fn derive_findmy_adv(counter: u32, battery_pct: u8) -> ([u8; 31], [u8; 6], [u8; 28]) {
@@ -124,9 +171,9 @@ fn derive_findmy_adv(counter: u32, battery_pct: u8) -> ([u8; 31], [u8; 6], [u8; 
     let mut div = [0u8; 72];
     kdf_x963(&sk, b"diversify", &mut div);
 
-    let d0 = bytes_to_scalar_nonzero(&TEST_PRIV_KEY);
-    let u_i = bytes_to_scalar_nonzero(&div[..36]);
-    let v_i = bytes_to_scalar_nonzero(&div[36..72]);
+    let d0 = bytes_to_scalar(&TEST_PRIV_KEY);
+    let u_i = diversify_scalar(&div[..36]);
+    let v_i = diversify_scalar(&div[36..72]);
     let d_i = d0 * u_i + v_i;
 
     let p_i = (ProjectivePoint::GENERATOR * d_i).to_affine();

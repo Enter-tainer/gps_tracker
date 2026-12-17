@@ -227,9 +227,9 @@ async fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) 
     // Step 3: Convert master private key to scalar
     let d0 = bytes_to_scalar(master_private);
 
-    // Step 4: u_i' = (u_i mod (q-1)) + 1, v_i' = (v_i mod (q-1)) + 1
-    let u_i = bytes_to_scalar_nonzero(u_bytes);
-    let v_i = bytes_to_scalar_nonzero(v_bytes);
+    // Step 4: u_i' = (u_i mod (q-1)) + 1, v_i' = (v_i mod (q-1)) + 1 (full 36-byte reduction)
+    let u_i = diversify_scalar(u_bytes);
+    let v_i = diversify_scalar(v_bytes);
 
     // Step 5: d_i = d_0 * u_i' + v_i' (mod q)
     let d_i = d0 * u_i + v_i;
@@ -246,10 +246,54 @@ async fn derive_key_at(master_private: &[u8; 28], sk0: &[u8; 32], counter: u32) 
     DerivedKey { public_key_x }
 }
 
-/// Convert bytes to a P-224 scalar via reduction mod q.
-///
-/// Takes the first 28 bytes (or fewer, left-padded with zeros),
-/// interprets as big-endian integer, and reduces modulo the curve order.
+/// P-224 curve order minus 1 (`q - 1`) in 4 little-endian `u64` limbs.
+/// `q     = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFF16A2_E0B8F03E_13DD2945_5C5C2A3D`
+/// `q - 1 = 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFF16A2_E0B8F03E_13DD2945_5C5C2A3C`
+const P224_ORDER_MINUS_1: [u64; 4] = [
+    0x13DD_2945_5C5C_2A3C,
+    0xFFFF_16A2_E0B8_F03E,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+];
+
+fn u256_ge(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn u256_sub_assign(a: &mut [u64; 4], b: &[u64; 4]) {
+    let mut borrow = false;
+    for i in 0..4 {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        a[i] = d2;
+        borrow = b1 || b2;
+    }
+}
+
+fn u256_shl1_or(a: &mut [u64; 4], bit: u64) {
+    let mut carry = bit & 1;
+    for limb in a.iter_mut() {
+        let next_carry = *limb >> 63;
+        *limb = (*limb << 1) | carry;
+        carry = next_carry;
+    }
+}
+
+fn u256_add1(a: &mut [u64; 4]) {
+    let mut carry = 1u64;
+    for limb in a.iter_mut() {
+        let (sum, c) = limb.overflowing_add(carry);
+        *limb = sum;
+        carry = u64::from(c);
+    }
+}
+
+/// Convert 28-byte master private key to a P-224 scalar via reduction mod q.
 fn bytes_to_scalar(bytes: &[u8]) -> Scalar {
     let mut buf = FieldBytes::default();
     let copy_len = if bytes.len() > 28 { 28 } else { bytes.len() };
@@ -257,14 +301,27 @@ fn bytes_to_scalar(bytes: &[u8]) -> Scalar {
     Scalar::reduce_bytes(&buf)
 }
 
-/// Convert bytes to a non-zero P-224 scalar (for diversification).
-fn bytes_to_scalar_nonzero(bytes: &[u8]) -> Scalar {
-    let scalar = bytes_to_scalar(bytes);
-    if bool::from(scalar.is_zero()) {
-        Scalar::ONE
-    } else {
-        scalar
+/// Convert arbitrary-length big-endian KDF output (36 bytes for Find My) into a
+/// P-224 diversification scalar per Apple's specification:
+/// `(int_be(bytes) mod (q - 1)) + 1` in `[1, q - 1]`.
+fn diversify_scalar(bytes: &[u8]) -> Scalar {
+    let mut rem = [0u64; 4];
+    for &byte in bytes {
+        for shift in (0..8).rev() {
+            u256_shl1_or(&mut rem, u64::from((byte >> shift) & 1));
+            if u256_ge(&rem, &P224_ORDER_MINUS_1) {
+                u256_sub_assign(&mut rem, &P224_ORDER_MINUS_1);
+            }
+        }
     }
+    u256_add1(&mut rem);
+
+    let mut buf = FieldBytes::default();
+    buf[0..4].copy_from_slice(&(rem[3] as u32).to_be_bytes());
+    buf[4..12].copy_from_slice(&rem[2].to_be_bytes());
+    buf[12..20].copy_from_slice(&rem[1].to_be_bytes());
+    buf[20..28].copy_from_slice(&rem[0].to_be_bytes());
+    Scalar::reduce_bytes(&buf)
 }
 
 struct DerivedKey {
