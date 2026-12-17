@@ -514,17 +514,14 @@ final class EpoCacheManager {
         if let existing = loadCached(), Date().timeIntervalSince(existing.fetchedAt) < maxAgeSeconds {
             return existing
         }
-        refreshLock.lock()
-        if isRefreshing {
-            refreshLock.unlock()
-            return loadCached()
+        let acquired = refreshLock.withLock { () -> Bool in
+            if isRefreshing { return false }
+            isRefreshing = true
+            return true
         }
-        isRefreshing = true
-        refreshLock.unlock()
+        guard acquired else { return loadCached() }
         defer {
-            refreshLock.lock()
-            isRefreshing = false
-            refreshLock.unlock()
+            refreshLock.withLock { isRefreshing = false }
         }
         if let fresh = try? await fetchAndCache() {
             return fresh
