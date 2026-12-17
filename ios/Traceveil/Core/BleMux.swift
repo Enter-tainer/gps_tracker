@@ -281,9 +281,37 @@ struct AgnssInfo: Sendable, Equatable {
         case failed
         case empty
         case expired
-        case expiringSoon(TimeInterval)
-        case valid(TimeInterval)
+        case partialExpired(maxRemaining: TimeInterval)
+        case expiringSoon(minRemaining: TimeInterval, maxRemaining: TimeInterval)
+        case valid(minRemaining: TimeInterval, maxRemaining: TimeInterval)
         case verifiedNoTimestamp
+    }
+
+    struct ConstellationValidity: Sendable, Equatable, Identifiable {
+        let id: String
+        let label: String
+        let sets: UInt16
+        let expiresDate: Date?
+        let remainingSeconds: TimeInterval?
+
+        var isExpired: Bool {
+            if let rem = remainingSeconds { return rem <= 0 }
+            return false
+        }
+
+        var isExpiringSoon: Bool {
+            if let rem = remainingSeconds { return rem > 0 && rem < 24 * 3600 }
+            return false
+        }
+
+        var displayText: String {
+            guard sets > 0 else { return "无" }
+            if let rem = remainingSeconds {
+                return AgnssInfo.formatCompactRemaining(rem)
+            }
+            // Fallback for older v1 firmware without timestamps: 1 set = 6 hours.
+            return sets % 4 == 0 ? "\(sets / 4) 天" : String(format: "%.1f 天", Double(sets) / 4.0)
+        }
     }
 
     var protocolName: String {
@@ -310,6 +338,34 @@ struct AgnssInfo: Sendable, Equatable {
         expiresDate.map { $0.timeIntervalSince(now) }
     }
 
+    /// Compute per-constellation validity from `startUtc` + `sets * 6h` (exact `expiresUtc` for GPS).
+    func constellationValidities(now: Date = Date()) -> [ConstellationValidity] {
+        let items: [(String, UInt16)] = [
+            ("GPS", verifiedGps),
+            ("BDS", verifiedBds),
+            ("GAL", verifiedGalileo),
+            ("GLO", verifiedGlonass),
+        ]
+        return items.map { (label, sets) in
+            guard sets > 0 else {
+                return ConstellationValidity(id: label, label: label, sets: 0, expiresDate: nil, remainingSeconds: nil)
+            }
+            let expUtc: UInt32
+            if label == "GPS" && expiresUtc > 0 {
+                expUtc = expiresUtc
+            } else if sets == verifiedGps && expiresUtc > 0 {
+                expUtc = expiresUtc
+            } else if startUtc > 0 {
+                expUtc = startUtc &+ UInt32(sets) &* 21_600
+            } else {
+                expUtc = 0
+            }
+            let expDate = expUtc > 0 ? Date(timeIntervalSince1970: TimeInterval(expUtc)) : nil
+            let rem = expDate.map { $0.timeIntervalSince(now) }
+            return ConstellationValidity(id: label, label: label, sets: sets, expiresDate: expDate, remainingSeconds: rem)
+        }
+    }
+
     func validityStatus(now: Date = Date(), soonThresholdSeconds: TimeInterval = 24 * 3600) -> ValidityStatus {
         if state == .uploading || state == .injecting {
             return .injecting
@@ -320,21 +376,26 @@ struct AgnssInfo: Sendable, Equatable {
         guard hasVerifiedSets else {
             return .empty
         }
-        if let rem = remainingSeconds(now: now) {
-            if rem <= 0 {
-                return .expired
-            }
-            if rem < soonThresholdSeconds {
-                return .expiringSoon(rem)
-            }
-            return .valid(rem)
+        let activeRems = constellationValidities(now: now).compactMap(\.remainingSeconds)
+        guard let minRem = activeRems.min(), let maxRem = activeRems.max() else {
+            return .verifiedNoTimestamp
         }
-        return .verifiedNoTimestamp
+        if maxRem <= 0 {
+            return .expired
+        }
+        if minRem <= 0 {
+            return .partialExpired(maxRemaining: maxRem)
+        }
+        if minRem < soonThresholdSeconds {
+            return .expiringSoon(minRemaining: minRem, maxRemaining: maxRem)
+        }
+        return .valid(minRemaining: minRem, maxRemaining: maxRem)
     }
 
+    /// Auto-renew whenever EPO is missing or ANY active constellation (e.g. BDS) has < 24h left.
     func needsAutoRenew(now: Date = Date(), thresholdSeconds: TimeInterval = 24 * 3600) -> Bool {
         switch validityStatus(now: now, soonThresholdSeconds: thresholdSeconds) {
-        case .empty, .expired, .expiringSoon:
+        case .empty, .expired, .partialExpired, .expiringSoon:
             return true
         case .injecting, .failed, .valid, .verifiedNoTimestamp:
             return false
@@ -353,14 +414,68 @@ struct AgnssInfo: Sendable, Equatable {
         case .empty:
             return "未注入星历"
         case .expired:
-            return "星历已过期"
-        case .expiringSoon(let rem):
-            return "即将过期 · 剩余 \(Self.formatRemainingDuration(rem))"
-        case .valid(let rem):
-            return "星历有效 · 剩余 \(Self.formatRemainingDuration(rem))"
+            return "星历已全部过期"
+        case .partialExpired(let maxRem):
+            return "部分星座已过期 · 最长剩 \(Self.formatRemainingDuration(maxRem))"
+        case .expiringSoon(let minRem, let maxRem):
+            if maxRem < 24 * 3600 {
+                return "即将过期 · 剩余 \(Self.formatRemainingDuration(maxRem))"
+            }
+            return "部分星座即将过期 · 最短剩 \(Self.formatRemainingDuration(minRem))"
+        case .valid(let minRem, let maxRem):
+            if maxRem - minRem > 12 * 3600 {
+                return "全星座有效 · 最长剩 \(Self.formatRemainingDuration(maxRem))"
+            }
+            return "全星座有效 · 剩余 \(Self.formatRemainingDuration(maxRem))"
         case .verifiedNoTimestamp:
             return "星历已生效（旧版固件无到期时间）"
         }
+    }
+
+    func sublineSummary(now: Date = Date()) -> String? {
+        switch validityStatus(now: now) {
+        case .empty:
+            return "推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒"
+        case .valid(let minRem, let maxRem):
+            if let exp = expiresDate {
+                if maxRem - minRem > 12 * 3600 {
+                    let shortest = constellationValidities(now: now)
+                        .filter { $0.remainingSeconds != nil }
+                        .min { ($0.remainingSeconds ?? .infinity) < ($1.remainingSeconds ?? .infinity) }
+                    if let shortest {
+                        return "最短(\(shortest.label))剩 \(Self.formatRemainingDuration(minRem)) · 最长至 \(Self.formatExpiryDate(exp))"
+                    }
+                }
+                return "有效期至 \(Self.formatExpiryDate(exp)) · 芯片 Flash 已校验"
+            }
+            return nil
+        case .expiringSoon(_, let maxRem), .partialExpired(let maxRem):
+            if let exp = expiresDate, maxRem > 0 {
+                return "GPS/GLO 最长有效至 \(Self.formatExpiryDate(exp)) · 建议及时续期"
+            }
+            return nil
+        case .expired:
+            if let exp = expiresDate {
+                return "已于 \(Self.formatExpiryDate(exp)) 到期 · 请重新推送"
+            }
+            return nil
+        case .injecting, .failed, .verifiedNoTimestamp:
+            return expiresDate.map { "有效期至 \(Self.formatExpiryDate($0))" }
+        }
+    }
+
+    static func formatCompactRemaining(_ seconds: TimeInterval) -> String {
+        if seconds <= 0 { return "已过期" }
+        if seconds >= 24 * 3600 {
+            let days = seconds / 86_400
+            return String(format: "剩 %.1f 天", days)
+        }
+        let hours = Int(seconds / 3600)
+        if hours > 0 {
+            return "剩 \(hours) 小时"
+        }
+        let minutes = max(1, Int(seconds / 60))
+        return "剩 \(minutes) 分"
     }
 
     static func formatRemainingDuration(_ seconds: TimeInterval) -> String {

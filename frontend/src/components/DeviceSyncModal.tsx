@@ -187,6 +187,25 @@ function formatExpiryLocal(unixSec: number): string {
   return `${mm}/${dd} ${hh}:${min}`;
 }
 
+function formatCompactRemaining(seconds: number): string {
+  if (seconds <= 0) return "已过期";
+  if (seconds >= 24 * 3600) {
+    return `剩 ${(seconds / 86400).toFixed(1)} 天`;
+  }
+  const hours = Math.floor(seconds / 3600);
+  if (hours > 0) return `剩 ${hours} 小时`;
+  return `剩 ${Math.max(1, Math.floor(seconds / 60))} 分`;
+}
+
+type ConstellationValidityView = {
+  label: "GPS" | "BDS" | "GAL" | "GLO";
+  sets: number;
+  remainingSec: number | null;
+  text: string;
+  expired: boolean;
+  soon: boolean;
+};
+
 type AgnssValidityView = {
   tone: "emerald" | "amber" | "rose" | "sky" | "muted";
   pill: string;
@@ -194,13 +213,46 @@ type AgnssValidityView = {
   subline: string | null;
   hasSets: boolean;
   needsAutoRenew: boolean;
+  constellations: ConstellationValidityView[];
 };
 
 function describeAgnssValidity(info: AgnssInfo, nowSec = Date.now() / 1000): AgnssValidityView {
   const v = info.verifiedSets;
-  const hasSets = v.gps > 0 || v.glonass > 0 || v.galileo > 0 || v.bds > 0;
-  const expirySub =
-    info.expiresUtc > 0 ? `有效期至 ${formatExpiryLocal(info.expiresUtc)} · 芯片 Flash 已校验` : null;
+  const rawItems: Array<{ label: ConstellationValidityView["label"]; sets: number }> = [
+    { label: "GPS", sets: v.gps },
+    { label: "BDS", sets: v.bds },
+    { label: "GAL", sets: v.galileo },
+    { label: "GLO", sets: v.glonass }
+  ];
+  const constellations: ConstellationValidityView[] = rawItems.map(({ label, sets }) => {
+    if (sets <= 0) {
+      return { label, sets: 0, remainingSec: null, text: "无", expired: false, soon: false };
+    }
+    let expUtc = 0;
+    if ((label === "GPS" || sets === v.gps) && info.expiresUtc > 0) {
+      expUtc = info.expiresUtc;
+    } else if (info.startUtc > 0) {
+      expUtc = info.startUtc + sets * 21_600;
+    }
+    if (expUtc > 0) {
+      const rem = expUtc - nowSec;
+      return {
+        label,
+        sets,
+        remainingSec: rem,
+        text: formatCompactRemaining(rem),
+        expired: rem <= 0,
+        soon: rem > 0 && rem < 24 * 3600
+      };
+    }
+    const spanDays = sets % 4 === 0 ? `${sets / 4} 天` : `${(sets / 4).toFixed(1)} 天`;
+    return { label, sets, remainingSec: null, text: spanDays, expired: false, soon: false };
+  });
+
+  const hasSets = constellations.some((c) => c.sets > 0);
+  const activeWithRem = constellations.filter(
+    (c): c is ConstellationValidityView & { remainingSec: number } => c.remainingSec !== null
+  );
 
   if (
     info.state === CONSTANTS.AGNSS_STATE.UPLOADING ||
@@ -213,9 +265,10 @@ function describeAgnssValidity(info: AgnssInfo, nowSec = Date.now() / 1000): Agn
         info.totalRecords > 0
           ? `正在写入模块 (${info.sentRecords}/${info.totalRecords})`
           : "正在写入星历…",
-      subline: expirySub,
+      subline: info.expiresUtc > 0 ? `有效期至 ${formatExpiryLocal(info.expiresUtc)}` : null,
       hasSets,
-      needsAutoRenew: false
+      needsAutoRenew: false,
+      constellations
     };
   }
   if (info.state === CONSTANTS.AGNSS_STATE.FAILED && !hasSets) {
@@ -225,7 +278,8 @@ function describeAgnssValidity(info: AgnssInfo, nowSec = Date.now() / 1000): Agn
       headline: `星历写入失败 (错误码 ${info.lastError})`,
       subline: null,
       hasSets: false,
-      needsAutoRenew: false
+      needsAutoRenew: false,
+      constellations
     };
   }
   if (!hasSets) {
@@ -235,38 +289,74 @@ function describeAgnssValidity(info: AgnssInfo, nowSec = Date.now() / 1000): Agn
       headline: "未注入星历",
       subline: "推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒",
       hasSets: false,
-      needsAutoRenew: true
+      needsAutoRenew: true,
+      constellations
     };
   }
-  if (info.expiresUtc > 0) {
-    const rem = info.expiresUtc - nowSec;
-    if (rem <= 0) {
+  if (activeWithRem.length > 0) {
+    const shortest = activeWithRem.reduce((a, b) => (a.remainingSec <= b.remainingSec ? a : b));
+    const longest = activeWithRem.reduce((a, b) => (a.remainingSec >= b.remainingSec ? a : b));
+    const minRem = shortest.remainingSec;
+    const maxRem = longest.remainingSec;
+    const expStr = info.expiresUtc > 0 ? formatExpiryLocal(info.expiresUtc) : null;
+
+    if (maxRem <= 0) {
       return {
         tone: "rose",
         pill: "已过期",
-        headline: "星历已过期",
-        subline: expirySub,
+        headline: "星历已全部过期",
+        subline: expStr ? `已于 ${expStr} 到期 · 请重新推送` : null,
         hasSets: true,
-        needsAutoRenew: true
+        needsAutoRenew: true,
+        constellations
       };
     }
-    if (rem < 24 * 3600) {
+    if (minRem <= 0) {
+      return {
+        tone: "amber",
+        pill: "需续期",
+        headline: `部分星座已过期 · 最长剩 ${formatRemainingDuration(maxRem)}`,
+        subline: expStr ? `GPS/GLO 最长有效至 ${expStr} · 建议及时续期` : null,
+        hasSets: true,
+        needsAutoRenew: true,
+        constellations
+      };
+    }
+    if (minRem < 24 * 3600) {
       return {
         tone: "amber",
         pill: "即将过期",
-        headline: `即将过期 · 剩余 ${formatRemainingDuration(rem)}`,
-        subline: expirySub,
+        headline:
+          maxRem < 24 * 3600
+            ? `即将过期 · 剩余 ${formatRemainingDuration(maxRem)}`
+            : `部分星座即将过期 · 最短剩 ${formatRemainingDuration(minRem)}`,
+        subline: expStr ? `GPS/GLO 最长有效至 ${expStr} · 建议及时续期` : null,
         hasSets: true,
-        needsAutoRenew: true
+        needsAutoRenew: true,
+        constellations
+      };
+    }
+    if (maxRem - minRem > 12 * 3600) {
+      return {
+        tone: "emerald",
+        pill: "有效",
+        headline: `全星座有效 · 最长剩 ${formatRemainingDuration(maxRem)}`,
+        subline: expStr
+          ? `最短(${shortest.label})剩 ${formatRemainingDuration(minRem)} · 最长至 ${expStr}`
+          : null,
+        hasSets: true,
+        needsAutoRenew: false,
+        constellations
       };
     }
     return {
       tone: "emerald",
       pill: "有效",
-      headline: `星历有效 · 剩余 ${formatRemainingDuration(rem)}`,
-      subline: expirySub,
+      headline: `全星座有效 · 剩余 ${formatRemainingDuration(maxRem)}`,
+      subline: expStr ? `有效期至 ${expStr} · 芯片 Flash 已校验` : null,
       hasSets: true,
-      needsAutoRenew: false
+      needsAutoRenew: false,
+      constellations
     };
   }
   return {
@@ -275,7 +365,8 @@ function describeAgnssValidity(info: AgnssInfo, nowSec = Date.now() / 1000): Agn
     headline: "星历已生效（旧版固件无到期时间）",
     subline: null,
     hasSets: true,
-    needsAutoRenew: false
+    needsAutoRenew: false,
+    constellations
   };
 };
 
@@ -723,7 +814,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         }
 
         if (currentAgnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO) {
-          setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天全星座" : "14天满配"})...`);
+          setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天精简" : "长周期 ~9天"})...`);
           const prepared = await prepareLc76gEpoUpload(epoProfile);
           const rawTotalBytes = prepared.payload.byteLength;
           const useCompressed = (bleService.getCapabilities() & CAP_EPOC_V1) !== 0;
@@ -1376,8 +1467,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     onChange={(e) => setEpoProfile(e.target.value as EpoProfile)}
                     className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-sm disabled:opacity-40"
                   >
-                    <option value="3d">3天全星座 (~96KB)</option>
-                    <option value="14d">14天满配 (~314KB)</option>
+                    <option value="3d">3天精简 (~96KB)</option>
+                    <option value="14d">长周期 (~9天 · ~310KB)</option>
                   </select>
                 )}
                 <button
@@ -1482,7 +1573,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                             }}
                             className="h-3.5 w-3.5 rounded border-current accent-primary"
                           />
-                          <span>连接时自动续期 (&lt;24h)</span>
+                          <span>连接时自动续期 (任一星座 &lt;24h)</span>
                         </label>
                       </div>
                       {v.subline && (
@@ -1490,18 +1581,20 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                       )}
                       {v.hasSets && (
                         <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] font-medium">
-                          <span className="rounded bg-background/60 px-2 py-0.5">
-                            GPS {agnssInfo.verifiedSets.gps} 组
-                          </span>
-                          <span className="rounded bg-background/60 px-2 py-0.5">
-                            BDS {agnssInfo.verifiedSets.bds} 组
-                          </span>
-                          <span className="rounded bg-background/60 px-2 py-0.5">
-                            GAL {agnssInfo.verifiedSets.galileo} 组
-                          </span>
-                          <span className="rounded bg-background/60 px-2 py-0.5">
-                            GLO {agnssInfo.verifiedSets.glonass} 组
-                          </span>
+                          {v.constellations.map((c) => (
+                            <span
+                              key={c.label}
+                              className={`rounded px-2 py-0.5 ${
+                                c.expired
+                                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                  : c.soon
+                                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                    : "bg-background/60"
+                              }`}
+                            >
+                              {c.label} {c.text}
+                            </span>
+                          ))}
                         </div>
                       )}
                     </div>
