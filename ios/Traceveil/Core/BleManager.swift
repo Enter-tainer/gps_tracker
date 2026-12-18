@@ -7,8 +7,16 @@ import UIKit
 struct DiscoveredTracker: Identifiable, Hashable {
     let id: UUID
     let name: String
+    let hasRealName: Bool
+    let isMgtTracker: Bool
     let rssi: Int
     let lastSeen: Date
+
+    var hardwareTag: String? {
+        if name.contains("V2-") || name.contains("V2 ") { return "V2" }
+        if name.contains("V1-") || name.contains("V1 ") { return "V1" }
+        return nil
+    }
 }
 
 struct BleLogEntry: Identifiable {
@@ -72,6 +80,7 @@ enum ConnectionPhase: Equatable {
 final class BleManager: NSObject, ObservableObject {
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var phase: ConnectionPhase = .disconnected
+    @Published private(set) var isScanning: Bool = false
     @Published private(set) var discoveredDevices: [DiscoveredTracker] = []
     @Published private(set) var helloInfo: HelloInfo?
     @Published private(set) var sysInfo: SysInfo?
@@ -140,6 +149,8 @@ final class BleManager: NSObject, ObservableObject {
     private var central: CBCentralManager!
     private var peripheralsById: [UUID: CBPeripheral] = [:]
     private var advertisedNamesById: [UUID: String] = [:]
+    private var lastScanUiUpdateById: [UUID: Date] = [:]
+    private var scanPruneTask: Task<Void, Never>?
     private var pendingConnectName: String?
     private var activePeripheral: CBPeripheral?
     private var txChar: CBCharacteristic?
@@ -253,22 +264,47 @@ final class BleManager: NSObject, ObservableObject {
             return
         }
         discoveredDevices.removeAll()
+        lastScanUiUpdateById.removeAll()
+        isScanning = true
         if !phase.isConnected {
             phase = .scanning
         }
         central.scanForPeripherals(withServices: [serviceUUID], options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: true
         ])
-        log("开始扫描 Traceveil (NUS) 设备…")
+        scanPruneTask?.cancel()
+        scanPruneTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, let self, self.isScanning else { break }
+                let cutoff = Date().addingTimeInterval(-12.0)
+                let before = self.discoveredDevices.count
+                self.discoveredDevices.removeAll { $0.lastSeen < cutoff }
+                if self.discoveredDevices.count != before {
+                    self.lastScanUiUpdateById = self.lastScanUiUpdateById.filter { key, _ in
+                        self.discoveredDevices.contains { $0.id == key }
+                    }
+                }
+            }
+        }
+        log("开始扫描附近 MGT Tracker 设备…")
     }
 
     func stopScanning() {
+        scanPruneTask?.cancel()
+        scanPruneTask = nil
+        isScanning = false
         if central.isScanning {
             central.stopScan()
         }
         if case .scanning = phase {
             phase = .disconnected
         }
+    }
+
+    static func isMgtTrackerName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("mgt ") || lower.hasPrefix("mgt-") || lower.hasPrefix("traceveil")
     }
 
     func connect(to tracker: DiscoveredTracker) {
@@ -1607,6 +1643,7 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                     self.reconnectLastDevice()
                 }
             } else if central.state == .poweredOff {
+                self.stopScanning()
                 self.resetTransportState(reason: "系统蓝牙已关闭")
             }
         }
@@ -1619,24 +1656,67 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         rssi RSSI: NSNumber
     ) {
         let advLocalName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
-        let name = advLocalName
-            ?? peripheral.name
-            ?? "Traceveil-\(peripheral.identifier.uuidString.prefix(4))"
+        let cachedPeripheralName = peripheral.name
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         let rssiVal = RSSI.intValue == 127 ? -99 : RSSI.intValue
 
         Task { @MainActor in
+            guard self.isScanning else { return }
+            let now = Date()
             self.peripheralsById[peripheral.identifier] = peripheral
             if let advLocalName {
                 self.advertisedNamesById[peripheral.identifier] = advLocalName
             }
-            let item = DiscoveredTracker(id: peripheral.identifier, name: name, rssi: rssiVal, lastSeen: Date())
-            if let idx = self.discoveredDevices.firstIndex(where: { $0.id == item.id }) {
-                self.discoveredDevices[idx] = item
+
+            let resolvedRealName = self.advertisedNamesById[peripheral.identifier] ?? cachedPeripheralName
+            let displayName = resolvedRealName ?? "未命名 NUS 设备 (\(peripheral.identifier.uuidString.prefix(4)))"
+            let hasRealName = resolvedRealName != nil
+            let isMgt = resolvedRealName.map { Self.isMgtTrackerName($0) } ?? false
+
+            if let idx = self.discoveredDevices.firstIndex(where: { $0.id == peripheral.identifier }) {
+                let prev = self.discoveredDevices[idx]
+                let nameChanged = prev.name != displayName || prev.hasRealName != hasRealName
+                let lastUi = self.lastScanUiUpdateById[peripheral.identifier] ?? .distantPast
+                // Keep `lastSeen` fresh without spamming SwiftUI re-renders at 20+ Hz.
+                if !nameChanged && now.timeIntervalSince(lastUi) < 0.8 {
+                    return
+                }
+                let smoothedRssi = Int((Double(prev.rssi) * 0.65 + Double(rssiVal) * 0.35).rounded())
+                self.discoveredDevices[idx] = DiscoveredTracker(
+                    id: peripheral.identifier,
+                    name: displayName,
+                    hasRealName: hasRealName,
+                    isMgtTracker: isMgt,
+                    rssi: smoothedRssi,
+                    lastSeen: now
+                )
+                self.lastScanUiUpdateById[peripheral.identifier] = now
+                // Only re-sort if name/category changed so rows don't jump under the user's finger.
+                if nameChanged {
+                    self.discoveredDevices.sort { lhs, rhs in
+                        if lhs.isMgtTracker != rhs.isMgtTracker { return lhs.isMgtTracker }
+                        return lhs.rssi > rhs.rssi
+                    }
+                }
             } else {
+                let item = DiscoveredTracker(
+                    id: peripheral.identifier,
+                    name: displayName,
+                    hasRealName: hasRealName,
+                    isMgtTracker: isMgt,
+                    rssi: rssiVal,
+                    lastSeen: now
+                )
                 self.discoveredDevices.append(item)
+                self.lastScanUiUpdateById[peripheral.identifier] = now
+                self.discoveredDevices.sort { lhs, rhs in
+                    if lhs.isMgtTracker != rhs.isMgtTracker { return lhs.isMgtTracker }
+                    return lhs.rssi > rhs.rssi
+                }
             }
-            self.discoveredDevices.sort { $0.rssi > $1.rssi }
         }
     }
 
