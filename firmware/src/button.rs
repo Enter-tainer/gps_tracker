@@ -20,9 +20,9 @@ const LONG_PRESS_MS: u64 = 2000;
 const VERY_LONG_PRESS_MS: u64 = 5000;
 const LIST_SD_ON_BUTTON: bool = false;
 #[cfg(feature = "board-v2")]
-const IMU_AFTER_BUTTON_GUARD_MS: u32 = 300;
+const IMU_AFTER_BUTTON_GUARD_MS: u32 = 500;
 #[cfg(feature = "board-v2")]
-const IMU_DOUBLE_TAP_COOLDOWN_MS: u32 = 200;
+const IMU_DOUBLE_TAP_COOLDOWN_MS: u32 = 700;
 
 #[cfg(feature = "board-v2")]
 static PHYSICAL_PRESS_SEEN: AtomicBool = AtomicBool::new(false);

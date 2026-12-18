@@ -53,6 +53,7 @@ pub mod bits {
     pub const ODR_50HZ: u8 = 0x40;
     pub const ODR_400HZ: u8 = 0x70;
     pub const MODE_LP: u8 = 0x00;
+    pub const MODE_HP: u8 = 0x04;
     pub const LP_MODE_1_12BIT: u8 = 0x00;
     pub const LP_MODE_2_14BIT: u8 = 0x01;
 
@@ -148,25 +149,23 @@ impl<I2C: I2c> Lis2dw12<I2C> {
         self.write_reg(reg::CTRL2, bits::CTRL2_SOFT_RESET).await
     }
 
-    /// Initialize `LIS2DW12` at 400 Hz Low-Power Mode 1 (±2 g) with latched `INT1`
-    /// (`Wake-up + Double-Tap + Free-fall`). 400 Hz satisfies ST AN5038 double-tap timing
-    /// for `INT_DUR = 0x79` (`SHOCK=20ms`, `QUIET=20ms`, `LATENCY=560ms`).
+    /// Initialize `LIS2DW12` at 400 Hz High-Performance Mode (`CTRL1 = 0x74`, 14-bit, ±2 g, ~90 uA)
+    /// with latched `INT1` (`Double-Tap + Free-fall`). True 400 Hz HP mode matches ST AN5038 §5.7.2
+    /// (`INT_DUR = 0x7F`: `SHOCK=60ms`, `QUIET=30ms`, `LATENCY=560ms`) so short finger taps are not
+    /// undersampled and bounce does not double-trigger. Sleep mode still drops to 50 Hz LP2 (~6.5 uA).
     pub async fn configure_low_power_interrupts(&mut self) -> Result<(), I2C::Error> {
         // BDU + auto-increment register address
         self.write_reg(reg::CTRL2, bits::CTRL2_BDU | bits::CTRL2_IF_ADD_INC)
             .await?;
-        // 400 Hz, LP Mode 1 (12-bit)
-        self.write_reg(
-            reg::CTRL1,
-            bits::ODR_400HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT,
-        )
-        .await?;
+        // 400 Hz High-Performance Mode (14-bit, CTRL1 = 0x74 per ST AN5038)
+        self.write_reg(reg::CTRL1, bits::ODR_400HZ | bits::MODE_HP)
+            .await?;
         // CTRL3: active-HIGH push-pull, latched INT1 (`LIR = 1`) so short tap/FF pulses are never missed
         self.write_reg(reg::CTRL3, bits::CTRL3_LIR).await?;
-        // CTRL6: ±2g full scale (0x00 => ~0.976 mg/LSB at 12-bit)
-        self.write_reg(reg::CTRL6, 0x00).await?;
+        // CTRL6: ±2g full scale, low-noise enabled, LPF path (FDS=0)
+        self.write_reg(reg::CTRL6, bits::CTRL6_LOW_NOISE).await?;
 
-        // Wake-up + Double-tap (keep SLEEP_ON=0 so ODR stays 400Hz for double-tap & LIR=1 remains valid)
+        // Wake-up + Double-tap (keep SLEEP_ON=0 so ODR stays 400 Hz for double-tap & LIR=1 remains valid)
         // WAKE_UP_THS: DOUBLE_TAP=1, WK_THS=3 (~94 mg)
         self.write_reg(
             reg::WAKE_UP_THS,
@@ -175,15 +174,14 @@ impl<I2C: I2c> Lis2dw12<I2C> {
         .await?;
         // WAKE_UP_DUR: FF_DUR5=0, WAKE_DUR=0, STATIONARY=0, SLEEP_DUR=0
         self.write_reg(reg::WAKE_UP_DUR, 0x00).await?;
-        // TAP_THS_X/Y/Z: threshold 9 (~560 mg), all 3 axes enabled in TAP_THS_Z
-        self.write_reg(reg::TAP_THS_X, 9).await?;
-        self.write_reg(reg::TAP_THS_Y, 9).await?;
-        self.write_reg(reg::TAP_THS_Z, 0xE0 | 9).await?;
-        // INT_DUR: CTRL1=0x70 in LP mode runs at 200 Hz (DS11811 Table 28), so
-        // LATENCY=4 (640ms), QUIET=2 (40ms), SHOCK=1 (40ms).
-        self.write_reg(reg::INT_DUR, 0x49).await?;
-        // FREE_FALL: FF_DUR=6 (~15ms at 400Hz), FF_THS=3 (~312 mg)
-        self.write_reg(reg::FREE_FALL, (6 << 3) | 3).await?;
+        // TAP_THS_X/Y/Z: threshold 8 (500 mg @ ±2g), all 3 axes enabled in TAP_THS_Z
+        self.write_reg(reg::TAP_THS_X, 8).await?;
+        self.write_reg(reg::TAP_THS_Y, 8).await?;
+        self.write_reg(reg::TAP_THS_Z, 0xE0 | 8).await?;
+        // INT_DUR: ST AN5038 §5.7.2 at 400 Hz -> LATENCY=7 (560ms), QUIET=3 (30ms), SHOCK=3 (60ms)
+        self.write_reg(reg::INT_DUR, 0x7F).await?;
+        // FREE_FALL: FF_DUR=31 (~77.5ms at 400Hz), FF_THS=3 (~312 mg)
+        self.write_reg(reg::FREE_FALL, (31 << 3) | 3).await?;
 
         // Route Double-Tap + Free-fall to INT1 in active mode (do NOT route INT1_WU while
         // CTRL6.FDS=0 LPF is active for raw 1g XYZ polling, otherwise 1g gravity fires INT1_WU
