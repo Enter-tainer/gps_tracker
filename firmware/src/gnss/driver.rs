@@ -1,6 +1,6 @@
 //! Pure command formatting & capability abstraction for GNSS protocols (LC76G(PA) PAIR/PQTM vs L76K PCAS/CASIC).
 
-use super::caps::{GnssCaps, L76K_CAPS, LC76G_PA_CAPS};
+use super::caps::{GnssCaps, TrackProfile, L76K_CAPS, LC76G_PA_CAPS};
 use super::nmea_stream::{format_nmea_command, parse_pair_ack};
 
 pub trait GnssProtocol {
@@ -8,7 +8,22 @@ pub trait GnssProtocol {
 
     /// Commands emitted right after UART wakes up (into caller's slice of small byte buffers).
     /// Returns number of commands written (each ended with `\r\n`).
-    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize;
+    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize {
+        self.build_init_commands_for_profile(TrackProfile::Auto, out, lens)
+    }
+
+    /// Profile-aware wake init commands (includes `$PAIR080,<nav_mode>` before `$PAIR513` on LC76G).
+    fn build_init_commands_for_profile(
+        &self,
+        profile: TrackProfile,
+        out: &mut [[u8; 64]; 8],
+        lens: &mut [usize; 8],
+    ) -> usize;
+
+    /// Live command to update the receiver's navigation/dynamic profile without rebooting.
+    fn build_profile_cmd(&self, _profile: TrackProfile, _out: &mut [u8; 64]) -> Option<usize> {
+        None
+    }
 
     /// If non-empty, send before entering sleep to persist RTC RAM (e.g. EASY/EPOC) to flash.
     fn build_nv_save_cmd(&self, _out: &mut [u8; 64]) -> Option<usize> {
@@ -43,7 +58,12 @@ impl GnssProtocol for Lc76gPaProtocol {
         &LC76G_PA_CAPS
     }
 
-    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize {
+    fn build_init_commands_for_profile(
+        &self,
+        profile: TrackProfile,
+        out: &mut [[u8; 64]; 8],
+        lens: &mut [usize; 8],
+    ) -> usize {
         // LC76G Protocol Spec V1.2 §2.4.15: `$PAIR066` sets the GNSS search
         // mode and **reboots the module**. Everything else has to be configured
         // and saved *before* it, or the reboot drops those commands.
@@ -59,13 +79,16 @@ impl GnssProtocol for Lc76gPaProtocol {
         //    (see `SmCore::alp_desired`). The setting is not kept in flash, so it is
         //    re-issued on every wake.
         let n4 = format_nmea_command(b"PAIR732,0", &mut out[4]).unwrap_or(0);
-        // 6. Persist the configuration to the module's internal flash.
-        let n5 = format_nmea_command(b"PAIR513", &mut out[5]).unwrap_or(0);
-        // 7. Multi-GNSS set LAST: GPS + GLONASS + Galileo + BDS + QZSS
+        // 6. Set navigation/dynamic model (`$PAIR080,<nav_mode>`) before `$PAIR513` so it
+        //    survives the `$PAIR066` reboot below.
+        let n5 = self.build_profile_cmd(profile, &mut out[5]).unwrap_or(0);
+        // 7. Persist the configuration to the module's internal flash.
+        let n6 = format_nmea_command(b"PAIR513", &mut out[6]).unwrap_or(0);
+        // 8. Multi-GNSS set LAST: GPS + GLONASS + Galileo + BDS + QZSS
         // (the 6th `PAIR066` field is Reserved and must stay 0; there is no
         // NavIC field — the LC76G does not track NavIC).
         // `$PAIR066` reboots the module, so it must come after the save.
-        let n6 = format_nmea_command(b"PAIR066,1,1,1,1,1,0", &mut out[6]).unwrap_or(0);
+        let n7 = format_nmea_command(b"PAIR066,1,1,1,1,1,0", &mut out[7]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
         lens[2] = n2;
@@ -73,7 +96,14 @@ impl GnssProtocol for Lc76gPaProtocol {
         lens[4] = n4;
         lens[5] = n5;
         lens[6] = n6;
-        7
+        lens[7] = n7;
+        8
+    }
+
+    fn build_profile_cmd(&self, profile: TrackProfile, out: &mut [u8; 64]) -> Option<usize> {
+        let mode_digit = b'0' + profile.lc76g_nav_mode();
+        let body = [b'P', b'A', b'I', b'R', b'0', b'8', b'0', b',', mode_digit];
+        format_nmea_command(&body, out)
     }
 
     fn build_nv_save_cmd(&self, out: &mut [u8; 64]) -> Option<usize> {
@@ -103,17 +133,31 @@ impl GnssProtocol for L76kProtocol {
         &L76K_CAPS
     }
 
-    fn build_init_commands(&self, out: &mut [[u8; 64]; 8], lens: &mut [usize; 8]) -> usize {
+    fn build_init_commands_for_profile(
+        &self,
+        profile: TrackProfile,
+        out: &mut [[u8; 64]; 8],
+        lens: &mut [usize; 8],
+    ) -> usize {
         // Switch baud to 115200 is handled at startup before calling NMEA init;
         // configure proven 14-field $PCAS03 (GGA=1, GSV=1 for 8s sky sniffer, RMC=1, GSA=0),
-        // GPS+BDS+GLONASS ($PCAS04,7), and 1 Hz default fix rate ($PCAS02,1000).
+        // GPS+BDS+GLONASS ($PCAS04,7), 1 Hz default fix rate ($PCAS02,1000),
+        // and CASIC dynamic navigation model ($PCAS11,<model>).
         let n0 = format_nmea_command(b"PCAS03,1,0,0,1,1,0,0,0,0,0,,,0,0", &mut out[0]).unwrap_or(0);
         let n1 = format_nmea_command(b"PCAS04,7", &mut out[1]).unwrap_or(0);
         let n2 = format_nmea_command(b"PCAS02,1000", &mut out[2]).unwrap_or(0);
+        let n3 = self.build_profile_cmd(profile, &mut out[3]).unwrap_or(0);
         lens[0] = n0;
         lens[1] = n1;
         lens[2] = n2;
-        3
+        lens[3] = n3;
+        4
+    }
+
+    fn build_profile_cmd(&self, profile: TrackProfile, out: &mut [u8; 64]) -> Option<usize> {
+        let model_digit = b'0' + profile.l76k_dyn_model();
+        let body = [b'P', b'C', b'A', b'S', b'1', b'1', b',', model_digit];
+        format_nmea_command(&body, out)
     }
 
     fn build_sleep_cmd(&self, _out: &mut [u8; 64]) -> Option<usize> {

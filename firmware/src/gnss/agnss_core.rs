@@ -109,6 +109,29 @@ impl AgnssCore {
         Ok(())
     }
 
+    pub fn begin_staged_queue(&mut self) {
+        self.clear_all();
+    }
+
+    pub fn push_staged_message(&mut self, raw: &[u8]) -> Result<(), AgnssQueueError> {
+        if self.len >= MAX_AGNSS_MESSAGES {
+            return Err(AgnssQueueError::TooManyMessages);
+        }
+        if raw.len() > MAX_AGNSS_MESSAGE_SIZE {
+            return Err(AgnssQueueError::MessageTooLarge);
+        }
+        let slot = &mut self.messages[self.len];
+        slot.len = raw.len();
+        slot.data[..raw.len()].copy_from_slice(raw);
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn commit_staged_queue(&mut self) -> bool {
+        self.request_pending = !self.is_empty();
+        self.request_pending
+    }
+
     pub fn clear_all(&mut self) {
         self.len = 0;
         self.request_pending = false;

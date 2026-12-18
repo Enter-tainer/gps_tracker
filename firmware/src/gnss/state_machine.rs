@@ -2,7 +2,7 @@
 //!
 //! Shared directly with `tools/firmware_sim`.
 
-use super::caps::GnssCaps;
+use super::caps::{GnssCaps, TrackProfile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmState {
@@ -38,6 +38,7 @@ pub enum SmAction {
 #[derive(Clone, Debug)]
 pub struct SmCore {
     pub caps: &'static GnssCaps,
+    pub profile: TrackProfile,
     pub state: SmState,
     pub moving: bool,
     pub keep_alive_s: u32,
@@ -78,6 +79,7 @@ impl SmCore {
     pub const fn new(caps: &'static GnssCaps) -> Self {
         Self {
             caps,
+            profile: TrackProfile::Auto,
             state: SmState::S0Boot,
             moving: true,
             keep_alive_s: 0,
@@ -107,14 +109,25 @@ impl SmCore {
         self.moving
     }
 
+    /// Switch tracking profile (updates stillness timeout, ALP policy, and fix gate).
+    pub fn set_profile(&mut self, profile: TrackProfile) {
+        self.profile = profile;
+        if !profile.allow_alp() {
+            self.stable_track_s = 0;
+        }
+    }
+
     /// Whether Adaptive Low Power (`$PAIR732,1`) should be on right now.
     ///
     /// ALP duty-cycles the fix engine (~5.5 mA instead of ~10 mA) but it slows
     /// convergence and drops SBAS, so it is only allowed once the receiver has been
-    /// tracking a stable, still fix for `caps.alp_after_track_s` seconds. Search
-    /// (S1) and reacquisition (S4) always run at full rate.
+    /// tracking a stable, still fix for `caps.alp_after_track_s` seconds (and only
+    /// in profiles that allow ALP). Search (S1) and reacquisition (S4) always run at
+    /// full rate.
     pub fn alp_desired(&self) -> bool {
-        self.caps.alp_after_track_s > 0 && self.stable_track_s >= self.caps.alp_after_track_s
+        self.profile.allow_alp()
+            && self.caps.alp_after_track_s > 0
+            && self.stable_track_s >= self.caps.alp_after_track_s
     }
 
     /// Update motion flag from IMU. Rising edge while in `S2Sleep` wakes immediately (unless low-battery locked).
@@ -355,6 +368,7 @@ impl SmCore {
         }
 
         let keep_awake = self.keep_alive_s > 0 || agnss_active || self.tap_awake;
+        let stillness_limit_s = self.profile.stillness_sleep_s();
 
         // Acquisition budget: only seconds the receiver saw *no* satellite count
         // toward giving up. Seconds with sky visible leave the budget untouched, so a
@@ -392,7 +406,7 @@ impl SmCore {
                     return SmAction::None;
                 }
                 self.phase_elapsed_s += 1;
-                if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
+                if !self.moving && self.stillness_elapsed_s >= stillness_limit_s && !keep_awake {
                     return self.enter_sleep(SleepReason::Stillness, false);
                 }
                 self.phase_elapsed_s = 0;
@@ -414,7 +428,7 @@ impl SmCore {
                     self.stable_track_s = 0;
                     return SmAction::None;
                 }
-                if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
+                if !self.moving && self.stillness_elapsed_s >= stillness_limit_s && !keep_awake {
                     return self.enter_sleep(SleepReason::Stillness, false);
                 }
                 self.phase_elapsed_s += 1;
@@ -461,7 +475,7 @@ impl SmCore {
             }
 
             SmState::S3Tracking => {
-                if !self.moving && self.stillness_elapsed_s >= STILLNESS_SLEEP_SECS && !keep_awake {
+                if !self.moving && self.stillness_elapsed_s >= stillness_limit_s && !keep_awake {
                     return self.enter_sleep(SleepReason::Stillness, false);
                 }
                 if !has_valid_fix {

@@ -189,4 +189,76 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(parsedMixed.validityStatus(now: allExpiredNow), .expired)
         XCTAssertTrue(parsedMixed.needsAutoRenew(now: allExpiredNow))
     }
+
+    @MainActor
+    func testLiveTrailSplitsOnBackgroundTimeGapAndSpatialJump() {
+        var segs: [[PreviewCoord]] = []
+        var lastAt: Date? = nil
+        var brk = false
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Normal continuous motion (each ~11 m apart, 1s apart) stays in segment 0
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2300, lon: 121.4700), at: t0)
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2301, lon: 121.4700), at: t0.addingTimeInterval(1))
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2302, lon: 121.4700), at: t0.addingTimeInterval(2))
+        XCTAssertEqual(segs.count, 1)
+        XCTAssertEqual(segs[0].count, 3)
+
+        // Explicit background break forces a new segment even if close in time
+        brk = true
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2400, lon: 121.4800), at: t0.addingTimeInterval(5))
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2401, lon: 121.4800), at: t0.addingTimeInterval(6))
+        XCTAssertEqual(segs.count, 2)
+        XCTAssertEqual(segs[1].count, 2)
+
+        // Time gap > 20s forces a new segment
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2402, lon: 121.4800), at: t0.addingTimeInterval(40))
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2403, lon: 121.4800), at: t0.addingTimeInterval(41))
+        XCTAssertEqual(segs.count, 3)
+
+        // Spatial jump > 250m within 1s forces a new segment
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2500, lon: 121.4900), at: t0.addingTimeInterval(42))
+        XCTAssertEqual(segs.count, 4)
+    }
+
+    func testTrackProfileCapabilitiesAndRawValues() {
+        XCTAssertEqual(TrackProfile(rawValue: 0), .auto)
+        XCTAssertEqual(TrackProfile(rawValue: 1), .walk)
+        XCTAssertEqual(TrackProfile(rawValue: 2), .flight)
+        XCTAssertNil(TrackProfile(rawValue: 3))
+        XCTAssertTrue(DeviceCapabilities(rawValue: 1 << 6).contains(.trackProfile))
+        XCTAssertEqual(RpcOp.getProfile.rawValue, 0x0C)
+        XCTAssertEqual(RpcOp.setProfile.rawValue, 0x0D)
+    }
+
+    func testCasicAidIniBuildAndPacketParsing() {
+        let aidIni = CasicAgnssCodec.createAidIniPacket(
+            latitude: 31.2304,
+            longitude: 121.4737,
+            altitude: 15.0,
+            now: Date(timeIntervalSince1970: 1_760_000_000)
+        )
+        XCTAssertEqual(aidIni.count, 66)
+        XCTAssertEqual(aidIni[0], 0xBA)
+        XCTAssertEqual(aidIni[1], 0xCE)
+        XCTAssertEqual(aidIni.readUInt16LE(at: 2), 56)
+        XCTAssertEqual(aidIni[4], 0x0B)
+        XCTAssertEqual(aidIni[5], 0x01)
+        XCTAssertEqual(aidIni[6 + 55], 0b0110_0011) // hasPos bit set
+
+        let ephPayload = Data(repeating: 0x5A, count: 72)
+        let ephPkt = CasicAgnssCodec.buildPacket(classId: 0x08, messageId: 0x07, payload: ephPayload)
+        var badPkt = ephPkt
+        badPkt[badPkt.count - 1] ^= 0xFF
+
+        var stream = Data([0x00, 0xFF]) // leading noise
+        stream.append(aidIni)
+        stream.append(badPkt) // corrupt checksum must be skipped
+        stream.append(ephPkt)
+
+        let parsed = CasicAgnssCodec.parsePackets(stream)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed[0], aidIni)
+        XCTAssertEqual(parsed[1], ephPkt)
+    }
 }

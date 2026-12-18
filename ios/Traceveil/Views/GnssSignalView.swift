@@ -158,7 +158,7 @@ struct GnssSignalView: View {
                                 .foregroundStyle(.secondary)
                         }
                         if info.keepAliveRemainingS > 0 {
-                            Label(Formatters.duration(UInt32(info.keepAliveRemainingS)), systemImage: "timer")
+                            Label(Formatters.countdown(UInt32(info.keepAliveRemainingS)), systemImage: "timer")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(TVTheme.amber)
                                 .padding(.horizontal, 6)

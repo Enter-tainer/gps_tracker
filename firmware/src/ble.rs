@@ -14,6 +14,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use heapless::Vec;
 use nrf_sdc::SoftdeviceController;
+use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
 use crate::ble_mux::{
@@ -24,10 +25,30 @@ use crate::ble_mux::{
     ERR_BUSY, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_FIN, FLAG_MORE,
     FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN, TELEM_NMEA, TELEM_SYS_INFO,
 };
+use crate::board::{BoardRevision, BOARD_CAPS};
 use crate::protocol::{snapshot_sys_info, ProtocolState, RpcEffect};
 use crate::system_info::SYSTEM_INFO_SERIALIZED_LEN;
 
-pub const DEVICE_NAME: &str = "MGT GPS Tracker";
+// trouble-host `Server::new_default` enforces a hard 22-byte GAP Device Name limit.
+const DEVICE_NAME_LEN: usize = 19; // "MGT Tracker V1-XXXX" (19 B <= 22 B)
+const _: () = assert!(DEVICE_NAME_LEN <= 22);
+static DEVICE_NAME_STORAGE: StaticCell<[u8; DEVICE_NAME_LEN]> = StaticCell::new();
+
+fn format_device_name_bytes() -> [u8; DEVICE_NAME_LEN] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let id16 = (nrf_pac::FICR.deviceaddr(0).read() & 0xFFFF) as u16;
+    let rev = match BOARD_CAPS.revision {
+        BoardRevision::V1 => b'1',
+        BoardRevision::V2 => b'2',
+    };
+    let mut buf = *b"MGT Tracker V0-0000";
+    buf[13] = rev;
+    buf[15] = HEX[((id16 >> 12) & 0xF) as usize];
+    buf[16] = HEX[((id16 >> 8) & 0xF) as usize];
+    buf[17] = HEX[((id16 >> 4) & 0xF) as usize];
+    buf[18] = HEX[(id16 & 0xF) as usize];
+    buf
+}
 const NUS_SERVICE_UUID_BYTES: [u8; 16] = 0x6e400001_b5a3_f393_e0a9_e50e24dcca9e_u128.to_le_bytes();
 const NUS_ADV_FAST_INTERVAL_MS: u64 = 40;
 const NUS_ADV_SLOW_INTERVAL_MS: u64 = 1285;
@@ -163,7 +184,10 @@ pub(crate) struct Server {
 }
 
 pub fn init_server() -> Server<'static> {
-    Server::new_default(DEVICE_NAME).expect("GATT server init")
+    let name_bytes = DEVICE_NAME_STORAGE.init(format_device_name_bytes());
+    let name = core::str::from_utf8(name_bytes).unwrap_or("MGT GPS Tracker");
+    defmt::info!("BLE device name: {}", name);
+    Server::new_default(name).expect("GATT server init")
 }
 
 pub fn read_ficr_static_random_addr() -> [u8; 6] {
@@ -255,9 +279,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         &mut adv_buf,
     )
     .expect("NUS adv encode");
+    let name_bytes = format_device_name_bytes();
     let mut scan_buf = [0u8; 31];
     let scan_len = AdStructure::encode_slice(
-        &[AdStructure::CompleteLocalName(DEVICE_NAME.as_bytes())],
+        &[AdStructure::CompleteLocalName(&name_bytes)],
         &mut scan_buf,
     )
     .expect("NUS scan encode");

@@ -7,8 +7,16 @@ import UIKit
 struct DiscoveredTracker: Identifiable, Hashable {
     let id: UUID
     let name: String
+    let hasRealName: Bool
+    let isMgtTracker: Bool
     let rssi: Int
     let lastSeen: Date
+
+    var hardwareTag: String? {
+        if name.contains("V2-") || name.contains("V2 ") { return "V2" }
+        if name.contains("V1-") || name.contains("V1 ") { return "V1" }
+        return nil
+    }
 }
 
 struct BleLogEntry: Identifiable {
@@ -28,6 +36,18 @@ struct TransferProgress: Sendable {
     var fraction: Double {
         guard bytesTotal > 0 else { return 0 }
         return min(1.0, Double(bytesDone) / Double(bytesTotal))
+    }
+}
+
+enum AgnssTransferPhase: Equatable, Sendable {
+    case idle
+    case preparing(String)
+    case uploadingBle(bytesDone: Int, bytesTotal: Int, bytesPerSec: Double)
+    case writingFlash(sentRecords: Int, totalRecords: Int)
+    case injectingCasic(sentRecords: Int, totalRecords: Int)
+
+    var isActive: Bool {
+        self != .idle
     }
 }
 
@@ -60,15 +80,42 @@ enum ConnectionPhase: Equatable {
 final class BleManager: NSObject, ObservableObject {
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var phase: ConnectionPhase = .disconnected
+    @Published private(set) var isScanning: Bool = false
     @Published private(set) var discoveredDevices: [DiscoveredTracker] = []
     @Published private(set) var helloInfo: HelloInfo?
     @Published private(set) var sysInfo: SysInfo?
     @Published private(set) var lastSysInfoAt: Date?
-    @Published private(set) var liveTrail: [PreviewCoord] = []
+    @Published private(set) var liveTrailSegments: [[PreviewCoord]] = []
     @Published private(set) var telemetryStatus: TelemetryStatus?
+    @Published private(set) var trackProfile: TrackProfile?
+
+    var liveTrailPointCount: Int {
+        liveTrailSegments.reduce(0) { $0 + $1.count }
+    }
+
+    var isBoardV2: Bool {
+        helloInfo?.capabilities.contains(.boardV2) == true
+    }
+
+    var isLc76gEpoSupported: Bool {
+        helloInfo?.capabilities.contains(.lc76gEpo) == true
+    }
+
+    var hardwareRevisionBadge: String? {
+        guard let caps = helloInfo?.capabilities else { return nil }
+        if caps.contains(.boardV2) {
+            return caps.contains(.lc76gEpo) ? "V2 · LC76G" : "V2"
+        }
+        return "V1 · L76K"
+    }
+
+    var lastLiveTrailCoord: PreviewCoord? {
+        liveTrailSegments.last?.last
+    }
     @Published private(set) var agnssInfo: AgnssInfo?
     @Published private(set) var agnssAutoRenewing: Bool = false
     @Published private(set) var agnssStatusNote: String?
+    @Published private(set) var agnssTransferPhase: AgnssTransferPhase = .idle
     @Published private(set) var activeDownloadProgress: TransferProgress?
     @Published private(set) var activeUploadProgress: TransferProgress?
     @Published private(set) var logs: [BleLogEntry] = []
@@ -101,6 +148,10 @@ final class BleManager: NSObject, ObservableObject {
 
     private var central: CBCentralManager!
     private var peripheralsById: [UUID: CBPeripheral] = [:]
+    private var advertisedNamesById: [UUID: String] = [:]
+    private var lastScanUiUpdateById: [UUID: Date] = [:]
+    private var scanPruneTask: Task<Void, Never>?
+    private var pendingConnectName: String?
     private var activePeripheral: CBPeripheral?
     private var txChar: CBCharacteristic?
     private var rxChar: CBCharacteristic?
@@ -119,6 +170,8 @@ final class BleManager: NSObject, ObservableObject {
     private var isLiveTelemetryTabVisible: Bool = true
     private var telemetrySyncTask: Task<Void, Never>?
     private var telemetrySyncGen: UInt64 = 0
+    private var lastLiveTrailSampleAt: Date?
+    private var liveTrailBreakPending: Bool = false
 
     var wantsPassiveTelemetry: Bool {
         isAppInForeground && isLiveTelemetryTabVisible
@@ -211,22 +264,47 @@ final class BleManager: NSObject, ObservableObject {
             return
         }
         discoveredDevices.removeAll()
+        lastScanUiUpdateById.removeAll()
+        isScanning = true
         if !phase.isConnected {
             phase = .scanning
         }
         central.scanForPeripherals(withServices: [serviceUUID], options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: true
         ])
-        log("开始扫描 Traceveil (NUS) 设备…")
+        scanPruneTask?.cancel()
+        scanPruneTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, let self, self.isScanning else { break }
+                let cutoff = Date().addingTimeInterval(-12.0)
+                let before = self.discoveredDevices.count
+                self.discoveredDevices.removeAll { $0.lastSeen < cutoff }
+                if self.discoveredDevices.count != before {
+                    self.lastScanUiUpdateById = self.lastScanUiUpdateById.filter { key, _ in
+                        self.discoveredDevices.contains { $0.id == key }
+                    }
+                }
+            }
+        }
+        log("开始扫描附近 MGT Tracker 设备…")
     }
 
     func stopScanning() {
+        scanPruneTask?.cancel()
+        scanPruneTask = nil
+        isScanning = false
         if central.isScanning {
             central.stopScan()
         }
         if case .scanning = phase {
             phase = .disconnected
         }
+    }
+
+    static func isMgtTrackerName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("mgt ") || lower.hasPrefix("mgt-") || lower.hasPrefix("traceveil")
     }
 
     func connect(to tracker: DiscoveredTracker) {
@@ -261,6 +339,7 @@ final class BleManager: NSObject, ObservableObject {
         stopScanning()
         disconnectInternal(reason: "切换连接", userInitiated: true)
         activePeripheral = peripheral
+        pendingConnectName = displayName
         peripheral.delegate = self
         phase = .connecting(displayName)
         log("正在连接 \(displayName)…")
@@ -296,9 +375,11 @@ final class BleManager: NSObject, ObservableObject {
         rxChar = nil
         helloInfo = nil
         telemetryStatus = nil
+        trackProfile = nil
         agnssInfo = nil
         agnssAutoRenewing = false
         agnssStatusNote = nil
+        agnssTransferPhase = .idle
         lastAutoRenewAttemptAt = nil
         agnssAutoRenewTask?.cancel()
         agnssAutoRenewTask = nil
@@ -307,6 +388,7 @@ final class BleManager: NSObject, ObservableObject {
         nmeaByteBuffer.removeAll()
         activeDownloadProgress = nil
         activeUploadProgress = nil
+        markLiveTrailGap()
 
         let waiters = writeReadyWaiters
         writeReadyWaiters.removeAll()
@@ -442,7 +524,12 @@ final class BleManager: NSObject, ObservableObject {
     /// after iOS background suspension (where an in-flight pause RPC may have reached the
     /// tracker while its response was dropped/frozen before updating `telemetryStatus`).
     func updateTelemetryDemand(appInForeground: Bool? = nil, liveTabVisible: Bool? = nil, force: Bool = false) {
-        if let fg = appInForeground { isAppInForeground = fg }
+        if let fg = appInForeground {
+            isAppInForeground = fg
+            if !fg {
+                markLiveTrailGap()
+            }
+        }
         if let tab = liveTabVisible { isLiveTelemetryTabVisible = tab }
 
         // If returning to foreground and CoreBluetooth silently dropped the link while suspended,
@@ -532,29 +619,98 @@ final class BleManager: NSObject, ObservableObject {
     }
 
     func clearLiveTrail() {
-        liveTrail.removeAll()
+        liveTrailSegments.removeAll()
+        lastLiveTrailSampleAt = nil
+        liveTrailBreakPending = false
+    }
+
+    func markLiveTrailGap() {
+        if !liveTrailSegments.isEmpty {
+            liveTrailBreakPending = true
+        }
+    }
+
+    /// Pure helper for appending a live sample into segmented polylines so background pauses,
+    /// BLE disconnects, or spatial/time gaps never draw a straight jump line across the map.
+    static func appendLiveTrailSample(
+        segments: inout [[PreviewCoord]],
+        lastSampleAt: inout Date?,
+        breakPending: inout Bool,
+        coord: PreviewCoord,
+        at now: Date,
+        maxTotalPoints: Int = 1200,
+        maxGapSeconds: TimeInterval = 20.0,
+        maxJumpMeters: Double = 250.0,
+        minStepMeters: Double = 2.5
+    ) {
+        let shouldSplit: Bool = {
+            if breakPending { return true }
+            guard let lastSeg = segments.last, let prev = lastSeg.last else { return true }
+            if let prevTime = lastSampleAt, now.timeIntervalSince(prevTime) > maxGapSeconds {
+                return true
+            }
+            let dist = CoordTransform.haversineMeters(
+                lat1: prev.lat, lon1: prev.lon,
+                lat2: coord.lat, lon2: coord.lon
+            )
+            if dist > maxJumpMeters { return true }
+            return false
+        }()
+
+        if shouldSplit {
+            breakPending = false
+            // Replace an isolated 1-point trailing stub if it never formed a segment
+            if let lastCount = segments.last?.count, lastCount == 1 {
+                segments[segments.count - 1] = [coord]
+            } else {
+                segments.append([coord])
+            }
+            lastSampleAt = now
+        } else if let prev = segments.last?.last {
+            let dist = CoordTransform.haversineMeters(
+                lat1: prev.lat, lon1: prev.lon,
+                lat2: coord.lat, lon2: coord.lon
+            )
+            lastSampleAt = now
+            if dist < minStepMeters { return }
+            segments[segments.count - 1].append(coord)
+        }
+
+        // Trim oldest points when exceeding cap
+        var total = segments.reduce(0) { $0 + $1.count }
+        while total > maxTotalPoints, !segments.isEmpty {
+            let excess = total - maxTotalPoints
+            if segments[0].count <= excess {
+                total -= segments[0].count
+                segments.removeFirst()
+            } else {
+                segments[0].removeFirst(excess)
+                if segments[0].count < 2 && segments.count > 1 {
+                    total -= segments[0].count
+                    segments.removeFirst()
+                }
+                break
+            }
+        }
     }
 
     private func applySysInfo(_ info: SysInfo) {
+        let now = Date()
         sysInfo = info
-        lastSysInfoAt = Date()
+        lastSysInfoAt = now
         guard info.locationValid,
               info.latitude.isFinite, info.longitude.isFinite,
               abs(info.latitude) <= 90, abs(info.longitude) <= 180,
               !(info.latitude == 0 && info.longitude == 0) else {
             return
         }
-        if let last = liveTrail.last {
-            let dist = CoordTransform.haversineMeters(
-                lat1: last.lat, lon1: last.lon,
-                lat2: info.latitude, lon2: info.longitude
-            )
-            if dist < 2.5 { return }
-        }
-        liveTrail.append(PreviewCoord(lat: info.latitude, lon: info.longitude))
-        if liveTrail.count > 1200 {
-            liveTrail.removeFirst(liveTrail.count - 1200)
-        }
+        Self.appendLiveTrailSample(
+            segments: &liveTrailSegments,
+            lastSampleAt: &lastLiveTrailSampleAt,
+            breakPending: &liveTrailBreakPending,
+            coord: PreviewCoord(lat: info.latitude, lon: info.longitude),
+            at: now
+        )
     }
 
     func triggerGpsWakeup() async throws {
@@ -562,11 +718,56 @@ final class BleManager: NSObject, ObservableObject {
         log("已发送 GPS 唤醒指令", level: .ok)
     }
 
-    func setGpsKeepAlive(minutes: UInt16) async throws {
+    @discardableResult
+    func setGpsKeepAlive(minutes: UInt16) async throws -> SysInfo? {
+        let clamped = min(minutes, 1092) // SysInfo keepAliveRemainingS is u16 (max 65535s = 1092m)
         var payload = Data(capacity: 2)
-        payload.appendUInt16LE(minutes)
+        payload.appendUInt16LE(clamped)
         _ = try await rpc(.gpsKeepAlive, payload: payload)
-        log(minutes == 0 ? "已取消 GPS Keep-Alive" : "已设置 GPS Keep-Alive: \(minutes) 分钟", level: .ok)
+        log(clamped == 0 ? "已发送取消 GPS Keep-Alive" : "已发送 GPS Keep-Alive: \(clamped) 分钟", level: .ok)
+
+        // Immediately sync SysInfo so UI countdown & GPS wake state update right away.
+        var latest = try? await fetchSysInfo()
+        if clamped > 0, let info = latest, info.keepAliveRemainingS == 0 {
+            // Brief retry in case GNSS task was busy (e.g. sleep/boot transition)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            _ = try? await rpc(.gpsKeepAlive, payload: payload)
+            latest = try? await fetchSysInfo()
+        }
+        return latest
+    }
+
+    @discardableResult
+    func getTrackProfile() async throws -> TrackProfile {
+        let rsp = try await rpc(.getProfile)
+        guard let raw = rsp.first, let profile = TrackProfile(rawValue: raw) else {
+            throw BleMuxError.malformedFrame("GET_PROFILE payload \(rsp.count)B")
+        }
+        trackProfile = profile
+        return profile
+    }
+
+    @discardableResult
+    func setTrackProfile(_ profile: TrackProfile) async throws -> TrackProfile {
+        let rsp = try await rpc(.setProfile, payload: Data([profile.rawValue]))
+        let applied = rsp.first.flatMap(TrackProfile.init(rawValue:)) ?? profile
+        trackProfile = applied
+        log("已切换导航模式: \(applied.title)", level: .ok)
+        return applied
+    }
+
+    func refreshEpoCacheIfNeeded(forceCheck: Bool = false) async {
+        let outcome = await EpoCacheManager.shared.refreshIfStale(forceCheck: forceCheck)
+        switch outcome {
+        case .downloaded(let bundle):
+            log("离线星历已自动更新 (\(bundle.manifest.records) 条记录)", level: .ok)
+        case .alreadyUpToDate:
+            break
+        case .skippedCooldown:
+            break
+        case .failed(let msg):
+            log("自动检查在线星历失败: \(msg)", level: .warn)
+        }
     }
 
     func listDirectory(path: String = "/") async throws -> [DeviceFileEntry] {
@@ -591,19 +792,61 @@ final class BleManager: NSObject, ObservableObject {
     /// Poll `getAgnssInfo()` while LC76G is writing/verifying Flash EPO until settled.
     @discardableResult
     func pollAgnssUntilSettled(timeoutSeconds: TimeInterval = 60.0) async -> AgnssInfo? {
+        defer { agnssTransferPhase = .idle }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         var latest: AgnssInfo?
         while Date() < deadline && phase.isConnected && !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: 800_000_000)
             guard phase.isConnected && !Task.isCancelled else { break }
             if let info = try? await getAgnssInfo() {
                 latest = info
-                if info.state != .injecting && info.state != .uploading {
+                if info.state == .injecting || info.state == .uploading {
+                    agnssTransferPhase = .writingFlash(
+                        sentRecords: Int(info.sentRecords),
+                        totalRecords: Int(info.totalRecords)
+                    )
+                } else {
                     break
                 }
             }
         }
         return latest
+    }
+
+    /// Poll `getAgnssInfo()` while L76K is streaming queued CASIC packets over UART.
+    @discardableResult
+    func pollCasicAgnssUntilDone(totalPackets: Int, timeoutSeconds: TimeInterval = 25.0) async -> AgnssInfo? {
+        defer { agnssTransferPhase = .idle }
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeoutSeconds)
+        var sawInjecting = false
+        var latest: AgnssInfo?
+        while Date() < deadline && phase.isConnected && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard phase.isConnected && !Task.isCancelled else { break }
+            if let info = try? await getAgnssInfo() {
+                latest = info
+                if info.state == .injecting || info.state == .uploading {
+                    sawInjecting = true
+                    agnssTransferPhase = .injectingCasic(
+                        sentRecords: Int(info.sentRecords),
+                        totalRecords: max(totalPackets, Int(info.totalRecords))
+                    )
+                } else if sawInjecting || Date().timeIntervalSince(start) >= 3.0 {
+                    // L76K CASIC clears its queue back to `.idle` when injection completes.
+                    return info
+                }
+            }
+        }
+        return latest
+    }
+
+    func setAgnssPreparing(_ note: String) {
+        agnssTransferPhase = .preparing(note)
+    }
+
+    func clearAgnssTransferPhase() {
+        agnssTransferPhase = .idle
     }
 
     /// Called when the app returns to foreground while already connected:
@@ -646,22 +889,32 @@ final class BleManager: NSObject, ObservableObject {
             defer { self.agnssAutoRenewing = false }
 
             do {
+                self.agnssTransferPhase = .preparing("检查在线星历更新…")
+                let outcome = await EpoCacheManager.shared.refreshIfStale(forceCheck: true)
                 var bundle = EpoCacheManager.shared.loadCached()
-                let cacheStale = bundle.map { Date().timeIntervalSince($0.fetchedAt) > 12 * 3600 } ?? true
-                if cacheStale {
-                    if let fresh = try? await EpoCacheManager.shared.fetchAndCache() {
-                        bundle = fresh
-                        self.log("自动续期：已拉取最新星历包 (\(fresh.manifest.records) 条)", level: .ok)
-                    } else if bundle != nil {
-                        self.log("自动续期：离线模式，使用本机缓存星历", level: .info)
+                switch outcome {
+                case .downloaded(let fresh):
+                    bundle = fresh
+                    self.log("自动续期：已拉取最新星历包 (\(fresh.manifest.records) 条)", level: .ok)
+                case .alreadyUpToDate(let cur):
+                    bundle = cur
+                case .skippedCooldown(let cur):
+                    if let cur { bundle = cur }
+                case .failed(let msg):
+                    if bundle != nil {
+                        self.log("自动续期：离线/拉取失败 (\(msg))，使用本机缓存星历", level: .info)
                     }
                 }
                 guard let cache = bundle else {
+                    self.agnssTransferPhase = .idle
                     self.agnssStatusNote = "自动续期失败：无网络且本机无星历缓存"
                     self.log("自动续期跳过：无网络且本机无星历缓存", level: .warn)
                     return
                 }
-                guard !Task.isCancelled, self.phase.isConnected else { return }
+                guard !Task.isCancelled, self.phase.isConnected else {
+                    self.agnssTransferPhase = .idle
+                    return
+                }
 
                 let savedRaw = UserDefaults.standard.string(forKey: Self.agnssProfileKey) ?? EpoProfile.threeDay.rawValue
                 let profile = EpoProfile(rawValue: savedRaw) ?? .threeDay
@@ -693,6 +946,7 @@ final class BleManager: NSObject, ObservableObject {
                     self.agnssStatusNote = "已自动推送星历，模块仍在后台写入"
                 }
             } catch {
+                self.agnssTransferPhase = .idle
                 self.agnssStatusNote = "自动续期失败: \(error.localizedDescription)"
                 self.log("A-GNSS 自动续期失败: \(error.localizedDescription)", level: .warn)
             }
@@ -831,7 +1085,9 @@ final class BleManager: NSObject, ObservableObject {
         let up = ActiveUpload(xferId: xferId)
         activeUpload = up
         let startedAt = Date()
+        var lastUiUpdate = Date.distantPast
         activeUploadProgress = TransferProgress(label: "A-GNSS EPO (\(prepared.profile.rawValue))", bytesDone: 0, bytesTotal: wireData.count, bytesPerSec: 0)
+        agnssTransferPhase = .uploadingBle(bytesDone: 0, bytesTotal: wireData.count, bytesPerSec: 0)
 
         func waitForCredit(_ needed: Int) async throws {
             while up.credit < needed {
@@ -890,13 +1146,23 @@ final class BleManager: NSObject, ObservableObject {
                 up.credit -= sliceLen
                 wireOffset += sliceLen
 
-                let dt = max(0.05, Date().timeIntervalSince(startedAt))
-                activeUploadProgress = TransferProgress(
-                    label: "A-GNSS EPO (\(prepared.profile.rawValue))",
-                    bytesDone: wireOffset,
-                    bytesTotal: wireData.count,
-                    bytesPerSec: Double(wireOffset) / dt
-                )
+                let now = Date()
+                if wireOffset >= wireData.count || now.timeIntervalSince(lastUiUpdate) >= 0.08 {
+                    lastUiUpdate = now
+                    let dt = max(0.05, now.timeIntervalSince(startedAt))
+                    let speed = Double(wireOffset) / dt
+                    activeUploadProgress = TransferProgress(
+                        label: "A-GNSS EPO (\(prepared.profile.rawValue))",
+                        bytesDone: wireOffset,
+                        bytesTotal: wireData.count,
+                        bytesPerSec: speed
+                    )
+                    agnssTransferPhase = .uploadingBle(
+                        bytesDone: wireOffset,
+                        bytesTotal: wireData.count,
+                        bytesPerSec: speed
+                    )
+                }
             }
 
             let finFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.finish.rawValue, seq: xferId)
@@ -920,6 +1186,7 @@ final class BleManager: NSObject, ObservableObject {
             }
 
             activeUploadProgress = nil
+            agnssTransferPhase = .writingFlash(sentRecords: 0, totalRecords: prepared.recordCount)
             log("EPO 星历传输完成 (\(prepared.recordCount) 条记录)，等待模块写入验证", level: .ok)
         } catch {
             if activeUpload === up {
@@ -930,6 +1197,140 @@ final class BleManager: NSObject, ObservableObject {
                 }
             }
             activeUploadProgress = nil
+            agnssTransferPhase = .idle
+            throw error
+        }
+    }
+
+    /// Stream discrete CASIC binary packets over `CH_BULK_UP` for Board v1 (L76K).
+    func uploadCasicAgnss(_ packets: [Data]) async throws {
+        guard phase.isConnected else { throw BleMuxError.disconnected }
+        guard activeUpload == nil else { throw BleMuxError.busy("已有上传任务在进行中") }
+        let nonEmpty = packets.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { throw CasicAgnssError.emptyPayload }
+
+        let totalWireBytes = nonEmpty.reduce(0) { $0 + $1.count }
+        let xferId = allocXferId()
+        let up = ActiveUpload(xferId: xferId)
+        activeUpload = up
+        let startedAt = Date()
+        var lastUiUpdate = Date.distantPast
+        activeUploadProgress = TransferProgress(label: "A-GNSS CASIC", bytesDone: 0, bytesTotal: totalWireBytes, bytesPerSec: 0)
+        agnssTransferPhase = .uploadingBle(bytesDone: 0, bytesTotal: totalWireBytes, bytesPerSec: 0)
+
+        func waitForCredit(_ needed: Int) async throws {
+            while up.credit < needed {
+                if let err = up.error { throw err }
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    up.creditWaiters.append(cont)
+                }
+            }
+            if let err = up.error { throw err }
+        }
+
+        do {
+            let startPayload = BleMuxCodec.encodeUpStartPayload(
+                profileCode: 0,
+                totalBytes: UInt32(totalWireBytes),
+                compressed: false,
+                refUtcSec: 0,
+                refLat: nil,
+                refLon: nil,
+                refAltM: nil
+            )
+            let startFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.start.rawValue, seq: xferId, payload: startPayload)
+
+            let startMeta = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(UInt32, UInt16, Bool), Error>) in
+                up.startCont = cont
+                up.startTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard !Task.isCancelled, let self, self.activeUpload === up else { return }
+                    self.activeUpload = nil
+                    up.startCont?.resume(throwing: BleMuxError.timeout("UP_START"))
+                    up.startCont = nil
+                }
+                Task { [weak self] in
+                    do { try await self?.rawWrite(startFrame) } catch {
+                        up.startTimeout?.cancel()
+                        if self?.activeUpload === up { self?.activeUpload = nil }
+                        up.startCont?.resume(throwing: error)
+                        up.startCont = nil
+                    }
+                }
+            }
+
+            let maxChunk = max(16, min(Int(startMeta.1), maxPayload - 7))
+            var wireOffset = 0
+            var sentPackets = 0
+            for pkt in nonEmpty {
+                if pkt.count > maxChunk {
+                    log("跳过超长 CASIC 报文 (\(pkt.count)B > \(maxChunk)B)", level: .warn)
+                    continue
+                }
+                try await waitForCredit(pkt.count)
+                let dataFrame = BleMuxCodec.encodeFrame(
+                    channel: .bulkUp,
+                    op: BulkUpOp.data.rawValue,
+                    seq: xferId,
+                    payload: BleMuxCodec.encodeUpDataPayload(offset: UInt32(wireOffset), chunk: pkt)
+                )
+                try await rawWrite(dataFrame)
+                up.credit -= pkt.count
+                wireOffset += pkt.count
+                sentPackets += 1
+
+                let now = Date()
+                if wireOffset >= totalWireBytes || now.timeIntervalSince(lastUiUpdate) >= 0.08 {
+                    lastUiUpdate = now
+                    let dt = max(0.05, now.timeIntervalSince(startedAt))
+                    let speed = Double(wireOffset) / dt
+                    activeUploadProgress = TransferProgress(
+                        label: "A-GNSS CASIC",
+                        bytesDone: wireOffset,
+                        bytesTotal: totalWireBytes,
+                        bytesPerSec: speed
+                    )
+                    agnssTransferPhase = .uploadingBle(
+                        bytesDone: wireOffset,
+                        bytesTotal: totalWireBytes,
+                        bytesPerSec: speed
+                    )
+                }
+            }
+
+            let finFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.finish.rawValue, seq: xferId)
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                up.finishCont = cont
+                up.finishTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard !Task.isCancelled, let self, self.activeUpload === up else { return }
+                    self.activeUpload = nil
+                    up.finishCont?.resume(throwing: BleMuxError.timeout("UP_FINISH"))
+                    up.finishCont = nil
+                }
+                Task { [weak self] in
+                    do { try await self?.rawWrite(finFrame) } catch {
+                        up.finishTimeout?.cancel()
+                        if self?.activeUpload === up { self?.activeUpload = nil }
+                        up.finishCont?.resume(throwing: error)
+                        up.finishCont = nil
+                    }
+                }
+            }
+
+            activeUploadProgress = nil
+            agnssTransferPhase = .injectingCasic(sentRecords: 0, totalRecords: sentPackets)
+            log("CASIC 星历传输完成 (\(sentPackets) 条报文，\(wireOffset) B)，正在注入 L76K", level: .ok)
+        } catch {
+            if activeUpload === up {
+                activeUpload = nil
+                if phase.isConnected {
+                    let abortFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.abort.rawValue, seq: xferId)
+                    try? await rawWrite(abortFrame)
+                }
+            }
+            activeUploadProgress = nil
+            agnssTransferPhase = .idle
             throw error
         }
     }
@@ -1214,6 +1615,11 @@ final class BleManager: NSObject, ObservableObject {
                 UserDefaults.standard.set(peripheralId.uuidString, forKey: Self.lastPeripheralKey)
                 UserDefaults.standard.set(deviceName, forKey: Self.lastPeripheralNameKey)
                 self.phase = .connected(deviceName)
+                if info.capabilities.contains(.trackProfile) {
+                    if let p = try? await self.getTrackProfile() {
+                        self.log("当前导航模式: \(p.title)", level: .info)
+                    }
+                }
                 if info.capabilities.contains(.lc76gEpo) {
                     self.scheduleAgnssCheckAndAutoRenew()
                 }
@@ -1237,6 +1643,7 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                     self.reconnectLastDevice()
                 }
             } else if central.state == .poweredOff {
+                self.stopScanning()
                 self.resetTransportState(reason: "系统蓝牙已关闭")
             }
         }
@@ -1248,20 +1655,68 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-            ?? peripheral.name
-            ?? "Traceveil-\(peripheral.identifier.uuidString.prefix(4))"
+        let advLocalName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let cachedPeripheralName = peripheral.name
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         let rssiVal = RSSI.intValue == 127 ? -99 : RSSI.intValue
 
         Task { @MainActor in
+            guard self.isScanning else { return }
+            let now = Date()
             self.peripheralsById[peripheral.identifier] = peripheral
-            let item = DiscoveredTracker(id: peripheral.identifier, name: name, rssi: rssiVal, lastSeen: Date())
-            if let idx = self.discoveredDevices.firstIndex(where: { $0.id == item.id }) {
-                self.discoveredDevices[idx] = item
-            } else {
-                self.discoveredDevices.append(item)
+            if let advLocalName {
+                self.advertisedNamesById[peripheral.identifier] = advLocalName
             }
-            self.discoveredDevices.sort { $0.rssi > $1.rssi }
+
+            let resolvedRealName = self.advertisedNamesById[peripheral.identifier] ?? cachedPeripheralName
+            let displayName = resolvedRealName ?? "未命名 NUS 设备 (\(peripheral.identifier.uuidString.prefix(4)))"
+            let hasRealName = resolvedRealName != nil
+            let isMgt = resolvedRealName.map { Self.isMgtTrackerName($0) } ?? false
+
+            if let idx = self.discoveredDevices.firstIndex(where: { $0.id == peripheral.identifier }) {
+                let prev = self.discoveredDevices[idx]
+                let nameChanged = prev.name != displayName || prev.hasRealName != hasRealName
+                let lastUi = self.lastScanUiUpdateById[peripheral.identifier] ?? .distantPast
+                // Keep `lastSeen` fresh without spamming SwiftUI re-renders at 20+ Hz.
+                if !nameChanged && now.timeIntervalSince(lastUi) < 0.8 {
+                    return
+                }
+                let smoothedRssi = Int((Double(prev.rssi) * 0.65 + Double(rssiVal) * 0.35).rounded())
+                self.discoveredDevices[idx] = DiscoveredTracker(
+                    id: peripheral.identifier,
+                    name: displayName,
+                    hasRealName: hasRealName,
+                    isMgtTracker: isMgt,
+                    rssi: smoothedRssi,
+                    lastSeen: now
+                )
+                self.lastScanUiUpdateById[peripheral.identifier] = now
+                // Only re-sort if name/category changed so rows don't jump under the user's finger.
+                if nameChanged {
+                    self.discoveredDevices.sort { lhs, rhs in
+                        if lhs.isMgtTracker != rhs.isMgtTracker { return lhs.isMgtTracker }
+                        return lhs.rssi > rhs.rssi
+                    }
+                }
+            } else {
+                let item = DiscoveredTracker(
+                    id: peripheral.identifier,
+                    name: displayName,
+                    hasRealName: hasRealName,
+                    isMgtTracker: isMgt,
+                    rssi: rssiVal,
+                    lastSeen: now
+                )
+                self.discoveredDevices.append(item)
+                self.lastScanUiUpdateById[peripheral.identifier] = now
+                self.discoveredDevices.sort { lhs, rhs in
+                    if lhs.isMgtTracker != rhs.isMgtTracker { return lhs.isMgtTracker }
+                    return lhs.rssi > rhs.rssi
+                }
+            }
         }
     }
 
@@ -1334,8 +1789,31 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                 return
             }
             guard characteristic.uuid == self.rxUUID, characteristic.isNotifying else { return }
-            let name = peripheral.name ?? self.lastDeviceName ?? "Traceveil"
+            let name = self.advertisedNamesById[peripheral.identifier]
+                ?? self.pendingConnectName
+                ?? peripheral.name
+                ?? self.lastDeviceName
+                ?? "Traceveil"
             self.beginMuxHandshake(deviceName: name, peripheralId: peripheral.identifier)
+        }
+    }
+
+    nonisolated func peripheralDidUpdateName(_ peripheral: CBPeripheral) {
+        guard let updated = peripheral.name, !updated.isEmpty else { return }
+        Task { @MainActor in
+            self.advertisedNamesById[peripheral.identifier] = updated
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            UserDefaults.standard.set(updated, forKey: Self.lastPeripheralNameKey)
+            switch self.phase {
+            case .connected:
+                self.phase = .connected(updated)
+            case .handshaking:
+                self.phase = .handshaking(updated)
+            case .connecting:
+                self.phase = .connecting(updated)
+            default:
+                break
+            }
         }
     }
 

@@ -534,7 +534,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
 
     let liveCoordinate: (lat: Double, lon: Double)?
     let liveEpeMeters: Double?
-    let liveTrail: [PreviewCoord]
+    let liveTrailSegments: [[PreviewCoord]]
     let spatialQueryPinWgs: (lat: Double, lon: Double)?
 
     let cameraRequest: MapCameraRequest?
@@ -789,19 +789,25 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             }
         }
 
-        let liveTrailSig = "\(liveTrail.count)|\(gcjMode.rawValue)"
+        let liveTotal = liveTrailSegments.reduce(0) { $0 + $1.count }
+        let lastPt = liveTrailSegments.last?.last
+        let liveTrailSig = "\(liveTrailSegments.count)|\(liveTotal)|\(lastPt?.lat ?? 0)|\(lastPt?.lon ?? 0)|\(gcjMode.rawValue)"
         if coord.lastLiveTrailSignature != liveTrailSig {
             coord.lastLiveTrailSignature = liveTrailSig
-            if let old = coord.liveTrailOverlay {
-                mapView.removeOverlay(old)
-                coord.liveTrailOverlay = nil
+            if !coord.liveTrailOverlays.isEmpty {
+                mapView.removeOverlays(coord.liveTrailOverlays)
+                coord.liveTrailOverlays.removeAll()
             }
-            if liveTrail.count >= 2 {
-                let pts = liveTrail.map { CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode) }
+            var added: [MKOverlay] = []
+            for seg in liveTrailSegments where seg.count >= 2 {
+                let pts = seg.map { CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode) }
                 let poly = StyledPolyline(coordinates: pts, count: pts.count)
                 poly.kind = .liveTrail
-                coord.liveTrailOverlay = poly
-                mapView.addOverlay(poly, level: .aboveLabels)
+                added.append(poly)
+            }
+            if !added.isEmpty {
+                coord.liveTrailOverlays = added
+                mapView.addOverlays(added, level: .aboveLabels)
             }
         }
 
@@ -845,7 +851,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         weak var fogRenderer: SmoothFogOverlayRenderer?
         var overviewOverlays: [MKOverlay] = []
         var selectedOverlays: [MKOverlay] = []
-        var liveTrailOverlay: MKOverlay?
+        var liveTrailOverlays: [MKOverlay] = []
         var epeCircle: MKCircle?
 
         fileprivate var trackerAnnotation: TrackerLiveAnnotation?

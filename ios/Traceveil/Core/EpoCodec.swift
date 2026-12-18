@@ -30,6 +30,15 @@ struct EpoManifest: Codable, Sendable {
     let files: Int
     let validUntil: String?
     let sources: [EpoManifestSource]
+
+    var generatedAtDate: Date? {
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: generatedAt) { return d }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: generatedAt)
+    }
 }
 
 struct CachedEpoBundle: Sendable {
@@ -477,9 +486,17 @@ final class EpoCacheManager {
     static let shared = EpoCacheManager()
     static let cacheDidUpdateNotification = Notification.Name("traceveil.epoCacheDidUpdate")
 
+    enum RefreshOutcome: Sendable {
+        case downloaded(CachedEpoBundle)
+        case alreadyUpToDate(CachedEpoBundle)
+        case skippedCooldown(CachedEpoBundle?)
+        case failed(String)
+    }
+
     private let fm = FileManager.default
     private let refreshLock = NSLock()
     private var isRefreshing = false
+    private var lastCheckAttemptAt: Date?
     private var cacheDir: URL {
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("EpoCache", isDirectory: true)
@@ -503,55 +520,108 @@ final class EpoCacheManager {
         }
         let fetchedAt = (try? Data(contentsOf: metaFileURL))
             .flatMap { try? JSONDecoder().decode(Meta.self, from: $0).fetchedAt }
-            ?? Date()
+            ?? manifest.generatedAtDate
+            ?? .distantPast
         return CachedEpoBundle(data: data, manifest: manifest, fetchedAt: fetchedAt)
     }
 
-    /// Silently fetch the full ~310 KB EPO bundle if no cache exists or the cached copy is older than `maxAgeSeconds`.
-    /// Offline or transient network failures are silently ignored so offline usage is never disrupted.
+    /// Lightweight check against `/api/epo/manifest` (~1 KB) on launch/foreground.
+    /// Downloads the full ~310 KB EPO bundle whenever no local cache exists OR the server's
+    /// `generatedAt` / byte length changed. Throttled by `checkCooldownSeconds` (default 15 min)
+    /// when cache already exists so repeated app switches don't spam the network.
     @discardableResult
-    func refreshIfStale(maxAgeSeconds: TimeInterval = 12 * 3600) async -> CachedEpoBundle? {
-        if let existing = loadCached(), Date().timeIntervalSince(existing.fetchedAt) < maxAgeSeconds {
-            return existing
-        }
+    func refreshIfStale(
+        checkCooldownSeconds: TimeInterval = 15 * 60,
+        forceCheck: Bool = false
+    ) async -> RefreshOutcome {
+        let existing = loadCached()
         let acquired = refreshLock.withLock { () -> Bool in
             if isRefreshing { return false }
+            if !forceCheck,
+               existing != nil,
+               let last = lastCheckAttemptAt,
+               Date().timeIntervalSince(last) < checkCooldownSeconds {
+                return false
+            }
             isRefreshing = true
             return true
         }
-        guard acquired else { return loadCached() }
+        guard acquired else { return .skippedCooldown(existing) }
         defer {
             refreshLock.withLock { isRefreshing = false }
         }
-        if let fresh = try? await fetchAndCache() {
-            return fresh
+
+        do {
+            let (mData, remoteManifest) = try await fetchRemoteManifest()
+            refreshLock.withLock { lastCheckAttemptAt = Date() }
+
+            if let existing,
+               existing.manifest.generatedAt == remoteManifest.generatedAt,
+               existing.data.count == remoteManifest.bytes,
+               remoteManifest.bytes > 0 {
+                // Server bundle unchanged — refresh local check timestamp without re-downloading 310 KB.
+                let now = Date()
+                if let metaData = try? JSONEncoder().encode(Meta(fetchedAt: now)) {
+                    try? metaData.write(to: metaFileURL, options: .atomic)
+                }
+                let updated = CachedEpoBundle(data: existing.data, manifest: existing.manifest, fetchedAt: now)
+                await MainActor.run {
+                    NotificationCenter.default.post(name: Self.cacheDidUpdateNotification, object: nil)
+                }
+                return .alreadyUpToDate(updated)
+            }
+
+            let bundle = try await downloadAndStore(manifestData: mData, manifest: remoteManifest)
+            return .downloaded(bundle)
+        } catch {
+            return .failed(error.localizedDescription)
         }
-        return loadCached()
     }
 
     func fetchAndCache() async throws -> CachedEpoBundle {
-        let session = URLSession.shared
-        async let manifestReq = session.data(from: EpoCodec.defaultManifestURL)
-        async let dataReq = session.data(from: EpoCodec.defaultDataURL)
+        let (mData, manifest) = try await fetchRemoteManifest()
+        let bundle = try await downloadAndStore(manifestData: mData, manifest: manifest)
+        refreshLock.withLock { lastCheckAttemptAt = Date() }
+        return bundle
+    }
 
-        let (mData, mResp) = try await manifestReq
-        let (eData, eResp) = try await dataReq
+    private func makeUncachedRequest(url: URL, timeout: TimeInterval) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        return req
+    }
 
+    private func fetchRemoteManifest() async throws -> (Data, EpoManifest) {
+        let req = makeUncachedRequest(url: EpoCodec.defaultManifestURL, timeout: 10)
+        let (mData, mResp) = try await URLSession.shared.data(for: req)
         if let http = mResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw EpoError.networkError("manifest HTTP \(http.statusCode)")
         }
+        let manifest = try JSONDecoder().decode(EpoManifest.self, from: mData)
+        return (mData, manifest)
+    }
+
+    private func downloadAndStore(manifestData mData: Data, manifest: EpoManifest) async throws -> CachedEpoBundle {
+        let req = makeUncachedRequest(url: EpoCodec.defaultDataURL, timeout: 25)
+        let (eData, eResp) = try await URLSession.shared.data(for: req)
         if let http = eResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw EpoError.networkError("epo HTTP \(http.statusCode)")
         }
-
-        let manifest = try JSONDecoder().decode(EpoManifest.self, from: mData)
         guard !eData.isEmpty, eData.count % EpoCodec.recordBytes == 0 else {
             throw EpoError.invalidLength(eData.count)
         }
         if manifest.bytes > 0 && manifest.bytes != eData.count {
-            throw EpoError.invalidLength(eData.count)
+            // Re-fetch manifest once in case server rolled over right between the two requests.
+            let (mData2, manifest2) = try await fetchRemoteManifest()
+            guard manifest2.bytes == 0 || manifest2.bytes == eData.count else {
+                throw EpoError.invalidLength(eData.count)
+            }
+            return try await persistCache(eData: eData, mData: mData2, manifest: manifest2)
         }
+        return try await persistCache(eData: eData, mData: mData, manifest: manifest)
+    }
 
+    private func persistCache(eData: Data, mData: Data, manifest: EpoManifest) async throws -> CachedEpoBundle {
         let now = Date()
         try eData.write(to: dataFileURL, options: .atomic)
         try mData.write(to: manifestFileURL, options: .atomic)
@@ -640,5 +710,167 @@ final class PhoneLocationHelper: NSObject, CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         finish(with: nil)
+    }
+}
+
+// MARK: - L76K CASIC A-GNSS Codec & Fetcher (Board v1)
+
+enum CasicAgnssError: LocalizedError {
+    case httpError(Int)
+    case emptyPayload
+    case noValidPackets
+
+    var errorDescription: String? {
+        switch self {
+        case .httpError(let code): return "CASIC 星历服务器返回 HTTP \(code)"
+        case .emptyPayload: return "未获取到 CASIC 星历数据"
+        case .noValidPackets: return "星历数据包校验失败，未解析到有效 CASIC 报文"
+        }
+    }
+}
+
+enum CasicAgnssCodec {
+    static let endpointURL = URL(string: "https://agnss.mgt.moe/api/cached")!
+    static let maxPackets = 70
+    static let maxPacketBytes = 568
+    private static let minPacketBytes = 10
+
+    /// CASIC 32-bit additive word checksum (exact mirror of `CasicAgnssProcessor.ts`).
+    static func calculateChecksum(classId: UInt8, messageId: UInt8, length: UInt16, payload: Data) -> UInt32 {
+        var checksum: UInt32 = 0
+        checksum = checksum &+ (UInt32(messageId) << 24)
+        checksum = checksum &+ (UInt32(classId) << 16)
+        checksum = checksum &+ UInt32(length)
+
+        let wordCount = payload.count / 4
+        for i in 0..<wordCount {
+            let word = payload.readUInt32LE(at: i * 4)
+            checksum = checksum &+ word
+        }
+        return checksum
+    }
+
+    static func buildPacket(classId: UInt8, messageId: UInt8, payload: Data) -> Data {
+        let len = UInt16(payload.count)
+        let checksum = calculateChecksum(classId: classId, messageId: messageId, length: len, payload: payload)
+        var out = Data(capacity: 10 + payload.count)
+        out.append(0xBA)
+        out.append(0xCE)
+        out.appendUInt16LE(len)
+        out.append(classId)
+        out.append(messageId)
+        out.append(payload)
+        out.appendUInt32LE(checksum)
+        return out
+    }
+
+    /// Build CASIC `AID-INI` (class=0x0B, id=0x01, 56-byte payload) using BDS/CASIC 2006-01-01 epoch.
+    static func createAidIniPacket(
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        altitude: Double? = nil,
+        now: Date = Date()
+    ) -> Data {
+        let hasPos = latitude != nil && longitude != nil
+        let lat = latitude ?? 31.2304
+        let lon = longitude ?? 121.4737
+        let alt = altitude ?? 10.0
+
+        // 2006-01-01T00:00:00Z = 1136073600
+        let casicEpochSec: TimeInterval = 1_136_073_600
+        let totalSec = max(0, now.timeIntervalSince1970 - casicEpochSec)
+        let secPerWeek: TimeInterval = 7 * 24 * 3600
+        let gpsWeek = UInt16(min(UInt64(UInt16.max), UInt64(floor(totalSec / secPerWeek))))
+        let timeOfWeek = totalSec.truncatingRemainder(dividingBy: secPerWeek)
+
+        let freqBias: Float = 0.0
+        let posAcc: Float = hasPos ? 50.0 : 10_000.0
+        let timeAcc: Float = 1.0
+        let freqAcc: Float = 1.0
+        let reserved: UInt32 = 0
+        let timerSource: UInt8 = 1
+        var flags: UInt8 = 0b0110_0010
+        if hasPos { flags |= 0b0000_0001 }
+
+        var payload = Data(capacity: 56)
+        payload.appendUInt64LE(lat.bitPattern)
+        payload.appendUInt64LE(lon.bitPattern)
+        payload.appendUInt64LE(alt.bitPattern)
+        payload.appendUInt64LE(timeOfWeek.bitPattern)
+        payload.appendUInt32LE(freqBias.bitPattern)
+        payload.appendUInt32LE(posAcc.bitPattern)
+        payload.appendUInt32LE(timeAcc.bitPattern)
+        payload.appendUInt32LE(freqAcc.bitPattern)
+        payload.appendUInt32LE(reserved)
+        payload.appendUInt16LE(gpsWeek)
+        payload.append(timerSource)
+        payload.append(flags)
+
+        return buildPacket(classId: 0x0B, messageId: 0x01, payload: payload)
+    }
+
+    /// Scan and validate discrete `0xBA 0xCE` CASIC binary packets.
+    static func parsePackets(_ data: Data) -> [Data] {
+        var result: [Data] = []
+        let bytes = [UInt8](data)
+        var offset = 0
+
+        while offset + minPacketBytes <= bytes.count {
+            guard bytes[offset] == 0xBA && bytes[offset + 1] == 0xCE else {
+                offset += 1
+                continue
+            }
+            let payloadLen = Int(UInt16(bytes[offset + 2]) | (UInt16(bytes[offset + 3]) << 8))
+            let totalLen = 6 + payloadLen + 4
+            guard offset + totalLen <= bytes.count else {
+                break
+            }
+            let classId = bytes[offset + 4]
+            let msgId = bytes[offset + 5]
+            let payload = Data(bytes[(offset + 6)..<(offset + 6 + payloadLen)])
+            let chkOff = offset + 6 + payloadLen
+            let expectedChk = UInt32(bytes[chkOff])
+                | (UInt32(bytes[chkOff + 1]) << 8)
+                | (UInt32(bytes[chkOff + 2]) << 16)
+                | (UInt32(bytes[chkOff + 3]) << 24)
+            let actualChk = calculateChecksum(
+                classId: classId,
+                messageId: msgId,
+                length: UInt16(payloadLen),
+                payload: payload
+            )
+            if actualChk == expectedChk && totalLen <= maxPacketBytes {
+                result.append(Data(bytes[offset..<(offset + totalLen)]))
+                offset += totalLen
+            } else {
+                offset += 2
+            }
+        }
+        return result
+    }
+
+    /// Fetch fresh CASIC broadcast ephemeris from `agnss.mgt.moe/api/cached` and prepend `AID-INI`.
+    static func fetchAndPrepare(location: CLLocation?) async throws -> [Data] {
+        var req = URLRequest(url: endpointURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("Traceveil-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        let (rawData, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw CasicAgnssError.httpError(http.statusCode)
+        }
+        guard !rawData.isEmpty else {
+            throw CasicAgnssError.emptyPayload
+        }
+        let parsed = parsePackets(rawData)
+        guard !parsed.isEmpty else {
+            throw CasicAgnssError.noValidPackets
+        }
+        let aidIni = createAidIniPacket(
+            latitude: location?.coordinate.latitude,
+            longitude: location?.coordinate.longitude,
+            altitude: location?.altitude
+        )
+        var all: [Data] = [aidIni]
+        all.append(contentsOf: parsed.prefix(maxPackets - 1))
+        return all
     }
 }

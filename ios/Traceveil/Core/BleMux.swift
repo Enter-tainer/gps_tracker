@@ -49,16 +49,58 @@ struct DeviceCapabilities: OptionSet, Sendable {
     static let findMy     = DeviceCapabilities(rawValue: 1 << 3)
     static let nmeaTap    = DeviceCapabilities(rawValue: 1 << 4)
     static let gpsl0Dl    = DeviceCapabilities(rawValue: 1 << 5)
+    static let trackProfile = DeviceCapabilities(rawValue: 1 << 6)
 
     var labels: [String] {
         var list: [String] = []
-        if contains(.boardV2) { list.append("Board v2") }
-        if contains(.lc76gEpo) { list.append("LC76G EPO") }
+        list.append(contains(.boardV2) ? "Board v2" : "Board v1")
+        list.append(contains(.lc76gEpo) ? "LC76G EPO" : "L76K CASIC")
         if contains(.epocV1) { list.append("EPOC v1") }
         if contains(.findMy) { list.append("Find My") }
         if contains(.nmeaTap) { list.append("NMEA Tap") }
         if contains(.gpsl0Dl) { list.append("GPSL0") }
+        if contains(.trackProfile) { list.append("Profile") }
         return list
+    }
+}
+
+enum TrackProfile: UInt8, CaseIterable, Identifiable, Sendable {
+    case auto = 0
+    case walk = 1
+    case flight = 2
+
+    var id: UInt8 { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "驾车 / 高铁"
+        case .walk: return "步行"
+        case .flight: return "飞行"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "驾车·高铁"
+        case .walk: return "步行"
+        case .flight: return "飞行"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .auto: return "car.fill"
+        case .walk: return "figure.walk"
+        case .flight: return "airplane"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .auto: return "通用/高铁模式 · 支持最高 400 km/h，静止 60s 休眠"
+        case .walk: return "步行/徒步模式 · 严格精度门限，适合慢速移动"
+        case .flight: return "航空高动态模式 · 支持 1200 km/h，放宽窗边精度且禁 ALP"
+        }
     }
 }
 
@@ -74,6 +116,8 @@ enum RpcOp: UInt8 {
     case writeFindMyKeys = 0x09
     case readFindMyKeys = 0x0A
     case getFindMyStatus = 0x0B
+    case getProfile = 0x0C
+    case setProfile = 0x0D
 }
 
 enum BulkDownOp: UInt8 {
@@ -314,8 +358,16 @@ struct AgnssInfo: Sendable, Equatable {
         }
     }
 
+    var isCasic: Bool {
+        protocolId == 0
+    }
+
+    var isLc76gEpo: Bool {
+        protocolId == 1
+    }
+
     var protocolName: String {
-        protocolId == 1 ? "LC76G Flash EPO" : "CASIC"
+        protocolId == 1 ? "LC76G Flash EPO" : "L76K CASIC"
     }
 
     var totalVerifiedSets: Int {

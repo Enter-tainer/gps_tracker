@@ -4,7 +4,7 @@
 
 import { CONSTANTS } from "../constants";
 import type { Logger } from "../hooks/useLogger";
-import { CAP_GPSL0_DL, CAP_NMEA_TAP } from "./bleMux";
+import { CAP_GPSL0_DL, CAP_NMEA_TAP, CAP_TRACK_PROFILE } from "./bleMux";
 import type { createBleService } from "./bleService";
 import type {
   AgnssInfo,
@@ -228,7 +228,8 @@ export function createMockBleService(
     }, intervalMs);
   }
 
-  const caps = CAP_GPSL0_DL | (nmeaSupported ? CAP_NMEA_TAP : 0);
+  let mockProfile: 0 | 1 | 2 = 0;
+  const caps = CAP_GPSL0_DL | CAP_TRACK_PROFILE | (nmeaSupported ? CAP_NMEA_TAP : 0);
 
   return {
     async connect() {
@@ -308,6 +309,13 @@ export function createMockBleService(
       gpsAwake = true;
     },
     async setGpsKeepAlive() {},
+    async getTrackProfile() {
+      return mockProfile;
+    },
+    async setTrackProfile(profile: 0 | 1 | 2) {
+      mockProfile = profile;
+      return mockProfile;
+    },
     async writeFindMyKeys() {
       return { success: true };
     },

@@ -14,13 +14,13 @@ use core::ops::AsyncFnMut;
 use crate::battery;
 use crate::ble_mux::{
     self, encode_err_frame, encode_frame, pack_dir_entry, parse_telemetry_req, parse_up_data,
-    parse_up_start, FrameHeader, CAP_GPSL0_DL, CAP_NMEA_TAP, CH_BULK_UP, CH_RPC, ERR_BUSY,
-    ERR_INTERNAL, ERR_INVALID_ARG, ERR_LOW_BATTERY, ERR_NOT_FOUND, ERR_OFFSET_MISMATCH,
-    ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE, FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN,
-    OP_DELETE_FILE, OP_GET_AGNSS_INFO, OP_GET_FINDMY_STATUS, OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE,
-    OP_GPS_WAKEUP, OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS, OP_SET_TELEMETRY,
-    OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT, UP_DATA, UP_FINISH,
-    UP_FRAME_OVERHEAD, UP_START,
+    parse_up_start, FrameHeader, CAP_GPSL0_DL, CAP_NMEA_TAP, CAP_TRACK_PROFILE, CH_BULK_UP,
+    CH_RPC, ERR_BUSY, ERR_INTERNAL, ERR_INVALID_ARG, ERR_LOW_BATTERY, ERR_NOT_FOUND,
+    ERR_OFFSET_MISMATCH, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE, FLAG_RESP, MAX_GATT_PAYLOAD,
+    MUX_HDR_LEN, OP_DELETE_FILE, OP_GET_AGNSS_INFO, OP_GET_FINDMY_STATUS, OP_GET_PROFILE,
+    OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE, OP_GPS_WAKEUP, OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS,
+    OP_SET_PROFILE, OP_SET_TELEMETRY, OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT,
+    UP_DATA, UP_FINISH, UP_FRAME_OVERHEAD, UP_START,
 };
 #[cfg(feature = "board-v1")]
 use crate::bmp280;
@@ -28,14 +28,10 @@ use crate::bmp280;
 use crate::findmy;
 use crate::gnss as gps;
 use crate::gnss::nmea_tap;
-#[cfg(feature = "gps-l76k")]
-use crate::gnss::AgnssMessage;
 use crate::gnss::AGNSS_INFO_SERIALIZED_LEN;
 use crate::storage;
 use crate::system_info::{serialize_system_info, SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN};
 
-#[cfg(feature = "gps-l76k")]
-const MAX_AGNSS_MESSAGES: usize = 70;
 #[cfg(feature = "gps-l76k")]
 const CASIC_INIT_CREDIT_BYTES: u32 = 4096;
 #[cfg(feature = "gps-l76k")]
@@ -58,7 +54,7 @@ pub enum RpcEffect {
 
 /// Device capability bitmask advertised in `OP_HELLO`.
 pub const fn device_capabilities() -> u32 {
-    let mut caps = CAP_NMEA_TAP | CAP_GPSL0_DL;
+    let mut caps = CAP_NMEA_TAP | CAP_GPSL0_DL | CAP_TRACK_PROFILE;
     #[cfg(feature = "board-v2")]
     {
         caps |= ble_mux::CAP_BOARD_V2;
@@ -115,10 +111,6 @@ pub struct ProtocolState {
     up_total_bytes: u32,
     up_unacked_bytes: u32,
     up_err: Option<u8>,
-    #[cfg(feature = "gps-l76k")]
-    agnss_messages: [AgnssMessage; MAX_AGNSS_MESSAGES],
-    #[cfg(feature = "gps-l76k")]
-    agnss_len: usize,
 }
 
 impl ProtocolState {
@@ -130,10 +122,6 @@ impl ProtocolState {
             up_total_bytes: 0,
             up_unacked_bytes: 0,
             up_err: None,
-            #[cfg(feature = "gps-l76k")]
-            agnss_messages: [AgnssMessage::empty(); MAX_AGNSS_MESSAGES],
-            #[cfg(feature = "gps-l76k")]
-            agnss_len: 0,
         }
     }
 
@@ -148,10 +136,6 @@ impl ProtocolState {
         self.up_total_bytes = 0;
         self.up_unacked_bytes = 0;
         self.up_err = None;
-        #[cfg(feature = "gps-l76k")]
-        {
-            self.agnss_len = 0;
-        }
         #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
         {
             gps::agnss_lc76g::request_abort_upload();
@@ -234,6 +218,21 @@ impl ProtocolState {
                 let mut buf = [0u8; AGNSS_INFO_SERIALIZED_LEN];
                 let len = snap.serialize(&mut buf);
                 emit_rpc_payload(hdr.op, hdr.seq, &buf[..len], max_payload, &mut emit).await;
+            }
+            OP_GET_PROFILE => {
+                let id = gps::get_track_profile().as_u8();
+                emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
+            }
+            OP_SET_PROFILE => {
+                let Some(profile) = payload.first().copied().and_then(gps::TrackProfile::from_u8)
+                else {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    return RpcEffect::None;
+                };
+                let id = profile.as_u8();
+                let _ = storage::write_track_profile(id).await;
+                gps::set_track_profile(profile).await;
+                emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
             }
             #[cfg(feature = "findmy")]
             OP_WRITE_FINDMY_KEYS => {
@@ -364,6 +363,8 @@ impl ProtocolState {
             }
             UP_ABORT => {
                 self.reset();
+                #[cfg(feature = "gps-l76k")]
+                gps::abort_agnss_upload().await;
                 emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_ABORT, hdr.seq, &[], &mut emit).await;
             }
             _ => {
@@ -467,13 +468,24 @@ impl ProtocolState {
             .await;
             return;
         };
+        if let Err(err_code) = gps::begin_agnss_upload().await {
+            emit_err(
+                CH_BULK_UP,
+                FLAG_RESP,
+                UP_START,
+                xfer_id,
+                map_agnss_err(err_code),
+                emit,
+            )
+            .await;
+            return;
+        }
         self.up_active = true;
         self.up_xfer_id = xfer_id;
         self.up_expected_offset = 0;
         self.up_total_bytes = req.total_bytes;
         self.up_unacked_bytes = 0;
         self.up_err = None;
-        self.agnss_len = 0;
         let max_chunk = max_payload
             .saturating_sub(UP_FRAME_OVERHEAD)
             .min(gps::MAX_AGNSS_MESSAGE_SIZE)
@@ -565,10 +577,7 @@ impl ProtocolState {
             self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
             return;
         };
-        if chunk.is_empty()
-            || chunk.len() > gps::MAX_AGNSS_MESSAGE_SIZE
-            || self.agnss_len >= self.agnss_messages.len()
-        {
+        if chunk.is_empty() || chunk.len() > gps::MAX_AGNSS_MESSAGE_SIZE {
             self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
             return;
         }
@@ -576,10 +585,10 @@ impl ProtocolState {
             self.latch_up_err(xfer_id, ERR_OFFSET_MISMATCH, emit).await;
             return;
         }
-        let slot = &mut self.agnss_messages[self.agnss_len];
-        slot.len = chunk.len();
-        slot.data[..chunk.len()].copy_from_slice(chunk);
-        self.agnss_len += 1;
+        if gps::push_agnss_upload_message(chunk).await.is_err() {
+            self.latch_up_err(xfer_id, ERR_INVALID_ARG, emit).await;
+            return;
+        }
         let n = chunk.len() as u32;
         self.up_expected_offset = self.up_expected_offset.saturating_add(n);
         self.up_unacked_bytes = self.up_unacked_bytes.saturating_add(n);
@@ -646,16 +655,12 @@ impl ProtocolState {
         }
         if let Some(err) = self.up_err.take() {
             self.up_active = false;
+            gps::abort_agnss_upload().await;
             emit_err(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, err, emit).await;
             return;
         }
         self.up_active = false;
-        let mut ready: [&[u8]; MAX_AGNSS_MESSAGES] = [&[]; MAX_AGNSS_MESSAGES];
-        let count = self.agnss_len.min(MAX_AGNSS_MESSAGES);
-        for (i, msg) in self.agnss_messages.iter().take(count).enumerate() {
-            ready[i] = &msg.data[..msg.len];
-        }
-        let _ = gps::set_agnss_message_queue(&ready[..count]).await;
+        gps::finish_agnss_upload().await;
         emit_ctrl(CH_BULK_UP, FLAG_RESP, UP_FINISH, xfer_id, &[], emit).await;
     }
 

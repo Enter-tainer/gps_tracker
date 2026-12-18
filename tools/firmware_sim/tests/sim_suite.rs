@@ -14,7 +14,7 @@ use firmware_sim::gnss::agnss_core::{
     AgnssCore, AgnssOutcome, AGNSS_TRIGGER_DELAY_MS, T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
     T_AGNSS_TOTAL_TIMEOUT_MS,
 };
-use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, L76K_CAPS, LC76G_PA_CAPS};
+use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, TrackProfile, L76K_CAPS, LC76G_PA_CAPS};
 use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
 use firmware_sim::gnss::epo_codec::{
     crc32_update, lz4_decompress_block, EpocError, EpocV1Decoder, BLOCK_FLAG_RESET_PREV,
@@ -306,16 +306,56 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let mut cmds = [[0u8; 64]; 8];
     let mut cmd_lens = [0usize; 8];
     let cmd_count = lc.build_init_commands(&mut cmds, &mut cmd_lens);
-    assert_eq!(cmd_count, 7);
-    // Config + save first; `$PAIR066` (search mode) reboots the module and
+    assert_eq!(cmd_count, 8);
+    // Config + `$PAIR080` + save first; `$PAIR066` (search mode) reboots the module and
     // has to be the last command (LC76G Protocol Spec V1.2 §2.4.15).
     assert_eq!(&cmds[0][..cmd_lens[0]], b"$PQTMCFGMSGRATE,W,PQTMEPE,1,2*1D\r\n");
     assert_eq!(&cmds[1][..cmd_lens[1]], b"$PAIR062,1,0*3F\r\n");
     assert_eq!(&cmds[2][..cmd_lens[2]], b"$PAIR062,2,0*3C\r\n");
     assert_eq!(&cmds[3][..cmd_lens[3]], b"$PAIR062,5,0*3B\r\n");
     assert_eq!(&cmds[4][..cmd_lens[4]], b"$PAIR732,0*20\r\n");
-    assert_eq!(&cmds[5][..cmd_lens[5]], b"$PAIR513*3D\r\n");
-    assert_eq!(&cmds[6][..cmd_lens[6]], b"$PAIR066,1,1,1,1,1,0*3B\r\n");
+    assert_eq!(&cmds[5][..cmd_lens[5]], b"$PAIR080,0*2E\r\n");
+    assert_eq!(&cmds[6][..cmd_lens[6]], b"$PAIR513*3D\r\n");
+    assert_eq!(&cmds[7][..cmd_lens[7]], b"$PAIR066,1,1,1,1,1,0*3B\r\n");
+
+    // Profile-specific `$PAIR080` commands: Auto=0, Walk=1 (Fitness), Flight=5 (Drone/Aviation)
+    let mut pbuf = [0u8; 64];
+    let n_walk = lc.build_profile_cmd(TrackProfile::Walk, &mut pbuf).unwrap();
+    assert_eq!(&pbuf[..n_walk], b"$PAIR080,1*2F\r\n");
+    let n_flight = lc.build_profile_cmd(TrackProfile::Flight, &mut pbuf).unwrap();
+    assert_eq!(&pbuf[..n_flight], b"$PAIR080,5*2B\r\n");
+
+    // Flight profile: relaxed window-seat EPE (<=80m), 1200 km/h speed cap, ALP disabled, 900s stillness
+    assert_eq!(TrackProfile::Auto.max_plausible_speed_kmh(), 400.0);
+    assert_eq!(TrackProfile::Walk.max_plausible_speed_kmh(), 60.0);
+    assert_eq!(TrackProfile::Flight.max_plausible_speed_kmh(), 1200.0);
+    let mut flight_sm = SmCore::new(&LC76G_PA_CAPS);
+    flight_sm.set_profile(TrackProfile::Flight);
+    flight_sm.state = SmState::S3Tracking;
+    flight_sm.moving = false;
+    for _ in 0..100 {
+        let act = flight_sm.tick_1s(true, 0.0, true);
+        assert_eq!(act, SmAction::None, "Flight profile must not sleep at 60s stillness");
+        assert!(!flight_sm.alp_desired(), "Flight profile must keep ALP disabled");
+    }
+
+    let mut fx_flight = FixTracker::new();
+    let mut gga_buf = [0u8; 128];
+    let gga_len = format_nmea_command(
+        b"GNGGA,090001.000,3113.8000,N,12128.2000,E,1,06,3.8,10500.0,M,0.0,M,,",
+        &mut gga_buf,
+    )
+    .unwrap();
+    let mut rmc_buf = [0u8; 128];
+    let rmc_len = format_nmea_command(
+        b"GNRMC,090001.000,A,3113.8000,N,12128.2000,E,480.0,90.0,181226,,,A",
+        &mut rmc_buf,
+    )
+    .unwrap();
+    fx_flight.feed_line(&gga_buf[..gga_len], 1_000);
+    fx_flight.feed_line(&rmc_buf[..rmc_len], 1_000);
+    assert!(!fx_flight.is_fresh_fix_ok_for_profile(1_500, Some(55.0), 0.0, false, TrackProfile::Auto));
+    assert!(fx_flight.is_fresh_fix_ok_for_profile(1_500, Some(55.0), 0.0, false, TrackProfile::Flight));
 
     let mut buf = [0u8; 64];
     let nv_len = lc.build_nv_save_cmd(&mut buf).unwrap();
@@ -359,6 +399,14 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
 
     let l76 = L76kProtocol;
     assert!(l76.build_sleep_cmd(&mut buf).is_none());
+    let l76_count = l76.build_init_commands_for_profile(TrackProfile::Flight, &mut cmds, &mut cmd_lens);
+    assert_eq!(l76_count, 4);
+    assert_eq!(&cmds[3][..cmd_lens[3]], b"$PCAS11,6*1B\r\n");
+    let n_l76_auto = l76.build_profile_cmd(TrackProfile::Auto, &mut pbuf).unwrap();
+    assert_eq!(&pbuf[..n_l76_auto], b"$PCAS11,0*1D\r\n");
+    let n_l76_walk = l76.build_profile_cmd(TrackProfile::Walk, &mut pbuf).unwrap();
+    assert_eq!(&pbuf[..n_l76_walk], b"$PCAS11,2*1F\r\n");
+    assert_eq!(L76K_CAPS.alp_after_track_s, 0);
 
     let mut sm = SmCore::new(&LC76G_PA_CAPS);
     assert_eq!(sm.tick_1s(false, 0.0, false), SmAction::None);
@@ -1878,6 +1926,33 @@ fn test_agnss_core_60_packets_ack_flow() {
     assert_eq!(sent, 60);
     core.clear_all();
     assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS + 5_000, false));
+}
+
+#[test]
+fn test_agnss_core_staged_upload_streams_directly_without_staging_copy() {
+    let mut core = AgnssCore::new();
+    core.begin_staged_queue();
+    assert!(core.is_empty());
+    assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    let pkt0 = [0xBAu8; 48];
+    let pkt1 = [0xCEu8; 64];
+    core.push_staged_message(&pkt0).unwrap();
+    core.push_staged_message(&pkt1).unwrap();
+    assert_eq!(core.len(), 2);
+    // Still not armed until commit_staged_queue() is called on UP_FINISH.
+    assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    assert!(core.commit_staged_queue());
+    assert!(core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    let first = core.start_processing(AGNSS_TRIGGER_DELAY_MS).unwrap();
+    assert_eq!(first.as_slice(), &pkt0);
+    match core.ack_next() {
+        AgnssOutcome::Send(msg) => assert_eq!(msg.as_slice(), &pkt1),
+        AgnssOutcome::Complete => panic!("expected second staged packet"),
+    }
+    assert!(matches!(core.ack_next(), AgnssOutcome::Complete));
 }
 
 #[test]

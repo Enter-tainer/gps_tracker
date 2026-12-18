@@ -9,7 +9,7 @@ struct LiveMiniMapPreview: View {
     let course: Float
     let speedKmh: Float
     let epeMeters: Double?
-    let trail: [PreviewCoord]
+    let trailSegments: [[PreviewCoord]]
 
     @AppStorage("traceveil.map.gcjMode") private var gcjModeRaw: String = GcjCorrectionMode.auto.rawValue
     @AppStorage("traceveil.map.style") private var styleRaw: String = AppleMapStyleChoice.standard.rawValue
@@ -21,8 +21,11 @@ struct LiveMiniMapPreview: View {
         CoordTransform.displayCoordinate(lat: latitude, lon: longitude, mode: gcjMode)
     }
 
-    private var trailCoords: [CLLocationCoordinate2D] {
-        trail.map { CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode) }
+    private var displaySegments: [[CLLocationCoordinate2D]] {
+        trailSegments.compactMap { seg in
+            guard seg.count >= 2 else { return nil }
+            return seg.map { CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode) }
+        }
     }
 
     var body: some View {
@@ -34,8 +37,8 @@ struct LiveMiniMapPreview: View {
 
         ZStack(alignment: .bottomLeading) {
             Map(position: .constant(.region(region)), interactionModes: []) {
-                if trailCoords.count >= 2 {
-                    MapPolyline(coordinates: trailCoords)
+                ForEach(Array(displaySegments.enumerated()), id: \.offset) { _, coords in
+                    MapPolyline(coordinates: coords)
                         .stroke(TVTheme.sky, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
                 }
                 if let epe = epeMeters, epe > 1.0, epe < 500.0 {
@@ -100,7 +103,7 @@ struct LiveTrackerMapSheet: View {
         if let info = ble.sysInfo, info.locationValid {
             return (info.latitude, info.longitude)
         }
-        if let last = ble.liveTrail.last {
+        if let last = ble.lastLiveTrailCoord {
             return (last.lat, last.lon)
         }
         if let gga = ble.skyModel.lastGga, let lat = gga.latitude, let lon = gga.longitude {
@@ -109,20 +112,23 @@ struct LiveTrackerMapSheet: View {
         return nil
     }
 
-    private var trailDisplayCoords: [CLLocationCoordinate2D] {
-        ble.liveTrail.map { CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode) }
+    private var trailDisplaySegments: [[CLLocationCoordinate2D]] {
+        ble.liveTrailSegments.compactMap { seg in
+            guard seg.count >= 2 else { return nil }
+            return seg.map { CoordTransform.displayCoordinate(lat: $0.lat, lon: $0.lon, mode: gcjMode) }
+        }
     }
 
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottom) {
                 Map(position: $cameraPosition) {
-                    if trailDisplayCoords.count >= 2 {
-                        MapPolyline(coordinates: trailDisplayCoords)
+                    ForEach(Array(trailDisplaySegments.enumerated()), id: \.offset) { _, coords in
+                        MapPolyline(coordinates: coords)
                             .stroke(TVTheme.sky, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                     }
 
-                    if let start = trailDisplayCoords.first, trailDisplayCoords.count >= 2 {
+                    if let start = trailDisplaySegments.first?.first {
                         Annotation("起点", coordinate: start, anchor: .center) {
                             TrackEndpointDot(letter: "S", color: TVTheme.emerald)
                         }
@@ -172,7 +178,7 @@ struct LiveTrackerMapSheet: View {
                                     .frame(width: 40, height: 40)
                                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                            if ble.liveTrail.count >= 2 {
+                            if ble.liveTrailPointCount >= 2 {
                                 Button {
                                     TVTheme.hapticLight()
                                     ble.clearLiveTrail()
@@ -280,7 +286,7 @@ struct LiveTrackerMapSheet: View {
                     }()
                 )
                 Divider().frame(height: 24)
-                hudMetric(label: "轨迹点", value: "\(ble.liveTrail.count)")
+                hudMetric(label: "轨迹点", value: "\(ble.liveTrailPointCount)")
             }
 
             if let raw {
