@@ -72,13 +72,24 @@ struct DeviceAgnssCard: View {
         fetchingCache || isPushing
     }
 
+    private var isConnectedCasicV1: Bool {
+        ble.phase.isConnected && !ble.isLc76gEpoSupported
+    }
+
     var body: some View {
         TVCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label("A-GNSS 星历加速", systemImage: "sparkles.tv.fill")
-                        .font(.headline)
-                        .foregroundStyle(TVTheme.indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("A-GNSS 星历加速", systemImage: "sparkles.tv.fill")
+                            .font(.headline)
+                            .foregroundStyle(TVTheme.indigo)
+                        if ble.phase.isConnected {
+                            Text(isConnectedCasicV1 ? "L76K · CASIC 实时星历" : "LC76G · Flash EPO 星历")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     if ble.agnssTransferPhase.isActive {
                         Text(ble.agnssAutoRenewing ? "自动续期中" : "推送中")
@@ -87,6 +98,14 @@ struct DeviceAgnssCard: View {
                             .padding(.vertical, 3)
                             .background(Capsule().fill(TVTheme.indigo.opacity(0.15)))
                             .foregroundStyle(TVTheme.indigo)
+                    } else if isConnectedCasicV1 {
+                        let injecting = ble.agnssInfo?.state == .injecting || ble.agnssInfo?.state == .uploading
+                        Text(injecting ? "注入中" : "实时按需")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill((injecting ? TVTheme.indigo : TVTheme.sky).opacity(0.15)))
+                            .foregroundStyle(injecting ? TVTheme.indigo : TVTheme.sky)
                     } else if let info = ble.agnssInfo {
                         let pill = statusPill(for: info)
                         Text(pill.text)
@@ -101,117 +120,162 @@ struct DeviceAgnssCard: View {
                 // Single unified 2-stage transfer progress panel (replaces conflicting banners/spinners during push)
                 if ble.agnssTransferPhase.isActive {
                     agnssTransferProgressPanel(ble.agnssTransferPhase)
+                } else if isConnectedCasicV1 {
+                    casicStatusBanner
                 } else if ble.phase.isConnected, let info = ble.agnssInfo {
                     validityBanner(for: info)
                 }
 
-                // Auto-renew toggle
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("自动续期星历")
-                            .font(.subheadline.weight(.medium))
-                        Text("连上设备且任一星座剩余不足 24 小时、电量 ≥ 20% 时静默推送")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $ble.autoRenewAgnss)
-                        .labelsHidden()
-                        .tint(TVTheme.indigo)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
-
-                // Local offline EPO cache
-                HStack(spacing: 10) {
-                    Image(systemName: cachedEpo != nil ? "checkmark.icloud.fill" : "icloud.slash")
-                        .foregroundStyle(cachedEpo != nil ? TVTheme.emerald : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let cache = cachedEpo {
-                            Text("离线星历已缓存 · \(Formatters.bytes(cache.data.count))")
-                                .font(.caption.weight(.semibold))
-                            if let genDate = cache.manifest.generatedAtDate {
-                                Text("星历版本: \(genDate.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("缓存时间: \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                if isConnectedCasicV1 {
+                    HStack(spacing: 10) {
+                        Button {
+                            fetchAndPushCasic()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isPushing {
+                                    ProgressView().controlSize(.small).tint(.white)
+                                    Text("CASIC 星历注入中…")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                } else {
+                                    Label("拉取并注入 CASIC 星历", systemImage: "bolt.horizontal.circle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                }
                             }
-                        } else {
-                            Text("本机暂无离线星历缓存")
-                                .font(.caption.weight(.semibold))
-                            Text("有网时自动或手动更新到本地，断网也能推给设备")
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TVTheme.indigo)
+                        .disabled(!ble.phase.isConnected || isBusy)
+
+                        Button {
+                            refreshAgnssStatus(userInitiated: true)
+                        } label: {
+                            Group {
+                                if isRefreshingStatus {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                            }
+                            .frame(width: 32, height: 32)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!ble.phase.isConnected || isBusy || isRefreshingStatus)
+                        .accessibilityLabel("查询设备星历状态")
+                    }
+                } else {
+                    // Auto-renew toggle (LC76G Flash EPO only)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动续期星历")
+                                .font(.subheadline.weight(.medium))
+                            Text("连上设备且任一星座剩余不足 24 小时、电量 ≥ 20% 时静默推送")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
+                        Spacer()
+                        Toggle("", isOn: $ble.autoRenewAgnss)
+                            .labelsHidden()
+                            .tint(TVTheme.indigo)
                     }
-                    Spacer()
-                    Button {
-                        fetchEpoToCache()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if fetchingCache { ProgressView().controlSize(.mini) }
-                            Text(fetchingCache ? "更新中" : "更新星历")
-                                .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+
+                    // Local offline EPO cache (LC76G Flash EPO only)
+                    HStack(spacing: 10) {
+                        Image(systemName: cachedEpo != nil ? "checkmark.icloud.fill" : "icloud.slash")
+                            .foregroundStyle(cachedEpo != nil ? TVTheme.emerald : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let cache = cachedEpo {
+                                Text("离线星历已缓存 · \(Formatters.bytes(cache.data.count))")
+                                    .font(.caption.weight(.semibold))
+                                if let genDate = cache.manifest.generatedAtDate {
+                                    Text("星历版本: \(genDate.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("缓存时间: \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text("本机暂无离线星历缓存")
+                                    .font(.caption.weight(.semibold))
+                                Text("有网时自动或手动更新到本地，断网也能推给设备")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            fetchEpoToCache()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if fetchingCache { ProgressView().controlSize(.mini) }
+                                Text(fetchingCache ? "更新中" : "更新星历")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+
+                    Picker("推送周期", selection: selectedProfile) {
+                        ForEach(EpoProfile.allCases) { p in
+                            Text(p.title).tag(p)
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .pickerStyle(.segmented)
                     .disabled(isBusy)
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
 
-                Picker("推送周期", selection: selectedProfile) {
-                    ForEach(EpoProfile.allCases) { p in
-                        Text(p.title).tag(p)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .disabled(isBusy)
-
-                HStack(spacing: 10) {
-                    Button {
-                        pushEpoToDevice()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isPushing {
-                                ProgressView().controlSize(.small).tint(.white)
-                                Text(ble.agnssAutoRenewing ? "自动续期中…" : "星历推送中…")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                            } else {
-                                Label("推送星历到设备", systemImage: "arrow.up.circle.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
+                    HStack(spacing: 10) {
+                        Button {
+                            pushEpoToDevice()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isPushing {
+                                    ProgressView().controlSize(.small).tint(.white)
+                                    Text(ble.agnssAutoRenewing ? "自动续期中…" : "星历推送中…")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                } else {
+                                    Label("推送星历到设备", systemImage: "arrow.up.circle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                }
                             }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
                         }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(TVTheme.indigo)
-                    .disabled(!ble.phase.isConnected || isBusy || cachedEpo == nil)
+                        .buttonStyle(.borderedProminent)
+                        .tint(TVTheme.indigo)
+                        .disabled(!ble.phase.isConnected || isBusy || cachedEpo == nil)
 
-                    Button {
-                        refreshAgnssStatus(userInitiated: true)
-                    } label: {
-                        Group {
-                            if isRefreshingStatus {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.subheadline.weight(.semibold))
+                        Button {
+                            refreshAgnssStatus(userInitiated: true)
+                        } label: {
+                            Group {
+                                if isRefreshingStatus {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                }
                             }
+                            .frame(width: 32, height: 32)
                         }
-                        .frame(width: 32, height: 32)
+                        .buttonStyle(.bordered)
+                        .disabled(!ble.phase.isConnected || isBusy || isRefreshingStatus)
+                        .accessibilityLabel("查询设备星历状态")
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(!ble.phase.isConnected || isBusy || isRefreshingStatus)
-                    .accessibilityLabel("查询设备星历状态")
                 }
 
                 if !ble.agnssTransferPhase.isActive, let note = epoMessage ?? ble.agnssStatusNote {
@@ -229,6 +293,7 @@ struct DeviceAgnssCard: View {
             Task { await ble.refreshEpoCacheIfNeeded() }
         }
         .onChange(of: ble.phase) { _, newPhase in
+            epoMessage = nil
             if newPhase.isConnected && ble.agnssInfo == nil {
                 refreshAgnssStatus()
             }
@@ -355,6 +420,42 @@ struct DeviceAgnssCard: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(tint.opacity(0.11)))
     }
 
+    private var casicStatusBanner: some View {
+        let injecting = ble.agnssInfo?.state == .injecting || ble.agnssInfo?.state == .uploading
+        let accent: Color = injecting ? TVTheme.indigo : TVTheme.sky
+        return HStack(spacing: 8) {
+            if injecting {
+                ProgressView().controlSize(.small).tint(accent)
+            } else {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(accent)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                if injecting, let info = ble.agnssInfo, info.totalRecords > 0 {
+                    Text("正在注入 L76K (\(info.sentRecords)/\(info.totalRecords))")
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Text("V1 (L76K) 使用实时 CASIC 广播星历")
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text("写入模块 RAM（有效约 2–4 小时，不支持 Flash 持久存储或余量查询），出发前联网一键注入即可加速冷启动")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(accent.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(accent.opacity(0.20), lineWidth: 1)
+                )
+        )
+    }
+
     private func refreshAgnssStatus(userInitiated: Bool = false) {
         if userInitiated {
             TVTheme.hapticLight()
@@ -365,7 +466,13 @@ struct DeviceAgnssCard: View {
                 let info = try await ble.getAgnssInfo()
                 if userInitiated {
                     TVTheme.hapticSuccess()
-                    epoMessage = "已刷新：\(info.headlineSummary())"
+                    if info.isCasic {
+                        epoMessage = info.state == .injecting
+                            ? "L76K 正在注入 CASIC 星历 (\(info.sentRecords)/\(info.totalRecords))"
+                            : "L76K 就绪（CASIC 实时模式，不支持剩余时长查询）"
+                    } else {
+                        epoMessage = "已刷新：\(info.headlineSummary())"
+                    }
                 }
             } catch {
                 if userInitiated {
@@ -449,6 +556,37 @@ struct DeviceAgnssCard: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
+
+            case .injectingCasic(let sent, let total):
+                let hasProgress = total > 0 && sent > 0
+                let frac = hasProgress ? min(1.0, Double(sent) / Double(total)) : 0
+                HStack {
+                    Text("阶段 2/2 · 注入 L76K 模块")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(TVTheme.indigo)
+                    Spacer()
+                    if hasProgress {
+                        Text("\(Int((frac * 100).rounded()))%")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(TVTheme.indigo)
+                    } else {
+                        ProgressView().controlSize(.mini).tint(TVTheme.indigo)
+                    }
+                }
+                if hasProgress {
+                    ProgressView(value: frac)
+                        .tint(TVTheme.indigo)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(TVTheme.indigo)
+                }
+                HStack {
+                    Text(hasProgress ? "已发送 \(sent) / \(total) 条 CASIC 报文" : "正在唤醒 L76K 并注入星历…")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
             }
         }
         .padding(10)
@@ -518,6 +656,29 @@ struct DeviceAgnssCard: View {
                 ble.clearAgnssTransferPhase()
                 TVTheme.hapticError()
                 epoMessage = "推送失败: \(error.localizedDescription)"
+            }
+            pushingEpo = false
+        }
+    }
+
+    private func fetchAndPushCasic() {
+        TVTheme.hapticLight()
+        pushingEpo = true
+        epoMessage = nil
+        ble.setAgnssPreparing("正在拉取 CASIC 实时星历与手机定位…")
+        Task {
+            do {
+                let loc = await locationHelper.requestOneShot(timeout: 3.0)
+                let packets = try await CasicAgnssCodec.fetchAndPrepare(location: loc)
+                try await ble.uploadCasicAgnss(packets)
+                _ = await ble.pollCasicAgnssUntilDone(totalPackets: packets.count, timeoutSeconds: 25.0)
+                TVTheme.hapticSuccess()
+                let posTag = loc != nil ? "（含参考位置）" : "（无定位，仅时间+星历）"
+                epoMessage = "已注入 \(packets.count) 条 CASIC 星历报文\(posTag)"
+            } catch {
+                ble.clearAgnssTransferPhase()
+                TVTheme.hapticError()
+                epoMessage = "CASIC 注入失败: \(error.localizedDescription)"
             }
             pushingEpo = false
         }

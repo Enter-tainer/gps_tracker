@@ -151,6 +151,15 @@ struct DashboardView: View {
                         .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
 
+                if let hwBadge = ble.hardwareRevisionBadge {
+                    Text(hwBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ble.isBoardV2 ? TVTheme.sky : TVTheme.indigo)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill((ble.isBoardV2 ? TVTheme.sky : TVTheme.indigo).opacity(0.12)))
+                }
+
                 Spacer()
 
                 if let info, info.keepAliveRemainingS > 0 {

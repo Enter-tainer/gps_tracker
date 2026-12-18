@@ -53,8 +53,8 @@ struct DeviceCapabilities: OptionSet, Sendable {
 
     var labels: [String] {
         var list: [String] = []
-        if contains(.boardV2) { list.append("Board v2") }
-        if contains(.lc76gEpo) { list.append("LC76G EPO") }
+        list.append(contains(.boardV2) ? "Board v2" : "Board v1")
+        list.append(contains(.lc76gEpo) ? "LC76G EPO" : "L76K CASIC")
         if contains(.epocV1) { list.append("EPOC v1") }
         if contains(.findMy) { list.append("Find My") }
         if contains(.nmeaTap) { list.append("NMEA Tap") }
@@ -358,8 +358,16 @@ struct AgnssInfo: Sendable, Equatable {
         }
     }
 
+    var isCasic: Bool {
+        protocolId == 0
+    }
+
+    var isLc76gEpo: Bool {
+        protocolId == 1
+    }
+
     var protocolName: String {
-        protocolId == 1 ? "LC76G Flash EPO" : "CASIC"
+        protocolId == 1 ? "LC76G Flash EPO" : "L76K CASIC"
     }
 
     var totalVerifiedSets: Int {

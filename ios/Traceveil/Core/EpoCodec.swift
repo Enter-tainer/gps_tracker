@@ -712,3 +712,165 @@ final class PhoneLocationHelper: NSObject, CLLocationManagerDelegate {
         finish(with: nil)
     }
 }
+
+// MARK: - L76K CASIC A-GNSS Codec & Fetcher (Board v1)
+
+enum CasicAgnssError: LocalizedError {
+    case httpError(Int)
+    case emptyPayload
+    case noValidPackets
+
+    var errorDescription: String? {
+        switch self {
+        case .httpError(let code): return "CASIC 星历服务器返回 HTTP \(code)"
+        case .emptyPayload: return "未获取到 CASIC 星历数据"
+        case .noValidPackets: return "星历数据包校验失败，未解析到有效 CASIC 报文"
+        }
+    }
+}
+
+enum CasicAgnssCodec {
+    static let endpointURL = URL(string: "https://agnss.mgt.moe/api/cached")!
+    static let maxPackets = 70
+    static let maxPacketBytes = 568
+    private static let minPacketBytes = 10
+
+    /// CASIC 32-bit additive word checksum (exact mirror of `CasicAgnssProcessor.ts`).
+    static func calculateChecksum(classId: UInt8, messageId: UInt8, length: UInt16, payload: Data) -> UInt32 {
+        var checksum: UInt32 = 0
+        checksum = checksum &+ (UInt32(messageId) << 24)
+        checksum = checksum &+ (UInt32(classId) << 16)
+        checksum = checksum &+ UInt32(length)
+
+        let wordCount = payload.count / 4
+        for i in 0..<wordCount {
+            let word = payload.readUInt32LE(at: i * 4)
+            checksum = checksum &+ word
+        }
+        return checksum
+    }
+
+    static func buildPacket(classId: UInt8, messageId: UInt8, payload: Data) -> Data {
+        let len = UInt16(payload.count)
+        let checksum = calculateChecksum(classId: classId, messageId: messageId, length: len, payload: payload)
+        var out = Data(capacity: 10 + payload.count)
+        out.append(0xBA)
+        out.append(0xCE)
+        out.appendUInt16LE(len)
+        out.append(classId)
+        out.append(messageId)
+        out.append(payload)
+        out.appendUInt32LE(checksum)
+        return out
+    }
+
+    /// Build CASIC `AID-INI` (class=0x0B, id=0x01, 56-byte payload) using BDS/CASIC 2006-01-01 epoch.
+    static func createAidIniPacket(
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        altitude: Double? = nil,
+        now: Date = Date()
+    ) -> Data {
+        let hasPos = latitude != nil && longitude != nil
+        let lat = latitude ?? 31.2304
+        let lon = longitude ?? 121.4737
+        let alt = altitude ?? 10.0
+
+        // 2006-01-01T00:00:00Z = 1136073600
+        let casicEpochSec: TimeInterval = 1_136_073_600
+        let totalSec = max(0, now.timeIntervalSince1970 - casicEpochSec)
+        let secPerWeek: TimeInterval = 7 * 24 * 3600
+        let gpsWeek = UInt16(min(UInt64(UInt16.max), UInt64(floor(totalSec / secPerWeek))))
+        let timeOfWeek = totalSec.truncatingRemainder(dividingBy: secPerWeek)
+
+        let freqBias: Float = 0.0
+        let posAcc: Float = hasPos ? 50.0 : 10_000.0
+        let timeAcc: Float = 1.0
+        let freqAcc: Float = 1.0
+        let reserved: UInt32 = 0
+        let timerSource: UInt8 = 1
+        var flags: UInt8 = 0b0110_0010
+        if hasPos { flags |= 0b0000_0001 }
+
+        var payload = Data(capacity: 56)
+        payload.appendUInt64LE(lat.bitPattern)
+        payload.appendUInt64LE(lon.bitPattern)
+        payload.appendUInt64LE(alt.bitPattern)
+        payload.appendUInt64LE(timeOfWeek.bitPattern)
+        payload.appendUInt32LE(freqBias.bitPattern)
+        payload.appendUInt32LE(posAcc.bitPattern)
+        payload.appendUInt32LE(timeAcc.bitPattern)
+        payload.appendUInt32LE(freqAcc.bitPattern)
+        payload.appendUInt32LE(reserved)
+        payload.appendUInt16LE(gpsWeek)
+        payload.append(timerSource)
+        payload.append(flags)
+
+        return buildPacket(classId: 0x0B, messageId: 0x01, payload: payload)
+    }
+
+    /// Scan and validate discrete `0xBA 0xCE` CASIC binary packets.
+    static func parsePackets(_ data: Data) -> [Data] {
+        var result: [Data] = []
+        let bytes = [UInt8](data)
+        var offset = 0
+
+        while offset + minPacketBytes <= bytes.count {
+            guard bytes[offset] == 0xBA && bytes[offset + 1] == 0xCE else {
+                offset += 1
+                continue
+            }
+            let payloadLen = Int(UInt16(bytes[offset + 2]) | (UInt16(bytes[offset + 3]) << 8))
+            let totalLen = 6 + payloadLen + 4
+            guard offset + totalLen <= bytes.count else {
+                break
+            }
+            let classId = bytes[offset + 4]
+            let msgId = bytes[offset + 5]
+            let payload = Data(bytes[(offset + 6)..<(offset + 6 + payloadLen)])
+            let chkOff = offset + 6 + payloadLen
+            let expectedChk = UInt32(bytes[chkOff])
+                | (UInt32(bytes[chkOff + 1]) << 8)
+                | (UInt32(bytes[chkOff + 2]) << 16)
+                | (UInt32(bytes[chkOff + 3]) << 24)
+            let actualChk = calculateChecksum(
+                classId: classId,
+                messageId: msgId,
+                length: UInt16(payloadLen),
+                payload: payload
+            )
+            if actualChk == expectedChk && totalLen <= maxPacketBytes {
+                result.append(Data(bytes[offset..<(offset + totalLen)]))
+                offset += totalLen
+            } else {
+                offset += 2
+            }
+        }
+        return result
+    }
+
+    /// Fetch fresh CASIC broadcast ephemeris from `agnss.mgt.moe/api/cached` and prepend `AID-INI`.
+    static func fetchAndPrepare(location: CLLocation?) async throws -> [Data] {
+        var req = URLRequest(url: endpointURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("Traceveil-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        let (rawData, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw CasicAgnssError.httpError(http.statusCode)
+        }
+        guard !rawData.isEmpty else {
+            throw CasicAgnssError.emptyPayload
+        }
+        let parsed = parsePackets(rawData)
+        guard !parsed.isEmpty else {
+            throw CasicAgnssError.noValidPackets
+        }
+        let aidIni = createAidIniPacket(
+            latitude: location?.coordinate.latitude,
+            longitude: location?.coordinate.longitude,
+            altitude: location?.altitude
+        )
+        var all: [Data] = [aidIni]
+        all.append(contentsOf: parsed.prefix(maxPackets - 1))
+        return all
+    }
+}

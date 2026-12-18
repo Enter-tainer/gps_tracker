@@ -755,11 +755,17 @@ fn render_logo<DI: WriteOnlyDataCommand>(display: &mut Display<DI>) {
     let image = Image::new(&raw_image, Point::new(x, y));
     let _ = image.draw(display);
 
-    // Bottom text: "Powered by Rust"
-    let bottom = "Powered by Rust";
+    // Bottom text: "V1-XXXX · Rust" / "V2-XXXX · Rust"
+    let id16 = (nrf_pac::FICR.deviceaddr(0).read() & 0xFFFF) as u16;
+    let rev = match crate::board::BOARD_CAPS.revision {
+        crate::board::BoardRevision::V1 => "V1",
+        crate::board::BoardRevision::V2 => "V2",
+    };
+    let mut bottom: String<24> = String::new();
+    let _ = write!(bottom, "{}-{:04X} | Rust", rev, id16);
     let bottom_width = bottom.len() as i32 * 6;
     let bottom_x = (128 - bottom_width) / 2;
-    Text::with_text_style(bottom, Point::new(bottom_x, 55), text_style, text_settings)
+    Text::with_text_style(&bottom, Point::new(bottom_x, 55), text_style, text_settings)
         .draw(display)
         .ok();
 

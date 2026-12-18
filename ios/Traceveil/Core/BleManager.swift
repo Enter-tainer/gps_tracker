@@ -36,6 +36,7 @@ enum AgnssTransferPhase: Equatable, Sendable {
     case preparing(String)
     case uploadingBle(bytesDone: Int, bytesTotal: Int, bytesPerSec: Double)
     case writingFlash(sentRecords: Int, totalRecords: Int)
+    case injectingCasic(sentRecords: Int, totalRecords: Int)
 
     var isActive: Bool {
         self != .idle
@@ -81,6 +82,22 @@ final class BleManager: NSObject, ObservableObject {
 
     var liveTrailPointCount: Int {
         liveTrailSegments.reduce(0) { $0 + $1.count }
+    }
+
+    var isBoardV2: Bool {
+        helloInfo?.capabilities.contains(.boardV2) == true
+    }
+
+    var isLc76gEpoSupported: Bool {
+        helloInfo?.capabilities.contains(.lc76gEpo) == true
+    }
+
+    var hardwareRevisionBadge: String? {
+        guard let caps = helloInfo?.capabilities else { return nil }
+        if caps.contains(.boardV2) {
+            return caps.contains(.lc76gEpo) ? "V2 · LC76G" : "V2"
+        }
+        return "V1 · L76K"
     }
 
     var lastLiveTrailCoord: PreviewCoord? {
@@ -757,6 +774,34 @@ final class BleManager: NSObject, ObservableObject {
         return latest
     }
 
+    /// Poll `getAgnssInfo()` while L76K is streaming queued CASIC packets over UART.
+    @discardableResult
+    func pollCasicAgnssUntilDone(totalPackets: Int, timeoutSeconds: TimeInterval = 25.0) async -> AgnssInfo? {
+        defer { agnssTransferPhase = .idle }
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeoutSeconds)
+        var sawInjecting = false
+        var latest: AgnssInfo?
+        while Date() < deadline && phase.isConnected && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard phase.isConnected && !Task.isCancelled else { break }
+            if let info = try? await getAgnssInfo() {
+                latest = info
+                if info.state == .injecting || info.state == .uploading {
+                    sawInjecting = true
+                    agnssTransferPhase = .injectingCasic(
+                        sentRecords: Int(info.sentRecords),
+                        totalRecords: max(totalPackets, Int(info.totalRecords))
+                    )
+                } else if sawInjecting || Date().timeIntervalSince(start) >= 3.0 {
+                    // L76K CASIC clears its queue back to `.idle` when injection completes.
+                    return info
+                }
+            }
+        }
+        return latest
+    }
+
     func setAgnssPreparing(_ note: String) {
         agnssTransferPhase = .preparing(note)
     }
@@ -1104,6 +1149,139 @@ final class BleManager: NSObject, ObservableObject {
             activeUploadProgress = nil
             agnssTransferPhase = .writingFlash(sentRecords: 0, totalRecords: prepared.recordCount)
             log("EPO 星历传输完成 (\(prepared.recordCount) 条记录)，等待模块写入验证", level: .ok)
+        } catch {
+            if activeUpload === up {
+                activeUpload = nil
+                if phase.isConnected {
+                    let abortFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.abort.rawValue, seq: xferId)
+                    try? await rawWrite(abortFrame)
+                }
+            }
+            activeUploadProgress = nil
+            agnssTransferPhase = .idle
+            throw error
+        }
+    }
+
+    /// Stream discrete CASIC binary packets over `CH_BULK_UP` for Board v1 (L76K).
+    func uploadCasicAgnss(_ packets: [Data]) async throws {
+        guard phase.isConnected else { throw BleMuxError.disconnected }
+        guard activeUpload == nil else { throw BleMuxError.busy("已有上传任务在进行中") }
+        let nonEmpty = packets.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { throw CasicAgnssError.emptyPayload }
+
+        let totalWireBytes = nonEmpty.reduce(0) { $0 + $1.count }
+        let xferId = allocXferId()
+        let up = ActiveUpload(xferId: xferId)
+        activeUpload = up
+        let startedAt = Date()
+        var lastUiUpdate = Date.distantPast
+        activeUploadProgress = TransferProgress(label: "A-GNSS CASIC", bytesDone: 0, bytesTotal: totalWireBytes, bytesPerSec: 0)
+        agnssTransferPhase = .uploadingBle(bytesDone: 0, bytesTotal: totalWireBytes, bytesPerSec: 0)
+
+        func waitForCredit(_ needed: Int) async throws {
+            while up.credit < needed {
+                if let err = up.error { throw err }
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    up.creditWaiters.append(cont)
+                }
+            }
+            if let err = up.error { throw err }
+        }
+
+        do {
+            let startPayload = BleMuxCodec.encodeUpStartPayload(
+                profileCode: 0,
+                totalBytes: UInt32(totalWireBytes),
+                compressed: false,
+                refUtcSec: 0,
+                refLat: nil,
+                refLon: nil,
+                refAltM: nil
+            )
+            let startFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.start.rawValue, seq: xferId, payload: startPayload)
+
+            let startMeta = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(UInt32, UInt16, Bool), Error>) in
+                up.startCont = cont
+                up.startTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard !Task.isCancelled, let self, self.activeUpload === up else { return }
+                    self.activeUpload = nil
+                    up.startCont?.resume(throwing: BleMuxError.timeout("UP_START"))
+                    up.startCont = nil
+                }
+                Task { [weak self] in
+                    do { try await self?.rawWrite(startFrame) } catch {
+                        up.startTimeout?.cancel()
+                        if self?.activeUpload === up { self?.activeUpload = nil }
+                        up.startCont?.resume(throwing: error)
+                        up.startCont = nil
+                    }
+                }
+            }
+
+            let maxChunk = max(16, min(Int(startMeta.1), maxPayload - 7))
+            var wireOffset = 0
+            var sentPackets = 0
+            for pkt in nonEmpty {
+                if pkt.count > maxChunk {
+                    log("跳过超长 CASIC 报文 (\(pkt.count)B > \(maxChunk)B)", level: .warn)
+                    continue
+                }
+                try await waitForCredit(pkt.count)
+                let dataFrame = BleMuxCodec.encodeFrame(
+                    channel: .bulkUp,
+                    op: BulkUpOp.data.rawValue,
+                    seq: xferId,
+                    payload: BleMuxCodec.encodeUpDataPayload(offset: UInt32(wireOffset), chunk: pkt)
+                )
+                try await rawWrite(dataFrame)
+                up.credit -= pkt.count
+                wireOffset += pkt.count
+                sentPackets += 1
+
+                let now = Date()
+                if wireOffset >= totalWireBytes || now.timeIntervalSince(lastUiUpdate) >= 0.08 {
+                    lastUiUpdate = now
+                    let dt = max(0.05, now.timeIntervalSince(startedAt))
+                    let speed = Double(wireOffset) / dt
+                    activeUploadProgress = TransferProgress(
+                        label: "A-GNSS CASIC",
+                        bytesDone: wireOffset,
+                        bytesTotal: totalWireBytes,
+                        bytesPerSec: speed
+                    )
+                    agnssTransferPhase = .uploadingBle(
+                        bytesDone: wireOffset,
+                        bytesTotal: totalWireBytes,
+                        bytesPerSec: speed
+                    )
+                }
+            }
+
+            let finFrame = BleMuxCodec.encodeFrame(channel: .bulkUp, op: BulkUpOp.finish.rawValue, seq: xferId)
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                up.finishCont = cont
+                up.finishTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard !Task.isCancelled, let self, self.activeUpload === up else { return }
+                    self.activeUpload = nil
+                    up.finishCont?.resume(throwing: BleMuxError.timeout("UP_FINISH"))
+                    up.finishCont = nil
+                }
+                Task { [weak self] in
+                    do { try await self?.rawWrite(finFrame) } catch {
+                        up.finishTimeout?.cancel()
+                        if self?.activeUpload === up { self?.activeUpload = nil }
+                        up.finishCont?.resume(throwing: error)
+                        up.finishCont = nil
+                    }
+                }
+            }
+
+            activeUploadProgress = nil
+            agnssTransferPhase = .injectingCasic(sentRecords: 0, totalRecords: sentPackets)
+            log("CASIC 星历传输完成 (\(sentPackets) 条报文，\(wireOffset) B)，正在注入 L76K", level: .ok)
         } catch {
             if activeUpload === up {
                 activeUpload = nil
