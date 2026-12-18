@@ -29,7 +29,9 @@ use crate::board::{BoardRevision, BOARD_CAPS};
 use crate::protocol::{snapshot_sys_info, ProtocolState, RpcEffect};
 use crate::system_info::SYSTEM_INFO_SERIALIZED_LEN;
 
-const DEVICE_NAME_LEN: usize = 23; // "MGT GPS Tracker V1-XXXX" (23 B <= 29 B scan-rsp limit)
+// trouble-host `Server::new_default` enforces a hard 22-byte GAP Device Name limit.
+const DEVICE_NAME_LEN: usize = 19; // "MGT Tracker V1-XXXX" (19 B <= 22 B)
+const _: () = assert!(DEVICE_NAME_LEN <= 22);
 static DEVICE_NAME_STORAGE: StaticCell<[u8; DEVICE_NAME_LEN]> = StaticCell::new();
 
 fn format_device_name_bytes() -> [u8; DEVICE_NAME_LEN] {
@@ -39,12 +41,12 @@ fn format_device_name_bytes() -> [u8; DEVICE_NAME_LEN] {
         BoardRevision::V1 => b'1',
         BoardRevision::V2 => b'2',
     };
-    let mut buf = *b"MGT GPS Tracker V0-0000";
-    buf[17] = rev;
-    buf[19] = HEX[((id16 >> 12) & 0xF) as usize];
-    buf[20] = HEX[((id16 >> 8) & 0xF) as usize];
-    buf[21] = HEX[((id16 >> 4) & 0xF) as usize];
-    buf[22] = HEX[(id16 & 0xF) as usize];
+    let mut buf = *b"MGT Tracker V0-0000";
+    buf[13] = rev;
+    buf[15] = HEX[((id16 >> 12) & 0xF) as usize];
+    buf[16] = HEX[((id16 >> 8) & 0xF) as usize];
+    buf[17] = HEX[((id16 >> 4) & 0xF) as usize];
+    buf[18] = HEX[(id16 & 0xF) as usize];
     buf
 }
 const NUS_SERVICE_UUID_BYTES: [u8; 16] = 0x6e400001_b5a3_f393_e0a9_e50e24dcca9e_u128.to_le_bytes();
