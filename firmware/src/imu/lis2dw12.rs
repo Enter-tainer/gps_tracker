@@ -179,8 +179,9 @@ impl<I2C: I2c> Lis2dw12<I2C> {
         self.write_reg(reg::TAP_THS_X, 9).await?;
         self.write_reg(reg::TAP_THS_Y, 9).await?;
         self.write_reg(reg::TAP_THS_Z, 0xE0 | 9).await?;
-        // INT_DUR: LATENCY=7 (560ms), QUIET=2 (20ms), SHOCK=1 (10ms) at 400Hz
-        self.write_reg(reg::INT_DUR, 0x79).await?;
+        // INT_DUR: CTRL1=0x70 in LP mode runs at 200 Hz (DS11811 Table 28), so
+        // LATENCY=4 (640ms), QUIET=2 (40ms), SHOCK=1 (40ms).
+        self.write_reg(reg::INT_DUR, 0x49).await?;
         // FREE_FALL: FF_DUR=6 (~15ms at 400Hz), FF_THS=3 (~312 mg)
         self.write_reg(reg::FREE_FALL, (6 << 3) | 3).await?;
 

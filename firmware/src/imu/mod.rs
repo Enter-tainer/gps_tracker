@@ -110,7 +110,7 @@ mod v2_imu {
     use super::*;
     use crate::ble;
     use crate::board::{self, AonImuPeripherals};
-    use crate::display;
+    use crate::button;
     use crate::Irqs;
     use embassy_futures::select::{select, select3, Either3};
     use embassy_nrf::gpio::{Input, Pull};
@@ -362,10 +362,11 @@ mod v2_imu {
                     if int1.is_high() {
                         if let Ok(src) = dev.read_interrupt_sources().await {
                             if src.double_tap {
-                                display::wake_from_imu();
-                                gnss::trigger_user_wake().await;
+                                defmt::info!("LIS2DW12 double-tap IRQ -> short press");
+                                button::trigger_short_press_from_imu().await;
                             }
                             if src.freefall {
+                                defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
                                 ble::request_fast_advertising();
                             }
                         }
