@@ -26,7 +26,7 @@ import { useLogger } from "../hooks/useLogger.ts";
 import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
 import { compressEpoToEpocV1 } from "../modules/agnss/EpoCodec.ts";
 import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
-import { CAP_EPOC_V1, CAP_TRACK_PROFILE } from "../services/bleMux.ts";
+import { CAP_BOARD_V2, CAP_EPOC_V1, CAP_LC76G_EPO, CAP_TRACK_PROFILE } from "../services/bleMux.ts";
 import { createBleService } from "../services/bleService.ts";
 import { createMockBleService } from "../services/mockBleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
@@ -431,6 +431,11 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const [statusMessage, setStatusMessage] = useState("Disconnected");
   const [isConnecting, setIsConnecting] = useState(false);
   const [agnssStatus, setAgnssStatus] = useState<string | null>(null);
+  const [agnssProgress, setAgnssProgress] = useState<{
+    stage: string;
+    percent: number | null;
+    detail: string;
+  } | null>(null);
   const [isAgnssBusy, setIsAgnssBusy] = useState(false);
   const [agnssInfo, setAgnssInfo] = useState<AgnssInfo | null>(null);
   const [epoProfile, setEpoProfile] = useState<EpoProfile>("3d");
@@ -786,27 +791,70 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
 
   const keepAliveRemainingS = sysInfo?.keepAliveRemainingS ?? 0;
   const isKeepAliveActive = keepAliveRemainingS > 0;
-  const keepAliveRemainingText = isKeepAliveActive
-    ? `${Math.floor(keepAliveRemainingS / 60)}:${(keepAliveRemainingS % 60).toString().padStart(2, "0")}`
+  const keepAliveRemainingText = useMemo(() => {
+    if (!isKeepAliveActive) return null;
+    const h = Math.floor(keepAliveRemainingS / 3600);
+    const m = Math.floor((keepAliveRemainingS % 3600) / 60);
+    const s = keepAliveRemainingS % 60;
+    const mm = m.toString().padStart(2, "0");
+    const ss = s.toString().padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }, [isKeepAliveActive, keepAliveRemainingS]);
+
+  const deviceCaps = isConnected ? (bleServiceRef.current?.getCapabilities() ?? 0) : 0;
+  const isBoardV2 = (deviceCaps & CAP_BOARD_V2) !== 0;
+  const isLc76gEpo =
+    agnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO ||
+    (isConnected && (deviceCaps & CAP_LC76G_EPO) !== 0);
+  const isCasicV1 = isConnected && !isLc76gEpo;
+  const hardwareBadge = isConnected
+    ? isBoardV2
+      ? isLc76gEpo
+        ? "V2 · LC76G"
+        : "V2"
+      : "V1 · L76K"
     : null;
 
+  const applyKeepAliveMinutes = useCallback(
+    async (minutes: number) => {
+      const bleService = bleServiceRef.current;
+      if (!bleService || !bleService.isConnected()) return;
+      try {
+        await bleService.setGpsKeepAlive(minutes);
+        if (minutes > 0) {
+          setKeepAliveMinutes(minutes);
+        }
+        try {
+          const fresh = await bleService.getSysInfo();
+          setSysInfo(fresh);
+          if (minutes > 0 && (fresh.keepAliveRemainingS ?? 0) === 0) {
+            await new Promise((r) => setTimeout(r, 350));
+            if (bleService.isConnected()) {
+              const retry = await bleService.getSysInfo();
+              setSysInfo(retry);
+            }
+          }
+        } catch {
+          // Periodic telemetry will update soon
+        }
+        logger.success(
+          minutes > 0
+            ? `GPS keep-alive set for ${minutes} min.`
+            : "GPS keep-alive cancelled."
+        );
+        resetStatus(1600);
+      } catch (error) {
+        logger.error(`GPS keep-alive failed: ${error}`);
+        resetStatus(1600);
+      }
+    },
+    [logger, resetStatus]
+  );
+
   const handleKeepAlive = useCallback(async () => {
-    const bleService = bleServiceRef.current;
-    if (!bleService) return;
     const minutes = isKeepAliveActive ? 0 : keepAliveMinutes;
-    try {
-      await bleService.setGpsKeepAlive(minutes);
-      logger.success(
-        minutes > 0
-          ? `GPS keep-alive set for ${minutes} min.`
-          : "GPS keep-alive cancelled."
-      );
-      resetStatus(1600);
-    } catch (error) {
-      logger.error(`GPS keep-alive failed: ${error}`);
-      resetStatus(1600);
-    }
-  }, [isKeepAliveActive, keepAliveMinutes, logger, resetStatus]);
+    await applyKeepAliveMinutes(minutes);
+  }, [applyKeepAliveMinutes, isKeepAliveActive, keepAliveMinutes]);
 
   const handleSetTrackProfile = useCallback(
     async (profile: TrackProfile) => {
@@ -849,7 +897,13 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         }
 
         if (currentAgnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO) {
-          setAgnssStatus(`拉取 /api/epo (${epoProfile === "3d" ? "3天精简" : "长周期 ~9天"})...`);
+          const profLabel = epoProfile === "3d" ? "3天精简" : "长周期 ~9天";
+          setAgnssStatus(null);
+          setAgnssProgress({
+            stage: "准备星历包",
+            percent: null,
+            detail: `正在拉取 /api/epo (${profLabel}) 与参考位置…`
+          });
           const prepared = await prepareLc76gEpoUpload(epoProfile);
           const rawTotalBytes = prepared.payload.byteLength;
           const useCompressed = (bleService.getCapabilities() & CAP_EPOC_V1) !== 0;
@@ -865,6 +919,11 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
 
           const startedAt = performance.now();
           let lastUiMs = 0;
+          setAgnssProgress({
+            stage: "阶段 1/2 · 蓝牙传输",
+            percent: 0,
+            detail: `0.0 / ${(uploadPayload.byteLength / 1024).toFixed(1)} KB${useCompressed ? " (EPOC 压缩)" : ""}`
+          });
           await bleService.uploadAgnssStream({
             profileCode: prepared.profileCode,
             totalBytes: rawTotalBytes,
@@ -876,14 +935,16 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             payload: uploadPayload,
             onProgress: (sentBytes, wireTotal) => {
               const now = performance.now();
-              if (sentBytes < wireTotal && now - lastUiMs < 120) return;
+              if (sentBytes < wireTotal && now - lastUiMs < 100) return;
               lastUiMs = now;
-              const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
+              const pct = wireTotal > 0 ? Math.min(100, Math.round((sentBytes / wireTotal) * 100)) : 100;
               const elapsedS = Math.max(0.05, (now - startedAt) / 1000);
               const kbps = (sentBytes / 1024 / elapsedS).toFixed(1);
-              setAgnssStatus(
-                `BLE 上传${useCompressed ? "(EPOC压缩)" : ""} ${(sentBytes / 1024).toFixed(1)}/${(wireTotal / 1024).toFixed(1)} KB (${pct}% · ${kbps} KB/s)...`
-              );
+              setAgnssProgress({
+                stage: "阶段 1/2 · 蓝牙传输",
+                percent: pct,
+                detail: `${(sentBytes / 1024).toFixed(1)} / ${(wireTotal / 1024).toFixed(1)} KB · ${kbps} KB/s`
+              });
             }
           });
           const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
@@ -891,23 +952,37 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             `LC76G EPO BLE upload complete (${useCompressed ? "EPOC v1" : "raw"}): ${(uploadPayload.byteLength / 1024).toFixed(1)} KB wire in ${elapsedS.toFixed(2)} s (${(uploadPayload.byteLength / 1024 / elapsedS).toFixed(1)} KB/s)`
           );
 
-          setAgnssStatus("已提交，唤醒 LC76G 写入 Flash...");
+          setAgnssProgress({
+            stage: "阶段 2/2 · 写入芯片 Flash",
+            percent: null,
+            detail: "正在唤醒 LC76G 擦除旧星历并准备写入…"
+          });
 
           const pollDeadline = Date.now() + 90_000;
           let latest: AgnssInfo | null = null;
           while (Date.now() < pollDeadline && bleService.isConnected()) {
-            await new Promise((r) => setTimeout(r, 500));
+            await new Promise((r) => setTimeout(r, 600));
             latest = await bleService.getAgnssInfo();
             setAgnssInfo(latest);
             if (latest.state === CONSTANTS.AGNSS_STATE.INJECTING) {
-              setAgnssStatus(
-                `写入 LC76G Flash: ${latest.sentRecords}/${latest.totalRecords} 条...`
-              );
+              const pct =
+                latest.totalRecords > 0 && latest.sentRecords > 0
+                  ? Math.min(100, Math.round((latest.sentRecords / latest.totalRecords) * 100))
+                  : null;
+              setAgnssProgress({
+                stage: "阶段 2/2 · 写入芯片 Flash",
+                percent: pct,
+                detail:
+                  latest.totalRecords > 0 && latest.sentRecords > 0
+                    ? `已写入 ${latest.sentRecords} / ${latest.totalRecords} 条星历记录`
+                    : "正在擦除旧星历并准备写入…"
+              });
               continue;
             }
             break;
           }
 
+          setAgnssProgress(null);
           if (latest?.state === CONSTANTS.AGNSS_STATE.VERIFIED_OK) {
             const summary = describeAgnssValidity(latest);
             const okMsg = `写入校验完成 · ${summary.headline}`;
@@ -920,7 +995,12 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
             logger.log("LC76G EPO upload finished; injection still in progress.");
           }
         } else {
-          setAgnssStatus("Downloading ephemeris...");
+          setAgnssStatus(null);
+          setAgnssProgress({
+            stage: "拉取 CASIC 实时星历",
+            percent: null,
+            detail: "正在从 agnss.mgt.moe 获取广播星历与浏览器定位…"
+          });
           const result = await processAGNSSData();
           if (!result || !Array.isArray(result) || result.length === 0) {
             throw new Error("No AGNSS data received.");
@@ -934,27 +1014,84 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
 
           const totalBytes = casicMessages.reduce((acc, m) => acc + m.byteLength, 0);
           const startedAt = performance.now();
+          let lastUiMs = 0;
+          setAgnssProgress({
+            stage: "阶段 1/2 · 蓝牙传输",
+            percent: 0,
+            detail: `0.0 / ${(totalBytes / 1024).toFixed(1)} KB (${casicMessages.length} 条报文)`
+          });
           await bleService.uploadAgnssStream({
             profileCode: 0,
             totalBytes,
             payload: casicMessages,
             onProgress: (sentBytes, wireTotal) => {
-              const pct = wireTotal > 0 ? Math.round((sentBytes / wireTotal) * 100) : 100;
-              setAgnssStatus(`Sending CASIC AGNSS (${pct}%)...`);
+              const now = performance.now();
+              if (sentBytes < wireTotal && now - lastUiMs < 80) return;
+              lastUiMs = now;
+              const pct = wireTotal > 0 ? Math.min(100, Math.round((sentBytes / wireTotal) * 100)) : 100;
+              const elapsedS = Math.max(0.05, (now - startedAt) / 1000);
+              const kbps = (sentBytes / 1024 / elapsedS).toFixed(1);
+              setAgnssProgress({
+                stage: "阶段 1/2 · 蓝牙传输",
+                percent: pct,
+                detail: `${(sentBytes / 1024).toFixed(1)} / ${(wireTotal / 1024).toFixed(1)} KB · ${kbps} KB/s`
+              });
             }
           });
           const elapsedS = Math.max(0.05, (performance.now() - startedAt) / 1000);
           logger.log(
             `CASIC AGNSS upload complete: ${casicMessages.length} msgs (${totalBytes} B) in ${elapsedS.toFixed(2)} s (${(totalBytes / 1024 / elapsedS).toFixed(1)} KB/s)`
           );
-          setAgnssStatus("AGNSS transfer completed.");
-          logger.success("AGNSS transfer completed.");
+
+          setAgnssProgress({
+            stage: "阶段 2/2 · 注入 L76K 模块",
+            percent: null,
+            detail: "正在唤醒 L76K 并写入 RAM 实时星历…"
+          });
+          const pollStart = Date.now();
+          const pollDeadline = pollStart + 25_000;
+          let sawInjecting = false;
+          while (Date.now() < pollDeadline && bleService.isConnected()) {
+            await new Promise((r) => setTimeout(r, 600));
+            try {
+              const info = await bleService.getAgnssInfo();
+              setAgnssInfo(info);
+              if (info.state === CONSTANTS.AGNSS_STATE.INJECTING) {
+                sawInjecting = true;
+                const total = Math.max(casicMessages.length, info.totalRecords);
+                const pct =
+                  total > 0 && info.sentRecords > 0
+                    ? Math.min(100, Math.round((info.sentRecords / total) * 100))
+                    : null;
+                setAgnssProgress({
+                  stage: "阶段 2/2 · 注入 L76K 模块",
+                  percent: pct,
+                  detail:
+                    info.sentRecords > 0
+                      ? `已发送 ${info.sentRecords} / ${total} 条 CASIC 报文`
+                      : "正在唤醒 L76K 并注入星历…"
+                });
+                continue;
+              }
+              if (sawInjecting || Date.now() - pollStart >= 3000) {
+                break;
+              }
+            } catch {
+              break;
+            }
+          }
+
+          setAgnssProgress(null);
+          setAgnssStatus(`已注入 ${casicMessages.length} 条 CASIC 实时星历报文`);
+          logger.success(`CASIC AGNSS injection completed (${casicMessages.length} msgs).`);
         }
       } catch (error) {
+        setAgnssProgress(null);
         const msg = error instanceof Error ? error.message : String(error);
         setAgnssStatus(`Failed: ${msg}`);
         logger.error(`AGNSS failed: ${msg}`);
       } finally {
+        setAgnssProgress(null);
         setIsAgnssBusy(false);
         setTimeout(() => setAgnssStatus(null), 8000);
         resetStatus(1600);
@@ -1275,6 +1412,17 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   />
                   {isOnline ? "在线" : "离线模式 (SW)"}
                 </span>
+                {hardwareBadge && (
+                  <span
+                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                      isBoardV2
+                        ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                        : "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                    }`}
+                  >
+                    {hardwareBadge}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-muted-foreground">
                 设备状态: {statusMessage} {mtuSize ? `· MTU ${mtuSize}` : ""}
@@ -1513,7 +1661,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-40"
                 >
                   <Satellite className="h-3.5 w-3.5" />
-                  同步 A-GNSS 星历
+                  {isCasicV1 ? "注入 CASIC 实时星历" : "同步 EPO 星历"}
                 </button>
                 <button
                   type="button"
@@ -1524,7 +1672,33 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   <RefreshCw className="h-3.5 w-3.5" />
                   唤醒 GPS
                 </button>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="inline-flex h-8 items-center rounded-md border border-border bg-muted/40 p-0.5 text-[11px]">
+                    {(
+                      [
+                        { label: "30m", min: 30 },
+                        { label: "1h", min: 60 },
+                        { label: "2h", min: 120 },
+                        { label: "4h", min: 240 },
+                        { label: "8h", min: 480 },
+                        { label: "12h", min: 720 }
+                      ] as const
+                    ).map((preset) => (
+                      <button
+                        key={preset.min}
+                        type="button"
+                        disabled={!isConnected}
+                        onClick={() => void applyKeepAliveMinutes(preset.min)}
+                        className={`h-7 rounded px-2 font-medium transition-colors disabled:opacity-40 ${
+                          keepAliveMinutes === preset.min && isKeepAliveActive
+                            ? "bg-amber-500 text-white shadow-sm"
+                            : "text-muted-foreground hover:bg-background hover:text-foreground"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
                   <input
                     type="number"
                     min={1}
@@ -1558,7 +1732,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   ((bleServiceRef.current?.getCapabilities() ?? 0) & CAP_TRACK_PROFILE) !== 0 && (
                     <div
                       className="inline-flex h-8 items-center rounded-md border border-border bg-muted/40 p-0.5 text-xs"
-                      title="导航模式 (Profile)：切换 LC76G 动态模型、速度上限与休眠门限"
+                      title="导航模式 (Profile)：切换 GNSS 动态模型（LC76G / L76K）、速度上限与休眠门限"
                     >
                       {(
                         [
@@ -1588,12 +1762,49 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   )}
               </div>
 
-              {agnssStatus && (
-                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-800">
+              {agnssProgress && (
+                <div className="space-y-1.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-indigo-700 dark:text-indigo-300">
+                    <span>{agnssProgress.stage}</span>
+                    {agnssProgress.percent !== null && (
+                      <span className="tabular-nums">{agnssProgress.percent}%</span>
+                    )}
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-indigo-500/20">
+                    {agnssProgress.percent !== null ? (
+                      <div
+                        className="h-full rounded-full bg-indigo-600 transition-all duration-150"
+                        style={{ width: `${agnssProgress.percent}%` }}
+                      />
+                    ) : (
+                      <div className="h-full w-1/3 animate-pulse rounded-full bg-indigo-600" />
+                    )}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground tabular-nums">
+                    {agnssProgress.detail}
+                  </div>
+                </div>
+              )}
+              {!agnssProgress && agnssStatus && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-800 dark:text-sky-200">
                   A-GNSS: {agnssStatus}
                 </div>
               )}
+              {isConnected && isCasicV1 && !agnssProgress && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                      实时按需
+                    </span>
+                    <span className="font-semibold">V1 (L76K) 使用实时 CASIC 广播星历</span>
+                  </div>
+                  <div className="mt-1 text-[11px] opacity-80">
+                    写入模块 RAM（有效约 2–4 小时，不支持 Flash 持久存储或余量查询），出发前联网点击「注入 CASIC 实时星历」即可加速冷启动
+                  </div>
+                </div>
+              )}
               {isConnected &&
+                !agnssProgress &&
                 agnssInfo?.protocol === CONSTANTS.AGNSS_PROTOCOL.LC76G_FLASH_EPO &&
                 (() => {
                   const v = describeAgnssValidity(agnssInfo);
