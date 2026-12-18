@@ -24,7 +24,10 @@ pub type UartInterruptHandler = sim_uart::InterruptHandler;
 
 #[cfg(feature = "gps-l76k")]
 #[allow(unused_imports)]
-pub use agnss::AgnssMessage;
+pub use agnss::{
+    abort_agnss_upload, begin_agnss_upload, finish_agnss_upload, push_agnss_upload_message,
+    AgnssMessage,
+};
 #[allow(unused_imports)]
 pub use agnss::{
     set_agnss_message_queue, AgnssInfoSnapshot, AgnssQueueError, AGNSS_INFO_SERIALIZED_LEN,

@@ -108,6 +108,42 @@ mod casic_agnss {
 
     static AGNSS_STATE: Mutex<CriticalSectionRawMutex, AgnssState> = Mutex::new(AgnssState::new());
 
+    pub async fn begin_agnss_upload() -> Result<(), u8> {
+        let mut agnss = AGNSS_STATE.lock().await;
+        if agnss.active {
+            return Err(super::AGNSS_ERR_BUSY);
+        }
+        agnss.core.begin_staged_queue();
+        Ok(())
+    }
+
+    pub async fn push_agnss_upload_message(chunk: &[u8]) -> Result<(), AgnssQueueError> {
+        let mut agnss = AGNSS_STATE.lock().await;
+        if agnss.active {
+            return Err(AgnssQueueError::TooManyMessages);
+        }
+        agnss.core.push_staged_message(chunk)
+    }
+
+    pub async fn finish_agnss_upload() {
+        let mut agnss = AGNSS_STATE.lock().await;
+        if agnss.active {
+            return;
+        }
+        let has_msgs = agnss.core.commit_staged_queue();
+        drop(agnss);
+        if has_msgs {
+            crate::gnss::notify_agnss_pending();
+        }
+    }
+
+    pub async fn abort_agnss_upload() {
+        let mut agnss = AGNSS_STATE.lock().await;
+        if !agnss.active {
+            agnss.core.clear_all();
+        }
+    }
+
     pub async fn set_agnss_message_queue(messages: &[&[u8]]) -> Result<(), AgnssQueueError> {
         let mut agnss = AGNSS_STATE.lock().await;
         agnss.core.set_queue(messages)?;
@@ -211,6 +247,10 @@ pub(super) use casic_agnss::{
 };
 pub(super) use casic_agnss::agnss_note_motion;
 #[cfg(feature = "gps-l76k")]
-pub use casic_agnss::AgnssMessage;
+#[allow(unused_imports)]
+pub use casic_agnss::{
+    abort_agnss_upload, begin_agnss_upload, finish_agnss_upload, push_agnss_upload_message,
+    AgnssMessage,
+};
 #[allow(unused_imports)]
 pub use casic_agnss::{set_agnss_message_queue, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE};

@@ -59,11 +59,20 @@ jobs:
       - name: Build app UF2
         run: cd tools && uv run gt uf2 build
 
-      - name: Show artifacts
+      - name: Show artifacts & verify stack headroom
         run: |
           ls -lh firmware/target/thumbv7em-none-eabihf/release/gps-tracker.hex
           ls -lh firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
           sha256sum firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
+          python3 -c '
+          import struct, sys
+          data = open("firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2", "rb").read()
+          sp, reset = struct.unpack("<2I", data[32:40])
+          stack_bytes = sp - 0x20000500
+          print(f"UF2 vector table: SP=0x{sp:08x} ({stack_bytes} B stack above diag RAM), Reset=0x{reset:08x}")
+          if stack_bytes < 32768:
+              sys.exit(f"ERROR: stack headroom {stack_bytes} B < 32768 B (flip-link boot overflow risk)")
+          '
 
       - name: Upload UF2 artifacts
         uses: actions/upload-artifact@v4

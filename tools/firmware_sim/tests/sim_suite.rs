@@ -1929,6 +1929,33 @@ fn test_agnss_core_60_packets_ack_flow() {
 }
 
 #[test]
+fn test_agnss_core_staged_upload_streams_directly_without_staging_copy() {
+    let mut core = AgnssCore::new();
+    core.begin_staged_queue();
+    assert!(core.is_empty());
+    assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    let pkt0 = [0xBAu8; 48];
+    let pkt1 = [0xCEu8; 64];
+    core.push_staged_message(&pkt0).unwrap();
+    core.push_staged_message(&pkt1).unwrap();
+    assert_eq!(core.len(), 2);
+    // Still not armed until commit_staged_queue() is called on UP_FINISH.
+    assert!(!core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    assert!(core.commit_staged_queue());
+    assert!(core.should_trigger(AGNSS_TRIGGER_DELAY_MS, false));
+
+    let first = core.start_processing(AGNSS_TRIGGER_DELAY_MS).unwrap();
+    assert_eq!(first.as_slice(), &pkt0);
+    match core.ack_next() {
+        AgnssOutcome::Send(msg) => assert_eq!(msg.as_slice(), &pkt1),
+        AgnssOutcome::Complete => panic!("expected second staged packet"),
+    }
+    assert!(matches!(core.ack_next(), AgnssOutcome::Complete));
+}
+
+#[test]
 fn test_agnss_core_no_ack_completes_quickly_within_budget() {
     let pkt = [0xAAu8; 82];
     let refs = [&pkt[..]; 60];

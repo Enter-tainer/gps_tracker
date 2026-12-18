@@ -34,6 +34,7 @@ type SdVolumeManager = VolumeManager<SdCard<SdSpiDevice, Delay>, GpsTimeSource, 
 
 static GPSL0_ENCODER: ConstStaticCell<StreamingEncoderV3> =
     ConstStaticCell::new(StreamingEncoderV3::new_unconfigured());
+static SD_LOG_CACHE: ConstStaticCell<[u8; CACHE_SIZE]> = ConstStaticCell::new([0u8; CACHE_SIZE]);
 static COMPACT_READ_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
 static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
 static TODAY_YMD_PACKED: AtomicU32 = AtomicU32::new(0);
@@ -175,6 +176,7 @@ static USB_CARD: BlockingMutex<ThreadModeRawMutex, RefCell<Option<UsbSdCard>>> =
 
 struct UsbSdCard {
     card: SdCard<SdSpiDevice, Delay>,
+    cache: &'static mut [u8; CACHE_SIZE],
     init_frequency: spim::Frequency,
     run_frequency: spim::Frequency,
 }
@@ -182,11 +184,13 @@ struct UsbSdCard {
 impl UsbSdCard {
     fn new(
         card: SdCard<SdSpiDevice, Delay>,
+        cache: &'static mut [u8; CACHE_SIZE],
         init_frequency: spim::Frequency,
         run_frequency: spim::Frequency,
     ) -> Self {
         Self {
             card,
+            cache,
             init_frequency,
             run_frequency,
         }
@@ -201,7 +205,8 @@ pub fn init_sd_logger(
 ) -> bool {
     cs.set_high();
     let init_frequency = config.frequency;
-    let Some(logger) = create_logger(spi, cs, config, init_frequency, run_frequency) else {
+    let cache = SD_LOG_CACHE.take();
+    let Some(logger) = create_logger(spi, cs, config, init_frequency, run_frequency, cache) else {
         defmt::warn!("SD idle clock preamble failed");
         return false;
     };
@@ -609,6 +614,7 @@ fn create_logger(
     config: spim::Config,
     init_frequency: spim::Frequency,
     run_frequency: spim::Frequency,
+    cache: &'static mut [u8; CACHE_SIZE],
 ) -> Option<SdLogger> {
     cs.set_high();
     let idle = [0xFFu8; 10];
@@ -656,6 +662,7 @@ fn create_logger(
         volume_mgr,
         volume,
         root_dir,
+        cache,
         init_frequency,
         run_frequency,
     );
@@ -664,13 +671,19 @@ fn create_logger(
 }
 
 fn rebuild_logger(usb_card: UsbSdCard) -> Option<SdLogger> {
-    usb_card.card.spi(|spi| {
-        spi.set_frequency(usb_card.init_frequency);
+    let UsbSdCard {
+        card,
+        cache,
+        init_frequency,
+        run_frequency,
+    } = usb_card;
+    card.spi(|spi| {
+        spi.set_frequency(init_frequency);
         let _ = spi.send_idle_clocks();
     });
-    usb_card.card.mark_card_uninit();
+    card.mark_card_uninit();
 
-    let volume_mgr = SdVolumeManager::new_with_limits(usb_card.card, GpsTimeSource, 0);
+    let volume_mgr = SdVolumeManager::new_with_limits(card, GpsTimeSource, 0);
     let volume = volume_mgr.open_raw_volume(VolumeIdx(0)).ok()?;
     let root_dir = volume_mgr.open_root_dir(volume).ok()?;
 
@@ -680,7 +693,7 @@ fn rebuild_logger(usb_card: UsbSdCard) -> Option<SdLogger> {
 
     let _ = volume_mgr.device(|sd| {
         sd.spi(|spi| {
-            spi.set_frequency(usb_card.run_frequency);
+            spi.set_frequency(run_frequency);
         });
         GpsTimeSource
     });
@@ -689,8 +702,9 @@ fn rebuild_logger(usb_card: UsbSdCard) -> Option<SdLogger> {
         volume_mgr,
         volume,
         root_dir,
-        usb_card.init_frequency,
-        usb_card.run_frequency,
+        cache,
+        init_frequency,
+        run_frequency,
     );
     logger.finish_spi_op();
     Some(logger)
@@ -730,7 +744,7 @@ struct SdLogger {
     current_file: Option<RawFile>,
     current_date: u32,
     encoder: GpsDataEncoder,
-    cache: [u8; CACHE_SIZE],
+    cache: &'static mut [u8; CACHE_SIZE],
     cache_len: usize,
     cache_dirty: bool,
     last_timestamp: u32,
@@ -751,6 +765,7 @@ impl SdLogger {
         volume_mgr: SdVolumeManager,
         volume: RawVolume,
         root_dir: RawDirectory,
+        cache: &'static mut [u8; CACHE_SIZE],
         init_frequency: spim::Frequency,
         run_frequency: spim::Frequency,
     ) -> Self {
@@ -761,7 +776,7 @@ impl SdLogger {
             current_file: None,
             current_date: 0,
             encoder: GpsDataEncoder::new(FULL_BLOCK_INTERVAL),
-            cache: [0; CACHE_SIZE],
+            cache,
             cache_len: 0,
             cache_dirty: false,
             last_timestamp: 0,
@@ -788,7 +803,7 @@ impl SdLogger {
     fn into_usb_card(mut self) -> UsbSdCard {
         self.prepare_for_usb();
         let (card, _time) = self.volume_mgr.free();
-        UsbSdCard::new(card, self.init_frequency, self.run_frequency)
+        UsbSdCard::new(card, self.cache, self.init_frequency, self.run_frequency)
     }
 
     fn prepare_for_usb(&mut self) {
