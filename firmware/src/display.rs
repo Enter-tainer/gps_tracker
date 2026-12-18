@@ -446,6 +446,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 let mut display_on = true;
                 let mut last_activity = Instant::now();
                 let _ = display.set_display_on(true);
+                crate::imu::set_display_on(true);
 
                 if show_logo_on_wake {
                     show_logo_on_wake = false;
@@ -545,6 +546,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                         .await;
                     }
                 }
+                crate::imu::set_display_on(false);
                 want_on = false;
             }
         }

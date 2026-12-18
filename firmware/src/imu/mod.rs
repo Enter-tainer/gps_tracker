@@ -15,21 +15,31 @@ use filter::{MotionEvent, MotionFilter};
 
 static GPS_SLEEPING: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "board-v2")]
-static GPS_SLEEP_CHANGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static DISPLAY_ON: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "board-v2")]
+static IMU_MODE_CHANGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn set_gps_sleeping(sleeping: bool) {
     let prev = GPS_SLEEPING.swap(sleeping, Ordering::AcqRel);
     #[cfg(feature = "board-v2")]
     if prev != sleeping {
-        GPS_SLEEP_CHANGE.signal(());
+        IMU_MODE_CHANGE.signal(());
     }
     #[cfg(not(feature = "board-v2"))]
     let _ = prev;
 }
 
 #[cfg(feature = "board-v2")]
-pub fn is_gps_sleeping() -> bool {
-    GPS_SLEEPING.load(Ordering::Relaxed)
+pub fn set_display_on(on: bool) {
+    let prev = DISPLAY_ON.swap(on, Ordering::AcqRel);
+    if prev != on {
+        IMU_MODE_CHANGE.signal(());
+    }
+}
+
+#[cfg(feature = "board-v2")]
+fn should_sleep() -> bool {
+    GPS_SLEEPING.load(Ordering::Acquire) && !DISPLAY_ON.load(Ordering::Acquire)
 }
 
 #[cfg(feature = "board-v1")]
@@ -230,7 +240,7 @@ mod v2_imu {
         let mut temp_div: u16 = 0;
 
         loop {
-            if is_gps_sleeping() {
+            if should_sleep() {
                 // Switch LIS2DW12 to 50 Hz LP2 (14-bit, hardware INT1 Wake-up + Free-fall) with
                 // locked static gravity offset (`USR_OFF_ON_WU`), then drop TWIM0 completely +
                 // Errata 89 power-cycle so TWIM0 draws 0 uA while MCU sleeps on WFI.
@@ -289,14 +299,14 @@ mod v2_imu {
                 board::set_pin_hi_z(&mut sda_p);
                 board::set_pin_hi_z(&mut scl_p);
 
-                while is_gps_sleeping() {
-                    GPS_SLEEP_CHANGE.reset();
-                    if !is_gps_sleeping() {
+                while should_sleep() {
+                    IMU_MODE_CHANGE.reset();
+                    if !should_sleep() {
                         break;
                     }
                     match select3(
                         int1.wait_for_high(),
-                        GPS_SLEEP_CHANGE.wait(),
+                        IMU_MODE_CHANGE.wait(),
                         Timer::after_secs(60),
                     )
                     .await
@@ -358,7 +368,7 @@ mod v2_imu {
                 let _ = dev.read_interrupt_sources().await;
                 let mut next_sample_at = Instant::now();
 
-                while !is_gps_sleeping() {
+                while !should_sleep() {
                     if int1.is_high() {
                         if let Ok(src) = dev.read_interrupt_sources().await {
                             if src.double_tap {
