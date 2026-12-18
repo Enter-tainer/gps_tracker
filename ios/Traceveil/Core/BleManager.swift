@@ -139,6 +139,8 @@ final class BleManager: NSObject, ObservableObject {
 
     private var central: CBCentralManager!
     private var peripheralsById: [UUID: CBPeripheral] = [:]
+    private var advertisedNamesById: [UUID: String] = [:]
+    private var pendingConnectName: String?
     private var activePeripheral: CBPeripheral?
     private var txChar: CBCharacteristic?
     private var rxChar: CBCharacteristic?
@@ -301,6 +303,7 @@ final class BleManager: NSObject, ObservableObject {
         stopScanning()
         disconnectInternal(reason: "切换连接", userInitiated: true)
         activePeripheral = peripheral
+        pendingConnectName = displayName
         peripheral.delegate = self
         phase = .connecting(displayName)
         log("正在连接 \(displayName)…")
@@ -1615,13 +1618,18 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+        let advLocalName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let name = advLocalName
             ?? peripheral.name
             ?? "Traceveil-\(peripheral.identifier.uuidString.prefix(4))"
         let rssiVal = RSSI.intValue == 127 ? -99 : RSSI.intValue
 
         Task { @MainActor in
             self.peripheralsById[peripheral.identifier] = peripheral
+            if let advLocalName {
+                self.advertisedNamesById[peripheral.identifier] = advLocalName
+            }
             let item = DiscoveredTracker(id: peripheral.identifier, name: name, rssi: rssiVal, lastSeen: Date())
             if let idx = self.discoveredDevices.firstIndex(where: { $0.id == item.id }) {
                 self.discoveredDevices[idx] = item
@@ -1701,8 +1709,31 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
                 return
             }
             guard characteristic.uuid == self.rxUUID, characteristic.isNotifying else { return }
-            let name = peripheral.name ?? self.lastDeviceName ?? "Traceveil"
+            let name = self.advertisedNamesById[peripheral.identifier]
+                ?? self.pendingConnectName
+                ?? peripheral.name
+                ?? self.lastDeviceName
+                ?? "Traceveil"
             self.beginMuxHandshake(deviceName: name, peripheralId: peripheral.identifier)
+        }
+    }
+
+    nonisolated func peripheralDidUpdateName(_ peripheral: CBPeripheral) {
+        guard let updated = peripheral.name, !updated.isEmpty else { return }
+        Task { @MainActor in
+            self.advertisedNamesById[peripheral.identifier] = updated
+            guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            UserDefaults.standard.set(updated, forKey: Self.lastPeripheralNameKey)
+            switch self.phase {
+            case .connected:
+                self.phase = .connected(updated)
+            case .handshaking:
+                self.phase = .handshaking(updated)
+            case .connecting:
+                self.phase = .connecting(updated)
+            default:
+                break
+            }
         }
     }
 

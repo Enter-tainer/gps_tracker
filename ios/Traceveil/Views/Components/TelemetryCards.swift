@@ -13,8 +13,9 @@ struct ConnectionPillButton: View {
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
                 Text(shortLabel)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.footnote.weight(.semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             .foregroundStyle(dotColor)
         }

@@ -97,8 +97,9 @@ struct DashboardView: View {
                             TVTheme.hapticLight()
                             ble.reconnectLastDevice()
                         } label: {
-                            Label("重连 \(ble.lastDeviceName ?? "上次设备")", systemImage: "bolt.fill")
+                            Label("重连", systemImage: "bolt.fill")
                                 .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                         }
@@ -112,6 +113,8 @@ struct DashboardView: View {
                     } label: {
                         Label("扫描附近设备", systemImage: "magnifyingglass")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
                     }
