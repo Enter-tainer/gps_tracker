@@ -12,9 +12,10 @@ pub mod sd_fat;
 pub use sd_fat::{
     append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
     enter_usb_mode, exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file,
-    open_file_compressed, read_file, read_findmy_keys, read_findmy_sk_cache, reset_transfer_state,
-    set_gps_time, trigger_compaction, with_usb_card, write_findmy_keys, write_findmy_sk_cache,
-    ListDirOutcome, FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
+    open_file_compressed, read_file, read_findmy_keys, read_findmy_sk_cache, read_track_profile,
+    reset_transfer_state, set_gps_time, trigger_compaction, with_usb_card, write_findmy_keys,
+    write_findmy_sk_cache, write_track_profile, ListDirOutcome, FINDMY_KEY_SIZE,
+    FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
 };
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
@@ -59,6 +60,8 @@ mod v2_nor {
     const FINDMY_KEY_PATH: &[u8] = b"/FINDMY.KEY\0";
     const FINDMY_SKC_PATH: &[u8] = b"/FINDMY.SKC\0";
     const FINDMY_TMP_PATH: &[u8] = b"/_fm.tmp\0";
+    const PROFILE_CFG_PATH: &[u8] = b"/PROFILE.CFG\0";
+    const PROFILE_TMP_PATH: &[u8] = b"/_pf.tmp\0";
     const EPO_TMP_PATH: &[u8] = b"/_epo.tmp\0";
     const EPO_BIN_PATH: &[u8] = b"/_epo.bin\0";
 
@@ -561,6 +564,7 @@ mod v2_nor {
             || base.first() == Some(&b'_')
             || base.eq_ignore_ascii_case(b"FINDMY.KEY")
             || base.eq_ignore_ascii_case(b"FINDMY.SKC")
+            || base.eq_ignore_ascii_case(b"PROFILE.CFG")
     }
 
     fn to_lfs_cpath(path: &[u8], out: &mut [u8; MAX_PATH_LENGTH + 4]) -> usize {
@@ -1066,6 +1070,38 @@ mod v2_nor {
         )
     }
 
+    pub async fn read_track_profile() -> Option<u8> {
+        let mut guard = NOR_RT.lock().await;
+        let rt = guard.as_mut()?;
+        if !rt.present {
+            return None;
+        }
+        let mut buf = [0u8; 1];
+        match with_lfs(rt, |lfs, bus| {
+            lfs.read_file_chunk(bus, PROFILE_CFG_PATH, 0, &mut buf)
+        }) {
+            Some(Ok(1)) => Some(buf[0]),
+            _ => None,
+        }
+    }
+
+    pub async fn write_track_profile(profile_id: u8) -> bool {
+        let mut guard = NOR_RT.lock().await;
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if !rt.present {
+            return false;
+        }
+        let data = [profile_id];
+        matches!(
+            with_lfs(rt, |lfs, bus| {
+                lfs.write_file_atomic(bus, PROFILE_CFG_PATH, PROFILE_TMP_PATH, &data)
+            }),
+            Some(Ok(()))
+        )
+    }
+
     #[allow(dead_code)]
     pub async fn epo_begin_write() -> bool {
         if crate::battery::is_low_battery() {
@@ -1556,8 +1592,8 @@ pub use v2_nor::{
     append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
     epo_abort_write, epo_append_chunk, epo_begin_write, epo_commit_write, epo_file_size,
     epo_read_chunk, epo_remove_staged, flush_sd_cache, init_nor_flash, list_dir_next, open_file,
-    open_file_compressed, read_file, read_findmy_keys, read_findmy_sk_cache, reset_transfer_state,
-    set_gps_time, trigger_compaction, write_findmy_keys, write_findmy_sk_cache, ListDirOutcome,
-    FINDMY_KEY_SIZE,
+    open_file_compressed, read_file, read_findmy_keys, read_findmy_sk_cache, read_track_profile,
+    reset_transfer_state, set_gps_time, trigger_compaction, write_findmy_keys,
+    write_findmy_sk_cache, write_track_profile, ListDirOutcome, FINDMY_KEY_SIZE,
     FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
 };

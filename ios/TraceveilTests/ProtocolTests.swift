@@ -189,4 +189,45 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(parsedMixed.validityStatus(now: allExpiredNow), .expired)
         XCTAssertTrue(parsedMixed.needsAutoRenew(now: allExpiredNow))
     }
+
+    @MainActor
+    func testLiveTrailSplitsOnBackgroundTimeGapAndSpatialJump() {
+        var segs: [[PreviewCoord]] = []
+        var lastAt: Date? = nil
+        var brk = false
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Normal continuous motion (each ~11 m apart, 1s apart) stays in segment 0
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2300, lon: 121.4700), at: t0)
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2301, lon: 121.4700), at: t0.addingTimeInterval(1))
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2302, lon: 121.4700), at: t0.addingTimeInterval(2))
+        XCTAssertEqual(segs.count, 1)
+        XCTAssertEqual(segs[0].count, 3)
+
+        // Explicit background break forces a new segment even if close in time
+        brk = true
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2400, lon: 121.4800), at: t0.addingTimeInterval(5))
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2401, lon: 121.4800), at: t0.addingTimeInterval(6))
+        XCTAssertEqual(segs.count, 2)
+        XCTAssertEqual(segs[1].count, 2)
+
+        // Time gap > 20s forces a new segment
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2402, lon: 121.4800), at: t0.addingTimeInterval(40))
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2403, lon: 121.4800), at: t0.addingTimeInterval(41))
+        XCTAssertEqual(segs.count, 3)
+
+        // Spatial jump > 250m within 1s forces a new segment
+        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2500, lon: 121.4900), at: t0.addingTimeInterval(42))
+        XCTAssertEqual(segs.count, 4)
+    }
+
+    func testTrackProfileCapabilitiesAndRawValues() {
+        XCTAssertEqual(TrackProfile(rawValue: 0), .auto)
+        XCTAssertEqual(TrackProfile(rawValue: 1), .walk)
+        XCTAssertEqual(TrackProfile(rawValue: 2), .flight)
+        XCTAssertNil(TrackProfile(rawValue: 3))
+        XCTAssertTrue(DeviceCapabilities(rawValue: 1 << 6).contains(.trackProfile))
+        XCTAssertEqual(RpcOp.getProfile.rawValue, 0x0C)
+        XCTAssertEqual(RpcOp.setProfile.rawValue, 0x0D)
+    }
 }

@@ -35,6 +35,7 @@ export const CAP_EPOC_V1 = 1 << 2;
 export const CAP_FINDMY = 1 << 3;
 export const CAP_NMEA_TAP = 1 << 4;
 export const CAP_GPSL0_DL = 1 << 5;
+export const CAP_TRACK_PROFILE = 1 << 6;
 
 // CH_RPC ops
 export const OP_HELLO = 0x01;
@@ -48,6 +49,8 @@ export const OP_GET_AGNSS_INFO = 0x08;
 export const OP_WRITE_FINDMY_KEYS = 0x09;
 export const OP_READ_FINDMY_KEYS = 0x0a;
 export const OP_GET_FINDMY_STATUS = 0x0b;
+export const OP_GET_PROFILE = 0x0c;
+export const OP_SET_PROFILE = 0x0d;
 
 // CH_BULK_DOWN ops
 export const DOWN_OPEN = 0x01;

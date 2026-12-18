@@ -1074,8 +1074,11 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
     draw_top_bar(display, text_style, text_settings, info, telem);
 
     let big_style = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+    let inv_text = MonoTextStyle::new(text_style.font, BinaryColor::Off);
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
     let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
     let clk = compute_local_clock(info, tz_cache);
+    let profile = crate::gnss::get_track_profile();
 
     if info.gps_state == GpsState::S2IdleGpsOff {
         // Idle / Sleeping hero: large HH:MM + crisp :SS + date/tz + voltage/temp
@@ -1103,6 +1106,15 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
         }
         let _ = Text::with_text_style(&temp, Point::new(92, 28), *text_style, text_settings)
             .draw(display);
+
+        if profile != crate::gnss::TrackProfile::Auto {
+            let tag = profile.short_tag();
+            let _ = Rectangle::new(Point::new(92, 39), Size::new(20, 10))
+                .into_styled(on_fill)
+                .draw(display);
+            let _ = Text::with_text_style(tag, Point::new(93, 40), inv_text, text_settings)
+                .draw(display);
+        }
 
         let _ = Line::new(Point::new(0, 51), Point::new(SCREEN_WIDTH - 1, 51))
             .into_styled(on_stroke)
@@ -1141,6 +1153,14 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
         }
         let _ = Text::with_text_style(&sub, Point::new(2, 38), *text_style, text_settings)
             .draw(display);
+        if profile != crate::gnss::TrackProfile::Auto {
+            let tag = profile.short_tag();
+            let _ = Rectangle::new(Point::new(48, 37), Size::new(20, 10))
+                .into_styled(on_fill)
+                .draw(display);
+            let _ = Text::with_text_style(tag, Point::new(49, 38), inv_text, text_settings)
+                .draw(display);
+        }
 
         // Vertical divider at x=70 leaves 55px (9 chars @ 6px = 54px) at x=73..127 -> "12/14 UTC" never clips!
         let _ = Line::new(Point::new(70, 15), Point::new(70, 48))
@@ -1179,11 +1199,21 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
                 (info.keep_alive_remaining_s + 59) / 60
             );
         } else if info.location_valid {
-            let _ = write!(
-                foot,
-                "{}dB {:.0}m H:{:.1}",
-                telem.sky.max_snr, info.altitude, info.hdop
-            );
+            if info.altitude >= 10_000.0 {
+                let _ = write!(
+                    foot,
+                    "{}dB {:.1}k H:{:.1}",
+                    telem.sky.max_snr,
+                    info.altitude / 1000.0,
+                    info.hdop
+                );
+            } else {
+                let _ = write!(
+                    foot,
+                    "{}dB {:.0}m H:{:.1}",
+                    telem.sky.max_snr, info.altitude, info.hdop
+                );
+            }
         } else {
             let _ = write!(
                 foot,

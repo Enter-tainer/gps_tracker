@@ -14,6 +14,12 @@ struct RootTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
+            DeviceHubView(showDevicePicker: $showDevicePicker)
+                .tabItem {
+                    Label("设备", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .tag(0)
+
             ExploreMapView(
                 showDevicePicker: $showDevicePicker,
                 pendingLocalReplay: $pendingLocalReplay
@@ -23,17 +29,11 @@ struct RootTabView: View {
             .tabItem {
                 Label("探索", systemImage: "map.fill")
             }
-            .tag(0)
-
-            DeviceHubView(showDevicePicker: $showDevicePicker)
-                .tabItem {
-                    Label("设备", systemImage: "antenna.radiowaves.left.and.right")
-                }
-                .tag(1)
+            .tag(1)
 
             FilesView(showDevicePicker: $showDevicePicker) { record in
                 pendingLocalReplay = record
-                selectedTab = 0
+                selectedTab = 1
             }
             .tabItem {
                 Label("同步", systemImage: "arrow.triangle.2.circlepath.circle.fill")
@@ -61,13 +61,13 @@ struct RootTabView: View {
                 didInitialCloudRefresh = true
                 Task { await cloudSync.refreshFromCloud(trackStore: trackStore) }
             }
-            Task { await EpoCacheManager.shared.refreshIfStale() }
+            Task { await ble.refreshEpoCacheIfNeeded() }
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
                 ble.updateTelemetryDemand(appInForeground: true, force: true)
-                Task { await EpoCacheManager.shared.refreshIfStale() }
+                Task { await ble.refreshEpoCacheIfNeeded() }
                 ble.handleForegroundResumeAgnssCheck()
             case .background:
                 ble.updateTelemetryDemand(appInForeground: false)

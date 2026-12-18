@@ -200,7 +200,7 @@ struct ExploreMapView: View {
         if let info = ble.sysInfo, info.locationValid {
             return (info.latitude, info.longitude)
         }
-        if let last = ble.liveTrail.last {
+        if let last = ble.lastLiveTrailCoord {
             return (last.lat, last.lon)
         }
         return nil
@@ -269,7 +269,7 @@ struct ExploreMapView: View {
                     playbackPoint: playbackPoint,
                     liveCoordinate: liveCoord,
                     liveEpeMeters: ble.skyModel.lastEpe?.epe2dM,
-                    liveTrail: ble.liveTrail,
+                    liveTrailSegments: ble.liveTrailSegments,
                     spatialQueryPinWgs: spatialQueryPinWgs,
                     cameraRequest: cameraRequest,
                     onZoomChanged: { z in

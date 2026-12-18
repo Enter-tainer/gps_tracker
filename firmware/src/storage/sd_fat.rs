@@ -331,6 +331,7 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<(u32, bool)> {
         || base.starts_with('_')
         || base.eq_ignore_ascii_case("FINDMY.KEY")
         || base.eq_ignore_ascii_case("FINDMY.SKC")
+        || base.eq_ignore_ascii_case("PROFILE.CFG")
     {
         return None;
     }
@@ -582,6 +583,24 @@ pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
     };
     let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.write_findmy_sk_cache(data)
+}
+
+/// Read persisted GNSS track profile from SD card (`/PROFILE.CFG`).
+pub async fn read_track_profile() -> Option<u8> {
+    let mut logger = lock_sd_logger().await;
+    let Some(logger) = logger.as_mut() else {
+        return None;
+    };
+    logger.read_track_profile()
+}
+
+/// Write persisted GNSS track profile to SD card (`/PROFILE.CFG`).
+pub async fn write_track_profile(profile_id: u8) -> bool {
+    let mut logger = lock_sd_logger().await;
+    let Some(logger) = logger.as_mut() else {
+        return false;
+    };
+    logger.write_track_profile(profile_id)
 }
 
 fn create_logger(
@@ -1320,6 +1339,36 @@ impl SdLogger {
             Err(_) => return false,
         };
         let ok = self.volume_mgr.write(file, data).is_ok();
+        let flush_ok = ok && self.volume_mgr.flush_file(file).is_ok();
+        let _ = self.volume_mgr.close_file(file);
+        flush_ok
+    }
+
+    fn read_track_profile(&mut self) -> Option<u8> {
+        let file = self
+            .volume_mgr
+            .open_file_in_dir(self.root_dir, "PROFILE.CFG", Mode::ReadOnly)
+            .ok()?;
+        let mut buf = [0u8; 1];
+        let n = self.volume_mgr.read(file, &mut buf).ok()?;
+        let _ = self.volume_mgr.close_file(file);
+        if n == 1 { Some(buf[0]) } else { None }
+    }
+
+    fn write_track_profile(&mut self, profile_id: u8) -> bool {
+        let _ = self
+            .volume_mgr
+            .delete_file_in_dir(self.root_dir, "PROFILE.CFG");
+        let file = match self.volume_mgr.open_file_in_dir(
+            self.root_dir,
+            "PROFILE.CFG",
+            Mode::ReadWriteCreateOrTruncate,
+        ) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let data = [profile_id];
+        let ok = self.volume_mgr.write(file, &data).is_ok();
         let flush_ok = ok && self.volume_mgr.flush_file(file).is_ok();
         let _ = self.volume_mgr.close_file(file);
         flush_ok

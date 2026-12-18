@@ -31,9 +31,9 @@ pub use agnss::{
     MAX_AGNSS_MESSAGE_SIZE,
 };
 #[allow(unused_imports)]
-pub use caps::{AgnssProtocol, GnssCaps, GnssChip, GNSS_CAPS};
+pub use caps::{AgnssProtocol, GnssCaps, GnssChip, TrackProfile, GNSS_CAPS};
 
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use embassy_futures::select::{select, select3, Either, Either3};
 #[cfg(feature = "board-v1")]
 use embassy_nrf::{peripherals, Peri};
@@ -79,9 +79,12 @@ enum GnssCmd {
     AgnssPending,
     /// Configure NMEA tap forwarding (`mask == 0` disables; `wake_seconds == 0` is passive).
     TapConfig { mask: u8, wake_seconds: u16 },
+    /// Switch active GNSS tracking/navigation profile (live `$PAIR080` + state-machine update).
+    SetProfile(TrackProfile),
 }
 
 static GNSS_CMD_CHANNEL: Channel<CriticalSectionRawMutex, GnssCmd, 8> = Channel::new();
+static ACTIVE_PROFILE: AtomicU8 = AtomicU8::new(TrackProfile::Auto as u8);
 /// Level of the IMU motion classification (`true` = moving).
 ///
 /// Motion is a *level*, not an event: the IMU task overwrites this on every
@@ -113,6 +116,17 @@ pub async fn set_gps_keep_alive(duration_minutes: u16) {
 
 pub async fn get_keep_alive_remaining_s() -> u16 {
     KEEP_ALIVE_REMAINING_S.load(Ordering::Relaxed)
+}
+
+/// Read the active GNSS tracking profile (lock-free, safe from BLE & OLED tasks).
+pub fn get_track_profile() -> TrackProfile {
+    TrackProfile::from_u8(ACTIVE_PROFILE.load(Ordering::Relaxed)).unwrap_or(TrackProfile::Auto)
+}
+
+/// Apply a new GNSS tracking profile immediately (updates atomic + notifies `gnss_task`).
+pub async fn set_track_profile(profile: TrackProfile) {
+    ACTIVE_PROFILE.store(profile.as_u8(), Ordering::Relaxed);
+    let _ = GNSS_CMD_CHANNEL.try_send(GnssCmd::SetProfile(profile));
 }
 
 /// Configure the NMEA tap (`mask == 0` disables, `wake_seconds == 0` = passive,
@@ -205,6 +219,14 @@ pub type GnssHw = crate::board::SwGpsPeripherals;
 pub async fn gnss_task(mut hw: GnssHw) {
     let proto = ActiveProtocol::default();
     let mut sm = SmCore::new(proto.caps());
+    if let Some(saved) = storage::read_track_profile()
+        .await
+        .and_then(TrackProfile::from_u8)
+    {
+        ACTIVE_PROFILE.store(saved.as_u8(), Ordering::Relaxed);
+        sm.set_profile(saved);
+        defmt::info!("Loaded GNSS track profile: {:?}", defmt::Debug2Format(&saved));
+    }
     let mut speed_avg = SpeedAverage::new();
     #[cfg(feature = "gps-l76k")]
     let mut casic = CasicParser::new();
@@ -493,10 +515,13 @@ pub async fn gnss_task(mut hw: GnssHw) {
                 }
             }
 
-            // Send chip-specific wake init commands ($PQTMCFGMSGRATE/$PAIR062/$PAIR732 or $PCAS03/04/02)
+            // Sync latest atomic profile in case a BLE switch occurred while waking/sleeping
+            sm.set_profile(get_track_profile());
+
+            // Send chip-specific wake init commands ($PQTMCFGMSGRATE/$PAIR062/$PAIR732/$PAIR080/$PAIR513/$PAIR066 or $PCAS03/04/02)
             let mut init_cmds = [[0u8; 64]; 8];
             let mut init_lens = [0usize; 8];
-            let count = proto.build_init_commands(&mut init_cmds, &mut init_lens);
+            let count = proto.build_init_commands_for_profile(sm.profile, &mut init_cmds, &mut init_lens);
             for i in 0..count {
                 if init_lens[i] > 0 {
                     uart.write_all(&init_cmds[i][..init_lens[i]]).await;
@@ -713,6 +738,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             fresh_epe_2d,
                             now_ms,
                             sm.state == SmState::S3Tracking,
+                            sm.profile,
                         );
 
                         #[cfg(not(feature = "sim"))]
@@ -756,7 +782,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         // only after a stable fix (see `SmCore::alp_desired`). The
                         // setting is not kept in flash, so every wake starts from the
                         // `$PAIR732,0` sent with the init commands.
-                        let want_alp = sm.alp_desired();
+                        let want_alp = proto.caps().uses_pair_cmds && sm.alp_desired();
                         if want_alp != alp_on {
                             let mut alp_cmd = [0u8; 32];
                             let body: &[u8] = if want_alp {
@@ -831,7 +857,30 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
                     Either3::Third(cmd) => {
                         let is_agnss_pending = matches!(cmd, GnssCmd::AgnssPending);
+                        let new_profile = match cmd {
+                            GnssCmd::SetProfile(p) => Some(p),
+                            _ => None,
+                        };
                         apply_cmd(&mut sm, cmd).await;
+                        if let Some(p) = new_profile {
+                            let mut cmd_buf = [0u8; 64];
+                            if let Some(len) = proto.build_profile_cmd(p, &mut cmd_buf) {
+                                uart.write_all(&cmd_buf[..len]).await;
+                                defmt::info!(
+                                    "GNSS live profile applied: {:?}",
+                                    defmt::Debug2Format(&p)
+                                );
+                            }
+                            if proto.caps().uses_pair_cmds && alp_on && !sm.alp_desired() {
+                                let mut alp_cmd = [0u8; 32];
+                                if let Some(len) =
+                                    nmea_stream::format_nmea_command(b"PAIR732,0", &mut alp_cmd)
+                                {
+                                    uart.write_all(&alp_cmd[..len]).await;
+                                }
+                                alp_on = false;
+                            }
+                        }
                         if !sm.is_awake() {
                             send_sleep_and_wait_ack(&mut uart, &mut line_buf, &proto).await;
                             break;
@@ -1111,6 +1160,9 @@ async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
         GnssCmd::AgnssPending => {
             let _ = sm.on_agnss_wake();
         }
+        GnssCmd::SetProfile(profile) => {
+            sm.set_profile(profile);
+        }
         GnssCmd::TapConfig { mask, wake_seconds } => {
             let now_ms = Instant::now().as_millis();
             let (eff_mask, wake_active) =
@@ -1147,15 +1199,18 @@ fn compute_fix_metrics(
     fresh_epe_2d_m: Option<f32>,
     now_ms: u64,
     hold_fix: bool,
+    profile: TrackProfile,
 ) -> (bool, f32, u32, f64, f64, f32) {
     // Feed the rolling average from every usable RMC, *not* only when the fix already
     // passed the gate: the high-speed relaxation needs motion evidence precisely while
     // the gate is still rejecting, otherwise it could never engage. `speed_knots` is
     // only `Some` while RMC reports an active fix, so this cannot pick up garbage from
-    // an invalid RMC; implausible magnitudes are dropped separately.
+    // an invalid RMC; implausible magnitudes are dropped separately using the active
+    // profile's speed ceiling (e.g. 60 km/h Walk, 400 km/h Auto/HSR, 1200 km/h Flight).
+    let max_speed = profile.max_plausible_speed_kmh();
     if let Some(knots) = fix.speed_knots {
         let kmh = knots * 1.852;
-        if kmh.is_finite() && (0.0..=nmea_stream::MAX_PLAUSIBLE_SPEED_KMH).contains(&kmh) {
+        if kmh.is_finite() && (0.0..=max_speed).contains(&kmh) {
             speed_avg.push(kmh);
         }
     }
@@ -1167,7 +1222,8 @@ fn compute_fix_metrics(
         0.0
     };
 
-    let fix_valid = fix.is_fresh_fix_ok(now_ms, fresh_epe_2d_m, trusted_spd, hold_fix);
+    let fix_valid =
+        fix.is_fresh_fix_ok_for_profile(now_ms, fresh_epe_2d_m, trusted_spd, hold_fix, profile);
 
     let mut unix_ts: u32 = 0;
     if fix.has_fresh_datetime(now_ms) {

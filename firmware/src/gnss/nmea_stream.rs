@@ -30,8 +30,10 @@ pub const FIX_STALE_TIMEOUT_MS: u64 = 5_000;
 /// speed — so a stationary tightness bound would reject perfectly usable highway
 /// fixes. GGA/RMC validity and the 4-satellite minimum still apply.
 pub const HIGH_SPEED_RELAX_KMH: f32 = 20.0;
-/// Ground speeds above this are treated as garbage (cold-start RMC) and dropped.
-pub const MAX_PLAUSIBLE_SPEED_KMH: f32 = 250.0;
+/// Default ground speed plausibility ceiling (for `TrackProfile::Auto`, covers HSR).
+/// Profile-aware callers should use `TrackProfile::max_plausible_speed_kmh()`.
+#[allow(dead_code)]
+pub const MAX_PLAUSIBLE_SPEED_KMH: f32 = 400.0;
 /// Filled samples required before the rolling average may relax the gate, so one
 /// bogus speed sample right after a wake-up cannot unlock it.
 pub const MIN_SPEED_SAMPLES_FOR_RELAX: usize = 4;
@@ -521,6 +523,23 @@ impl FixTracker {
         avg_speed_kmh: f32,
         hold_fix: bool,
     ) -> bool {
+        self.is_fresh_fix_ok_for_profile(
+            now_ms,
+            epe_2d_m,
+            avg_speed_kmh,
+            hold_fix,
+            super::caps::TrackProfile::Auto,
+        )
+    }
+
+    pub fn is_fresh_fix_ok_for_profile(
+        &self,
+        now_ms: u64,
+        epe_2d_m: Option<f32>,
+        avg_speed_kmh: f32,
+        hold_fix: bool,
+        profile: super::caps::TrackProfile,
+    ) -> bool {
         let gga_fresh = self
             .last_gga_ms
             .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
@@ -533,23 +552,19 @@ impl FixTracker {
             return false;
         }
         // High-speed relaxation (state_spec `GPS_HIGH_SPEED_THRESHOLD`): only the
-        // satellite count matters once the device is clearly driving.
+        // satellite count matters once the device is clearly driving / flying.
         if avg_speed_kmh > HIGH_SPEED_RELAX_KMH {
             return self.satellites >= 4;
         }
-        let budget = if hold_fix {
-            FIX_BUDGET_HOLD
-        } else {
-            FIX_BUDGET_ACQUIRE
-        };
+        let (hdop_no_epe, hdop_with_epe, max_epe_2d_m) = profile.fix_budget(hold_fix);
         fix_quality_within(
             true,
             self.hdop,
             self.satellites,
             epe_2d_m,
-            budget.hdop_no_epe,
-            budget.hdop_with_epe,
-            budget.max_epe_2d_m,
+            hdop_no_epe,
+            hdop_with_epe,
+            max_epe_2d_m,
         )
     }
 }
@@ -574,6 +589,7 @@ const FIX_BUDGET_ACQUIRE: FixBudget = FixBudget {
 /// an estimate wandering around the acquisition line (14.8 -> 15.2 -> 14.9 ...) drops
 /// S3 -> S4 and back on alternate seconds: every drop resets the track log, the state
 /// machine phase and Adaptive Low Power, and the UI flaps between Fixed and Searching.
+#[allow(dead_code)]
 const FIX_BUDGET_HOLD: FixBudget = FixBudget {
     hdop_no_epe: MIN_HDOP_TO_HOLD_FIX,
     hdop_with_epe: MAX_HDOP_TO_HOLD_FIX,

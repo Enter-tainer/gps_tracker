@@ -26,7 +26,7 @@ import { useLogger } from "../hooks/useLogger.ts";
 import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
 import { compressEpoToEpocV1 } from "../modules/agnss/EpoCodec.ts";
 import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
-import { CAP_EPOC_V1 } from "../services/bleMux.ts";
+import { CAP_EPOC_V1, CAP_TRACK_PROFILE } from "../services/bleMux.ts";
 import { createBleService } from "../services/bleService.ts";
 import { createMockBleService } from "../services/mockBleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
@@ -46,7 +46,7 @@ import type { FindMyKeyBundle } from "../services/findmyKeyGen.ts";
 import { createGpsDecoder } from "../services/gpsDecoder.ts";
 import { decodeGpsl0ToPoints, initGpsl0Wasm, isGpsl0Buffer } from "../services/gpsl0/index.ts";
 import { createGpxConverter } from "../services/gpxConverter.ts";
-import type { AgnssInfo, EpoProfile, FileEntry, SysInfo } from "../types/ble.ts";
+import type { AgnssInfo, EpoProfile, FileEntry, SysInfo, TrackProfile } from "../types/ble.ts";
 import type {
   FogPackData,
   GpsPoint,
@@ -452,6 +452,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const [activeFileAction, setActiveFileAction] = useState<string | null>(null);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [keepAliveMinutes, setKeepAliveMinutes] = useState(30);
+  const [trackProfile, setTrackProfile] = useState<TrackProfile | null>(null);
+  const [isProfileBusy, setIsProfileBusy] = useState(false);
 
   // FindMy state
   const [findMyKeys, setFindMyKeys] = useState<FindMyKeyBundle | null>(null);
@@ -510,6 +512,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         setSysInfo(null);
         setAgnssInfo(null);
         setAgnssStatus(null);
+        setTrackProfile(null);
         setFileEntries([]);
         setCurrentPath("/");
       }
@@ -686,6 +689,15 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           } catch {
             // Older firmware without 0x10 support falls back to CASIC on AGNSS sync
           }
+          if (cancelled || !bleServiceRef.current?.isConnected()) return;
+          try {
+            const profile = await bleServiceRef.current.getTrackProfile();
+            if (!cancelled && profile !== null) {
+              setTrackProfile(profile);
+            }
+          } catch {
+            // Older firmware without OP_GET_PROFILE support
+          }
         })();
       }, 300);
       return () => {
@@ -795,6 +807,29 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       resetStatus(1600);
     }
   }, [isKeepAliveActive, keepAliveMinutes, logger, resetStatus]);
+
+  const handleSetTrackProfile = useCallback(
+    async (profile: TrackProfile) => {
+      const bleService = bleServiceRef.current;
+      if (!bleService || !bleService.isConnected()) return;
+      setIsProfileBusy(true);
+      try {
+        const applied = await bleService.setTrackProfile(profile);
+        setTrackProfile(applied);
+        const names: Record<TrackProfile, string> = {
+          0: "驾车/高铁 (Auto)",
+          1: "步行 (Walk)",
+          2: "飞行 (Flight)"
+        };
+        logger.success(`导航模式已切换为: ${names[applied]}`);
+      } catch (error) {
+        logger.error(`切换导航模式失败: ${error}`);
+      } finally {
+        setIsProfileBusy(false);
+      }
+    },
+    [logger]
+  );
 
   const runAgnssSync = useCallback(
     async (overrideInfo?: AgnssInfo | null) => {
@@ -1519,6 +1554,38 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                       : "GPS 保活(分)"}
                   </button>
                 </div>
+                {isConnected &&
+                  ((bleServiceRef.current?.getCapabilities() ?? 0) & CAP_TRACK_PROFILE) !== 0 && (
+                    <div
+                      className="inline-flex h-8 items-center rounded-md border border-border bg-muted/40 p-0.5 text-xs"
+                      title="导航模式 (Profile)：切换 LC76G 动态模型、速度上限与休眠门限"
+                    >
+                      {(
+                        [
+                          { id: 1 as TrackProfile, label: "步行" },
+                          { id: 0 as TrackProfile, label: "驾车·高铁" },
+                          { id: 2 as TrackProfile, label: "飞行" }
+                        ] as const
+                      ).map((opt) => {
+                        const active = trackProfile === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={isProfileBusy}
+                            onClick={() => void handleSetTrackProfile(opt.id)}
+                            className={`h-7 rounded px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                              active
+                                ? "bg-indigo-600 text-white shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
               </div>
 
               {agnssStatus && (

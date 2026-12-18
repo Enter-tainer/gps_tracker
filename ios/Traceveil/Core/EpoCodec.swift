@@ -30,6 +30,15 @@ struct EpoManifest: Codable, Sendable {
     let files: Int
     let validUntil: String?
     let sources: [EpoManifestSource]
+
+    var generatedAtDate: Date? {
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: generatedAt) { return d }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: generatedAt)
+    }
 }
 
 struct CachedEpoBundle: Sendable {
@@ -477,9 +486,17 @@ final class EpoCacheManager {
     static let shared = EpoCacheManager()
     static let cacheDidUpdateNotification = Notification.Name("traceveil.epoCacheDidUpdate")
 
+    enum RefreshOutcome: Sendable {
+        case downloaded(CachedEpoBundle)
+        case alreadyUpToDate(CachedEpoBundle)
+        case skippedCooldown(CachedEpoBundle?)
+        case failed(String)
+    }
+
     private let fm = FileManager.default
     private let refreshLock = NSLock()
     private var isRefreshing = false
+    private var lastCheckAttemptAt: Date?
     private var cacheDir: URL {
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("EpoCache", isDirectory: true)
@@ -503,55 +520,108 @@ final class EpoCacheManager {
         }
         let fetchedAt = (try? Data(contentsOf: metaFileURL))
             .flatMap { try? JSONDecoder().decode(Meta.self, from: $0).fetchedAt }
-            ?? Date()
+            ?? manifest.generatedAtDate
+            ?? .distantPast
         return CachedEpoBundle(data: data, manifest: manifest, fetchedAt: fetchedAt)
     }
 
-    /// Silently fetch the full ~310 KB EPO bundle if no cache exists or the cached copy is older than `maxAgeSeconds`.
-    /// Offline or transient network failures are silently ignored so offline usage is never disrupted.
+    /// Lightweight check against `/api/epo/manifest` (~1 KB) on launch/foreground.
+    /// Downloads the full ~310 KB EPO bundle whenever no local cache exists OR the server's
+    /// `generatedAt` / byte length changed. Throttled by `checkCooldownSeconds` (default 15 min)
+    /// when cache already exists so repeated app switches don't spam the network.
     @discardableResult
-    func refreshIfStale(maxAgeSeconds: TimeInterval = 12 * 3600) async -> CachedEpoBundle? {
-        if let existing = loadCached(), Date().timeIntervalSince(existing.fetchedAt) < maxAgeSeconds {
-            return existing
-        }
+    func refreshIfStale(
+        checkCooldownSeconds: TimeInterval = 15 * 60,
+        forceCheck: Bool = false
+    ) async -> RefreshOutcome {
+        let existing = loadCached()
         let acquired = refreshLock.withLock { () -> Bool in
             if isRefreshing { return false }
+            if !forceCheck,
+               existing != nil,
+               let last = lastCheckAttemptAt,
+               Date().timeIntervalSince(last) < checkCooldownSeconds {
+                return false
+            }
             isRefreshing = true
             return true
         }
-        guard acquired else { return loadCached() }
+        guard acquired else { return .skippedCooldown(existing) }
         defer {
             refreshLock.withLock { isRefreshing = false }
         }
-        if let fresh = try? await fetchAndCache() {
-            return fresh
+
+        do {
+            let (mData, remoteManifest) = try await fetchRemoteManifest()
+            refreshLock.withLock { lastCheckAttemptAt = Date() }
+
+            if let existing,
+               existing.manifest.generatedAt == remoteManifest.generatedAt,
+               existing.data.count == remoteManifest.bytes,
+               remoteManifest.bytes > 0 {
+                // Server bundle unchanged — refresh local check timestamp without re-downloading 310 KB.
+                let now = Date()
+                if let metaData = try? JSONEncoder().encode(Meta(fetchedAt: now)) {
+                    try? metaData.write(to: metaFileURL, options: .atomic)
+                }
+                let updated = CachedEpoBundle(data: existing.data, manifest: existing.manifest, fetchedAt: now)
+                await MainActor.run {
+                    NotificationCenter.default.post(name: Self.cacheDidUpdateNotification, object: nil)
+                }
+                return .alreadyUpToDate(updated)
+            }
+
+            let bundle = try await downloadAndStore(manifestData: mData, manifest: remoteManifest)
+            return .downloaded(bundle)
+        } catch {
+            return .failed(error.localizedDescription)
         }
-        return loadCached()
     }
 
     func fetchAndCache() async throws -> CachedEpoBundle {
-        let session = URLSession.shared
-        async let manifestReq = session.data(from: EpoCodec.defaultManifestURL)
-        async let dataReq = session.data(from: EpoCodec.defaultDataURL)
+        let (mData, manifest) = try await fetchRemoteManifest()
+        let bundle = try await downloadAndStore(manifestData: mData, manifest: manifest)
+        refreshLock.withLock { lastCheckAttemptAt = Date() }
+        return bundle
+    }
 
-        let (mData, mResp) = try await manifestReq
-        let (eData, eResp) = try await dataReq
+    private func makeUncachedRequest(url: URL, timeout: TimeInterval) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        return req
+    }
 
+    private func fetchRemoteManifest() async throws -> (Data, EpoManifest) {
+        let req = makeUncachedRequest(url: EpoCodec.defaultManifestURL, timeout: 10)
+        let (mData, mResp) = try await URLSession.shared.data(for: req)
         if let http = mResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw EpoError.networkError("manifest HTTP \(http.statusCode)")
         }
+        let manifest = try JSONDecoder().decode(EpoManifest.self, from: mData)
+        return (mData, manifest)
+    }
+
+    private func downloadAndStore(manifestData mData: Data, manifest: EpoManifest) async throws -> CachedEpoBundle {
+        let req = makeUncachedRequest(url: EpoCodec.defaultDataURL, timeout: 25)
+        let (eData, eResp) = try await URLSession.shared.data(for: req)
         if let http = eResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw EpoError.networkError("epo HTTP \(http.statusCode)")
         }
-
-        let manifest = try JSONDecoder().decode(EpoManifest.self, from: mData)
         guard !eData.isEmpty, eData.count % EpoCodec.recordBytes == 0 else {
             throw EpoError.invalidLength(eData.count)
         }
         if manifest.bytes > 0 && manifest.bytes != eData.count {
-            throw EpoError.invalidLength(eData.count)
+            // Re-fetch manifest once in case server rolled over right between the two requests.
+            let (mData2, manifest2) = try await fetchRemoteManifest()
+            guard manifest2.bytes == 0 || manifest2.bytes == eData.count else {
+                throw EpoError.invalidLength(eData.count)
+            }
+            return try await persistCache(eData: eData, mData: mData2, manifest: manifest2)
         }
+        return try await persistCache(eData: eData, mData: mData, manifest: manifest)
+    }
 
+    private func persistCache(eData: Data, mData: Data, manifest: EpoManifest) async throws -> CachedEpoBundle {
         let now = Date()
         try eData.write(to: dataFileURL, options: .atomic)
         try mData.write(to: manifestFileURL, options: .atomic)

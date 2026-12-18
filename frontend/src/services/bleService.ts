@@ -10,10 +10,12 @@ import type {
   SysInfo,
   TelemetryDemand,
   TelemetryConfig,
-  TelemetryStatus
+  TelemetryStatus,
+  TrackProfile
 } from "../types/ble";
 import {
   CAP_NMEA_TAP,
+  CAP_TRACK_PROFILE,
   CH_BULK_DOWN,
   CH_BULK_UP,
   CH_RPC,
@@ -33,12 +35,14 @@ import {
   OP_DELETE_FILE,
   OP_GET_AGNSS_INFO,
   OP_GET_FINDMY_STATUS,
+  OP_GET_PROFILE,
   OP_GET_SYS_INFO,
   OP_GPS_KEEP_ALIVE,
   OP_GPS_WAKEUP,
   OP_HELLO,
   OP_LIST_DIR,
   OP_READ_FINDMY_KEYS,
+  OP_SET_PROFILE,
   OP_SET_TELEMETRY,
   OP_WRITE_FINDMY_KEYS,
   PROTO_VERSION,
@@ -741,6 +745,21 @@ export function createBleService(logger: Logger) {
     await rpc(OP_GPS_KEEP_ALIVE, payload, 5000);
   }
 
+  async function getTrackProfile(): Promise<TrackProfile | null> {
+    if ((capabilities & CAP_TRACK_PROFILE) === 0) return null;
+    const rsp = await rpc(OP_GET_PROFILE, new Uint8Array(0), 5000);
+    if (rsp.length < 1 || rsp[0] > 2) return null;
+    return rsp[0] as TrackProfile;
+  }
+
+  async function setTrackProfile(profile: TrackProfile): Promise<TrackProfile> {
+    const rsp = await rpc(OP_SET_PROFILE, new Uint8Array([profile]), 5000);
+    if (rsp.length >= 1 && rsp[0] <= 2) {
+      return rsp[0] as TrackProfile;
+    }
+    return profile;
+  }
+
   async function writeFindMyKeys(keysData: Uint8Array): Promise<{ success: boolean }> {
     try {
       await rpc(OP_WRITE_FINDMY_KEYS, new Uint8Array(keysData), 5000);
@@ -1029,6 +1048,8 @@ export function createBleService(logger: Logger) {
     uploadAgnssStream,
     triggerGpsWakeup,
     setGpsKeepAlive,
+    getTrackProfile,
+    setTrackProfile,
     writeFindMyKeys,
     readFindMyKeys,
     getFindMyStatus

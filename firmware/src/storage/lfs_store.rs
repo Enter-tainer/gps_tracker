@@ -661,6 +661,7 @@ impl LfsWorkspace {
                     || name.first() == Some(&b'_')
                     || name.eq_ignore_ascii_case(b"FINDMY.KEY")
                     || name.eq_ignore_ascii_case(b"FINDMY.SKC")
+                    || name.eq_ignore_ascii_case(b"PROFILE.CFG")
                 {
                     continue;
                 }

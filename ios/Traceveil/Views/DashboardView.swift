@@ -7,7 +7,9 @@ struct DashboardView: View {
 
     @State private var busyAction: String?
     @State private var actionFeedback: String?
+    @State private var actionIsError = false
     @State private var showLiveMap = false
+    @AppStorage("traceveil.keepAlive.customMin") private var customKeepAliveMinutes: Int = 180
 
     var body: some View {
         if embeddedInHub {
@@ -40,9 +42,6 @@ struct DashboardView: View {
                     TransferProgressBanner(progress: dl) {
                         Task { await ble.abortDownload() }
                     }
-                }
-                if let up = ble.activeUploadProgress {
-                    TransferProgressBanner(progress: up)
                 }
 
                 if !ble.phase.isConnected {
@@ -155,7 +154,7 @@ struct DashboardView: View {
                 Spacer()
 
                 if let info, info.keepAliveRemainingS > 0 {
-                    Label(Formatters.duration(UInt32(info.keepAliveRemainingS)), systemImage: "timer")
+                    Label(Formatters.countdown(UInt32(info.keepAliveRemainingS)), systemImage: "timer")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(TVTheme.amber)
                         .padding(.horizontal, 8)
@@ -292,7 +291,7 @@ struct DashboardView: View {
                             course: info.course,
                             speedKmh: info.speed,
                             epeMeters: ble.skyModel.lastEpe?.epe2dM,
-                            trail: ble.liveTrail
+                            trailSegments: ble.liveTrailSegments
                         )
                     }
                     .buttonStyle(.plain)
@@ -325,26 +324,46 @@ struct DashboardView: View {
 
     // MARK: - Quick Controls Card
 
+    private static let keepAlivePresets: [(title: String, minutes: UInt16)] = [
+        ("30 分", 30),
+        ("1 小时", 60),
+        ("2 小时", 120),
+        ("4 小时", 240),
+        ("8 小时", 480),
+        ("12 小时", 720),
+    ]
+
     private var quickControlsCard: some View {
-        TVCard {
+        let remainingS = ble.sysInfo?.keepAliveRemainingS ?? 0
+        let isKeepAliveActive = remainingS > 0
+
+        return TVCard {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
+                HStack(spacing: 6) {
                     Label("设备控制", systemImage: "bolt.circle.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(TVTheme.sky)
                     Spacer()
-                    if let msg = actionFeedback {
+                    if let busy = busyAction {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text(busy)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let msg = actionFeedback {
                         Text(msg)
-                            .font(.caption2)
-                            .foregroundStyle(TVTheme.emerald)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(actionIsError ? TVTheme.rose : TVTheme.emerald)
                             .lineLimit(1)
                     }
                 }
 
                 HStack(spacing: 10) {
                     Button {
-                        runControl("正在唤醒 GPS…") {
+                        runControl("唤醒中…") {
                             try await ble.triggerGpsWakeup()
+                            _ = try? await ble.fetchSysInfo()
                             return "已唤醒 GPS"
                         }
                     } label: {
@@ -359,7 +378,7 @@ struct DashboardView: View {
                     .disabled(busyAction != nil)
 
                     Button {
-                        runControl("正在刷新…") {
+                        runControl("刷新中…") {
                             _ = try await ble.fetchSysInfo()
                             return "状态已刷新"
                         }
@@ -372,35 +391,172 @@ struct DashboardView: View {
                     .disabled(busyAction != nil)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Keep-Alive 强制保持唤醒")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        keepAliveChip(title: "关闭", minutes: 0)
-                        keepAliveChip(title: "15 分", minutes: 15)
-                        keepAliveChip(title: "30 分", minutes: 30)
-                        keepAliveChip(title: "60 分", minutes: 60)
+                if ble.helloInfo?.capabilities.contains(.trackProfile) == true {
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("导航模式 (Profile)", systemImage: ble.trackProfile?.icon ?? "slider.horizontal.3")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(TVTheme.indigo)
+                            Spacer()
+                            if let cur = ble.trackProfile {
+                                Text(cur.title)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(TVTheme.indigo)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            ForEach([TrackProfile.walk, .auto, .flight]) { profile in
+                                let isSelected = ble.trackProfile == profile
+                                Button {
+                                    guard !isSelected else { return }
+                                    runControl("切换模式…") {
+                                        let applied = try await ble.setTrackProfile(profile)
+                                        return "已切换为\(applied.title)"
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: profile.icon)
+                                            .font(.caption2.weight(.semibold))
+                                        Text(profile.shortTitle)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(isSelected ? TVTheme.indigo : Color.primary.opacity(0.08))
+                                .foregroundStyle(isSelected ? .white : .primary)
+                                .disabled(busyAction != nil)
+                            }
+                        }
+
+                        if let cur = ble.trackProfile {
+                            Text(cur.hint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Keep-Alive 强制保活", systemImage: "timer")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isKeepAliveActive ? TVTheme.amber : .secondary)
+                        Spacer()
+                        if isKeepAliveActive {
+                            Text("剩余 \(Formatters.countdown(UInt32(remainingS)))")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(TVTheme.amber)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(TVTheme.amber.opacity(0.15)))
+                        } else {
+                            Text("未开启")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if isKeepAliveActive {
+                        Button(role: .destructive) {
+                            applyKeepAlive(minutes: 0)
+                        } label: {
+                            Label("关闭 Keep-Alive", systemImage: "stop.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(TVTheme.rose)
+                        .disabled(busyAction != nil)
+                    }
+
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                        spacing: 8
+                    ) {
+                        ForEach(Self.keepAlivePresets, id: \.minutes) { preset in
+                            keepAliveChip(title: preset.title, minutes: preset.minutes)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Stepper(
+                            value: $customKeepAliveMinutes,
+                            in: 15...720,
+                            step: 15
+                        ) {
+                            Text("自定义 \(formatMinutesLabel(customKeepAliveMinutes))")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        Button {
+                            applyKeepAlive(minutes: UInt16(max(1, min(720, customKeepAliveMinutes))))
+                        } label: {
+                            Text("启用")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TVTheme.amber)
+                        .controlSize(.small)
+                        .disabled(busyAction != nil)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
                 }
             }
         }
     }
 
+    private func formatMinutesLabel(_ minutes: Int) -> String {
+        if minutes >= 60 && minutes % 60 == 0 {
+            return "\(minutes / 60) 小时"
+        }
+        if minutes > 60 {
+            return "\(minutes / 60)h \(minutes % 60)m"
+        }
+        return "\(minutes) 分钟"
+    }
+
+    private func applyKeepAlive(minutes: UInt16) {
+        runControl("设置保活…") {
+            let info = try await ble.setGpsKeepAlive(minutes: minutes)
+            if minutes == 0 {
+                return "已关闭 Keep-Alive"
+            }
+            if let info, info.keepAliveRemainingS == 0 {
+                throw BleMuxError.busy("设备未响应保活（请检查电量是否过低）")
+            }
+            return "已开启保活 \(formatMinutesLabel(Int(minutes)))"
+        }
+    }
+
     private func keepAliveChip(title: String, minutes: UInt16) -> some View {
         Button {
-            runControl("设置中…") {
-                try await ble.setGpsKeepAlive(minutes: minutes)
-                return minutes == 0 ? "已关闭 Keep-Alive" : "保持唤醒 \(minutes) 分钟"
-            }
+            applyKeepAlive(minutes: minutes)
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .padding(.vertical, 7)
         }
         .buttonStyle(.bordered)
-        .tint(minutes == 0 ? .secondary : TVTheme.amber)
+        .tint(TVTheme.amber)
         .disabled(busyAction != nil)
     }
 
@@ -421,13 +577,16 @@ struct DashboardView: View {
     private func runControl(_ label: String, work: @escaping () async throws -> String) {
         TVTheme.hapticLight()
         busyAction = label
+        actionIsError = false
         Task {
             do {
                 let feedback = try await work()
                 TVTheme.hapticSuccess()
+                actionIsError = false
                 actionFeedback = feedback
             } catch {
                 TVTheme.hapticError()
+                actionIsError = true
                 actionFeedback = error.localizedDescription
             }
             busyAction = nil

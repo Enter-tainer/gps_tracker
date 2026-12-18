@@ -50,7 +50,8 @@ struct DeviceAgnssCard: View {
 
     @AppStorage(BleManager.agnssProfileKey) private var selectedProfileRaw: String = EpoProfile.threeDay.rawValue
     @State private var cachedEpo: CachedEpoBundle? = EpoCacheManager.shared.loadCached()
-    @State private var epoBusy = false
+    @State private var fetchingCache = false
+    @State private var pushingEpo = false
     @State private var isRefreshingStatus = false
     @State private var epoMessage: String?
 
@@ -63,8 +64,12 @@ struct DeviceAgnssCard: View {
         )
     }
 
+    private var isPushing: Bool {
+        pushingEpo || ble.agnssAutoRenewing || ble.agnssTransferPhase.isActive
+    }
+
     private var isBusy: Bool {
-        epoBusy || ble.agnssAutoRenewing
+        fetchingCache || isPushing
     }
 
     var body: some View {
@@ -75,7 +80,14 @@ struct DeviceAgnssCard: View {
                         .font(.headline)
                         .foregroundStyle(TVTheme.indigo)
                     Spacer()
-                    if let info = ble.agnssInfo {
+                    if ble.agnssTransferPhase.isActive {
+                        Text(ble.agnssAutoRenewing ? "自动续期中" : "推送中")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(TVTheme.indigo.opacity(0.15)))
+                            .foregroundStyle(TVTheme.indigo)
+                    } else if let info = ble.agnssInfo {
                         let pill = statusPill(for: info)
                         Text(pill.text)
                             .font(.caption.weight(.semibold))
@@ -86,8 +98,10 @@ struct DeviceAgnssCard: View {
                     }
                 }
 
-                // Device chip-verified validity summary
-                if ble.phase.isConnected, let info = ble.agnssInfo {
+                // Single unified 2-stage transfer progress panel (replaces conflicting banners/spinners during push)
+                if ble.agnssTransferPhase.isActive {
+                    agnssTransferProgressPanel(ble.agnssTransferPhase)
+                } else if ble.phase.isConnected, let info = ble.agnssInfo {
                     validityBanner(for: info)
                 }
 
@@ -117,13 +131,19 @@ struct DeviceAgnssCard: View {
                         if let cache = cachedEpo {
                             Text("离线星历已缓存 · \(Formatters.bytes(cache.data.count))")
                                 .font(.caption.weight(.semibold))
-                            Text("缓存时间: \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            if let genDate = cache.manifest.generatedAtDate {
+                                Text("星历版本: \(genDate.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("缓存时间: \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         } else {
                             Text("本机暂无离线星历缓存")
                                 .font(.caption.weight(.semibold))
-                            Text("有网时点「更新星历」缓存到本地，断网也能推给设备")
+                            Text("有网时自动或手动更新到本地，断网也能推给设备")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -132,8 +152,11 @@ struct DeviceAgnssCard: View {
                     Button {
                         fetchEpoToCache()
                     } label: {
-                        Text("更新星历")
-                            .font(.caption.weight(.semibold))
+                        HStack(spacing: 4) {
+                            if fetchingCache { ProgressView().controlSize(.mini) }
+                            Text(fetchingCache ? "更新中" : "更新星历")
+                                .font(.caption.weight(.semibold))
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -155,10 +178,16 @@ struct DeviceAgnssCard: View {
                         pushEpoToDevice()
                     } label: {
                         HStack(spacing: 6) {
-                            if isBusy { ProgressView().controlSize(.small) }
-                            Label(ble.agnssAutoRenewing ? "自动续期中…" : "推送星历到设备", systemImage: "arrow.up.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
+                            if isPushing {
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text(ble.agnssAutoRenewing ? "自动续期中…" : "星历推送中…")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                            } else {
+                                Label("推送星历到设备", systemImage: "arrow.up.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                            }
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 32)
@@ -185,7 +214,7 @@ struct DeviceAgnssCard: View {
                     .accessibilityLabel("查询设备星历状态")
                 }
 
-                if let note = epoMessage ?? ble.agnssStatusNote {
+                if !ble.agnssTransferPhase.isActive, let note = epoMessage ?? ble.agnssStatusNote {
                     Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -197,6 +226,7 @@ struct DeviceAgnssCard: View {
             if ble.phase.isConnected && ble.agnssInfo == nil {
                 refreshAgnssStatus()
             }
+            Task { await ble.refreshEpoCacheIfNeeded() }
         }
         .onChange(of: ble.phase) { _, newPhase in
             if newPhase.isConnected && ble.agnssInfo == nil {
@@ -347,9 +377,94 @@ struct DeviceAgnssCard: View {
         }
     }
 
+    @ViewBuilder
+    private func agnssTransferProgressPanel(_ phase: AgnssTransferPhase) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch phase {
+            case .idle:
+                EmptyView()
+            case .preparing(let msg):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(TVTheme.indigo)
+                    Text(msg)
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                }
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(TVTheme.indigo)
+
+            case .uploadingBle(let done, let total, let speed):
+                let frac = total > 0 ? min(1.0, Double(done) / Double(total)) : 0
+                HStack {
+                    Text("阶段 1/2 · 蓝牙传输")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(TVTheme.indigo)
+                    Spacer()
+                    Text("\(Int((frac * 100).rounded()))%")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(TVTheme.indigo)
+                }
+                ProgressView(value: frac)
+                    .tint(TVTheme.indigo)
+                HStack {
+                    Text("\(Formatters.bytes(done)) / \(Formatters.bytes(total))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if speed > 0 {
+                        Text(Formatters.speedRate(speed))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+            case .writingFlash(let sent, let total):
+                let hasProgress = total > 0 && sent > 0
+                let frac = hasProgress ? min(1.0, Double(sent) / Double(total)) : 0
+                HStack {
+                    Text("阶段 2/2 · 写入芯片 Flash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(TVTheme.indigo)
+                    Spacer()
+                    if hasProgress {
+                        Text("\(Int((frac * 100).rounded()))%")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(TVTheme.indigo)
+                    } else {
+                        ProgressView().controlSize(.mini).tint(TVTheme.indigo)
+                    }
+                }
+                if hasProgress {
+                    ProgressView(value: frac)
+                        .tint(TVTheme.indigo)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(TVTheme.indigo)
+                }
+                HStack {
+                    Text(hasProgress ? "已写入 \(sent) / \(total) 条星历记录" : "正在擦除旧星历并准备写入…")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(TVTheme.indigo.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(TVTheme.indigo.opacity(0.24), lineWidth: 1)
+                )
+        )
+    }
+
     private func fetchEpoToCache() {
         TVTheme.hapticLight()
-        epoBusy = true
+        fetchingCache = true
         epoMessage = "正在从 agnss.mgt.moe 下载星历包…"
         Task {
             do {
@@ -361,7 +476,7 @@ struct DeviceAgnssCard: View {
                 TVTheme.hapticError()
                 epoMessage = "下载失败: \(error.localizedDescription)"
             }
-            epoBusy = false
+            fetchingCache = false
         }
     }
 
@@ -369,8 +484,9 @@ struct DeviceAgnssCard: View {
         guard let cache = cachedEpo else { return }
         let profile = selectedProfile.wrappedValue
         TVTheme.hapticLight()
-        epoBusy = true
-        epoMessage = "正在准备 \(profile.title) 星历与参考时间/位置…"
+        pushingEpo = true
+        epoMessage = nil
+        ble.setAgnssPreparing("正在准备 \(profile.title) 星历与参考时间/位置…")
         Task {
             do {
                 let sel = try EpoCodec.selectProfile(rawData: cache.data, manifest: cache.manifest, profile: profile)
@@ -387,7 +503,6 @@ struct DeviceAgnssCard: View {
                     refAltM: loc?.altitude
                 )
                 try await ble.uploadEpo(prepared)
-                epoMessage = "已推送 \(sel.recordCount) 条记录，正在写入 LC76G Flash…"
                 let settled = await ble.pollAgnssUntilSettled(timeoutSeconds: 60.0)
                 if let settled, settled.state == .verifiedOk {
                     TVTheme.hapticSuccess()
@@ -400,10 +515,11 @@ struct DeviceAgnssCard: View {
                     epoMessage = "已下发至设备，请稍后点刷新确认结果"
                 }
             } catch {
+                ble.clearAgnssTransferPhase()
                 TVTheme.hapticError()
                 epoMessage = "推送失败: \(error.localizedDescription)"
             }
-            epoBusy = false
+            pushingEpo = false
         }
     }
 }

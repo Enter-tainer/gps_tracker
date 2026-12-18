@@ -55,8 +55,10 @@
 | `0x09` | `OP_WRITE_FINDMY_KEYS` | 68 B 密钥材料（自动分片） | 空或 `ERR` |
 | `0x0A` | `OP_READ_FINDMY_KEYS` | 空 | 68 B 密钥材料或 `ERR(NOT_FOUND)` |
 | `0x0B` | `OP_GET_FINDMY_STATUS` | 空 | `[enabled:u8]` |
+| `0x0C` | `OP_GET_PROFILE` | 空 | `[profile:u8]`（`0=Auto`, `1=Walk`, `2=Flight`） |
+| `0x0D` | `OP_SET_PROFILE` | `[profile:u8]` | `[profile:u8]` 或 `ERR(INVALID_ARG)` |
 
-- `OP_HELLO.caps`：`bit0` Board v2、`bit1` LC76G Flash EPO、`bit2` EPOC v1 压缩、`bit3` Find My、`bit4` NMEA Tap、`bit5` GPSL0 下载压缩。
+- `OP_HELLO.caps`：`bit0` Board v2、`bit1` LC76G Flash EPO、`bit2` EPOC v1 压缩、`bit3` Find My、`bit4` NMEA Tap、`bit5` GPSL0 下载压缩、`bit6` 导航模式 Profile 切换。
 - `OP_SET_TELEMETRY`：
   - `sysinfo_ds`：0.1 s 单位（`0` 关闭，非零钳制 `5..=100`，默认 `10` = 1.0 s）。
   - `nmea_mask`：`bit0` GSV (`0x01`)、`bit1` GGA (`0x02`)、`bit2` RMC (`0x04`)、`bit3` GSA (`0x08`)、`bit4` PQTMEPE (`0x10`)（`0` 关闭；前端默认 `0x17` = GSV + GGA + RMC + PQTMEPE）。

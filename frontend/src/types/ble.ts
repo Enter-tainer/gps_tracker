@@ -35,6 +35,8 @@ export type SysInfo = {
 
 export type EpoProfile = "3d" | "14d";
 
+export type TrackProfile = 0 | 1 | 2; // 0 = Auto (Car/HSR), 1 = Walk, 2 = Flight
+
 export type AgnssInfo = {
   supported: boolean;
   version: number;
