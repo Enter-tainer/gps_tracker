@@ -201,13 +201,6 @@ pub fn send_command(cmd: DisplayCommand) {
     let _ = DISPLAY_COMMANDS.try_send(cmd);
 }
 
-/// Wake display from IMU double-tap (board-v2)
-#[cfg(feature = "board-v2")]
-pub fn wake_from_imu() {
-    send_command(DisplayCommand::ResetTimeout);
-    send_command(DisplayCommand::TurnOn);
-}
-
 #[cfg(feature = "board-v1")]
 #[task]
 pub async fn display_task(i2c: SharedI2c) {
@@ -453,6 +446,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 let mut display_on = true;
                 let mut last_activity = Instant::now();
                 let _ = display.set_display_on(true);
+                crate::imu::set_display_on(true);
 
                 if show_logo_on_wake {
                     show_logo_on_wake = false;
@@ -552,6 +546,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                         .await;
                     }
                 }
+                crate::imu::set_display_on(false);
                 want_on = false;
             }
         }

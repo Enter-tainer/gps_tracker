@@ -953,11 +953,13 @@ fn test_lis2dw12_mock_and_motion_filter() {
 
     pollster::block_on(dev.configure_low_power_interrupts()).unwrap();
     let ctrl1 = pollster::block_on(dev.read_reg(reg::CTRL1)).unwrap();
-    assert_eq!(ctrl1, bits::ODR_400HZ | bits::MODE_LP | bits::LP_MODE_1_12BIT);
+    assert_eq!(ctrl1, bits::ODR_400HZ | bits::MODE_HP);
     let ctrl3 = pollster::block_on(dev.read_reg(reg::CTRL3)).unwrap();
     assert_eq!(ctrl3, bits::CTRL3_LIR);
     let ctrl4 = pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap();
     assert_eq!(ctrl4, bits::INT1_FF | bits::INT1_TAP);
+    let int_dur = pollster::block_on(dev.read_reg(reg::INT_DUR)).unwrap();
+    assert_eq!(int_dur, 0x7F);
 
     // Sleep mode must run at 50 Hz LP2 (14-bit), lock static gravity into X/Y/Z_OFS_USR
     // with CTRL7.USR_OFF_ON_WU + USR_OFF_W (zero HPF attenuation on car start), set WK_THS=2
