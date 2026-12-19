@@ -30,6 +30,13 @@ pub struct RangeEncoderV1 {
 }
 
 #[cfg(feature = "v1")]
+impl Default for RangeEncoderV1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "v1")]
 impl RangeEncoderV1 {
     pub fn new() -> Self {
         Self {
@@ -62,7 +69,12 @@ impl RangeEncoderV1 {
     }
 
     #[inline]
-    pub fn encode_bit(&mut self, probs: &mut [u16], index: usize, bit: u8) -> Result<(), Gpsl0Error> {
+    pub fn encode_bit(
+        &mut self,
+        probs: &mut [u16],
+        index: usize,
+        bit: u8,
+    ) -> Result<(), Gpsl0Error> {
         let p = *probs
             .get(index)
             .ok_or_else(|| Gpsl0Error::InvalidInput(format!("prob index {index} out of range")))?;
@@ -248,13 +260,7 @@ impl RcV2Params {
 }
 
 #[inline]
-fn update_prob_v2(
-    p: u16,
-    count: u8,
-    bit: u8,
-    kind: SlotKind,
-    params: &RcV2Params,
-) -> (u16, u8) {
+fn update_prob_v2(p: u16, count: u8, bit: u8, kind: SlotKind, params: &RcV2Params) -> (u16, u8) {
     let scale = params.prob_scale();
     let min_p = params.min_prob.max(1);
     let max_p = scale - min_p;
@@ -652,4 +658,3 @@ impl<'a> RangeDecoderV2<'a> {
         Ok(bit)
     }
 }
-

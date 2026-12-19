@@ -7,12 +7,12 @@ use crate::container::{
 #[cfg(feature = "decode")]
 use crate::container::{read_i32_le, read_svarint_i64, read_v2_block_index, read_v2_header};
 use crate::error::Gpsl0Error;
+#[cfg(feature = "decode")]
+use crate::pred::unzigzag;
 use crate::pred::{
     accel_bucket3, accel_growing, agree_bit, dt_bucket, mag3, mag4, mag6, predict_coord_v1, q1,
     round_div, run_bucket4, vel_step_bucket, vmag_bucket, zigzag, AltMode, CoordMode,
 };
-#[cfg(feature = "decode")]
-use crate::pred::unzigzag;
 #[cfg(feature = "decode")]
 use crate::rangecoder::RangeDecoderV2;
 use crate::rangecoder::{RangeEncoderV2, RcV2Params, SlotKind};
@@ -312,7 +312,11 @@ impl LayoutV2 {
         let mag_alt_base = off;
         off += mag_alt_ctx * mag_slots;
 
-        let sign_dt_slots = if cfg.dt_pred == DtPredMode::Prev { 7 } else { 4 };
+        let sign_dt_slots = if cfg.dt_pred == DtPredMode::Prev {
+            7
+        } else {
+            4
+        };
         let sign_alt_slots = match cfg.sign_mode {
             SignMode::Raw => 1,
             SignMode::PrevRel => 7,
@@ -364,8 +368,8 @@ impl LayoutV2 {
             }
         }
 
-        for i in sign_dt_base..sign_lat_base {
-            slot_roles[i] = PriorRole::SignDt;
+        for role in &mut slot_roles[sign_dt_base..sign_lat_base] {
+            *role = PriorRole::SignDt;
         }
         for (sb, n_sign) in [
             (sign_lat_base, sign_coord_slots),
@@ -542,13 +546,9 @@ fn predict_coord_axis(
 ) -> i64 {
     match mode {
         CoordPredV2::D1 => st.x_prev as i64,
-        CoordPredV2::Tn => predict_coord_v1(
-            st.x_prev2,
-            st.x_prev,
-            dt_prev,
-            dt_cur,
-            CoordMode::Tn as u8,
-        ),
+        CoordPredV2::Tn => {
+            predict_coord_v1(st.x_prev2, st.x_prev, dt_prev, dt_cur, CoordMode::Tn as u8)
+        }
         CoordPredV2::Naive => predict_coord_v1(
             st.x_prev2,
             st.x_prev,
@@ -879,17 +879,44 @@ fn encode_residual_v2(
         let u = zigzag(e);
         if u == 0 {
             if !force_nonzero {
-                encode_bit_tracked(enc, probs, counts, layout, zero_idx, 0, scale, ch_bits.as_deref_mut())?;
+                encode_bit_tracked(
+                    enc,
+                    probs,
+                    counts,
+                    layout,
+                    zero_idx,
+                    0,
+                    scale,
+                    ch_bits.as_deref_mut(),
+                )?;
             }
             return Ok(());
         }
         if !force_nonzero {
-            encode_bit_tracked(enc, probs, counts, layout, zero_idx, 1, scale, ch_bits.as_deref_mut())?;
+            encode_bit_tracked(
+                enc,
+                probs,
+                counts,
+                layout,
+                zero_idx,
+                1,
+                scale,
+                ch_bits.as_deref_mut(),
+            )?;
         }
         let m = (31 - u.leading_zeros()) as usize;
         if m >= UNARY_SLOTS_V2 {
             for t in 0..UNARY_SLOTS_V2 {
-                encode_bit_tracked(enc, probs, counts, layout, base + 1 + t, 1, scale, ch_bits.as_deref_mut())?;
+                encode_bit_tracked(
+                    enc,
+                    probs,
+                    counts,
+                    layout,
+                    base + 1 + t,
+                    1,
+                    scale,
+                    ch_bits.as_deref_mut(),
+                )?;
             }
             for k in (0..32).rev() {
                 if let Some(cb) = ch_bits.as_deref_mut() {
@@ -900,15 +927,44 @@ fn encode_residual_v2(
             return Ok(());
         }
         for t in 0..m {
-            encode_bit_tracked(enc, probs, counts, layout, base + 1 + t, 1, scale, ch_bits.as_deref_mut())?;
+            encode_bit_tracked(
+                enc,
+                probs,
+                counts,
+                layout,
+                base + 1 + t,
+                1,
+                scale,
+                ch_bits.as_deref_mut(),
+            )?;
         }
-        encode_bit_tracked(enc, probs, counts, layout, base + 1 + m, 0, scale, ch_bits.as_deref_mut())?;
+        encode_bit_tracked(
+            enc,
+            probs,
+            counts,
+            layout,
+            base + 1 + m,
+            0,
+            scale,
+            ch_bits.as_deref_mut(),
+        )?;
         for k in 0..m {
             let bit = ((u >> k) & 1) as u8;
             if k < layout.tree_bits {
-                let node =
-                    1 + layout.tree_base + ((1usize << k) - 1) + ((u as usize) & ((1usize << k) - 1));
-                encode_bit_tracked(enc, probs, counts, layout, base + node, bit, scale, ch_bits.as_deref_mut())?;
+                let node = 1
+                    + layout.tree_base
+                    + ((1usize << k) - 1)
+                    + ((u as usize) & ((1usize << k) - 1));
+                encode_bit_tracked(
+                    enc,
+                    probs,
+                    counts,
+                    layout,
+                    base + node,
+                    bit,
+                    scale,
+                    ch_bits.as_deref_mut(),
+                )?;
             } else {
                 encode_bit_tracked(
                     enc,
@@ -927,12 +983,30 @@ fn encode_residual_v2(
 
     if e == 0 {
         if !force_nonzero {
-            encode_bit_tracked(enc, probs, counts, layout, zero_idx, 0, scale, ch_bits.as_deref_mut())?;
+            encode_bit_tracked(
+                enc,
+                probs,
+                counts,
+                layout,
+                zero_idx,
+                0,
+                scale,
+                ch_bits.as_deref_mut(),
+            )?;
         }
         return Ok(());
     }
     if !force_nonzero {
-        encode_bit_tracked(enc, probs, counts, layout, zero_idx, 1, scale, ch_bits.as_deref_mut())?;
+        encode_bit_tracked(
+            enc,
+            probs,
+            counts,
+            layout,
+            zero_idx,
+            1,
+            scale,
+            ch_bits.as_deref_mut(),
+        )?;
     }
 
     let u = e.unsigned_abs();
@@ -941,7 +1015,16 @@ fn encode_residual_v2(
 
     if m >= UNARY_SLOTS_V2 {
         for t in 0..UNARY_SLOTS_V2 {
-            encode_bit_tracked(enc, probs, counts, layout, base + t, 1, scale, ch_bits.as_deref_mut())?;
+            encode_bit_tracked(
+                enc,
+                probs,
+                counts,
+                layout,
+                base + t,
+                1,
+                scale,
+                ch_bits.as_deref_mut(),
+            )?;
         }
         for k in (0..32).rev() {
             if let Some(cb) = ch_bits.as_deref_mut() {
@@ -951,9 +1034,27 @@ fn encode_residual_v2(
         }
     } else {
         for t in 0..m {
-            encode_bit_tracked(enc, probs, counts, layout, base + t, 1, scale, ch_bits.as_deref_mut())?;
+            encode_bit_tracked(
+                enc,
+                probs,
+                counts,
+                layout,
+                base + t,
+                1,
+                scale,
+                ch_bits.as_deref_mut(),
+            )?;
         }
-        encode_bit_tracked(enc, probs, counts, layout, base + m, 0, scale, ch_bits.as_deref_mut())?;
+        encode_bit_tracked(
+            enc,
+            probs,
+            counts,
+            layout,
+            base + m,
+            0,
+            scale,
+            ch_bits.as_deref_mut(),
+        )?;
 
         if m == 1 && cfg.dedicated_m1 {
             let bit = (u & 1) as u8;
@@ -1023,8 +1124,9 @@ fn encode_residual_v2(
                     }
                 }
                 if k < layout.tree_bits {
-                    let node =
-                        layout.tree_base + ((1usize << k) - 1) + ((u as usize) & ((1usize << k) - 1));
+                    let node = layout.tree_base
+                        + ((1usize << k) - 1)
+                        + ((u as usize) & ((1usize << k) - 1));
                     encode_bit_tracked(
                         enc,
                         probs,
@@ -1066,14 +1168,7 @@ fn encode_residual_v2(
         zero_gap,
     );
     encode_bit_tracked(
-        enc,
-        probs,
-        counts,
-        layout,
-        sign_slot,
-        sign_bit,
-        scale,
-        ch_bits.as_deref_mut(),
+        enc, probs, counts, layout, sign_slot, sign_bit, scale, ch_bits,
     )?;
     Ok(())
 }
@@ -1102,7 +1197,9 @@ fn decode_residual_v2(
 ) -> Result<i32, Gpsl0Error> {
     if cfg.bin_mode == BinMode::ZigzagTree4 {
         let base = mag_base;
-        if !force_nonzero && dec.decode_bit(probs, counts, zero_idx, layout.slot_kinds[zero_idx])? == 0 {
+        if !force_nonzero
+            && dec.decode_bit(probs, counts, zero_idx, layout.slot_kinds[zero_idx])? == 0
+        {
             return Ok(0);
         }
         let mut m = 0usize;
@@ -1138,8 +1235,7 @@ fn decode_residual_v2(
         return Ok(unzigzag(u));
     }
 
-    if !force_nonzero
-        && dec.decode_bit(probs, counts, zero_idx, layout.slot_kinds[zero_idx])? == 0
+    if !force_nonzero && dec.decode_bit(probs, counts, zero_idx, layout.slot_kinds[zero_idx])? == 0
     {
         return Ok(0);
     }
@@ -1235,9 +1331,17 @@ fn decode_residual_v2(
 }
 
 #[inline]
-fn select_dt_ctx(layout: &LayoutV2, _cfg: &V2Config, pred_dt: i32, e_dt_prev: i32) -> (usize, usize) {
+fn select_dt_ctx(
+    layout: &LayoutV2,
+    _cfg: &V2Config,
+    pred_dt: i32,
+    e_dt_prev: i32,
+) -> (usize, usize) {
     let dt_q = dt_bucket(pred_dt, 5) * 2 + usize::from(e_dt_prev != 0);
-    (layout.zero_dt_base + dt_q, layout.mag_dt_base + dt_q * layout.mag_slots)
+    (
+        layout.zero_dt_base + dt_q,
+        layout.mag_dt_base + dt_q * layout.mag_slots,
+    )
 }
 
 #[inline]
@@ -1393,8 +1497,8 @@ fn select_alt_ctx(
     } else {
         mag3(alt.e_prev)
     };
-    let mag_alt = layout.mag_alt_base
-        + (alt_m_bkt * 2 + usize::from(horiz_mag != 0)) * layout.mag_slots;
+    let mag_alt =
+        layout.mag_alt_base + (alt_m_bkt * 2 + usize::from(horiz_mag != 0)) * layout.mag_slots;
     (zero_alt, mag_alt)
 }
 
@@ -1431,6 +1535,9 @@ impl V2State {
     }
 }
 
+// The seed writes every stream of one block; the slices are its inputs, not a
+// coherent object, so a struct would only add indirection.
+#[allow(clippy::too_many_arguments)]
 fn write_seed_v2(
     out: &mut Vec<u8>,
     t: &[i32],
@@ -1446,10 +1553,26 @@ fn write_seed_v2(
     let lon0 = lon[start];
     let alt0 = alt[start];
     let has2 = count >= 2;
-    let dt0 = if has2 { t[start + 1].wrapping_sub(t0) } else { 0 };
-    let vlat0 = if has2 { lat[start + 1].wrapping_sub(lat0) } else { 0 };
-    let vlon0 = if has2 { lon[start + 1].wrapping_sub(lon0) } else { 0 };
-    let valt0 = if has2 { alt[start + 1].wrapping_sub(alt0) } else { 0 };
+    let dt0 = if has2 {
+        t[start + 1].wrapping_sub(t0)
+    } else {
+        0
+    };
+    let vlat0 = if has2 {
+        lat[start + 1].wrapping_sub(lat0)
+    } else {
+        0
+    };
+    let vlon0 = if has2 {
+        lon[start + 1].wrapping_sub(lon0)
+    } else {
+        0
+    };
+    let valt0 = if has2 {
+        alt[start + 1].wrapping_sub(alt0)
+    } else {
+        0
+    };
 
     if compact {
         out.extend_from_slice(&t0.to_le_bytes());
@@ -1494,7 +1617,11 @@ fn write_seed_v2(
 }
 
 #[cfg(feature = "decode")]
-fn read_seed_v2(payload: &[u8], count: usize, compact: bool) -> Result<(V2State, usize), Gpsl0Error> {
+fn read_seed_v2(
+    payload: &[u8],
+    count: usize,
+    compact: bool,
+) -> Result<(V2State, usize), Gpsl0Error> {
     let (t0, lat0, lon0, alt0, dt0, vlat0, vlon0, valt0, pos) = if compact {
         if payload.len() < 12 {
             return Err(Gpsl0Error::Truncated("truncated v2 seed".into()));
@@ -1561,7 +1688,7 @@ fn init_probs_v2(layout: &LayoutV2, cfg: &V2Config) -> Vec<u16> {
 
 #[inline]
 fn is_sync_block(b: usize, sync_blocks: u32) -> bool {
-    b == 0 || (sync_blocks > 0 && b % (sync_blocks as usize) == 0)
+    b == 0 || (sync_blocks > 0 && b.is_multiple_of(sync_blocks as usize))
 }
 
 pub fn encode_v2_with_config(
@@ -1575,7 +1702,7 @@ pub fn encode_v2_with_config(
 ) -> Result<Vec<u8>, Gpsl0Error> {
     let n = t.len();
     let block_points = opts.block_points.unwrap_or(cfg.block_points);
-    if block_points < 2 || block_points > (1 << 20) {
+    if !(2..=(1 << 20)).contains(&block_points) {
         return Err(Gpsl0Error::InvalidInput(format!(
             "bad block_points {block_points}"
         )));
@@ -1732,14 +1859,7 @@ pub fn encode_v2_with_config(
 
                 if !skip_coords {
                     let (zero_lat, mag_lat) = select_lat_ctx(
-                        &layout,
-                        cfg,
-                        pred_dt,
-                        dt_prev,
-                        &st.lat,
-                        &st.lon,
-                        vlat_prev,
-                        stationary,
+                        &layout, cfg, pred_dt, dt_prev, &st.lat, &st.lon, vlat_prev, stationary,
                         dchg,
                     );
                     let lat_bits = stats.as_deref_mut().map(|s| &mut s.lat_bits);
@@ -1766,14 +1886,7 @@ pub fn encode_v2_with_config(
                     )?;
 
                     let (zero_lon, mag_lon) = select_lon_ctx(
-                        &layout,
-                        cfg,
-                        pred_dt,
-                        dt_prev,
-                        &st.lon,
-                        vlon_prev,
-                        dchg,
-                        e_lat,
+                        &layout, cfg, pred_dt, dt_prev, &st.lon, vlon_prev, dchg, e_lat,
                     );
                     let lon_bits = stats.as_deref_mut().map(|s| &mut s.lon_bits);
                     encode_residual_v2(
@@ -1840,7 +1953,15 @@ pub fn encode_v2_with_config(
             st.e_dt_prev = e_dt;
             update_coord_axis(&mut st.lat, q.lat[i], e_lat, cfg.act_mode);
             update_coord_axis(&mut st.lon, q.lon[i], e_lon, cfg.act_mode);
-            update_alt_v2(&mut st.alt, q.alt[i], dt_prev, dt_cur, e_alt, cfg.alt_pred, cfg.act_mode);
+            update_alt_v2(
+                &mut st.alt,
+                q.alt[i],
+                dt_prev,
+                dt_cur,
+                e_alt,
+                cfg.alt_pred,
+                cfg.act_mode,
+            );
         }
         carried = Some(st);
 
@@ -1968,9 +2089,8 @@ fn decode_one_block_v2(
         let mut all_zero4 = false;
         if cfg.joint_zero == JointZeroMode::AllZero4 {
             let dt_steady = usize::from(dt_prev == 1);
-            let az_slot = layout.all_zero_base
-                + (run_bucket5(st.zero_run) * 2 + stationary) * 2
-                + dt_steady;
+            let az_slot =
+                layout.all_zero_base + (run_bucket5(st.zero_run) * 2 + stationary) * 2 + dt_steady;
             if dec.decode_bit(probs, counts, az_slot, layout.slot_kinds[az_slot])? == 1 {
                 all_zero4 = true;
                 st.zero_run = st.zero_run.saturating_add(1);
@@ -2013,9 +2133,8 @@ fn decode_one_block_v2(
 
             let mut all_zero3 = false;
             if cfg.joint_zero == JointZeroMode::DtThenAllZero3 {
-                let az_slot = layout.all_zero_base
-                    + (run_bucket4(st.zero_run) * 2 + stationary) * 2
-                    + dchg;
+                let az_slot =
+                    layout.all_zero_base + (run_bucket4(st.zero_run) * 2 + stationary) * 2 + dchg;
                 if dec.decode_bit(probs, counts, az_slot, layout.slot_kinds[az_slot])? == 1 {
                     all_zero3 = true;
                     st.zero_run = st.zero_run.saturating_add(1);
@@ -2033,15 +2152,7 @@ fn decode_one_block_v2(
                 (e_dt, dt_cur, t_cur, 0, lat_cur, 0, lon_cur, 0, alt_cur)
             } else {
                 let (zero_lat, mag_lat) = select_lat_ctx(
-                    layout,
-                    cfg,
-                    pred_dt,
-                    dt_prev,
-                    &st.lat,
-                    &st.lon,
-                    vlat_prev,
-                    stationary,
-                    dchg,
+                    layout, cfg, pred_dt, dt_prev, &st.lat, &st.lon, vlat_prev, stationary, dchg,
                 );
                 let e_lat = decode_residual_v2(
                     &mut dec,
@@ -2066,14 +2177,7 @@ fn decode_one_block_v2(
                     + (e_lat as i64)) as i32;
 
                 let (zero_lon, mag_lon) = select_lon_ctx(
-                    layout,
-                    cfg,
-                    pred_dt,
-                    dt_prev,
-                    &st.lon,
-                    vlon_prev,
-                    dchg,
-                    e_lat,
+                    layout, cfg, pred_dt, dt_prev, &st.lon, vlon_prev, dchg, e_lat,
                 );
                 let e_lon = decode_residual_v2(
                     &mut dec,
@@ -2097,8 +2201,7 @@ fn decode_one_block_v2(
                 let lon_cur = (predict_coord_axis(&st.lon, dt_prev, dt_cur, cq, cfg.coord_pred)
                     + (e_lon as i64)) as i32;
 
-                let (zero_alt, mag_alt) =
-                    select_alt_ctx(layout, cfg, &st.alt, dchg, e_lat, e_lon);
+                let (zero_alt, mag_alt) = select_alt_ctx(layout, cfg, &st.alt, dchg, e_lat, e_lon);
                 let alt_force_nz = match cfg.joint_zero {
                     JointZeroMode::AllZero4 => e_dt == 0 && e_lat == 0 && e_lon == 0,
                     JointZeroMode::DtThenAllZero3 => e_lat == 0 && e_lon == 0,
@@ -2123,9 +2226,11 @@ fn decode_one_block_v2(
                     st.alt.zero_gap,
                     alt_force_nz,
                 )?;
-                let alt_cur =
-                    (predict_alt_v2(&st.alt, dt_prev, dt_cur, cfg.alt_pred) + (e_alt as i64)) as i32;
-                (e_dt, dt_cur, t_cur, e_lat, lat_cur, e_lon, lon_cur, e_alt, alt_cur)
+                let alt_cur = (predict_alt_v2(&st.alt, dt_prev, dt_cur, cfg.alt_pred)
+                    + (e_alt as i64)) as i32;
+                (
+                    e_dt, dt_cur, t_cur, e_lat, lat_cur, e_lon, lon_cur, e_alt, alt_cur,
+                )
             }
         };
 
@@ -2144,7 +2249,15 @@ fn decode_one_block_v2(
         st.e_dt_prev = e_dt;
         update_coord_axis(&mut st.lat, lat_cur, e_lat, cfg.act_mode);
         update_coord_axis(&mut st.lon, lon_cur, e_lon, cfg.act_mode);
-        update_alt_v2(&mut st.alt, alt_cur, dt_prev, dt_cur, e_alt, cfg.alt_pred, cfg.act_mode);
+        update_alt_v2(
+            &mut st.alt,
+            alt_cur,
+            dt_prev,
+            dt_cur,
+            e_alt,
+            cfg.alt_pred,
+            cfg.act_mode,
+        );
     }
 
     Ok(st)
@@ -2312,7 +2425,7 @@ pub fn encode_v2(
         QuantumSpec::Auto => (scan.coord_quantum(), true),
         QuantumSpec::Fixed(q) => (q, false),
     };
-    if coord_quantum < 1 || coord_quantum > 10_000_000 || 10_000_000 % coord_quantum != 0 {
+    if !(1..=10_000_000).contains(&coord_quantum) || 10_000_000 % coord_quantum != 0 {
         return Err(Gpsl0Error::InvalidInput(format!(
             "bad coord quantum {coord_quantum}"
         )));
@@ -2327,7 +2440,7 @@ pub fn encode_v2(
         )));
     }
     let block_points = opts.block_points.unwrap_or(32768);
-    if block_points < 2 || block_points > (1 << 20) {
+    if !(2..=(1 << 20)).contains(&block_points) {
         return Err(Gpsl0Error::InvalidInput(format!(
             "bad block_points {block_points}"
         )));
@@ -2552,8 +2665,11 @@ pub fn decode_v2_window(
 }
 
 /// Collect both full per-slot priors and compact generic role priors (~16 constants).
+/// One track as `(t, lat, lon, alt)` slices.
+type TrackSlices<'a> = (&'a [i32], &'a [i32], &'a [i32], &'a [i32]);
+
 pub fn collect_priors_v2(
-    tracks: &[(&[i32], &[i32], &[i32], &[i32])],
+    tracks: &[TrackSlices<'_>],
     opts: &EncodeOptions,
     cfg: &V2Config,
 ) -> Result<(Vec<u16>, Vec<u16>), Gpsl0Error> {
@@ -2740,14 +2856,7 @@ pub fn collect_priors_v2(
                 }
                 if !skip_coords {
                     let (zero_lat, mag_lat) = select_lat_ctx(
-                        &layout,
-                        cfg,
-                        pred_dt,
-                        dt_prev,
-                        &st.lat,
-                        &st.lon,
-                        vlat_prev,
-                        stationary,
+                        &layout, cfg, pred_dt, dt_prev, &st.lat, &st.lon, vlat_prev, stationary,
                         dchg,
                     );
                     count_res(
@@ -2770,14 +2879,7 @@ pub fn collect_priors_v2(
                         false,
                     );
                     let (zero_lon, mag_lon) = select_lon_ctx(
-                        &layout,
-                        cfg,
-                        pred_dt,
-                        dt_prev,
-                        &st.lon,
-                        vlon_prev,
-                        dchg,
-                        e_lat,
+                        &layout, cfg, pred_dt, dt_prev, &st.lon, vlon_prev, dchg, e_lat,
                     );
                     count_res(
                         &mut totals,
@@ -2837,7 +2939,15 @@ pub fn collect_priors_v2(
             st.e_dt_prev = e_dt;
             update_coord_axis(&mut st.lat, q.lat[i], e_lat, cfg.act_mode);
             update_coord_axis(&mut st.lon, q.lon[i], e_lon, cfg.act_mode);
-            update_alt_v2(&mut st.alt, q.alt[i], dt_prev, dt_cur, e_alt, cfg.alt_pred, cfg.act_mode);
+            update_alt_v2(
+                &mut st.alt,
+                q.alt[i],
+                dt_prev,
+                dt_cur,
+                e_alt,
+                cfg.alt_pred,
+                cfg.act_mode,
+            );
         }
     }
 

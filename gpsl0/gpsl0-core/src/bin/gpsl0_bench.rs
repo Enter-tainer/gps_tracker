@@ -79,11 +79,16 @@ fn load_dataset(repo_root: &Path) -> Vec<Track> {
 fn find_repo_root() -> PathBuf {
     let mut cur = std::env::current_dir().unwrap();
     loop {
-        if cur.join("frontend/scripts/lib/.cache/tracks-v1.bin").exists() {
+        if cur
+            .join("frontend/scripts/lib/.cache/tracks-v1.bin")
+            .exists()
+        {
             return cur;
         }
         if !cur.pop() {
-            panic!("could not locate repo root containing frontend/scripts/lib/.cache/tracks-v1.bin");
+            panic!(
+                "could not locate repo root containing frontend/scripts/lib/.cache/tracks-v1.bin"
+            );
         }
     }
 }
@@ -169,7 +174,10 @@ fn verify_v1_compat(repo_root: &Path, tracks: &[Track]) {
         ref_checked - ref_mismatches,
         ref_checked
     );
-    assert_eq!(ref_mismatches, 0, "v1 bytes did not match reference .gpsl0 files");
+    assert_eq!(
+        ref_mismatches, 0,
+        "v1 bytes did not match reference .gpsl0 files"
+    );
 
     // Also verify Tier-0 lossless (auto / 1) and Tier-1 (10 / 10)
     let mut t0_bytes = 0usize;
@@ -243,12 +251,22 @@ fn run_case(
 
     for tr in tracks {
         let t_enc = Instant::now();
-        let bytes = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, opts, cfg, Some(&mut stats)).unwrap();
+        let bytes = encode_v2_with_config(
+            &tr.t,
+            &tr.lat,
+            &tr.lon,
+            &tr.alt,
+            opts,
+            cfg,
+            Some(&mut stats),
+        )
+        .unwrap();
         enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
         total_bytes += bytes.len();
         total_pts += tr.t.len();
 
-        let is_q1 = infer_quantum(&tr.lat, 10_000_000) == 1 || infer_quantum(&tr.lon, 10_000_000) == 1;
+        let is_q1 =
+            infer_quantum(&tr.lat, 10_000_000) == 1 || infer_quantum(&tr.lon, 10_000_000) == 1;
         if is_q1 {
             q1_bytes += bytes.len();
             q1_pts += tr.t.len();
@@ -266,7 +284,8 @@ fn run_case(
             }
         }
 
-        let b0 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, cfg, None).unwrap();
+        let b0 =
+            encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, cfg, None).unwrap();
         t0_bytes += b0.len();
         if verify_roundtrip && cfg.compact_container {
             let d0 = decode_v2_with_config(&b0, cfg).unwrap();
@@ -345,28 +364,85 @@ fn run_ablate(tracks: &[Track]) {
         priors: None,
         v3_grid_ctx: false,
     };
-    run_case("0. 3a-winner (rc12,az3,msb4)", tracks, &opts, &base_3a, true);
+    run_case(
+        "0. 3a-winner (rc12,az3,msb4)",
+        tracks,
+        &opts,
+        &base_3a,
+        true,
+    );
 
     // 1. dt predictor + dchg mode
-    let c_med3 = V2Config { dt_pred: DtPredMode::Median3, dchg_mode: DchgMode::DtStepOrBase, ..base_3a.clone() };
+    let c_med3 = V2Config {
+        dt_pred: DtPredMode::Median3,
+        dchg_mode: DchgMode::DtStepOrBase,
+        ..base_3a.clone()
+    };
     run_case("1a. +dt=Median3 + dchg=step", tracks, &opts, &c_med3, true);
-    let c_sbase = V2Config { dt_pred: DtPredMode::SteadyBase, dchg_mode: DchgMode::DtStepOrBase, ..base_3a.clone() };
-    run_case("1b. +dt=SteadyBase + dchg=step", tracks, &opts, &c_sbase, true);
-    let c_sbase_e = V2Config { dt_pred: DtPredMode::SteadyBase, dchg_mode: DchgMode::EDtNz, ..base_3a.clone() };
-    run_case("1c. +dt=SteadyBase + dchg=e_dt", tracks, &opts, &c_sbase_e, true);
+    let c_sbase = V2Config {
+        dt_pred: DtPredMode::SteadyBase,
+        dchg_mode: DchgMode::DtStepOrBase,
+        ..base_3a.clone()
+    };
+    run_case(
+        "1b. +dt=SteadyBase + dchg=step",
+        tracks,
+        &opts,
+        &c_sbase,
+        true,
+    );
+    let c_sbase_e = V2Config {
+        dt_pred: DtPredMode::SteadyBase,
+        dchg_mode: DchgMode::EDtNz,
+        ..base_3a.clone()
+    };
+    run_case(
+        "1c. +dt=SteadyBase + dchg=e_dt",
+        tracks,
+        &opts,
+        &c_sbase_e,
+        true,
+    );
 
     // 2. Activity EWMA + last_nz_sign + zero_gap
-    let c_act4 = V2Config { act_mode: ActMode::MagEwma4, ..c_sbase.clone() };
+    let c_act4 = V2Config {
+        act_mode: ActMode::MagEwma4,
+        ..c_sbase.clone()
+    };
     run_case("2a. +act=MagEwma4", tracks, &opts, &c_act4, true);
-    let c_act8 = V2Config { act_mode: ActMode::MagEwma8, ..c_sbase.clone() };
+    let c_act8 = V2Config {
+        act_mode: ActMode::MagEwma8,
+        ..c_sbase.clone()
+    };
     run_case("2b. +act=MagEwma8", tracks, &opts, &c_act8, true);
-    let c_actb = V2Config { act_mode: ActMode::BothEwma4, ..c_sbase.clone() };
+    let c_actb = V2Config {
+        act_mode: ActMode::BothEwma4,
+        ..c_sbase.clone()
+    };
     run_case("2c. +act=BothEwma4", tracks, &opts, &c_actb, true);
 
-    let c_lnz = V2Config { sign_mode: SignMode::LastNzGap, ..c_act4.clone() };
-    run_case("2d. +sign=LastNzGap (on MagEwma4)", tracks, &opts, &c_lnz, true);
-    let c_lnz_noact = V2Config { sign_mode: SignMode::LastNzGap, ..c_sbase.clone() };
-    run_case("2e. +sign=LastNzGap (no Ewma)", tracks, &opts, &c_lnz_noact, true);
+    let c_lnz = V2Config {
+        sign_mode: SignMode::LastNzGap,
+        ..c_act4.clone()
+    };
+    run_case(
+        "2d. +sign=LastNzGap (on MagEwma4)",
+        tracks,
+        &opts,
+        &c_lnz,
+        true,
+    );
+    let c_lnz_noact = V2Config {
+        sign_mode: SignMode::LastNzGap,
+        ..c_sbase.clone()
+    };
+    run_case(
+        "2e. +sign=LastNzGap (no Ewma)",
+        tracks,
+        &opts,
+        &c_lnz_noact,
+        true,
+    );
 
     // 3. Per-role speeds + dedicated m1 + bypass_from + tree3/tree4 + prob_bits
     for &(label, pbits, sz, fz, ms) in &[
@@ -379,52 +455,104 @@ fn run_ablate(tracks: &[Track]) {
         ("3g. rc14 sz=7 fz=4 ms=4", 14, 7, 4, 4),
     ] {
         let cfg = V2Config {
-            rc: RcV2Params { prob_bits: pbits, slow_zero_shift: sz, fast_zero_shift: fz, mag_shift: ms, ..c_lnz.rc },
+            rc: RcV2Params {
+                prob_bits: pbits,
+                slow_zero_shift: sz,
+                fast_zero_shift: fz,
+                mag_shift: ms,
+                ..c_lnz.rc
+            },
             ..c_lnz.clone()
         };
         run_case(label, tracks, &opts, &cfg, true);
     }
 
-    let c_m1 = V2Config { dedicated_m1: true, ..c_lnz.clone() };
+    let c_m1 = V2Config {
+        dedicated_m1: true,
+        ..c_lnz.clone()
+    };
     run_case("3h. +dedicated_m1", tracks, &opts, &c_m1, true);
     for bf in [4usize, 5, 6] {
-        let cfg = V2Config { bypass_from: Some(bf), ..c_m1.clone() };
+        let cfg = V2Config {
+            bypass_from: Some(bf),
+            ..c_m1.clone()
+        };
         run_case(&format!("3i. +bypass_from={bf}"), tracks, &opts, &cfg, true);
     }
-    let c_t3 = V2Config { bin_mode: BinMode::SignMagMsbTree3, bypass_from: Some(5), ..c_m1.clone() };
+    let c_t3 = V2Config {
+        bin_mode: BinMode::SignMagMsbTree3,
+        bypass_from: Some(5),
+        ..c_m1.clone()
+    };
     run_case("3j. +MsbTree3 + bypass=5", tracks, &opts, &c_t3, true);
 
     // 4. Predictors: Q1SpikeDamped + Alt AlphaBeta + Sparse D1
     println!("--- Step 3b Predictors ---");
-    let best_rc = RcV2Params { prob_bits: 12, slow_zero_shift: 7, fast_zero_shift: 5, mag_shift: 5, ..c_m1.rc };
-    let pred_base = V2Config { rc: best_rc, coord_pred: CoordPredV2::Q1SpikeDamped, ..c_m1.clone() };
-    run_case("4a. coord=Q1SpikeDamped alt=D1", tracks, &opts, &pred_base, true);
+    let best_rc = RcV2Params {
+        prob_bits: 12,
+        slow_zero_shift: 7,
+        fast_zero_shift: 5,
+        mag_shift: 5,
+        ..c_m1.rc
+    };
+    let pred_base = V2Config {
+        rc: best_rc,
+        coord_pred: CoordPredV2::Q1SpikeDamped,
+        ..c_m1.clone()
+    };
+    run_case(
+        "4a. coord=Q1SpikeDamped alt=D1",
+        tracks,
+        &opts,
+        &pred_base,
+        true,
+    );
     for &(label, a, b) in &[
         ("4b. alt=AB(205,52)", 205, 52),
         ("4c. alt=AB(218,64)", 218, 64),
         ("4d. alt=AB(224,70)", 224, 70),
         ("4e. alt=AB(230,77)", 230, 77),
     ] {
-        let cfg = V2Config { alt_pred: AltPredV2::AlphaBeta(a, b), ..pred_base.clone() };
+        let cfg = V2Config {
+            alt_pred: AltPredV2::AlphaBeta(a, b),
+            ..pred_base.clone()
+        };
         run_case(label, tracks, &opts, &cfg, true);
     }
-    let c_lms_alt = V2Config { alt_pred: AltPredV2::OnlineLms2, ..pred_base.clone() };
+    let c_lms_alt = V2Config {
+        alt_pred: AltPredV2::OnlineLms2,
+        ..pred_base.clone()
+    };
     run_case("4f. alt=OnlineLms2", tracks, &opts, &c_lms_alt, true);
 
-    let win_cfg = V2Config { alt_pred: AltPredV2::AlphaBeta(218, 64), ..pred_base.clone() };
+    let win_cfg = V2Config {
+        alt_pred: AltPredV2::AlphaBeta(218, 64),
+        ..pred_base.clone()
+    };
     // Sparse/small track D1 vs Q1SpikeDamped selection check
     {
-        let cfg_d1 = V2Config { coord_pred: CoordPredV2::D1, ..win_cfg.clone() };
+        let cfg_d1 = V2Config {
+            coord_pred: CoordPredV2::D1,
+            ..win_cfg.clone()
+        };
         let mut base_sum = 0usize;
         let mut heur_sum = 0usize;
         let mut oracle_sum = 0usize;
         let mut heur_picked = 0usize;
         for tr in tracks {
-            let b_tn = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &win_cfg, None).unwrap();
-            let b_d1 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_d1, None).unwrap();
+            let b_tn =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &win_cfg, None)
+                    .unwrap();
+            let b_d1 =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_d1, None)
+                    .unwrap();
             base_sum += b_tn.len();
             oracle_sum += b_tn.len().min(b_d1.len());
-            let dur = if tr.t.len() >= 2 { (tr.t[tr.t.len() - 1] - tr.t[0]).max(0) as usize } else { 0 };
+            let dur = if tr.t.len() >= 2 {
+                (tr.t[tr.t.len() - 1] - tr.t[0]).max(0) as usize
+            } else {
+                0
+            };
             let sparse_or_small = tr.t.len() <= 4096 || dur >= tr.t.len() * 3;
             if sparse_or_small && b_d1.len() < b_tn.len() {
                 heur_sum += b_d1.len();
@@ -444,7 +572,10 @@ fn run_ablate(tracks: &[Track]) {
     let mut no_p_t0 = 0usize;
     let mut role_p_t0 = 0usize;
     let mut full_p_t0 = 0usize;
-    let opts_t0 = EncodeOptions { alt_quantum: QuantumSpec::Fixed(1), ..opts.clone() };
+    let opts_t0 = EncodeOptions {
+        alt_quantum: QuantumSpec::Fixed(1),
+        ..opts.clone()
+    };
     for fold in 0..5usize {
         let mut train_refs = Vec::new();
         let mut test_tracks = Vec::new();
@@ -452,23 +583,45 @@ fn run_ablate(tracks: &[Track]) {
             if idx % 5 == fold {
                 test_tracks.push(tr);
             } else {
-                train_refs.push((tr.t.as_slice(), tr.lat.as_slice(), tr.lon.as_slice(), tr.alt.as_slice()));
+                train_refs.push((
+                    tr.t.as_slice(),
+                    tr.lat.as_slice(),
+                    tr.lon.as_slice(),
+                    tr.alt.as_slice(),
+                ));
             }
         }
         let (full_priors, role_priors) = collect_priors_v2(&train_refs, &opts, &win_cfg).unwrap();
-        let cfg_role = V2Config { priors: Some(role_priors), ..win_cfg.clone() };
-        let cfg_full = V2Config { priors: Some(full_priors), ..win_cfg.clone() };
+        let cfg_role = V2Config {
+            priors: Some(role_priors),
+            ..win_cfg.clone()
+        };
+        let cfg_full = V2Config {
+            priors: Some(full_priors),
+            ..win_cfg.clone()
+        };
         for tr in test_tracks {
-            let bn = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &win_cfg, None).unwrap();
-            let br = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_role, None).unwrap();
-            let bf = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_full, None).unwrap();
+            let bn = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &win_cfg, None)
+                .unwrap();
+            let br =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_role, None)
+                    .unwrap();
+            let bf =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_full, None)
+                    .unwrap();
             no_p += bn.len();
             role_p += br.len();
             full_p += bf.len();
 
-            let bn0 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &win_cfg, None).unwrap();
-            let br0 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &cfg_role, None).unwrap();
-            let bf0 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &cfg_full, None).unwrap();
+            let bn0 =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &win_cfg, None)
+                    .unwrap();
+            let br0 =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &cfg_role, None)
+                    .unwrap();
+            let bf0 =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &cfg_full, None)
+                    .unwrap();
             no_p_t0 += bn0.len();
             role_p_t0 += br0.len();
             full_p_t0 += bf0.len();
@@ -490,7 +643,15 @@ fn run_ablate_final_check(tracks: &[Track]) {
         coord_mode: Some(CoordMode::TnClamped),
     };
     let c_base = V2Config {
-        rc: RcV2Params { prob_bits: 12, exact_bound: true, min_prob: 4, dual_speed: true, slow_zero_shift: 7, fast_zero_shift: 5, mag_shift: 5 },
+        rc: RcV2Params {
+            prob_bits: 12,
+            exact_bound: true,
+            min_prob: 4,
+            dual_speed: true,
+            slow_zero_shift: 7,
+            fast_zero_shift: 5,
+            mag_shift: 5,
+        },
         bin_mode: BinMode::SignMagMsbTree4,
         dedicated_m1: true,
         bypass_from: None,
@@ -511,22 +672,74 @@ fn run_ablate_final_check(tracks: &[Track]) {
         v3_grid_ctx: false,
     };
     println!("=== Combined Step 3b Winner Check ===");
-    run_case("W1. sz=7 dchg=step m1=true bp=32k", tracks, &opts, &c_base, true);
-    let c_sz6 = V2Config { rc: RcV2Params { slow_zero_shift: 6, ..c_base.rc }, ..c_base.clone() };
-    run_case("W2. sz=6 dchg=step m1=true bp=32k", tracks, &opts, &c_sz6, true);
-    let c_edt = V2Config { dchg_mode: DchgMode::EDtNz, ..c_base.clone() };
-    run_case("W3. sz=7 dchg=e_dt m1=true bp=32k", tracks, &opts, &c_edt, true);
-    let c_bp64 = V2Config { block_points: 65536, ..c_base.clone() };
-    run_case("W4. sz=7 dchg=step m1=true bp=64k", tracks, &opts, &c_bp64, true);
-    let c_alt_lms = V2Config { alt_pred: AltPredV2::OnlineLms2, ..c_bp64.clone() };
+    run_case(
+        "W1. sz=7 dchg=step m1=true bp=32k",
+        tracks,
+        &opts,
+        &c_base,
+        true,
+    );
+    let c_sz6 = V2Config {
+        rc: RcV2Params {
+            slow_zero_shift: 6,
+            ..c_base.rc
+        },
+        ..c_base.clone()
+    };
+    run_case(
+        "W2. sz=6 dchg=step m1=true bp=32k",
+        tracks,
+        &opts,
+        &c_sz6,
+        true,
+    );
+    let c_edt = V2Config {
+        dchg_mode: DchgMode::EDtNz,
+        ..c_base.clone()
+    };
+    run_case(
+        "W3. sz=7 dchg=e_dt m1=true bp=32k",
+        tracks,
+        &opts,
+        &c_edt,
+        true,
+    );
+    let c_bp64 = V2Config {
+        block_points: 65536,
+        ..c_base.clone()
+    };
+    run_case(
+        "W4. sz=7 dchg=step m1=true bp=64k",
+        tracks,
+        &opts,
+        &c_bp64,
+        true,
+    );
+    let c_alt_lms = V2Config {
+        alt_pred: AltPredV2::OnlineLms2,
+        ..c_bp64.clone()
+    };
     run_case("W5. W4 + alt=OnlineLms2", tracks, &opts, &c_alt_lms, true);
-    let c_alt_ab = V2Config { alt_pred: AltPredV2::AlphaBeta(230, 77), ..c_bp64.clone() };
+    let c_alt_ab = V2Config {
+        alt_pred: AltPredV2::AlphaBeta(230, 77),
+        ..c_bp64.clone()
+    };
     run_case("W6. W4 + alt=AB(230,77)", tracks, &opts, &c_alt_ab, true);
 
     // W4 + sparse/small D1 selector + auto alt (D1 if aq>=5 else OnlineLms2)
-    let cfg_d1 = V2Config { coord_pred: CoordPredV2::D1, ..c_bp64.clone() };
-    let cfg_d1_t0 = V2Config { coord_pred: CoordPredV2::D1, alt_pred: AltPredV2::OnlineLms2, ..c_bp64.clone() };
-    let opts_t0 = EncodeOptions { alt_quantum: QuantumSpec::Fixed(1), ..opts.clone() };
+    let cfg_d1 = V2Config {
+        coord_pred: CoordPredV2::D1,
+        ..c_bp64.clone()
+    };
+    let cfg_d1_t0 = V2Config {
+        coord_pred: CoordPredV2::D1,
+        alt_pred: AltPredV2::OnlineLms2,
+        ..c_bp64.clone()
+    };
+    let opts_t0 = EncodeOptions {
+        alt_quantum: QuantumSpec::Fixed(1),
+        ..opts.clone()
+    };
     let mut def_sum = 0usize;
     let mut t0_sum = 0usize;
     let mut q1_sum = 0usize;
@@ -535,24 +748,48 @@ fn run_ablate_final_check(tracks: &[Track]) {
     let mut d1_cnt = 0usize;
     for tr in tracks {
         pts += tr.t.len();
-        let dur = if tr.t.len() >= 2 { (tr.t[tr.t.len() - 1] - tr.t[0]).max(0) as usize } else { 0 };
+        let dur = if tr.t.len() >= 2 {
+            (tr.t[tr.t.len() - 1] - tr.t[0]).max(0) as usize
+        } else {
+            0
+        };
         let try_d1 = tr.t.len() <= 4096 || dur >= tr.t.len() * 3;
-        let b_tn = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &c_bp64, None).unwrap();
+        let b_tn =
+            encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &c_bp64, None).unwrap();
         let best_def = if try_d1 {
-            let b_d1 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_d1, None).unwrap();
-            if b_d1.len() < b_tn.len() { d1_cnt += 1; b_d1 } else { b_tn }
-        } else { b_tn };
+            let b_d1 =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts, &cfg_d1, None)
+                    .unwrap();
+            if b_d1.len() < b_tn.len() {
+                d1_cnt += 1;
+                b_d1
+            } else {
+                b_tn
+            }
+        } else {
+            b_tn
+        };
         def_sum += best_def.len();
         if infer_quantum(&tr.lat, 10_000_000) == 1 || infer_quantum(&tr.lon, 10_000_000) == 1 {
             q1_sum += best_def.len();
             q1_pts += tr.t.len();
         }
 
-        let b0_tn = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &c_alt_lms, None).unwrap();
+        let b0_tn =
+            encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &c_alt_lms, None)
+                .unwrap();
         let best_t0 = if try_d1 {
-            let b0_d1 = encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &cfg_d1_t0, None).unwrap();
-            if b0_d1.len() < b0_tn.len() { b0_d1 } else { b0_tn }
-        } else { b0_tn };
+            let b0_d1 =
+                encode_v2_with_config(&tr.t, &tr.lat, &tr.lon, &tr.alt, &opts_t0, &cfg_d1_t0, None)
+                    .unwrap();
+            if b0_d1.len() < b0_tn.len() {
+                b0_d1
+            } else {
+                b0_tn
+            }
+        } else {
+            b0_tn
+        };
         t0_sum += best_t0.len();
     }
     println!(
@@ -593,7 +830,11 @@ fn verify_v3(tracks: &[Track]) {
         dec_time += t1.elapsed();
 
         assert_eq!(dec.meta.version, 2);
-        assert_eq!(dec.meta.model_id, MODEL_ID_V3, "model_id mismatch on {}", tr.id);
+        assert_eq!(
+            dec.meta.model_id, MODEL_ID_V3,
+            "model_id mismatch on {}",
+            tr.id
+        );
         assert_eq!(dec.t, tr.t, "m22 t mismatch on {}", tr.id);
         assert_eq!(dec.lat, tr.lat, "m22 lat mismatch on {}", tr.id);
         assert_eq!(dec.lon, tr.lon, "m22 lon mismatch on {}", tr.id);
@@ -741,31 +982,36 @@ fn run_report_stats(tracks: &[Track]) {
             } else {
                 0
             };
-            let (chosen, chosen_stats, is_d1) = if n >= 3 && (n <= 4096 || dur >= n.saturating_mul(3)) {
-                let mut s_d1 = ChannelBitStats::default();
-                let b_d1 = encode_v2_with_config(
-                    &tr.t,
-                    &tr.lat,
-                    &tr.lon,
-                    &tr.alt,
-                    &tier_opts,
-                    &cfg_base(CoordPredV2::D1),
-                    Some(&mut s_d1),
-                )
-                .unwrap();
-                if b_d1.len() < b_tn.len() {
-                    (b_d1, s_d1, true)
+            let (chosen, chosen_stats, is_d1) =
+                if n >= 3 && (n <= 4096 || dur >= n.saturating_mul(3)) {
+                    let mut s_d1 = ChannelBitStats::default();
+                    let b_d1 = encode_v2_with_config(
+                        &tr.t,
+                        &tr.lat,
+                        &tr.lon,
+                        &tr.alt,
+                        &tier_opts,
+                        &cfg_base(CoordPredV2::D1),
+                        Some(&mut s_d1),
+                    )
+                    .unwrap();
+                    if b_d1.len() < b_tn.len() {
+                        (b_d1, s_d1, true)
+                    } else {
+                        (b_tn, s_tn, false)
+                    }
                 } else {
                     (b_tn, s_tn, false)
-                }
-            } else {
-                (b_tn, s_tn, false)
-            };
+                };
             if is_d1 {
                 d1_picked += 1;
             }
             let canonical = encode(&tr.t, &tr.lat, &tr.lon, &tr.alt, &tier_opts).unwrap();
-            assert_eq!(chosen, canonical, "stats path differed from encode on {} (m{model_id})", tr.id);
+            assert_eq!(
+                chosen, canonical,
+                "stats path differed from encode on {} (m{model_id})",
+                tr.id
+            );
             total_bytes += chosen.len();
             sum.total_bits += chosen_stats.total_bits;
             sum.all_zero_bits += chosen_stats.all_zero_bits;
@@ -803,11 +1049,18 @@ fn run_report_stats(tracks: &[Track]) {
         },
     );
 
-    let vt = [1700000000, 1700000001, 1700000002, 1700000003, 1700000004, 1700000006];
-    let vlat = [311196800, 311196900, 311197000, 311197000, 311197100, 311197300];
-    let vlon = [1214730000, 1214730100, 1214730200, 1214730200, 1214730300, 1214730500];
+    let vt = [
+        1700000000, 1700000001, 1700000002, 1700000003, 1700000004, 1700000006,
+    ];
+    let vlat = [
+        311196800, 311196900, 311197000, 311197000, 311197100, 311197300,
+    ];
+    let vlon = [
+        1214730000, 1214730100, 1214730200, 1214730200, 1214730300, 1214730500,
+    ];
     let valt = [150, 150, 150, 150, 160, 170];
-    for (tag, mid) in [("vector6_m22", MODEL_ID_V3)] {
+    {
+        let (tag, mid) = ("vector6_m22", MODEL_ID_V3);
         let vec_bytes = encode(
             &vt,
             &vlat,

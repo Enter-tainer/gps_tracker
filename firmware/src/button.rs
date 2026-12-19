@@ -3,12 +3,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(feature = "board-v1")]
 use cortex_m::peripheral::SCB;
 use embassy_executor::task;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
 use embassy_nrf::gpio::Input;
 use embassy_time::{Instant, Timer};
 
 use crate::ble;
-use crate::display::{send_command, DisplayCommand};
+use crate::display::{DisplayCommand, send_command};
 use crate::gnss;
 use crate::storage::{self, ListDirOutcome};
 #[cfg(feature = "board-v1")]
@@ -187,12 +187,7 @@ async fn list_sd_root() {
                 size,
             } => {
                 let name_str = core::str::from_utf8(&name[..name_len]).unwrap_or("?");
-                defmt::info!(
-                    "SD entry: {=str} dir={} size={}",
-                    name_str,
-                    is_dir,
-                    size
-                );
+                defmt::info!("SD entry: {=str} dir={} size={}", name_str, is_dir, size);
             }
             ListDirOutcome::Done => {
                 defmt::info!("SD list done");

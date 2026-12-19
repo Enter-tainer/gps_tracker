@@ -2,16 +2,16 @@ pub mod core;
 
 pub use self::core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
 
+use embassy_nrf::Peri;
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::peripherals;
-use embassy_nrf::Peri;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Instant, Timer};
 
 use crate::board::BOARD_CAPS;
 #[cfg(feature = "board-v2")]
-use crate::board::{audit_v2_sleep_pins, V2AuditPins};
+use crate::board::{V2AuditPins, audit_v2_sleep_pins};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailError {

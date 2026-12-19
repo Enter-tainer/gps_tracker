@@ -80,13 +80,13 @@ pub mod bits {
 
     // CTRL6
     pub const CTRL6_BW_FILT_ODR_20: u8 = 0xC0; // ODR/20 filter bandwidth
-    pub const CTRL6_FDS: u8 = 0x08;            // High-pass filter path (strips 1g DC gravity for Wake-Up)
-    pub const CTRL6_LOW_NOISE: u8 = 0x04;      // Low-noise enable (DS11811 Table 38)
+    pub const CTRL6_FDS: u8 = 0x08; // High-pass filter path (strips 1g DC gravity for Wake-Up)
+    pub const CTRL6_LOW_NOISE: u8 = 0x04; // Low-noise enable (DS11811 Table 38)
 
     // CTRL7 (0x3F, DS11811 Table 57)
     pub const CTRL7_INTERRUPTS_ENABLE: u8 = 0x20;
-    pub const CTRL7_USR_OFF_ON_WU: u8 = 0x08;  // Subtract X/Y/Z_OFS_USR on Wake-Up data path (no HPF)
-    pub const CTRL7_USR_OFF_W: u8 = 0x04;      // 1 = 15.625 mg/LSB coarse offset (±2g range)
+    pub const CTRL7_USR_OFF_ON_WU: u8 = 0x08; // Subtract X/Y/Z_OFS_USR on Wake-Up data path (no HPF)
+    pub const CTRL7_USR_OFF_W: u8 = 0x04; // 1 = 15.625 mg/LSB coarse offset (±2g range)
 
     // ALL_INT_SRC (0x3B) bits
     pub const SRC_SLEEP_CHANGE: u8 = 0x20;
@@ -167,11 +167,8 @@ impl<I2C: I2c> Lis2dw12<I2C> {
 
         // Wake-up + Double-tap (keep SLEEP_ON=0 so ODR stays 400 Hz for double-tap & LIR=1 remains valid)
         // WAKE_UP_THS: DOUBLE_TAP=1, WK_THS=3 (~94 mg)
-        self.write_reg(
-            reg::WAKE_UP_THS,
-            bits::WAKE_UP_SINGLE_DOUBLE_TAP | 3,
-        )
-        .await?;
+        self.write_reg(reg::WAKE_UP_THS, bits::WAKE_UP_SINGLE_DOUBLE_TAP | 3)
+            .await?;
         // WAKE_UP_DUR: FF_DUR5=0, WAKE_DUR=0, STATIONARY=0, SLEEP_DUR=0
         self.write_reg(reg::WAKE_UP_DUR, 0x00).await?;
         // TAP_THS_X/Y/Z: threshold 8 (500 mg @ ±2g), all 3 axes enabled in TAP_THS_Z
@@ -186,11 +183,8 @@ impl<I2C: I2c> Lis2dw12<I2C> {
         // Route Double-Tap + Free-fall to INT1 in active mode (do NOT route INT1_WU while
         // CTRL6.FDS=0 LPF is active for raw 1g XYZ polling, otherwise 1g gravity fires INT1_WU
         // continuously at 400 Hz; active motion is tracked by 20 Hz MotionFilter polling).
-        self.write_reg(
-            reg::CTRL4_INT1_PAD_CTRL,
-            bits::INT1_FF | bits::INT1_TAP,
-        )
-        .await?;
+        self.write_reg(reg::CTRL4_INT1_PAD_CTRL, bits::INT1_FF | bits::INT1_TAP)
+            .await?;
         self.write_reg(reg::CTRL5_INT2_PAD_CTRL, 0x00).await?;
         // Clear any sleep-mode user gravity offsets before restoring active interrupts
         self.write_reg(reg::X_OFS_USR, 0x00).await?;
@@ -295,7 +289,8 @@ impl<I2C: I2c> Lis2dw12<I2C> {
     #[allow(dead_code)]
     pub async fn configure_sleep_interrupts(&mut self) -> Result<bool, I2C::Error> {
         let baseline = self.read_accel_g().await.ok();
-        self.configure_sleep_interrupts_with_baseline(baseline).await
+        self.configure_sleep_interrupts_with_baseline(baseline)
+            .await
     }
 
     /// Clear post-settling interrupt latches and route `Wake-up + Free-fall` to `INT1`.

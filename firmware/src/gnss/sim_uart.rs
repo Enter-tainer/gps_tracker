@@ -127,4 +127,3 @@ impl SimUart {
 pub fn log_selected() {
     defmt::info!("GNSS UART: simulator build uses the polled legacy UART path");
 }
-

@@ -79,6 +79,12 @@ pub struct CasicParser {
     new_data: bool,
 }
 
+impl Default for CasicParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CasicParser {
     pub fn new() -> Self {
         Self {
@@ -251,10 +257,9 @@ impl CasicParser {
     }
 
     fn calculate_checksum(&self) -> u32 {
-        let mut checksum =
-            ((self.current.msg_id as u32) << 24)
-                + ((self.current.class_id as u32) << 16)
-                + (self.current.payload_length as u32);
+        let mut checksum = ((self.current.msg_id as u32) << 24)
+            + ((self.current.class_id as u32) << 16)
+            + (self.current.payload_length as u32);
 
         // CASIC protocol guarantees payload_length is always a multiple of 4 bytes.
         let words = (self.current.payload_length as usize) / 4;

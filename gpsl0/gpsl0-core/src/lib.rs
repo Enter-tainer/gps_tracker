@@ -23,9 +23,9 @@ use crate::container::peek_version;
 use crate::container::Gpsl0BlockEntry;
 #[cfg(feature = "alloc")]
 use crate::error::Gpsl0Error;
-pub use crate::pred::{gcd_u64, AltMode, CoordMode};
 #[cfg(feature = "alloc")]
 use crate::pred::round_div_half_up_pos;
+pub use crate::pred::{gcd_u64, AltMode, CoordMode};
 
 pub const DEFAULT_VERSION: u16 = 2;
 pub const MODEL_ID_V3: u32 = crate::stream::V3_MODEL_ID;
@@ -177,7 +177,7 @@ pub(crate) fn quantize_points(
         }
         QuantumSpec::Fixed(q) => (false, q),
     };
-    if coord_quantum < 1 || coord_quantum > 10_000_000 || 10_000_000 % coord_quantum != 0 {
+    if !(1..=10_000_000).contains(&coord_quantum) || 10_000_000 % coord_quantum != 0 {
         return Err(Gpsl0Error::InvalidInput(format!(
             "bad coord quantum {coord_quantum}"
         )));
@@ -342,7 +342,8 @@ mod tests {
             let thresh = ((0.2 + 0.05 * (ctx as f64)) * (0x7FFF_FFFF as f64)) as u32;
             let bit = if seed < thresh { 0 } else { 1 };
             bits.push(bit);
-            enc.encode_bit(&mut probs_e, ctx * 4 + (i & 3), bit).unwrap();
+            enc.encode_bit(&mut probs_e, ctx * 4 + (i & 3), bit)
+                .unwrap();
         }
         for i in 0..10_000 {
             enc.encode_direct((i & 1) as u8);
@@ -379,7 +380,8 @@ mod tests {
                 1 => SlotKind::FastZero,
                 _ => SlotKind::MagSign,
             };
-            enc2.encode_bit(&mut probs2_e, &mut cnt2_e, i & 63, bit, kind).unwrap();
+            enc2.encode_bit(&mut probs2_e, &mut cnt2_e, i & 63, bit, kind)
+                .unwrap();
         }
         let coded2 = enc2.finish();
         let mut dec2 = RangeDecoderV2::new(&coded2, params).unwrap();
@@ -391,7 +393,9 @@ mod tests {
                 1 => SlotKind::FastZero,
                 _ => SlotKind::MagSign,
             };
-            let got = dec2.decode_bit(&mut probs2_d, &mut cnt2_d, i & 63, kind).unwrap();
+            let got = dec2
+                .decode_bit(&mut probs2_d, &mut cnt2_d, i & 63, kind)
+                .unwrap();
             assert_eq!(got, expected);
         }
     }
@@ -472,9 +476,7 @@ mod tests {
             .map(|i| 311196800 + (i as i32) * 100 + ((i * i) as i32 % 5) * 100)
             .collect();
         let lon: Vec<i32> = (0..n).map(|i| 1214730000 - (i as i32) * 200).collect();
-        let alt: Vec<i32> = (0..n)
-            .map(|i| 150 + ((i as i32 % 7) - 3) * 10)
-            .collect();
+        let alt: Vec<i32> = (0..n).map(|i| 150 + ((i as i32 % 7) - 3) * 10).collect();
 
         for model_id in 1..=10 {
             for &coord_mode in &[CoordMode::Tn, CoordMode::Naive, CoordMode::TnClamped] {
@@ -536,9 +538,7 @@ mod tests {
                 }
             })
             .collect();
-        let alt: Vec<i32> = (0..n)
-            .map(|i| 200 + ((i as i32 % 11) - 5))
-            .collect();
+        let alt: Vec<i32> = (0..n).map(|i| 200 + ((i as i32 % 11) - 5)).collect();
 
         for &coord_mode in &[
             None,
@@ -630,9 +630,9 @@ mod tests {
 
     #[test]
     fn test_streaming_v3_parity_and_footprint() {
-        use alloc::boxed::Box;
         use crate::container::{write_v2_header_and_index, ByteSink, Gpsl0BlockEntry, SliceSink};
         use crate::stream::{QuantumScanner, StreamV3Options, StreamingEncoderV3};
+        use alloc::boxed::Box;
 
         let enc_size = core::mem::size_of::<StreamingEncoderV3>();
         #[cfg(feature = "std")]
@@ -714,7 +714,10 @@ mod tests {
             CoordMode::TnClamped,
             AltMode::D1,
         );
-        assert_eq!(b0, encode(&[], &[], &[], &[], &EncodeOptions::default()).unwrap());
+        assert_eq!(
+            b0,
+            encode(&[], &[], &[], &[], &EncodeOptions::default()).unwrap()
+        );
 
         // 1-point and 2-point tracks
         for k in [1usize, 2usize] {
@@ -781,19 +784,21 @@ mod tests {
             .collect();
         let alt: Vec<i32> = (0..n).map(|i| 200 + ((i as i32 % 11) - 5)).collect();
 
-        for (lat_case, lon_case, expected_q) in [
-            (&lat_q50, &lon_q50, 50u32),
-            (&lat_q1, &lon_q1, 1u32),
-        ] {
+        for (lat_case, lon_case, expected_q) in
+            [(&lat_q50, &lon_q50, 50u32), (&lat_q1, &lon_q1, 1u32)]
+        {
             let mut scan = QuantumScanner::new();
             for i in 0..n {
                 scan.push_point(t[i], lat_case[i], lon_case[i], alt[i]);
             }
             assert_eq!(scan.coord_quantum(), expected_q);
 
-            for &coord_mode in
-                &[CoordMode::Tn, CoordMode::Naive, CoordMode::TnClamped, CoordMode::D1]
-            {
+            for &coord_mode in &[
+                CoordMode::Tn,
+                CoordMode::Naive,
+                CoordMode::TnClamped,
+                CoordMode::D1,
+            ] {
                 for &alt_mode in &[AltMode::D1, AltMode::Damped] {
                     for &sync_blocks in &[0u32, 1u32, 2u32] {
                         let s = encode_via_fixed_buffers(
@@ -981,7 +986,10 @@ mod tests {
             tampered[27] = bad_id as u8;
             let hc = crate::container::crc32(&tampered[..28]);
             tampered[28..32].copy_from_slice(&hc.to_le_bytes());
-            assert_eq!(decode(&tampered).unwrap_err(), Gpsl0Error::UnsupportedModel(bad_id));
+            assert_eq!(
+                decode(&tampered).unwrap_err(),
+                Gpsl0Error::UnsupportedModel(bad_id)
+            );
         }
     }
 }

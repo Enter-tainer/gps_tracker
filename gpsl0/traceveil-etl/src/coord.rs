@@ -10,7 +10,7 @@ const KRASOVSKY_EE: f64 = 0.006_693_421_622_965_943;
 
 #[inline]
 pub fn out_of_china(lat: f64, lon: f64) -> bool {
-    lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271
+    !(72.004..=137.8347).contains(&lon) || !(0.8293..=55.8271).contains(&lat)
 }
 
 fn transform_lat(x: f64, y: f64) -> f64 {

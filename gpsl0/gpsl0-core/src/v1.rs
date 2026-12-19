@@ -283,10 +283,26 @@ fn make_seed(
         lat0: lat[start],
         lon0: lon[start],
         alt0: alt[start],
-        dt0: if has_two { t[start + 1].wrapping_sub(t[start]) } else { 0 },
-        vlat0: if has_two { lat[start + 1].wrapping_sub(lat[start]) } else { 0 },
-        vlon0: if has_two { lon[start + 1].wrapping_sub(lon[start]) } else { 0 },
-        valt0: if has_two { alt[start + 1].wrapping_sub(alt[start]) } else { 0 },
+        dt0: if has_two {
+            t[start + 1].wrapping_sub(t[start])
+        } else {
+            0
+        },
+        vlat0: if has_two {
+            lat[start + 1].wrapping_sub(lat[start])
+        } else {
+            0
+        },
+        vlon0: if has_two {
+            lon[start + 1].wrapping_sub(lon[start])
+        } else {
+            0
+        },
+        valt0: if has_two {
+            alt[start + 1].wrapping_sub(alt[start])
+        } else {
+            0
+        },
     }
 }
 
@@ -366,7 +382,8 @@ fn encode_residual_v1(
     for k in 0..m {
         let bit = ((u >> k) & 1) as u8;
         if k < tree_bits {
-            let node = layout.tree_base + ((1usize << k) - 1) + ((u as usize) & ((1usize << k) - 1));
+            let node =
+                layout.tree_base + ((1usize << k) - 1) + ((u as usize) & ((1usize << k) - 1));
             enc.encode_bit(probs, base + node, bit)?;
         } else {
             enc.encode_bit(probs, base + layout.flat_base + (k - tree_bits), bit)?;
@@ -419,7 +436,7 @@ fn decode_residual_v1(
 
 #[inline]
 fn is_sync_block(b: usize, sync_blocks: u32) -> bool {
-    b == 0 || (sync_blocks > 0 && b % (sync_blocks as usize) == 0)
+    b == 0 || (sync_blocks > 0 && b.is_multiple_of(sync_blocks as usize))
 }
 
 #[cfg(feature = "decode")]
@@ -460,7 +477,7 @@ pub fn encode_v1(
     let layout = get_v1_layout(model_id)?;
 
     let block_points = opts.block_points.unwrap_or(16384);
-    if block_points < 2 || block_points > (1 << 20) {
+    if !(2..=(1 << 20)).contains(&block_points) {
         return Err(Gpsl0Error::InvalidInput(format!(
             "bad block_points {block_points}"
         )));
@@ -476,7 +493,11 @@ pub fn encode_v1(
 
     let q = quantize_points(t, lat, lon, alt, opts)?;
 
-    let n_blocks = if n == 0 { 0 } else { n.div_ceil(block_points as usize) };
+    let n_blocks = if n == 0 {
+        0
+    } else {
+        n.div_ceil(block_points as usize)
+    };
     let mut sync_blocks = opts.sync_blocks;
     if sync_blocks > 0 && n_blocks > 0 && (sync_blocks as usize) > n_blocks {
         sync_blocks = n_blocks as u32;
@@ -561,8 +582,7 @@ pub fn encode_v1(
             };
             encode_residual_v1(&mut enc, &mut probs, &layout, ctx_lon, e_lon)?;
 
-            let e_alt =
-                ((q.alt[i] as i64) - predict_alt_v1(alt_prev2, alt_prev, alt_mode)) as i32;
+            let e_alt = ((q.alt[i] as i64) - predict_alt_v1(alt_prev2, alt_prev, alt_mode)) as i32;
             let ctx_alt =
                 layout.alt_ctx0 + spd * layout.n_alt_q + q1(st.e_alt_prev, layout.spec.alt_levels);
             encode_residual_v1(&mut enc, &mut probs, &layout, ctx_alt, e_alt)?;
@@ -732,27 +752,24 @@ fn decode_one_block_v1(
                 * layout.coord_dt_changed
             + dchg;
         let e_lat = decode_residual_v1(&mut dec, probs, layout, ctx_lat)?;
-        let lat_cur =
-            (predict_coord_v1(lat_prev2, lat_prev, dt_prev, dt_cur, coord_mode) + (e_lat as i64))
-                as i32;
+        let lat_cur = (predict_coord_v1(lat_prev2, lat_prev, dt_prev, dt_cur, coord_mode)
+            + (e_lat as i64)) as i32;
 
-        let lon_ctx_base = (spd * layout.n_q1 + q1(st.e_lon_prev, layout.spec.q_levels))
-            * layout.coord_dt_changed;
+        let lon_ctx_base =
+            (spd * layout.n_q1 + q1(st.e_lon_prev, layout.spec.q_levels)) * layout.coord_dt_changed;
         let ctx_lon = if layout.spec.lon_uses_lat_residual {
             layout.lon_ctx0 + lon_ctx_base * layout.n_q1 + q1(e_lat, layout.spec.q_levels)
         } else {
             layout.lon_ctx0 + lon_ctx_base + dchg
         };
         let e_lon = decode_residual_v1(&mut dec, probs, layout, ctx_lon)?;
-        let lon_cur =
-            (predict_coord_v1(lon_prev2, lon_prev, dt_prev, dt_cur, coord_mode) + (e_lon as i64))
-                as i32;
+        let lon_cur = (predict_coord_v1(lon_prev2, lon_prev, dt_prev, dt_cur, coord_mode)
+            + (e_lon as i64)) as i32;
 
         let ctx_alt =
             layout.alt_ctx0 + spd * layout.n_alt_q + q1(st.e_alt_prev, layout.spec.alt_levels);
         let e_alt = decode_residual_v1(&mut dec, probs, layout, ctx_alt)?;
-        let alt_cur =
-            (predict_alt_v1(alt_prev2, alt_prev, alt_mode) + (e_alt as i64)) as i32;
+        let alt_cur = (predict_alt_v1(alt_prev2, alt_prev, alt_mode) + (e_alt as i64)) as i32;
 
         out_t[out_offset + j] = t_cur;
         out_lat[out_offset + j] = lat_cur;

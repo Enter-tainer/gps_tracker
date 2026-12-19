@@ -29,7 +29,12 @@ pub fn points_from_soa(t: &[i32], lat: &[i32], lon: &[i32], alt: &[i32]) -> Vec<
     pts
 }
 
-pub fn compute_summary_json(t: &[i32], lat: &[i32], lon: &[i32], alt: &[i32]) -> Result<Vec<u8>, String> {
+pub fn compute_summary_json(
+    t: &[i32],
+    lat: &[i32],
+    lon: &[i32],
+    alt: &[i32],
+) -> Result<Vec<u8>, String> {
     let pts = points_from_soa(t, lat, lon, alt);
     let summary = compute_track_summary(&pts);
     serde_json::to_vec(&summary).map_err(|e| e.to_string())

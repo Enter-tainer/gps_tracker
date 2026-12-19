@@ -8,7 +8,8 @@ use embassy_time::Duration;
 use trouble_host::prelude::*;
 
 pub const DEVICE_NAME: &str = "MGT GPS Tracker";
-pub const NUS_SERVICE_UUID_BYTES: [u8; 16] = 0x6e400001_b5a3_f393_e0a9_e50e24dcca9e_u128.to_le_bytes();
+pub const NUS_SERVICE_UUID_BYTES: [u8; 16] =
+    0x6e400001_b5a3_f393_e0a9_e50e24dcca9e_u128.to_le_bytes();
 pub const MAX_GATT_PAYLOAD: usize = 244;
 
 #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]

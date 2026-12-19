@@ -47,6 +47,9 @@ pub enum AgnssQueueError {
 }
 
 #[derive(Clone, Copy)]
+// no_heap: AgnssMessage is a fixed-size buffer (a whole EPO message), and the
+// firmware cannot allocate a Box to shrink the enum.
+#[allow(clippy::large_enum_variant)]
 pub enum AgnssOutcome {
     Send(AgnssMessage),
     Complete,
@@ -59,6 +62,12 @@ pub struct AgnssCore {
     current_index: usize,
     message_timer_start: Option<u64>,
     total_timer_start: Option<u64>,
+}
+
+impl Default for AgnssCore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AgnssCore {

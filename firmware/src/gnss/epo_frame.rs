@@ -183,7 +183,7 @@ pub fn encode_end_frame(sys: EpoConstellation, out: &mut [u8]) -> Option<usize> 
 
 pub fn encode_data_frame(records_bytes: &[u8], out: &mut [u8]) -> Option<usize> {
     if records_bytes.is_empty()
-        || records_bytes.len() % EPO_RECORD_BYTES != 0
+        || !records_bytes.len().is_multiple_of(EPO_RECORD_BYTES)
         || records_bytes.len() > MAX_RECORDS_PER_DATA_FRAME * EPO_RECORD_BYTES
     {
         return None;
@@ -256,6 +256,12 @@ pub struct BinaryAckParser {
     payload: [u8; 16],
     payload_len: u8,
     xor: u8,
+}
+
+impl Default for BinaryAckParser {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BinaryAckParser {
@@ -408,8 +414,7 @@ impl EpoRunFramer {
             return;
         }
         let payload_len = self.batch_count * EPO_RECORD_BYTES;
-        if let Some(frame_len) =
-            encode_data_frame(&self.batch[..payload_len], &mut self.frame_buf)
+        if let Some(frame_len) = encode_data_frame(&self.batch[..payload_len], &mut self.frame_buf)
         {
             emit(&self.frame_buf[..frame_len]);
             self.frames_emitted = self.frames_emitted.saturating_add(1);
@@ -726,7 +731,9 @@ pub fn aggregate_pair470_validity(statuses: &[Option<Pair470Status>; 4]) -> (u32
 
     for (idx, st_opt) in statuses.iter().enumerate() {
         let Some(st) = st_opt else { continue };
-        let Some((s, e)) = pair470_validity_utc(st) else { continue };
+        let Some((s, e)) = pair470_validity_utc(st) else {
+            continue;
+        };
         if s < min_start {
             min_start = s;
         }
@@ -751,7 +758,7 @@ pub const fn flash_epo_sectors_for(sets: u16, svs_per_set: u16, has_header: bool
     }
     let recs = (sets as u32) * (svs_per_set as u32) + if has_header { 1 } else { 0 };
     let bytes = recs * (EPO_RECORD_BYTES as u32);
-    ((bytes + 4095) / 4096) as u16
+    bytes.div_ceil(4096) as u16
 }
 
 /// Compute per-constellation Flash EPO set caps that satisfy both per-constellation retention

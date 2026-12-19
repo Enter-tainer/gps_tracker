@@ -6,17 +6,17 @@ pub mod v1;
 pub mod v2;
 
 #[allow(unused_imports)]
-pub use caps::{BoardCaps, BoardRevision, LfclkMode, BOARD_CAPS, V1_CAPS, V2_CAPS};
+pub use caps::{BOARD_CAPS, BoardCaps, BoardRevision, LfclkMode, V1_CAPS, V2_CAPS};
 
 #[cfg(feature = "board-v1")]
 pub use v1::Board;
 #[cfg(feature = "board-v2")]
 pub use v2::{AonFlashPeripherals, AonImuPeripherals, Board, SwGpsPeripherals, SwOledPeripherals};
 
+use embassy_nrf::Peri;
 use embassy_nrf::gpio::{Flex, OutputDrive, Pin};
 #[cfg(feature = "board-v2")]
 use embassy_nrf::gpio::{Port, Pull};
-use embassy_nrf::Peri;
 #[cfg(feature = "board-v2")]
 use nrf_pac::gpio::vals::{Dir, Drive, Input as PacInput, Pull as PacPull, Sense};
 
@@ -243,7 +243,12 @@ fn i2c_bus_clear_pins<'d, SDA: Pin, SCL: Pin>(
     delay_us(); // Wait for nRF52840 2-cycle GPIO input synchronizer + pull-up settle
 
     if sda.is_low() || scl.is_low() {
-        defmt::warn!("{} bus not idle (sda_low={}, scl_low={}), running 9-clock bus clear", bus_label, sda.is_low(), scl.is_low());
+        defmt::warn!(
+            "{} bus not idle (sda_low={}, scl_low={}), running 9-clock bus clear",
+            bus_label,
+            sda.is_low(),
+            scl.is_low()
+        );
         for _ in 0..9 {
             scl.set_low();
             scl.set_as_output(OutputDrive::Standard);
@@ -265,7 +270,10 @@ fn i2c_bus_clear_pins<'d, SDA: Pin, SCL: Pin>(
     }
     let bus_idle = sda.is_high() && scl.is_high();
     if !bus_idle {
-        defmt::warn!("{} bus remains low (unpopulated or missing pull-ups); skipping TWIM", bus_label);
+        defmt::warn!(
+            "{} bus remains low (unpopulated or missing pull-ups); skipping TWIM",
+            bus_label
+        );
     }
     bus_idle
     // `Flex::drop` calls `set_as_disconnected()` -> Hi-Z on both SDA and SCL.
@@ -310,7 +318,9 @@ pub fn audit_v2_sleep_pins(pins: &V2AuditPins) -> bool {
         all_ok = false;
     }
     if all_ok {
-        defmt::info!("PIN_CNF audit OK: 6 cross-rail pins Hi-Z, UARTE0/TWIM1 disabled, 3.3V_SW Output LOW");
+        defmt::info!(
+            "PIN_CNF audit OK: 6 cross-rail pins Hi-Z, UARTE0/TWIM1 disabled, 3.3V_SW Output LOW"
+        );
     }
     all_ok
 }
