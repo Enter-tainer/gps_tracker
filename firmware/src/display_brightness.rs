@@ -30,9 +30,10 @@ pub const SKY_VISIBLE_MIN_TRACKED: u8 = 4;
 
 /// User-selectable OLED brightness mode (wire & storage encoding).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BrightnessMode {
     /// Automatic day/night + outdoor/indoor selection.
+    #[default]
     Auto = 0,
     /// Fixed low brightness (`Brightness::DIM`).
     Dim = 1,
@@ -40,12 +41,6 @@ pub enum BrightnessMode {
     Normal = 2,
     /// Fixed maximum brightness (`Brightness::BRIGHTEST`).
     Bright = 3,
-}
-
-impl Default for BrightnessMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl BrightnessMode {
@@ -90,7 +85,7 @@ pub struct AutoBrightnessContext {
 
 #[inline]
 const fn is_leap_year(year: u16) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 #[inline]
@@ -149,16 +144,13 @@ fn spencer_eqtime_and_decl(year: u16, doy_frac: f64) -> (f64, f64) {
 
     // Equation of time (minutes)
     let eqtime = 229.18
-        * (0.000075
-            + 0.001868 * libm::cos(gamma)
+        * (0.000075 + 0.001868 * libm::cos(gamma)
             - 0.032077 * libm::sin(gamma)
             - 0.014615 * libm::cos(2.0 * gamma)
             - 0.040849 * libm::sin(2.0 * gamma));
 
     // Solar declination angle (radians)
-    let decl = 0.006918
-        - 0.399912 * libm::cos(gamma)
-        + 0.070257 * libm::sin(gamma)
+    let decl = 0.006918 - 0.399912 * libm::cos(gamma) + 0.070257 * libm::sin(gamma)
         - 0.006758 * libm::cos(2.0 * gamma)
         + 0.000907 * libm::sin(2.0 * gamma)
         - 0.002697 * libm::cos(3.0 * gamma)
@@ -316,7 +308,8 @@ pub fn solar_noon_local_min(
     let doy = day_of_year(local_year, local_month, local_day) as f64;
     let approx_local_noon = wrap_day_minutes(720.0 - 4.0 * lon_deg + tz_offset_min as f64);
     let approx_utc_noon = approx_local_noon - tz_offset_min as f64;
-    let (eqtime, _) = spencer_eqtime_and_decl(local_year, doy + (approx_utc_noon / 60.0 - 12.0) / 24.0);
+    let (eqtime, _) =
+        spencer_eqtime_and_decl(local_year, doy + (approx_utc_noon / 60.0 - 12.0) / 24.0);
     wrap_day_minutes(720.0 - 4.0 * lon_deg - eqtime + tz_offset_min as f64)
 }
 
@@ -325,6 +318,9 @@ pub fn solar_noon_local_min(
 ///
 /// Uses a 2-pass NOAA/Spencer refinement (~1 minute accuracy worldwide). Returns `None`
 /// if the sun never reaches `target_elev_deg` on that day (polar day / polar night).
+// Dates and solar terms stay as separate scalars: they mirror the NOAA formulas
+// one argument per term, and a struct would obscure the correspondence.
+#[allow(clippy::too_many_arguments)]
 pub fn solar_crossing_local_min(
     local_year: u16,
     local_month: u8,
@@ -366,13 +362,16 @@ pub fn solar_crossing_local_min(
     }
     let ha1_deg = libm::acos(cos_h1) * (180.0 / PI);
     let noon_local1 = wrap_day_minutes(720.0 - 4.0 * lon_deg - eq1 + tz);
-    let event_local1 = noon_local1 + if is_morning { -4.0 * ha1_deg } else { 4.0 * ha1_deg };
+    let event_local1 = noon_local1
+        + if is_morning {
+            -4.0 * ha1_deg
+        } else {
+            4.0 * ha1_deg
+        };
 
     // Pass 2: refine equation of time & declination at the estimated crossing instant
-    let (eq2, decl2) = spencer_eqtime_and_decl(
-        local_year,
-        doy + ((event_local1 - tz) / 60.0 - 12.0) / 24.0,
-    );
+    let (eq2, decl2) =
+        spencer_eqtime_and_decl(local_year, doy + ((event_local1 - tz) / 60.0 - 12.0) / 24.0);
     let denom2 = cos_lat * libm::cos(decl2);
     if libm::fabs(denom2) < 1e-9 {
         return None;
@@ -383,7 +382,12 @@ pub fn solar_crossing_local_min(
     }
     let ha2_deg = libm::acos(cos_h2) * (180.0 / PI);
     let noon_local2 = wrap_day_minutes(720.0 - 4.0 * lon_deg - eq2 + tz);
-    let event_local2 = noon_local2 + if is_morning { -4.0 * ha2_deg } else { 4.0 * ha2_deg };
+    let event_local2 = noon_local2
+        + if is_morning {
+            -4.0 * ha2_deg
+        } else {
+            4.0 * ha2_deg
+        };
 
     let rounded = libm::round(event_local2) as i32;
     Some(rounded.rem_euclid(1440) as u16)
@@ -450,6 +454,7 @@ fn compute_half_day_events(
 /// - Before local solar noon -> today's morning (`AM`: dawn, sunrise, morning blue/golden)
 /// - Solar noon through evening twilight (+15 min grace) -> today's evening (`PM`: golden, sunset, blue, dusk)
 /// - Late night after evening twilight -> tomorrow's morning (`AM+`)
+#[allow(clippy::too_many_arguments)]
 pub fn compute_solar_panel(
     utc_year: u16,
     utc_month: u8,
@@ -468,8 +473,9 @@ pub fn compute_solar_panel(
         return None;
     }
 
-    let elevation_deg =
-        solar_elevation_deg(utc_year, utc_month, utc_day, utc_hour, utc_minute, lat_deg, lon_deg);
+    let elevation_deg = solar_elevation_deg(
+        utc_year, utc_month, utc_day, utc_hour, utc_minute, lat_deg, lon_deg,
+    );
     let phase = SolarPhase::from_elevation(elevation_deg);
 
     // Convert UTC date/time + tz_offset_min into local calendar date + minute of day
@@ -485,8 +491,8 @@ pub fn compute_solar_panel(
         (utc_year, utc_month, utc_day, raw_local_min as u16)
     };
 
-    let noon_min = solar_noon_local_min(local_year, local_month, local_day, tz_offset_min, lon_deg)
-        as u16;
+    let noon_min =
+        solar_noon_local_min(local_year, local_month, local_day, tz_offset_min, lon_deg) as u16;
 
     let (window, ev) = if now_local_min < noon_min {
         (
@@ -571,19 +577,17 @@ pub fn compute_effective_brightness(
         BrightnessMode::Auto => {
             if let (Some((year, month, day, hour, minute)), Some((lat, lon))) =
                 (ctx.utc_date_time, ctx.coords)
+                && lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
             {
-                if lat.is_finite()
-                    && lon.is_finite()
-                    && (-90.0..=90.0).contains(&lat)
-                    && (-180.0..=180.0).contains(&lon)
-                {
-                    let elev = solar_elevation_deg(year, month, day, hour, minute, lat, lon);
-                    return if elev < 0.0 {
-                        EffectiveBrightness::Dim
-                    } else {
-                        EffectiveBrightness::Normal
-                    };
-                }
+                let elev = solar_elevation_deg(year, month, day, hour, minute, lat, lon);
+                return if elev < 0.0 {
+                    EffectiveBrightness::Dim
+                } else {
+                    EffectiveBrightness::Normal
+                };
             }
 
             if let Some((hour, minute)) = ctx.local_time_fallback {

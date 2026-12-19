@@ -1,0 +1,9 @@
+# One rustfmt config for every Rust crate in the repo: rustfmt walks up from
+# each source file, so firmware/, gpsl0/, tools/ and bench/ all inherit this.
+# CI enforces it with `cargo fmt --check`.
+#
+# Keep this to stable options only: rustfmt silently ignores nightly-only
+# options on the stable toolchain CI uses, which would make local and CI
+# formatting disagree.
+max_width = 100
+hard_tabs = false

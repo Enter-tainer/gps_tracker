@@ -9,24 +9,23 @@ pub mod sd_fat;
 
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
-pub use sd_fat::{
-    append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
-    enter_usb_mode, exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file,
-    open_file_compressed, read_display_brightness, read_file, read_findmy_keys,
-    read_findmy_sk_cache, read_track_profile, reset_transfer_state, set_gps_time,
-    trigger_compaction, with_usb_card, write_display_brightness, write_findmy_keys,
-    write_findmy_sk_cache, write_track_profile, ListDirOutcome, FINDMY_KEY_SIZE,
-    FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
-};
+pub(crate) use sd_fat::SdSpiDevice;
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
-pub(crate) use sd_fat::SdSpiDevice;
+pub use sd_fat::{
+    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, ListDirOutcome, MAX_PATH_LENGTH, append_gpx_point,
+    close_file, compaction_task, delete_file, delete_findmy_sk_cache, enter_usb_mode,
+    exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file, open_file_compressed,
+    read_display_brightness, read_file, read_findmy_keys, read_findmy_sk_cache, read_track_profile,
+    reset_transfer_state, set_gps_time, trigger_compaction, with_usb_card,
+    write_display_brightness, write_findmy_keys, write_findmy_sk_cache, write_track_profile,
+};
 
 #[cfg(feature = "board-v2")]
 mod v2_nor {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicU32, Ordering};
-    use embassy_futures::select::{select, Either};
+    use embassy_futures::select::{Either, select};
     use embassy_futures::yield_now;
     use embassy_nrf::gpio::{Level, Output, OutputDrive};
     use embassy_nrf::spim::{self, Frequency, MODE_0};
@@ -38,21 +37,21 @@ mod v2_nor {
     use static_cell::ConstStaticCell;
 
     use super::gpsl0_compact::{
-        compact_gpz_file, compact_gpz_snapshot, required_free_bytes_for_snapshot,
-        should_compact_on_demand, CompactFs, COMP_DL_TMP, ON_DEMAND_MIN_GPZ_BYTES,
+        COMP_DL_TMP, CompactFs, ON_DEMAND_MIN_GPZ_BYTES, compact_gpz_file, compact_gpz_snapshot,
+        required_free_bytes_for_snapshot, should_compact_on_demand,
     };
     use super::gpz::{
-        format_track_cpath, unix_to_date, GpsDataEncoder, GpxPointInternal, ENCODER_BUFFER_SIZE,
-        FULL_BLOCK_INTERVAL,
+        ENCODER_BUFFER_SIZE, FULL_BLOCK_INTERVAL, GpsDataEncoder, GpxPointInternal,
+        format_track_cpath, unix_to_date,
     };
     use super::lfs_store::LfsWorkspace;
     use super::nor_w25q128::{
-        NorError, NorFlashBus, CMD_BLOCK_ERASE_64K, CMD_DEEP_POWER_DOWN, CMD_JEDEC_ID,
-        CMD_PAGE_PROGRAM, CMD_READ_DATA, CMD_READ_SR1, CMD_RELEASE_POWER_DOWN,
-        CMD_SECTOR_ERASE_4K, CMD_WRITE_ENABLE,
+        CMD_BLOCK_ERASE_64K, CMD_DEEP_POWER_DOWN, CMD_JEDEC_ID, CMD_PAGE_PROGRAM, CMD_READ_DATA,
+        CMD_READ_SR1, CMD_RELEASE_POWER_DOWN, CMD_SECTOR_ERASE_4K, CMD_WRITE_ENABLE, NorError,
+        NorFlashBus,
     };
-    use crate::board::{self, AonFlashPeripherals};
     use crate::Irqs;
+    use crate::board::{self, AonFlashPeripherals};
 
     pub const MAX_PATH_LENGTH: usize = 64;
     pub const FINDMY_KEY_SIZE: usize = 68;
@@ -469,7 +468,10 @@ mod v2_nor {
                 true
             }
             Some(Err(e)) => {
-                defmt::warn!("W25Q128 LittleFS flush error: {:?}", defmt::Debug2Format(&e));
+                defmt::warn!(
+                    "W25Q128 LittleFS flush error: {:?}",
+                    defmt::Debug2Format(&e)
+                );
                 false
             }
             None => false,
@@ -721,10 +723,9 @@ mod v2_nor {
                 if let Some((y, m, d)) = ymd_opt {
                     let mut sib_cpath = [0u8; MAX_PATH_LENGTH + 4];
                     let sib_len = format_track_cpath(y, m, d, b"gpsl0", &mut sib_cpath);
-                    if let Some(sz) = with_lfs(rt, |lfs, bus| {
-                        lfs.file_size(bus, &sib_cpath[..sib_len + 1])
-                    })
-                    .flatten()
+                    if let Some(sz) =
+                        with_lfs(rt, |lfs, bus| lfs.file_size(bus, &sib_cpath[..sib_len + 1]))
+                            .flatten()
                     {
                         rt.open_cpath[..sib_len + 1].copy_from_slice(&sib_cpath[..sib_len + 1]);
                         rt.open_cpath_len = sib_len;
@@ -973,9 +974,7 @@ mod v2_nor {
         });
 
         let removed = matches!(
-            with_lfs(rt, |lfs, bus| {
-                lfs.remove_path(bus, &cpath[..clen + 1])
-            }),
+            with_lfs(rt, |lfs, bus| { lfs.remove_path(bus, &cpath[..clen + 1]) }),
             Some(Ok(()))
         );
         if removed {
@@ -1005,7 +1004,9 @@ mod v2_nor {
             return None;
         }
         let mut buf = [0u8; FINDMY_KEY_SIZE];
-        match with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, FINDMY_KEY_PATH, 0, &mut buf)) {
+        match with_lfs(rt, |lfs, bus| {
+            lfs.read_file_chunk(bus, FINDMY_KEY_PATH, 0, &mut buf)
+        }) {
             Some(Ok(n)) if n == FINDMY_KEY_SIZE => Some(buf),
             _ => None,
         }
@@ -1036,9 +1037,7 @@ mod v2_nor {
             return false;
         }
         matches!(
-            with_lfs(rt, |lfs, bus| {
-                lfs.remove_path(bus, FINDMY_SKC_PATH)
-            }),
+            with_lfs(rt, |lfs, bus| { lfs.remove_path(bus, FINDMY_SKC_PATH) }),
             Some(Ok(()))
         )
     }
@@ -1050,7 +1049,9 @@ mod v2_nor {
             return None;
         }
         let mut buf = [0u8; FINDMY_SK_CACHE_SIZE];
-        match with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, FINDMY_SKC_PATH, 0, &mut buf)) {
+        match with_lfs(rt, |lfs, bus| {
+            lfs.read_file_chunk(bus, FINDMY_SKC_PATH, 0, &mut buf)
+        }) {
             Some(Ok(n)) if n == FINDMY_SK_CACHE_SIZE => Some(buf),
             _ => None,
         }
@@ -1214,7 +1215,9 @@ mod v2_nor {
         if !rt.present {
             return Err(());
         }
-        match with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, EPO_BIN_PATH, offset, out)) {
+        match with_lfs(rt, |lfs, bus| {
+            lfs.read_file_chunk(bus, EPO_BIN_PATH, offset, out)
+        }) {
             Some(Ok(n)) => Ok(n),
             _ => Err(()),
         }
@@ -1258,8 +1261,10 @@ mod v2_nor {
             {
                 return Err(NorError::Aborted);
             }
-            with_lfs(rt, |lfs, bus| lfs.read_file_chunk(bus, path_cstr, offset, out))
-                .ok_or(NorError::BusError)?
+            with_lfs(rt, |lfs, bus| {
+                lfs.read_file_chunk(bus, path_cstr, offset, out)
+            })
+            .ok_or(NorError::BusError)?
         }
 
         async fn with_append_session<R>(
@@ -1284,11 +1289,7 @@ mod v2_nor {
             Ok(f(&mut flush))
         }
 
-        async fn write_new_bytes(
-            &mut self,
-            path_cstr: &[u8],
-            data: &[u8],
-        ) -> Result<(), NorError> {
+        async fn write_new_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut().ok_or(NorError::BusError)?;
             if (self.on_demand && rt.on_demand_aborted)
@@ -1303,8 +1304,7 @@ mod v2_nor {
         async fn remove(&mut self, path_cstr: &[u8]) -> Result<(), NorError> {
             let mut guard = NOR_RT.lock().await;
             let rt = guard.as_mut().ok_or(NorError::BusError)?;
-            with_lfs(rt, |lfs, bus| lfs.remove_path(bus, path_cstr))
-                .ok_or(NorError::BusError)?
+            with_lfs(rt, |lfs, bus| lfs.remove_path(bus, path_cstr)).ok_or(NorError::BusError)?
         }
 
         async fn file_size(&mut self, path_cstr: &[u8]) -> Option<u32> {
@@ -1329,9 +1329,8 @@ mod v2_nor {
             if !rt.present {
                 return Err(NorError::BusError);
             }
-            let aborted = rt.compacting_aborted
-                || rt.open_ymd == Some(ymd)
-                || rt.pending_ymd == Some(ymd);
+            let aborted =
+                rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending_ymd == Some(ymd);
             with_lfs(rt, |mut lfs, bus| {
                 if aborted {
                     let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
@@ -1409,9 +1408,8 @@ mod v2_nor {
             if !rt.present {
                 return Err(NorError::BusError);
             }
-            let aborted = rt.compacting_aborted
-                || rt.open_ymd == Some(ymd)
-                || rt.pending_ymd == Some(ymd);
+            let aborted =
+                rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending_ymd == Some(ymd);
             with_lfs(rt, |lfs, bus| {
                 if aborted {
                     return Err(NorError::Aborted);
@@ -1624,11 +1622,12 @@ mod v2_nor {
 #[cfg(feature = "board-v2")]
 #[allow(unused_imports)]
 pub use v2_nor::{
-    append_gpx_point, close_file, compaction_task, delete_file, delete_findmy_sk_cache,
-    epo_abort_write, epo_append_chunk, epo_begin_write, epo_commit_write, epo_file_size,
-    epo_read_chunk, epo_remove_staged, flush_sd_cache, init_nor_flash, list_dir_next, open_file,
+    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, ListDirOutcome, MAX_PATH_LENGTH, append_gpx_point,
+    close_file, compaction_task, delete_file, delete_findmy_sk_cache, epo_abort_write,
+    epo_append_chunk, epo_begin_write, epo_commit_write, epo_file_size, epo_read_chunk,
+    epo_remove_staged, flush_sd_cache, init_nor_flash, list_dir_next, open_file,
     open_file_compressed, read_display_brightness, read_file, read_findmy_keys,
     read_findmy_sk_cache, read_track_profile, reset_transfer_state, set_gps_time,
     trigger_compaction, write_display_brightness, write_findmy_keys, write_findmy_sk_cache,
-    write_track_profile, ListDirOutcome, FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, MAX_PATH_LENGTH,
+    write_track_profile,
 };

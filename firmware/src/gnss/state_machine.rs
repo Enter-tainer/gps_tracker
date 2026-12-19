@@ -27,7 +27,9 @@ pub enum SleepReason {
 pub enum SmAction {
     None,
     /// Power on GPS / acquire `3.3V_SW` + wake UART.
-    PowerOnGps { warm_restart: bool },
+    PowerOnGps {
+        warm_restart: bool,
+    },
     /// Run sleep protocol (`$PAIR650,0` / drop UART / release `3.3V_SW` / enter IMU sleep).
     PowerOffGps {
         reason: SleepReason,
@@ -328,7 +330,13 @@ impl SmCore {
         avg_speed_kmh: f32,
         gsv_saw_sky: bool,
     ) -> SmAction {
-        self.tick_1s_ex(has_valid_fix, avg_speed_kmh, gsv_saw_sky, gsv_saw_sky, false)
+        self.tick_1s_ex(
+            has_valid_fix,
+            avg_speed_kmh,
+            gsv_saw_sky,
+            gsv_saw_sky,
+            false,
+        )
     }
 
     /// Advance 1 second, optionally guarding against sleep transitions during active AGNSS upload.
@@ -361,7 +369,12 @@ impl SmCore {
         // Stillness tracking (ignored while keep_alive_s > 0, agnss_active,
         // or moving in a smooth vehicle with a valid fix > 5 km/h)
         let vehicle_moving = has_valid_fix && avg_speed_kmh > STILLNESS_VEHICLE_SPEED_KMH;
-        if !self.moving && !vehicle_moving && self.keep_alive_s == 0 && !agnss_active && !self.tap_awake {
+        if !self.moving
+            && !vehicle_moving
+            && self.keep_alive_s == 0
+            && !agnss_active
+            && !self.tap_awake
+        {
             self.stillness_elapsed_s = self.stillness_elapsed_s.saturating_add(1);
         } else {
             self.stillness_elapsed_s = 0;

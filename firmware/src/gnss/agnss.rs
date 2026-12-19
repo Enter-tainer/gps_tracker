@@ -86,9 +86,7 @@ mod casic_agnss {
         AgnssCore, AgnssMessage, AgnssOutcome, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE,
         T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
     };
-    use super::{
-        AgnssInfoSnapshot, AGNSS_PROTOCOL_CASIC, AGNSS_STATE_IDLE, AGNSS_STATE_INJECTING,
-    };
+    use super::{AGNSS_PROTOCOL_CASIC, AGNSS_STATE_IDLE, AGNSS_STATE_INJECTING, AgnssInfoSnapshot};
 
     struct AgnssState {
         core: AgnssCore,
@@ -161,10 +159,7 @@ mod casic_agnss {
             .should_trigger(now_ms, state == GpsState::S5AgnssProcessing)
     }
 
-    pub async fn agnss_start_processing(
-        state: GpsState,
-        now_ms: u64,
-    ) -> Option<AgnssMessage> {
+    pub async fn agnss_start_processing(state: GpsState, now_ms: u64) -> Option<AgnssMessage> {
         let mut agnss = AGNSS_STATE.lock().await;
         let first = agnss.core.start_processing(now_ms)?;
         agnss.previous_state = state;
@@ -238,19 +233,19 @@ mod casic_agnss {
     pub async fn agnss_note_motion() {}
 }
 
-#[cfg(feature = "gps-l76k")]
-#[allow(unused_imports)]
-pub(super) use casic_agnss::{
-    agnss_ack_next, agnss_finish_processing, agnss_mark_message_sent, agnss_should_trigger,
-    agnss_start_processing, agnss_timeout_advance, agnss_total_timeout, get_info_snapshot,
-    AgnssOutcome, T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
-};
 pub(super) use casic_agnss::agnss_note_motion;
 #[cfg(feature = "gps-l76k")]
 #[allow(unused_imports)]
 pub use casic_agnss::{
-    abort_agnss_upload, begin_agnss_upload, finish_agnss_upload, push_agnss_upload_message,
-    AgnssMessage,
+    AgnssMessage, abort_agnss_upload, begin_agnss_upload, finish_agnss_upload,
+    push_agnss_upload_message,
+};
+#[cfg(feature = "gps-l76k")]
+#[allow(unused_imports)]
+pub(super) use casic_agnss::{
+    AgnssOutcome, T_AGNSS_MESSAGE_SEND_TIMEOUT_MS, agnss_ack_next, agnss_finish_processing,
+    agnss_mark_message_sent, agnss_should_trigger, agnss_start_processing, agnss_timeout_advance,
+    agnss_total_timeout, get_info_snapshot,
 };
 #[allow(unused_imports)]
-pub use casic_agnss::{set_agnss_message_queue, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE};
+pub use casic_agnss::{AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE, set_agnss_message_queue};

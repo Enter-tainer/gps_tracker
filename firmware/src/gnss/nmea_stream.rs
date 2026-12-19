@@ -4,8 +4,8 @@
 //! Shared directly with `tools/firmware_sim`.
 
 use chrono::{Datelike, NaiveDate, NaiveTime};
-use nmea::sentences::rmc::RmcStatusOfFix;
 use nmea::ParseResult;
+use nmea::sentences::rmc::RmcStatusOfFix;
 
 pub const NMEA_MAX_LEN: usize = 128;
 pub const MIN_HDOP_FOR_VALID_FIX: f32 = 2.0;
@@ -192,6 +192,12 @@ pub struct GsvSnrTracker {
     slots: [GsvSlot; 48],
 }
 
+impl Default for GsvSnrTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GsvSnrTracker {
     pub const fn new() -> Self {
         Self {
@@ -227,8 +233,7 @@ impl GsvSnrTracker {
         let _num = fields.next();
         let _in_view = fields.next();
 
-        loop {
-            let Some(prn_s) = fields.next() else { break };
+        while let Some(prn_s) = fields.next() {
             let Some(elev_s) = fields.next() else { break };
             let Some(az_s) = fields.next() else { break };
             let Some(snr_s) = fields.next() else { break };
@@ -411,6 +416,12 @@ pub struct FixTracker {
     pub last_rmc_ms: Option<u64>,
 }
 
+impl Default for FixTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FixTracker {
     pub const fn new() -> Self {
         Self {
@@ -452,10 +463,10 @@ impl FixTracker {
                     self.lat = la;
                     self.lon = lo;
                 }
-                if let Some(alt) = gga.altitude {
-                    if alt.is_finite() {
-                        self.alt = alt;
-                    }
+                if let Some(alt) = gga.altitude
+                    && alt.is_finite()
+                {
+                    self.alt = alt;
                 }
                 self.hdop = match gga.hdop {
                     Some(h) if h.is_finite() && h > 0.0 => h,
@@ -475,10 +486,10 @@ impl FixTracker {
                         self.lon = lo;
                     }
                     self.speed_knots = rmc.speed_over_ground.filter(|v| v.is_finite() && *v >= 0.0);
-                    if let Some(c) = rmc.true_course {
-                        if c.is_finite() {
-                            self.course_deg = c;
-                        }
+                    if let Some(c) = rmc.true_course
+                        && c.is_finite()
+                    {
+                        self.course_deg = c;
                     }
                 } else {
                     self.speed_knots = None;
@@ -544,10 +555,8 @@ impl FixTracker {
             .last_gga_ms
             .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
             .unwrap_or(false);
-        let usable = gga_fresh
-            && self.has_fresh_datetime(now_ms)
-            && self.gga_fix_valid
-            && self.rmc_active;
+        let usable =
+            gga_fresh && self.has_fresh_datetime(now_ms) && self.gga_fix_valid && self.rmc_active;
         if !usable {
             return false;
         }
@@ -609,9 +618,7 @@ fn fix_quality_within(
         return false;
     }
     match epe_2d_m {
-        Some(epe) => {
-            epe.is_finite() && epe >= 0.0 && epe <= max_epe_2d_m && hdop <= hdop_with_epe
-        }
+        Some(epe) => epe.is_finite() && epe >= 0.0 && epe <= max_epe_2d_m && hdop <= hdop_with_epe,
         None => hdop <= hdop_no_epe,
     }
 }
@@ -720,6 +727,12 @@ pub struct SpeedAverage {
     index: usize,
 }
 
+impl Default for SpeedAverage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SpeedAverage {
     pub const fn new() -> Self {
         Self {
@@ -760,6 +773,12 @@ impl SpeedAverage {
 pub struct NmeaLineBuffer {
     buf: [u8; NMEA_MAX_LEN],
     pos: usize,
+}
+
+impl Default for NmeaLineBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NmeaLineBuffer {

@@ -1,6 +1,6 @@
 //! Pure command formatting & capability abstraction for GNSS protocols (LC76G(PA) PAIR/PQTM vs L76K PCAS/CASIC).
 
-use super::caps::{GnssCaps, TrackProfile, L76K_CAPS, LC76G_PA_CAPS};
+use super::caps::{GnssCaps, L76K_CAPS, LC76G_PA_CAPS, TrackProfile};
 use super::nmea_stream::{format_nmea_command, parse_pair_ack};
 
 pub trait GnssProtocol {

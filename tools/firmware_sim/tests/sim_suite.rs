@@ -4,51 +4,52 @@ use core::task::{Context, Poll};
 use std::collections::HashMap;
 
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
-use gpsl0_core::stream::{encode_v3_streaming_to_vec, QuantumScanner, StreamV3Options, StreamingEncoderV3};
 use gpsl0_core::MODEL_ID_V3;
+use gpsl0_core::stream::{
+    QuantumScanner, StreamV3Options, StreamingEncoderV3, encode_v3_streaming_to_vec,
+};
 
-use firmware_sim::battery::calc::{adc_raw_to_mv, estimate_battery_level, LowBatteryGuard};
+use firmware_sim::battery::calc::{LowBatteryGuard, adc_raw_to_mv, estimate_battery_level};
 use firmware_sim::board_caps::{BoardRevision, LfclkMode, V1_CAPS, V2_CAPS};
 use firmware_sim::casic::{CasicParser, CasicParserState};
 use firmware_sim::gnss::agnss_core::{
-    AgnssCore, AgnssOutcome, AGNSS_TRIGGER_DELAY_MS, T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
+    AGNSS_TRIGGER_DELAY_MS, AgnssCore, AgnssOutcome, T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
     T_AGNSS_TOTAL_TIMEOUT_MS,
 };
-use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, TrackProfile, L76K_CAPS, LC76G_PA_CAPS};
+use firmware_sim::gnss::caps::{AgnssProtocol, GnssChip, L76K_CAPS, LC76G_PA_CAPS, TrackProfile};
 use firmware_sim::gnss::driver::{GnssProtocol, L76kProtocol, Lc76gPaProtocol};
 use firmware_sim::gnss::epo_codec::{
-    crc32_update, lz4_decompress_block, EpocError, EpocV1Decoder, BLOCK_FLAG_RESET_PREV,
-    EPOC_MAGIC, EPOC_MAX_BLOCK_RECORDS, EPOC_VERSION,
+    BLOCK_FLAG_RESET_PREV, EPOC_MAGIC, EPOC_MAX_BLOCK_RECORDS, EPOC_VERSION, EpocError,
+    EpocV1Decoder, crc32_update, lz4_decompress_block,
 };
 use firmware_sim::gnss::epo_frame::{
-    aggregate_pair470_validity, build_sv_bitmask_header, encode_data_frame, encode_end_frame,
-    encode_start_frame, flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
-    format_pair470_query, format_pair472_erase, format_pair511_save_nav, format_pair513_save_cfg,
-    format_pair590_utc, format_pair600_pos, format_pair864_baud, pair470_validity_utc,
-    parse_pair470, plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record,
-    verify_pair470_against_sent, BinaryAck, BinaryAckParser, EpoConstellation, EpoRecordError,
-    EpoRunFramer, Pair470Status, EPO_RECORD_BYTES, FLASH_EPO_MAX_TOTAL_SECTORS,
+    BinaryAck, BinaryAckParser, EPO_RECORD_BYTES, EpoConstellation, EpoRecordError, EpoRunFramer,
+    FLASH_EPO_MAX_TOTAL_SECTORS, Pair470Status, aggregate_pair470_validity,
+    build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
+    flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off, format_pair470_query,
+    format_pair472_erase, format_pair511_save_nav, format_pair513_save_cfg, format_pair590_utc,
+    format_pair600_pos, format_pair864_baud, pair470_validity_utc, parse_pair470,
+    plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
 };
 use firmware_sim::gnss::nmea_stream::{
-    format_nmea_command, is_fix_quality_good, parse_pair_ack, parse_pqtmepe,
-    parse_pqtmepe_status, verify_nmea_sentence, FixTracker, GsvSnrTracker, PqtmepeParse,
-    SpeedAverage,
+    FixTracker, GsvSnrTracker, PqtmepeParse, SpeedAverage, format_nmea_command,
+    is_fix_quality_good, parse_pair_ack, parse_pqtmepe, parse_pqtmepe_status, verify_nmea_sentence,
 };
 use firmware_sim::gnss::state_machine::{SleepReason, SmAction, SmCore, SmState};
 use firmware_sim::imu::filter::{MotionEvent, MotionFilter};
-use firmware_sim::imu::lis2dw12::{bits, reg, Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_WHO_AM_I};
+use firmware_sim::imu::lis2dw12::{LIS2DW12_ADDR_HIGH, LIS2DW12_WHO_AM_I, Lis2dw12, bits, reg};
 use firmware_sim::power_core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
 use firmware_sim::storage::gpsl0_compact::{
-    compact_gpz_file, compact_gpz_file_with_ext, compact_gpz_snapshot, compact_gpz_snapshot_to_tmp,
-    required_free_bytes_for_snapshot, should_compact_on_demand, CompactFs, COMP_DL_TMP,
+    COMP_DL_TMP, CompactFs, compact_gpz_file, compact_gpz_file_with_ext, compact_gpz_snapshot,
+    compact_gpz_snapshot_to_tmp, required_free_bytes_for_snapshot, should_compact_on_demand,
 };
 use firmware_sim::storage::gpz::{
-    format_track_cpath, unix_to_date, GpsDataEncoder, GpxPointInternal, GpzStreamDecoder,
-    FULL_BLOCK_INTERVAL,
+    FULL_BLOCK_INTERVAL, GpsDataEncoder, GpxPointInternal, GpzStreamDecoder, format_track_cpath,
+    unix_to_date,
 };
 use firmware_sim::storage::lfs_store::LfsWorkspace;
 use firmware_sim::storage::nor_w25q128::{
-    NorError, NorFlashBus, FLASH_SECTOR_SIZE, FLASH_TOTAL_BYTES, W25Q128_JEDEC_ID,
+    FLASH_SECTOR_SIZE, FLASH_TOTAL_BYTES, NorError, NorFlashBus, W25Q128_JEDEC_ID,
 };
 
 /// Single-shot Pending future to exercise real async suspension at cooperative yield points.
@@ -74,13 +75,21 @@ impl Future for HostYieldOnce {
 fn test_board_and_gnss_caps_invariants() {
     assert_eq!(V1_CAPS.revision, BoardRevision::V1);
     assert_eq!(V1_CAPS.lfclk, LfclkMode::InternalRc);
-    assert!(V1_CAPS.reg0_dcdc && V1_CAPS.reg1_dcdc);
-    assert!(!V1_CAPS.has_sw_rail_arbitration);
+    const {
+        assert!(V1_CAPS.reg0_dcdc && V1_CAPS.reg1_dcdc);
+    }
+    const {
+        assert!(!V1_CAPS.has_sw_rail_arbitration);
+    }
 
     assert_eq!(V2_CAPS.revision, BoardRevision::V2);
     assert_eq!(V2_CAPS.lfclk, LfclkMode::ExternalXtal);
-    assert!(V2_CAPS.reg0_dcdc && V2_CAPS.reg1_dcdc);
-    assert!(V2_CAPS.has_sw_rail_arbitration);
+    const {
+        assert!(V2_CAPS.reg0_dcdc && V2_CAPS.reg1_dcdc);
+    }
+    const {
+        assert!(V2_CAPS.has_sw_rail_arbitration);
+    }
     assert_eq!(V2_CAPS.sw_rail_min_off_ms, 1000);
     assert_eq!(V2_CAPS.low_batt_mv, 2800);
     assert_eq!(V2_CAPS.low_batt_recover_mv, 3050);
@@ -88,7 +97,9 @@ fn test_board_and_gnss_caps_invariants() {
     assert_eq!(LC76G_PA_CAPS.chip, GnssChip::Lc76gPa);
     assert_eq!(LC76G_PA_CAPS.default_baud, 115200);
     assert_eq!(LC76G_PA_CAPS.target_baud, 921600);
-    assert!(LC76G_PA_CAPS.reset_pulse_low_ms >= 110);
+    const {
+        assert!(LC76G_PA_CAPS.reset_pulse_low_ms >= 110);
+    }
     assert_eq!(LC76G_PA_CAPS.backoff_schedule_s, [20, 40, 60]);
 
     assert_eq!(L76K_CAPS.chip, GnssChip::L76k);
@@ -173,8 +184,7 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     let mut line = [0u8; 128];
     let l1 = format_nmea_command(b"GPGSV,1,1,02,03,45,120,28,12,15,240,18", &mut line).unwrap();
     assert!(gsv.feed_sentence(&line[..l1], 1_000));
-    let l1_rep =
-        format_nmea_command(b"GPGSV,1,1,02,03,45,120,29,12,15,240,19", &mut line).unwrap();
+    let l1_rep = format_nmea_command(b"GPGSV,1,1,02,03,45,120,29,12,15,240,19", &mut line).unwrap();
     assert!(gsv.feed_sentence(&line[..l1_rep], 1_500));
     assert_eq!(gsv.count_strong(22, 1_500), (1, 29));
 
@@ -213,11 +223,8 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
     .unwrap();
     fx.feed_line(&line[..rmc_l], 2_050);
     // Subsequent GSA with inflated PDOP/HDOP must not clobber GGA HDOP=1.10
-    let gsa_l = format_nmea_command(
-        b"GNGSA,A,3,03,05,11,12,,,,,,,,,9.5,8.2,4.5",
-        &mut line,
-    )
-    .unwrap();
+    let gsa_l =
+        format_nmea_command(b"GNGSA,A,3,03,05,11,12,,,,,,,,,9.5,8.2,4.5", &mut line).unwrap();
     fx.feed_line(&line[..gsa_l], 2_100);
     assert!((fx.hdop - 1.10).abs() < 0.01);
     assert!(fx.is_fresh_fix_ok(2_200, Some(3.0), 0.0, false));
@@ -309,7 +316,10 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     assert_eq!(cmd_count, 8);
     // Config + `$PAIR080` + save first; `$PAIR066` (search mode) reboots the module and
     // has to be the last command (LC76G Protocol Spec V1.2 §2.4.15).
-    assert_eq!(&cmds[0][..cmd_lens[0]], b"$PQTMCFGMSGRATE,W,PQTMEPE,1,2*1D\r\n");
+    assert_eq!(
+        &cmds[0][..cmd_lens[0]],
+        b"$PQTMCFGMSGRATE,W,PQTMEPE,1,2*1D\r\n"
+    );
     assert_eq!(&cmds[1][..cmd_lens[1]], b"$PAIR062,1,0*3F\r\n");
     assert_eq!(&cmds[2][..cmd_lens[2]], b"$PAIR062,2,0*3C\r\n");
     assert_eq!(&cmds[3][..cmd_lens[3]], b"$PAIR062,5,0*3B\r\n");
@@ -322,7 +332,9 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let mut pbuf = [0u8; 64];
     let n_walk = lc.build_profile_cmd(TrackProfile::Walk, &mut pbuf).unwrap();
     assert_eq!(&pbuf[..n_walk], b"$PAIR080,1*2F\r\n");
-    let n_flight = lc.build_profile_cmd(TrackProfile::Flight, &mut pbuf).unwrap();
+    let n_flight = lc
+        .build_profile_cmd(TrackProfile::Flight, &mut pbuf)
+        .unwrap();
     assert_eq!(&pbuf[..n_flight], b"$PAIR080,5*2B\r\n");
 
     // Flight profile: relaxed window-seat EPE (<=80m), 1200 km/h speed cap, ALP disabled, 900s stillness
@@ -335,8 +347,15 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     flight_sm.moving = false;
     for _ in 0..100 {
         let act = flight_sm.tick_1s(true, 0.0, true);
-        assert_eq!(act, SmAction::None, "Flight profile must not sleep at 60s stillness");
-        assert!(!flight_sm.alp_desired(), "Flight profile must keep ALP disabled");
+        assert_eq!(
+            act,
+            SmAction::None,
+            "Flight profile must not sleep at 60s stillness"
+        );
+        assert!(
+            !flight_sm.alp_desired(),
+            "Flight profile must keep ALP disabled"
+        );
     }
 
     let mut fx_flight = FixTracker::new();
@@ -354,8 +373,20 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     .unwrap();
     fx_flight.feed_line(&gga_buf[..gga_len], 1_000);
     fx_flight.feed_line(&rmc_buf[..rmc_len], 1_000);
-    assert!(!fx_flight.is_fresh_fix_ok_for_profile(1_500, Some(55.0), 0.0, false, TrackProfile::Auto));
-    assert!(fx_flight.is_fresh_fix_ok_for_profile(1_500, Some(55.0), 0.0, false, TrackProfile::Flight));
+    assert!(!fx_flight.is_fresh_fix_ok_for_profile(
+        1_500,
+        Some(55.0),
+        0.0,
+        false,
+        TrackProfile::Auto
+    ));
+    assert!(fx_flight.is_fresh_fix_ok_for_profile(
+        1_500,
+        Some(55.0),
+        0.0,
+        false,
+        TrackProfile::Flight
+    ));
 
     let mut buf = [0u8; 64];
     let nv_len = lc.build_nv_save_cmd(&mut buf).unwrap();
@@ -381,7 +412,8 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
     let mut lc_fix = FixTracker::new();
     let mut lc_gsv = GsvSnrTracker::new();
     let rmc = b"$GNRMC,040143.000,A,3149.334166,N,11706.941670,E,0.01,0.00,010526,,,D,V*0A\r\n";
-    let gga = b"$GNGGA,040143.000,3149.334166,N,11706.941670,E,2,36,0.48,61.496,M,-0.335,M,,*58\r\n";
+    let gga =
+        b"$GNGGA,040143.000,3149.334166,N,11706.941670,E,2,36,0.48,61.496,M,-0.335,M,,*58\r\n";
     let epe = parse_pqtmepe(b"$PQTMEPE,2,1.000,1.000,1.000,1.414,1.732*52\r\n").unwrap();
     lc_fix.feed_line(rmc, 1_000);
     lc_fix.feed_line(gga, 1_000);
@@ -399,12 +431,17 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
 
     let l76 = L76kProtocol;
     assert!(l76.build_sleep_cmd(&mut buf).is_none());
-    let l76_count = l76.build_init_commands_for_profile(TrackProfile::Flight, &mut cmds, &mut cmd_lens);
+    let l76_count =
+        l76.build_init_commands_for_profile(TrackProfile::Flight, &mut cmds, &mut cmd_lens);
     assert_eq!(l76_count, 4);
     assert_eq!(&cmds[3][..cmd_lens[3]], b"$PCAS11,6*1B\r\n");
-    let n_l76_auto = l76.build_profile_cmd(TrackProfile::Auto, &mut pbuf).unwrap();
+    let n_l76_auto = l76
+        .build_profile_cmd(TrackProfile::Auto, &mut pbuf)
+        .unwrap();
     assert_eq!(&pbuf[..n_l76_auto], b"$PCAS11,0*1D\r\n");
-    let n_l76_walk = l76.build_profile_cmd(TrackProfile::Walk, &mut pbuf).unwrap();
+    let n_l76_walk = l76
+        .build_profile_cmd(TrackProfile::Walk, &mut pbuf)
+        .unwrap();
     assert_eq!(&pbuf[..n_l76_walk], b"$PCAS11,2*1F\r\n");
     assert_eq!(L76K_CAPS.alp_after_track_s, 0);
 
@@ -978,10 +1015,16 @@ fn test_lis2dw12_mock_and_motion_filter() {
         pollster::block_on(dev.read_reg(reg::CTRL7)).unwrap(),
         bits::CTRL7_INTERRUPTS_ENABLE | bits::CTRL7_USR_OFF_ON_WU | bits::CTRL7_USR_OFF_W
     );
-    assert_eq!(pollster::block_on(dev.read_reg(reg::WAKE_UP_THS)).unwrap(), 2);
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::WAKE_UP_THS)).unwrap(),
+        2
+    );
     // Mock gravity is (0, 0, +1.0g) -> Z_OFS_USR = round(1.0 / 0.015625) = 64
     assert_eq!(pollster::block_on(dev.read_reg(reg::X_OFS_USR)).unwrap(), 0);
-    assert_eq!(pollster::block_on(dev.read_reg(reg::Z_OFS_USR)).unwrap() as i8, 64);
+    assert_eq!(
+        pollster::block_on(dev.read_reg(reg::Z_OFS_USR)).unwrap() as i8,
+        64
+    );
     assert_eq!(
         pollster::block_on(dev.read_reg(reg::CTRL4_INT1_PAD_CTRL)).unwrap(),
         0x00
@@ -992,7 +1035,8 @@ fn test_lis2dw12_mock_and_motion_filter() {
         bits::INT1_WU | bits::INT1_FF
     );
     // Fallback without baseline must select ODR/20 HPF path instead of USR_OFF_ON_WU.
-    let used_ofs_none = pollster::block_on(dev.configure_sleep_interrupts_with_baseline(None)).unwrap();
+    let used_ofs_none =
+        pollster::block_on(dev.configure_sleep_interrupts_with_baseline(None)).unwrap();
     assert!(!used_ofs_none);
     assert_eq!(
         pollster::block_on(dev.read_reg(reg::CTRL6)).unwrap(),
@@ -1029,10 +1073,7 @@ fn test_lis2dw12_mock_and_motion_filter() {
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
     for _ in 0..MotionFilter::FREEFALL_COOLDOWN_SAMPLES {
-        assert_ne!(
-            filter.update(0.0, 0.0, 1.0),
-            MotionEvent::FreefallDetected
-        );
+        assert_ne!(filter.update(0.0, 0.0, 1.0), MotionEvent::FreefallDetected);
     }
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::None);
     assert_eq!(filter.update(0.1, 0.1, 0.1), MotionEvent::FreefallDetected);
@@ -1071,7 +1112,11 @@ fn test_motion_filter_hysteresis_and_planar_wake_non_oscillation() {
     for i in 0..40 {
         let dz = if i % 2 == 0 { 0.058 } else { -0.058 };
         let ev = filter.update(0.0, 0.0, 1.0 + dz);
-        assert_eq!(ev, MotionEvent::None, "deadband vibration woke at sample {i}");
+        assert_eq!(
+            ev,
+            MotionEvent::None,
+            "deadband vibration woke at sample {i}"
+        );
         assert!(!filter.is_moving());
     }
 
@@ -1364,15 +1409,15 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
         out: &mut [u8],
     ) -> Result<usize, NorError> {
         self.reads_seen += 1;
-        if let Some(limit) = self.lock_after_reads {
-            if self.reads_seen >= limit {
-                self.bus.write_locked = true;
-            }
+        if let Some(limit) = self.lock_after_reads
+            && self.reads_seen >= limit
+        {
+            self.bus.write_locked = true;
         }
-        if let Some(limit) = self.abort_after_reads {
-            if self.reads_seen >= limit {
-                self.aborted = true;
-            }
+        if let Some(limit) = self.abort_after_reads
+            && self.reads_seen >= limit
+        {
+            self.aborted = true;
         }
         if let Some((trigger_read, target_path, extra_bytes)) = self.append_after_reads.take() {
             if self.reads_seen >= trigger_read {
@@ -1383,7 +1428,10 @@ impl<'a> CompactFs for SimCompactEnv<'a> {
                 self.append_after_reads = Some((trigger_read, target_path, extra_bytes));
             }
         }
-        let res = self.lfs.as_mut().read_file_chunk(self.bus, path_cstr, offset, out);
+        let res = self
+            .lfs
+            .as_mut()
+            .read_file_chunk(self.bus, path_cstr, offset, out);
         assert!(self.bus.in_dpd);
         res
     }
@@ -1508,17 +1556,11 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
     assert!(bus.in_dpd);
 
     // 1. Over 150 daily track files (>128 limit of old custom NOR store)
-    lfs_box
-        .as_mut()
-        .ensure_ym_dirs(&mut bus, 2026, 1)
-        .unwrap();
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 1).unwrap();
     for idx in 1u16..=155 {
         let m = (((idx - 1) / 28) + 1) as u8;
         let d = (((idx - 1) % 28) + 1) as u8;
-        lfs_box
-            .as_mut()
-            .ensure_ym_dirs(&mut bus, 2026, m)
-            .unwrap();
+        lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, m).unwrap();
         let mut cpath = [0u8; 32];
         let clen = format_track_cpath(2026, m, d, b"gpsl0", &mut cpath);
         lfs_box
@@ -1529,13 +1571,12 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
 
     // Remount fresh workspace -> verify persistence & directory listing
     let mut lfs_reloaded = Box::pin(LfsWorkspace::new_zeroed());
-    lfs_reloaded
-        .as_mut()
-        .mount_or_format(&mut bus)
-        .unwrap();
-    assert!(lfs_reloaded
-        .as_mut()
-        .exists(&mut bus, b"/2026/06/20260615.gpsl0\0"));
+    lfs_reloaded.as_mut().mount_or_format(&mut bus).unwrap();
+    assert!(
+        lfs_reloaded
+            .as_mut()
+            .exists(&mut bus, b"/2026/06/20260615.gpsl0\0")
+    );
 
     // Atomic FindMy key/SKC persistence + hidden from root listing
     let mut keys = [0xA5u8; 68];
@@ -1561,7 +1602,10 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
         .unwrap();
     assert_eq!(&root0.1[..root0.2], b"2026");
     assert_eq!(
-        lfs_reloaded.as_mut().list_dir_at(&mut bus, b"/\0", 1).unwrap(),
+        lfs_reloaded
+            .as_mut()
+            .list_dir_at(&mut bus, b"/\0", 1)
+            .unwrap(),
         None
     );
 
@@ -1642,10 +1686,7 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         gpz_bytes.extend_from_slice(&enc.buffer()[..n]);
     }
 
-    lfs_box
-        .as_mut()
-        .ensure_ym_dirs(&mut bus, 2026, 11)
-        .unwrap();
+    lfs_box.as_mut().ensure_ym_dirs(&mut bus, 2026, 11).unwrap();
     lfs_box
         .as_mut()
         .write_new_file(&mut bus, b"/2026/11/20261128.gpz\0", &gpz_bytes)
@@ -1663,9 +1704,12 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         .unwrap();
     assert_eq!(target, (2026, 11, 28));
     assert_eq!(
-        lfs_box
-            .as_mut()
-            .find_oldest_pending_gpz(&mut bus, (2026, 11, 29), None, Some((2026, 11, 28))),
+        lfs_box.as_mut().find_oldest_pending_gpz(
+            &mut bus,
+            (2026, 11, 29),
+            None,
+            Some((2026, 11, 28))
+        ),
         None
     );
 
@@ -1696,7 +1740,11 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
     };
 
     assert_eq!(stats.n_points, 600);
-    assert!(stats.yields >= 20, "expected >=20 yields, got {}", stats.yields);
+    assert!(
+        stats.yields >= 20,
+        "expected >=20 yields, got {}",
+        stats.yields
+    );
     assert!(
         stats.gpsl0_bytes < stats.gpz_bytes,
         "GPSL0 ({}) should be smaller than GPZ ({})",
@@ -1705,14 +1753,18 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
     );
 
     // Original yesterday .gpz deleted, temp files deleted, today's .gpz untouched!
-    assert!(!lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261128.gpz\0"));
+    assert!(
+        !lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261128.gpz\0")
+    );
     assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.pay\0"));
     assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.out\0"));
-    assert!(lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261129.gpz\0"));
+    assert!(
+        lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261129.gpz\0")
+    );
 
     // Read compacted .gpsl0 back from LittleFS and verify bit-exact `gpsl0_core::decode`!
     let sz = lfs_box
@@ -1773,12 +1825,16 @@ fn test_rollover_gpz_to_gpsl0_v3_compaction_and_yields() {
         ))
     };
     assert_eq!(res, Err(NorError::LowBatteryWriteLocked));
-    assert!(lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261127.gpz\0"));
-    assert!(!lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261127.gpsl0\0"));
+    assert!(
+        lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261127.gpz\0")
+    );
+    assert!(
+        !lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261127.gpsl0\0")
+    );
     assert_eq!(bus.dpd_transitions, bus.wake_transitions);
 }
 
@@ -1832,18 +1888,22 @@ fn test_compaction_preempted_aborts_and_cleans_temp_files() {
     };
 
     assert_eq!(res, Err(NorError::Aborted));
-    assert!(lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261126.gpz\0"));
+    assert!(
+        lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261126.gpz\0")
+    );
     assert_eq!(
         lfs_box
             .as_mut()
             .file_size(&mut bus, b"/2026/11/20261126.gpz\0"),
         Some(gpz_bytes.len() as u32)
     );
-    assert!(!lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261126.gpsl0\0"));
+    assert!(
+        !lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261126.gpsl0\0")
+    );
     assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.pay\0"));
     assert!(!lfs_box.as_mut().exists(&mut bus, b"/_comp.out\0"));
     assert_eq!(bus.dpd_transitions, bus.wake_transitions);
@@ -1898,15 +1958,21 @@ fn test_rollover_gpz_to_gl0_fat32_extension() {
     ))
     .unwrap();
     assert_eq!(stats.n_points, 80);
-    assert!(lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261125.gl0\0"));
-    assert!(!lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261125.gpz\0"));
-    assert!(!lfs_box
-        .as_mut()
-        .exists(&mut bus, b"/2026/11/20261125.gpsl0\0"));
+    assert!(
+        lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261125.gl0\0")
+    );
+    assert!(
+        !lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261125.gpz\0")
+    );
+    assert!(
+        !lfs_box
+            .as_mut()
+            .exists(&mut bus, b"/2026/11/20261125.gpsl0\0")
+    );
 }
 
 #[test]
@@ -1976,16 +2042,11 @@ fn test_agnss_core_60_packets_ack_flow() {
     core.mark_message_sent(AGNSS_TRIGGER_DELAY_MS);
 
     let mut sent = 1usize;
-    loop {
-        match core.ack_next() {
-            AgnssOutcome::Send(msg) => {
-                assert_eq!(msg.as_slice().len(), 82);
-                assert_eq!(msg.as_slice()[6], sent as u8);
-                core.mark_message_sent(AGNSS_TRIGGER_DELAY_MS + sent as u64 * 20);
-                sent += 1;
-            }
-            AgnssOutcome::Complete => break,
-        }
+    while let AgnssOutcome::Send(msg) = core.ack_next() {
+        assert_eq!(msg.as_slice().len(), 82);
+        assert_eq!(msg.as_slice()[6], sent as u8);
+        core.mark_message_sent(AGNSS_TRIGGER_DELAY_MS + sent as u64 * 20);
+        sent += 1;
     }
     assert_eq!(sent, 60);
     core.clear_all();
@@ -2135,27 +2196,39 @@ fn test_lc76g_epo_record_validation_and_svid_mapping() {
     assert_eq!(p_gps.constellation, Some(EpoConstellation::Gps));
 
     assert_eq!(
-        validate_epo_record(&make_epo_record(86, 411_264, 1)).unwrap().constellation,
+        validate_epo_record(&make_epo_record(86, 411_264, 1))
+            .unwrap()
+            .constellation,
         Some(EpoConstellation::Glonass)
     );
     assert_eq!(
-        validate_epo_record(&make_epo_record(120, 411_264, 2)).unwrap().constellation,
+        validate_epo_record(&make_epo_record(120, 411_264, 2))
+            .unwrap()
+            .constellation,
         Some(EpoConstellation::Galileo)
     );
     assert_eq!(
-        validate_epo_record(&make_epo_record(215, 411_264, 3)).unwrap().constellation,
+        validate_epo_record(&make_epo_record(215, 411_264, 3))
+            .unwrap()
+            .constellation,
         Some(EpoConstellation::Bds)
     );
     assert_eq!(
-        validate_epo_record(&make_epo_record(0, 411_264, 0)).unwrap().constellation,
+        validate_epo_record(&make_epo_record(0, 411_264, 0))
+            .unwrap()
+            .constellation,
         None
     );
     assert_eq!(
-        validate_epo_record(&make_epo_record(254, 1, 0)).unwrap().constellation,
+        validate_epo_record(&make_epo_record(254, 1, 0))
+            .unwrap()
+            .constellation,
         None
     );
     assert_eq!(
-        validate_epo_record(&make_epo_record(255, 1, 0)).unwrap().constellation,
+        validate_epo_record(&make_epo_record(255, 1, 0))
+            .unwrap()
+            .constellation,
         None
     );
 
@@ -2179,10 +2252,9 @@ fn test_lc76g_epo_record_validation_and_svid_mapping() {
 // 10. TECH-116: On-Demand GPZ -> GPSL0 v3 Snapshot Compaction & Degradation
 // =========================================================================
 
-fn generate_gpz_track(
-    start_ts: u32,
-    count: u32,
-) -> (Vec<u8>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
+type GpzTrackData = (Vec<u8>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>);
+
+fn generate_gpz_track(start_ts: u32, count: u32) -> GpzTrackData {
     let mut enc = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
     let mut gpz = Vec::new();
     let mut t = Vec::with_capacity(count as usize);
@@ -2313,7 +2385,7 @@ fn test_lc76g_epo_run_framer_multi_constellation() {
         make_epo_record(102, 411_264, 5),
         make_epo_record(103, 411_264, 6),
         make_epo_record(104, 411_264, 7),
-        make_epo_record(255, 1, 8), // BDS iono -> drop
+        make_epo_record(255, 1, 8),     // BDS iono -> drop
         make_epo_record(0, 411_264, 9), // BDS unassigned slot -> drop
         make_epo_record(201, 411_264, 10),
     ];
@@ -2410,9 +2482,18 @@ fn test_lc76g_binary_ack_parser_spec_vectors_and_nmea_noise() {
     assert_eq!(
         got,
         vec![
-            BinaryAck { cmd_id: 1200, result: 0 },
-            BinaryAck { cmd_id: 1201, result: 0 },
-            BinaryAck { cmd_id: 1202, result: 0 },
+            BinaryAck {
+                cmd_id: 1200,
+                result: 0
+            },
+            BinaryAck {
+                cmd_id: 1201,
+                result: 0
+            },
+            BinaryAck {
+                cmd_id: 1202,
+                result: 0
+            },
         ]
     );
 }
@@ -2437,10 +2518,7 @@ fn test_lc76g_sv_bitmask_header_matches_quectel_figures_4_and_5() {
 
     // Quectel LC76G AGNSS Application Note V1.0 §2.2.2 Figure 5 (BDS)
     let mut bds_mask = 0u64;
-    for prn in (1u8..=14)
-        .chain(19..=30)
-        .chain(32..=46)
-    {
+    for prn in (1u8..=14).chain(19..=30).chain(32..=46) {
         let bit = svid_to_bitmask_prn(EpoConstellation::Bds, 200 + prn).unwrap();
         assert_eq!(bit, prn);
         bds_mask |= 1u64 << (bit - 1);
@@ -2485,28 +2563,38 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
 
     let n470 = format_pair470_query(EpoConstellation::Galileo, &mut cmd).unwrap();
     assert!(verify_nmea_sentence(&cmd[..n470]));
-    assert!(std::str::from_utf8(&cmd[..n470]).unwrap().starts_with("$PAIR470,2*"));
+    assert!(
+        std::str::from_utf8(&cmd[..n470])
+            .unwrap()
+            .starts_with("$PAIR470,2*")
+    );
 
     let n472 = format_pair472_erase(&mut cmd).unwrap();
     assert_eq!(&cmd[..n472], b"$PAIR472*3B\r\n");
 
     let n590 = format_pair590_utc(1_796_558_400, &mut cmd).unwrap();
     assert!(verify_nmea_sentence(&cmd[..n590]));
-    assert!(std::str::from_utf8(&cmd[..n590])
-        .unwrap()
-        .starts_with("$PAIR590,2026,12,06,12,00,00*"));
+    assert!(
+        std::str::from_utf8(&cmd[..n590])
+            .unwrap()
+            .starts_with("$PAIR590,2026,12,06,12,00,00*")
+    );
 
     let n600 = format_pair600_pos(312_304_000, 1_214_737_000, 175, 50, &mut cmd).unwrap();
     assert!(verify_nmea_sentence(&cmd[..n600]));
-    assert!(std::str::from_utf8(&cmd[..n600])
-        .unwrap()
-        .starts_with("$PAIR600,31.230400,121.473700,17.5,50.0,50.0,0.0,100.0*"));
+    assert!(
+        std::str::from_utf8(&cmd[..n600])
+            .unwrap()
+            .starts_with("$PAIR600,31.230400,121.473700,17.5,50.0,50.0,0.0,100.0*")
+    );
 
     let n864 = format_pair864_baud(921_600, &mut cmd).unwrap();
     assert!(verify_nmea_sentence(&cmd[..n864]));
-    assert!(std::str::from_utf8(&cmd[..n864])
-        .unwrap()
-        .starts_with("$PAIR864,0,0,921600*"));
+    assert!(
+        std::str::from_utf8(&cmd[..n864])
+            .unwrap()
+            .starts_with("$PAIR864,0,0,921600*")
+    );
 
     let n511 = format_pair511_save_nav(&mut cmd).unwrap();
     assert_eq!(&cmd[..n511], b"$PAIR511*3F\r\n");
@@ -2517,11 +2605,7 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
     let n002 = format_pair002_power_on(&mut cmd).unwrap();
     assert_eq!(&cmd[..n002], b"$PAIR002*38\r\n");
 
-    let n_rsp = format_nmea_command(
-        b"PAIR470,0,56,2448,0,2450,0,2448,0,2450,0",
-        &mut cmd,
-    )
-    .unwrap();
+    let n_rsp = format_nmea_command(b"PAIR470,0,56,2448,0,2450,0,2448,0,2450,0", &mut cmd).unwrap();
     let parsed = parse_pair470(&cmd[..n_rsp]).unwrap();
     assert_eq!(parsed.system_id, 0);
     assert_eq!(parsed.set_count, 56);
@@ -2547,8 +2631,7 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
         lcwn: 2448,
         lctow: 3 * 86_400,
     };
-    let (agg_s, agg_e) =
-        aggregate_pair470_validity(&[Some(parsed), None, None, Some(bds_short)]);
+    let (agg_s, agg_e) = aggregate_pair470_validity(&[Some(parsed), None, None, Some(bds_short)]);
     assert_eq!((agg_s, agg_e), (start_utc, expires_utc));
 
     let (bds_only_s, bds_only_e) = aggregate_pair470_validity(&[None, None, None, Some(bds_short)]);
@@ -2558,12 +2641,24 @@ fn test_lc76g_pair_commands_and_pair470_verification() {
         315_964_800 + 2448 * 604_800 + 3 * 86_400 + 6 * 3600 - 18
     );
 
-    assert_eq!(aggregate_pair470_validity(&[None, None, None, None]), (0, 0));
+    assert_eq!(
+        aggregate_pair470_validity(&[None, None, None, None]),
+        (0, 0)
+    );
 
     // 14d bundle sends 60 sets of GPS+GLO, module keeps 56 sets max; tolerates 1 leading set drop
-    assert!(verify_pair470_against_sent(&[60, 60, 28, 12], &[56, 56, 28, 12]));
-    assert!(verify_pair470_against_sent(&[12, 12, 12, 12], &[11, 12, 11, 12]));
-    assert!(!verify_pair470_against_sent(&[12, 12, 12, 12], &[12, 0, 12, 12]));
+    assert!(verify_pair470_against_sent(
+        &[60, 60, 28, 12],
+        &[56, 56, 28, 12]
+    ));
+    assert!(verify_pair470_against_sent(
+        &[12, 12, 12, 12],
+        &[11, 12, 11, 12]
+    ));
+    assert!(!verify_pair470_against_sent(
+        &[12, 12, 12, 12],
+        &[12, 0, 12, 12]
+    ));
     assert!(!verify_pair470_against_sent(&[0, 0, 0, 0], &[0, 0, 0, 0]));
 }
 
@@ -2649,7 +2744,7 @@ fn test_lc76g_epo_codec_ts_golden_vector_cross_compat() {
     // Verify decoded records stream cleanly into EpoRunFramer (exact sets_per_sys)
     let mut framer = EpoRunFramer::new(1);
     let mut emitted = 0usize;
-    for rec in expected.chunks_exact(EPO_RECORD_BYTES) {
+    for rec in expected.as_chunks::<EPO_RECORD_BYTES>().0 {
         assert_eq!(framer.push_record(rec, &mut |_| emitted += 1), Ok(true));
     }
     framer.finish(&mut |_| emitted += 1);
@@ -2758,7 +2853,10 @@ fn test_lc76g_epo_codec_rejects_corrupt_and_malformed_streams() {
 
     let mut bad_magic = valid.clone();
     bad_magic[0] = b'X';
-    assert_eq!(decode_epoc_chunks(&bad_magic, raw_len, 64), Err(EpocError::BadMagic));
+    assert_eq!(
+        decode_epoc_chunks(&bad_magic, raw_len, 64),
+        Err(EpocError::BadMagic)
+    );
 
     let mut bad_ver = valid.clone();
     bad_ver[4] = 99;
@@ -2767,16 +2865,25 @@ fn test_lc76g_epo_codec_rejects_corrupt_and_malformed_streams() {
         Err(EpocError::UnsupportedVersion)
     );
 
-    assert_eq!(decode_epoc_chunks(&valid, raw_len + 72, 64), Err(EpocError::SizeMismatch));
+    assert_eq!(
+        decode_epoc_chunks(&valid, raw_len + 72, 64),
+        Err(EpocError::SizeMismatch)
+    );
 
     let mut bad_svid = valid.clone();
     // First block plain payload starts at offset 18: [num_sets=1, hour(4), rec_count=1, svid(1)] -> svid at 24
     bad_svid[24] = 200; // BDS SVID inside GPS constellation
-    assert_eq!(decode_epoc_chunks(&bad_svid, raw_len, 64), Err(EpocError::InvalidSvid));
+    assert_eq!(
+        decode_epoc_chunks(&bad_svid, raw_len, 64),
+        Err(EpocError::InvalidSvid)
+    );
 
     let mut bad_crc = valid.clone();
     *bad_crc.last_mut().unwrap() ^= 0x01;
-    assert_eq!(decode_epoc_chunks(&bad_crc, raw_len, 64), Err(EpocError::CrcMismatch));
+    assert_eq!(
+        decode_epoc_chunks(&bad_crc, raw_len, 64),
+        Err(EpocError::CrcMismatch)
+    );
 
     let trunc = &valid[..valid.len() - 2];
     assert_eq!(
@@ -3167,11 +3274,11 @@ fn test_on_demand_ram_fast_path_zero_writes_and_bit_exact() {
 #[test]
 fn test_ble_mux_codec_and_fragmentation_roundtrip() {
     use firmware_sim::ble_mux::{
-        decode_frame, encode_down_data_frame, encode_err_frame, encode_frame, pack_dir_entry,
-        parse_down_open, parse_telemetry_req, parse_up_data, parse_up_start, BulkDownState,
-        FrameHeader, ReassembleOutcome, RpcReassembler, CH_BULK_DOWN, CH_RPC, DOWN_DATA,
-        DOWN_FLAG_PREFER_COMPRESSED, ERR_NOT_FOUND, FLAG_ERR, FLAG_FIN, FLAG_MORE, FLAG_RESP,
-        MAX_GATT_PAYLOAD, OP_WRITE_FINDMY_KEYS, UP_FLAG_COMPRESSED,
+        BulkDownState, CH_BULK_DOWN, CH_RPC, DOWN_DATA, DOWN_FLAG_PREFER_COMPRESSED, ERR_NOT_FOUND,
+        FLAG_ERR, FLAG_FIN, FLAG_MORE, FLAG_RESP, FrameHeader, MAX_GATT_PAYLOAD,
+        OP_WRITE_FINDMY_KEYS, ReassembleOutcome, RpcReassembler, UP_FLAG_COMPRESSED, decode_frame,
+        encode_down_data_frame, encode_err_frame, encode_frame, pack_dir_entry, parse_down_open,
+        parse_telemetry_req, parse_up_data, parse_up_start,
     };
 
     assert_eq!(decode_frame(&[]), None);
@@ -3200,7 +3307,10 @@ fn test_ble_mux_codec_and_fragmentation_roundtrip() {
     for (idx, chunk) in keys.chunks(17).enumerate() {
         let more = (idx + 1) * 17 < keys.len();
         let flags = if more { FLAG_MORE } else { 0 };
-        let out = reasm.push(FrameHeader::new(CH_RPC, flags, OP_WRITE_FINDMY_KEYS, 9), chunk);
+        let out = reasm.push(
+            FrameHeader::new(CH_RPC, flags, OP_WRITE_FINDMY_KEYS, 9),
+            chunk,
+        );
         if more {
             assert_eq!(out, ReassembleOutcome::NeedMore);
         } else if let ReassembleOutcome::Complete(len) = out {
@@ -3277,8 +3387,8 @@ fn test_ble_mux_codec_and_fragmentation_roundtrip() {
 #[test]
 fn test_ble_mux_bulk_down_over_simulated_littlefs() {
     use firmware_sim::ble_mux::{
-        decode_frame, encode_down_data_frame, BulkDownState, CH_BULK_DOWN, DOWN_DATA,
-        DOWN_FRAME_OVERHEAD, DOWN_MAX_CHUNK_DATA, FLAG_FIN, MAX_GATT_PAYLOAD,
+        BulkDownState, CH_BULK_DOWN, DOWN_DATA, DOWN_FRAME_OVERHEAD, DOWN_MAX_CHUNK_DATA, FLAG_FIN,
+        MAX_GATT_PAYLOAD, decode_frame, encode_down_data_frame,
     };
 
     let mut bus = SimNorFlash::new();
@@ -3315,7 +3425,11 @@ fn test_ble_mux_bulk_down_over_simulated_littlefs() {
         let mut pos = 0usize;
         while pos < n {
             let take = (n - pos).min(DOWN_MAX_CHUNK_DATA);
-            let flags = if is_final && pos + take == n { FLAG_FIN } else { 0 };
+            let flags = if is_final && pos + take == n {
+                FLAG_FIN
+            } else {
+                0
+            };
             let flen = encode_down_data_frame(
                 st.xfer_id,
                 flags,
@@ -3355,8 +3469,8 @@ fn test_ble_mux_bulk_down_over_simulated_littlefs() {
 fn test_display_brightness_solar_elevation_and_auto_policy() {
     use firmware_sim::ble_mux::{CAP_DISPLAY_BRIGHTNESS, OP_GET_BRIGHTNESS, OP_SET_BRIGHTNESS};
     use firmware_sim::display_brightness::{
-        compute_effective_brightness, day_of_year, solar_elevation_deg, AutoBrightnessContext,
-        BrightnessMode, EffectiveBrightness, DIM_BEFORE_OFF_MS,
+        AutoBrightnessContext, BrightnessMode, DIM_BEFORE_OFF_MS, EffectiveBrightness,
+        compute_effective_brightness, day_of_year, solar_elevation_deg,
     };
 
     // Wire constants & mode round-trip
@@ -3494,7 +3608,7 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
 #[test]
 fn test_solar_panel_twilight_blue_and_golden_hour() {
     use firmware_sim::display_brightness::{
-        compute_solar_panel, next_calendar_day, prev_calendar_day, SolarPhase, SolarWindowKind,
+        SolarPhase, SolarWindowKind, compute_solar_panel, next_calendar_day, prev_calendar_day,
     };
 
     // Calendar rollover sanity
@@ -3505,19 +3619,20 @@ fn test_solar_panel_twilight_blue_and_golden_hour() {
     assert_eq!(prev_calendar_day(2024, 3, 1), (2024, 2, 29));
 
     let hm = |h: u16, m: u16| h * 60 + m;
-    let assert_near = |got: Option<u16>, expected_h: u16, expected_m: u16, tol_min: i32, label: &str| {
-        let v = got.unwrap_or_else(|| panic!("{label}: expected Some, got None"));
-        let diff = (v as i32 - hm(expected_h, expected_m) as i32).abs();
-        assert!(
-            diff <= tol_min,
-            "{label}: got {:02}:{:02}, expected {:02}:{:02} (±{}m)",
-            v / 60,
-            v % 60,
-            expected_h,
-            expected_m,
-            tol_min
-        );
-    };
+    let assert_near =
+        |got: Option<u16>, expected_h: u16, expected_m: u16, tol_min: i32, label: &str| {
+            let v = got.unwrap_or_else(|| panic!("{label}: expected Some, got None"));
+            let diff = (v as i32 - hm(expected_h, expected_m) as i32).abs();
+            assert!(
+                diff <= tol_min,
+                "{label}: got {:02}:{:02}, expected {:02}:{:02} (±{}m)",
+                v / 60,
+                v % 60,
+                expected_h,
+                expected_m,
+                tol_min
+            );
+        };
 
     // 1. Beijing (39.90°N, 116.40°E, UTC+8) — Summer solstice 2026-06-21 at 09:00 local (01:00 UTC)
     // Exact solar noon ~12:16 CST; sunrise ~04:45, civil ~04:11, nautical ~03:32, astro ~02:43
@@ -3587,7 +3702,13 @@ fn test_solar_panel_twilight_blue_and_golden_hour() {
     let bj_late = compute_solar_panel(2026, 12, 21, 13, 0, 480, 39.90, 116.40).unwrap();
     assert_eq!(bj_late.window, SolarWindowKind::TomorrowMorning);
     assert_eq!(bj_late.phase, SolarPhase::Night);
-    assert_near(bj_late.sun_event_min, 7, 33, 5, "BJ winter tomorrow sunrise");
+    assert_near(
+        bj_late.sun_event_min,
+        7,
+        33,
+        5,
+        "BJ winter tomorrow sunrise",
+    );
 
     // 4. High-latitude polar summer (Tromsø 69.65°N, 18.96°E, UTC+2) on 2026-06-21: midnight sun -> no crossings
     let polar = compute_solar_panel(2026, 6, 21, 10, 0, 120, 69.65, 18.96).unwrap();

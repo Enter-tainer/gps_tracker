@@ -4,17 +4,20 @@ pub mod agnss_core;
 pub mod agnss_lc76g;
 pub mod caps;
 pub mod driver;
-#[cfg(any(feature = "host-test", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+#[cfg(any(
+    feature = "host-test",
+    all(feature = "board-v2", feature = "gps-lc76g-pa")
+))]
 pub mod epo_codec;
 pub mod epo_frame;
 pub mod l76k;
 pub mod lc76g_pa;
+pub mod nmea_stream;
+pub mod nmea_tap;
 #[cfg(not(feature = "sim"))]
 pub mod safe_uarte;
 #[cfg(feature = "sim")]
 pub mod sim_uart;
-pub mod nmea_stream;
-pub mod nmea_tap;
 pub mod state_machine;
 
 #[cfg(not(feature = "sim"))]
@@ -22,44 +25,42 @@ pub type UartInterruptHandler = safe_uarte::InterruptHandler;
 #[cfg(feature = "sim")]
 pub type UartInterruptHandler = sim_uart::InterruptHandler;
 
+#[allow(unused_imports)]
+pub use agnss::{
+    AGNSS_INFO_SERIALIZED_LEN, AgnssInfoSnapshot, AgnssQueueError, MAX_AGNSS_MESSAGE_SIZE,
+    set_agnss_message_queue,
+};
 #[cfg(feature = "gps-l76k")]
 #[allow(unused_imports)]
 pub use agnss::{
-    abort_agnss_upload, begin_agnss_upload, finish_agnss_upload, push_agnss_upload_message,
-    AgnssMessage,
+    AgnssMessage, abort_agnss_upload, begin_agnss_upload, finish_agnss_upload,
+    push_agnss_upload_message,
 };
 #[allow(unused_imports)]
-pub use agnss::{
-    set_agnss_message_queue, AgnssInfoSnapshot, AgnssQueueError, AGNSS_INFO_SERIALIZED_LEN,
-    MAX_AGNSS_MESSAGE_SIZE,
-};
-#[allow(unused_imports)]
-pub use caps::{AgnssProtocol, GnssCaps, GnssChip, TrackProfile, GNSS_CAPS};
+pub use caps::{AgnssProtocol, GNSS_CAPS, GnssCaps, GnssChip, TrackProfile};
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
-use embassy_futures::select::{select, select3, Either, Either3};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use embassy_futures::select::{Either, Either3, select, select3};
 #[cfg(feature = "board-v1")]
-use embassy_nrf::{peripherals, Peri};
+use embassy_nrf::{Peri, peripherals};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 
+#[cfg(not(feature = "sim"))]
+use crate::Irqs;
 use crate::board::BOARD_CAPS;
 #[cfg(feature = "gps-l76k")]
 use crate::casic::{CasicParser, CasicParserState};
 use crate::power::{self, RailLease};
 use crate::storage;
 use crate::system_info::{GpsState, SYSTEM_INFO};
-#[cfg(not(feature = "sim"))]
-use crate::Irqs;
 
 #[cfg(feature = "gps-l76k")]
 use agnss::AgnssOutcome;
 use driver::{ActiveProtocol, GnssProtocol};
-use nmea_stream::{
-    FixTracker, GsvSnrTracker, NmeaLineBuffer, PqtmEpe, PqtmepeParse, SpeedAverage,
-};
+use nmea_stream::{FixTracker, GsvSnrTracker, NmeaLineBuffer, PqtmEpe, PqtmepeParse, SpeedAverage};
 use state_machine::{SmAction, SmCore, SmState};
 
 const EPE_STALE_TIMEOUT_MS: u64 = 2_500;
@@ -81,7 +82,10 @@ enum GnssCmd {
     LowBattLock(bool),
     AgnssPending,
     /// Configure NMEA tap forwarding (`mask == 0` disables; `wake_seconds == 0` is passive).
-    TapConfig { mask: u8, wake_seconds: u16 },
+    TapConfig {
+        mask: u8,
+        wake_seconds: u16,
+    },
     /// Switch active GNSS tracking/navigation profile (live `$PAIR080` + state-machine update).
     SetProfile(TrackProfile),
 }
@@ -182,9 +186,12 @@ pub async fn get_agnss_info_snapshot() -> AgnssInfoSnapshot {
     }
     #[cfg(feature = "gps-l76k")]
     {
-        return agnss::get_info_snapshot().await;
+        agnss::get_info_snapshot().await
     }
-    #[cfg(all(not(feature = "gps-l76k"), not(all(feature = "board-v2", feature = "gps-lc76g-pa"))))]
+    #[cfg(all(
+        not(feature = "gps-l76k"),
+        not(all(feature = "board-v2", feature = "gps-lc76g-pa"))
+    ))]
     {
         AgnssInfoSnapshot::new(agnss::AGNSS_PROTOCOL_CASIC)
     }
@@ -228,7 +235,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
     {
         ACTIVE_PROFILE.store(saved.as_u8(), Ordering::Relaxed);
         sm.set_profile(saved);
-        defmt::info!("Loaded GNSS track profile: {:?}", defmt::Debug2Format(&saved));
+        defmt::info!(
+            "Loaded GNSS track profile: {:?}",
+            defmt::Debug2Format(&saved)
+        );
     }
     let mut speed_avg = SpeedAverage::new();
     #[cfg(feature = "gps-l76k")]
@@ -302,8 +312,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                 if let Some(cmd) = cmd {
                     apply_cmd(&mut sm, cmd).await;
                 }
-                KEEP_ALIVE_REMAINING_S
-                    .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
+                KEEP_ALIVE_REMAINING_S.store(
+                    sm.keep_alive_s.min(u16::MAX as u32) as u16,
+                    Ordering::Relaxed,
+                );
                 if sm.is_awake() {
                     break;
                 }
@@ -375,7 +387,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
             // The simulator build talks to the polled legacy UART at the target rate
             // directly (the emulated model ignores BAUDRATE for RX), so skip it.
             #[cfg(not(feature = "sim"))]
-            if !proto.caps().uses_pair_cmds && proto.caps().default_baud != proto.caps().target_baud {
+            if !proto.caps().uses_pair_cmds && proto.caps().default_baud != proto.caps().target_baud
+            {
                 // Wait for L76K AT6558R cold/backup boot UART readiness (first byte or 1200 ms)
                 // so $PCAS01,5 is never dropped before the receiver starts listening at 9600 baud.
                 let mut boot_buf = [0u8; 32];
@@ -431,9 +444,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         .await;
                         if alive_115200 {
                             let mut cmd_buf = [0u8; 32];
-                            if let Some(len) =
-                                epo_frame::format_pair864_baud(proto.caps().target_baud, &mut cmd_buf)
-                            {
+                            if let Some(len) = epo_frame::format_pair864_baud(
+                                proto.caps().target_baud,
+                                &mut cmd_buf,
+                            ) {
                                 let ack = agnss_lc76g::send_pair_and_wait_ack(
                                     &mut uart,
                                     &mut line_buf,
@@ -483,7 +497,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 .await;
                             }
                             if !upgraded {
-                                defmt::warn!("LC76G 921600 upgrade unconfirmed, falling back to 115200");
+                                defmt::warn!(
+                                    "LC76G 921600 upgrade unconfirmed, falling back to 115200"
+                                );
                                 uart.set_baudrate(proto.caps().default_baud);
                                 line_buf.reset();
                             }
@@ -524,7 +540,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
             // Send chip-specific wake init commands ($PQTMCFGMSGRATE/$PAIR062/$PAIR732/$PAIR080/$PAIR513/$PAIR066 or $PCAS03/04/02)
             let mut init_cmds = [[0u8; 64]; 8];
             let mut init_lens = [0usize; 8];
-            let count = proto.build_init_commands_for_profile(sm.profile, &mut init_cmds, &mut init_lens);
+            let count =
+                proto.build_init_commands_for_profile(sm.profile, &mut init_cmds, &mut init_lens);
             for i in 0..count {
                 if init_lens[i] > 0 {
                     uart.write_all(&init_cmds[i][..init_lens[i]]).await;
@@ -573,7 +590,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                             && (casic.has_new_ack() || casic.has_new_nack())
                                         {
                                             if casic.has_new_nack() {
-                                                defmt::debug!("CASIC AGNSS packet NACKed -> advancing");
+                                                defmt::debug!(
+                                                    "CASIC AGNSS packet NACKed -> advancing"
+                                                );
                                             }
                                             casic.clear_casic_data();
                                             match agnss::agnss_ack_next().await {
@@ -682,22 +701,21 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         if proto.caps().agnss_protocol == AgnssProtocol::Casic {
                             if !agnss_active {
                                 let cur_wire = sm_to_wire_state(sm.state);
-                                if agnss::agnss_should_trigger(now_ms, cur_wire).await {
-                                    if let Some(first_msg) =
+                                if agnss::agnss_should_trigger(now_ms, cur_wire).await
+                                    && let Some(first_msg) =
                                         agnss::agnss_start_processing(cur_wire, now_ms).await
-                                    {
-                                        agnss_active = true;
-                                        defmt::info!("Starting CASIC AGNSS injection");
-                                        uart.write_all(first_msg.as_slice()).await;
-                                        let sent_at = Instant::now();
-                                        agnss::agnss_mark_message_sent(sent_at.as_millis()).await;
-                                        agnss_msg_deadline = Some(
-                                            sent_at
-                                                + Duration::from_millis(
-                                                    agnss::T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
-                                                ),
-                                        );
-                                    }
+                                {
+                                    agnss_active = true;
+                                    defmt::info!("Starting CASIC AGNSS injection");
+                                    uart.write_all(first_msg.as_slice()).await;
+                                    let sent_at = Instant::now();
+                                    agnss::agnss_mark_message_sent(sent_at.as_millis()).await;
+                                    agnss_msg_deadline = Some(
+                                        sent_at
+                                            + Duration::from_millis(
+                                                agnss::T_AGNSS_MESSAGE_SEND_TIMEOUT_MS,
+                                            ),
+                                    );
                                 }
                             } else if agnss::agnss_total_timeout(now_ms).await {
                                 let _ = agnss::agnss_finish_processing().await;
@@ -745,7 +763,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         );
 
                         #[cfg(not(feature = "sim"))]
-                        if !fix_ok && fix_tracker.satellites >= 4 && (now_ms / 1000) % 5 == 0 {
+                        if !fix_ok
+                            && fix_tracker.satellites >= 4
+                            && (now_ms / 1000).is_multiple_of(5)
+                        {
                             defmt::debug!(
                                 "GPS fix gate: sats={} hdop={} epe={:?} gga_ok={} rmc_ok={} dt_ok={}",
                                 fix_tracker.satellites,
@@ -788,12 +809,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         let want_alp = proto.caps().uses_pair_cmds && sm.alp_desired();
                         if want_alp != alp_on {
                             let mut alp_cmd = [0u8; 32];
-                            let body: &[u8] = if want_alp {
-                                b"PAIR732,1"
-                            } else {
-                                b"PAIR732,0"
-                            };
-                            if let Some(len) = nmea_stream::format_nmea_command(body, &mut alp_cmd) {
+                            let body: &[u8] = if want_alp { b"PAIR732,1" } else { b"PAIR732,0" };
+                            if let Some(len) = nmea_stream::format_nmea_command(body, &mut alp_cmd)
+                            {
                                 uart.write_all(&alp_cmd[..len]).await;
                             }
                             alp_on = want_alp;
@@ -826,8 +844,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             max_snr,
                             avg_spd
                         );
-                        KEEP_ALIVE_REMAINING_S
-                            .store(sm.keep_alive_s.min(u16::MAX as u32) as u16, Ordering::Relaxed);
+                        KEEP_ALIVE_REMAINING_S.store(
+                            sm.keep_alive_s.min(u16::MAX as u32) as u16,
+                            Ordering::Relaxed,
+                        );
 
                         match action {
                             SmAction::PowerOffGps {
@@ -1102,20 +1122,20 @@ async fn wait_proto_ack(
         match select(uart.read(&mut buf), Timer::after(rem)).await {
             Either::First(Ok(n)) if n > 0 => {
                 for &b in &buf[..n] {
-                    if let Some(line) = line_buf.push_byte(b) {
-                        if let Some(code) = classify(line) {
-                            // Spec V1.2 §2.4.1: 1 = "Command is being processed. Please
-                            // wait for the result." — not a failure. `$PAIR511` answers
-                            // 1 and then 0 a couple of milliseconds later (measured on
-                            // LC76GPANR12A06S), so keep waiting inside this deadline
-                            // for the terminal code instead of reporting "rejected".
-                            if code != 1 {
-                                return if code == 0 {
-                                    SleepAckOutcome::Ok
-                                } else {
-                                    SleepAckOutcome::Rejected(code)
-                                };
-                            }
+                    if let Some(line) = line_buf.push_byte(b)
+                        && let Some(code) = classify(line)
+                    {
+                        // Spec V1.2 §2.4.1: 1 = "Command is being processed. Please
+                        // wait for the result." — not a failure. `$PAIR511` answers
+                        // 1 and then 0 a couple of milliseconds later (measured on
+                        // LC76GPANR12A06S), so keep waiting inside this deadline
+                        // for the terminal code instead of reporting "rejected".
+                        if code != 1 {
+                            return if code == 0 {
+                                SleepAckOutcome::Ok
+                            } else {
+                                SleepAckOutcome::Rejected(code)
+                            };
                         }
                     }
                 }
@@ -1229,21 +1249,19 @@ fn compute_fix_metrics(
         fix.is_fresh_fix_ok_for_profile(now_ms, fresh_epe_2d_m, trusted_spd, hold_fix, profile);
 
     let mut unix_ts: u32 = 0;
-    if fix.has_fresh_datetime(now_ms) {
-        if let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time) {
-            use chrono::{Datelike, Timelike};
-            let y = date.year() as u16;
-            let m = date.month() as u8;
-            let d = date.day() as u8;
-            let h = time.hour() as u8;
-            let min = time.minute() as u8;
-            let s = time.second() as u8;
-            storage::set_gps_time(y, m, d, h, min, s);
-            if fix_valid {
-                if let Some(dt) = date.and_hms_opt(h as u32, min as u32, s as u32) {
-                    unix_ts = dt.and_utc().timestamp().max(0) as u32;
-                }
-            }
+    if fix.has_fresh_datetime(now_ms)
+        && let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time)
+    {
+        use chrono::{Datelike, Timelike};
+        let y = date.year() as u16;
+        let m = date.month() as u8;
+        let d = date.day() as u8;
+        let h = time.hour() as u8;
+        let min = time.minute() as u8;
+        let s = time.second() as u8;
+        storage::set_gps_time(y, m, d, h, min, s);
+        if fix_valid && let Some(dt) = date.and_hms_opt(h as u32, min as u32, s as u32) {
+            unix_ts = dt.and_utc().timestamp().max(0) as u32;
         }
     }
 
@@ -1287,21 +1305,21 @@ async fn sync_system_info(
     }
     let mut valid_time = false;
     let mut fresh_utc_secs: Option<u64> = None;
-    if fix.has_fresh_datetime(now_ms) {
-        if let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time) {
-            use chrono::{Datelike, Timelike};
-            info.year = date.year() as u16;
-            info.month = date.month() as u8;
-            info.day = date.day() as u8;
-            info.hour = time.hour() as u8;
-            info.minute = time.minute() as u8;
-            info.second = time.second() as u8;
-            let ts = date.and_time(time).and_utc().timestamp();
-            if ts > 0 {
-                fresh_utc_secs = Some(ts as u64);
-            }
-            valid_time = true;
+    if fix.has_fresh_datetime(now_ms)
+        && let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time)
+    {
+        use chrono::{Datelike, Timelike};
+        info.year = date.year() as u16;
+        info.month = date.month() as u8;
+        info.day = date.day() as u8;
+        info.hour = time.hour() as u8;
+        info.minute = time.minute() as u8;
+        info.second = time.second() as u8;
+        let ts = date.and_time(time).and_utc().timestamp();
+        if ts > 0 {
+            fresh_utc_secs = Some(ts as u64);
         }
+        valid_time = true;
     }
     if !valid_time {
         info.year = 0;
@@ -1324,6 +1342,3 @@ async fn sync_system_info(
         }
     }
 }
-
-
-

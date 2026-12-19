@@ -2,9 +2,9 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use chrono::{Datelike, Timelike};
+use display_interface::{DataFormat, DisplayError};
 #[cfg(feature = "board-v1")]
 use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
-use display_interface::{DataFormat, DisplayError};
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
 use embassy_nrf::twim;
@@ -123,8 +123,8 @@ const USB_ICON: [u8; 128] = [
 
 use crate::battery::estimate_battery_level;
 use crate::display_brightness::{
-    compute_effective_brightness, compute_solar_panel, AutoBrightnessContext, BrightnessMode,
-    EffectiveBrightness, SolarPhase,
+    AutoBrightnessContext, BrightnessMode, EffectiveBrightness, SolarPhase,
+    compute_effective_brightness, compute_solar_panel,
 };
 use crate::gnss as gps;
 use crate::system_info::{
@@ -155,19 +155,20 @@ struct BrightnessDi<DI>(DI);
 
 impl<DI: WriteOnlyDataCommand> WriteOnlyDataCommand for BrightnessDi<DI> {
     fn send_commands(&mut self, cmd: DataFormat<'_>) -> Result<(), DisplayError> {
-        if let DataFormat::U8(bytes) = cmd {
-            if bytes.len() == 2 && bytes[0] == 0xD9 {
-                let override_regs: Option<(u8, u8)> = match bytes[1] {
-                    0x11 => Some((0x22, 0x00)), // Dimmest: safe 0x22 pre-charge, VCOMH=0.65*Vcc
-                    0x31 => Some((0x22, 0x00)), // Dim:     safe 0x22 pre-charge, VCOMH=0.65*Vcc
-                    0x51 => Some((0x22, 0x20)), // Normal:  safe 0x22 pre-charge, VCOMH=0.77*Vcc
-                    0xF1 => Some((0xF1, 0x30)), // Brightest: Phase1=1, Phase2=15, VCOMH=0.83*Vcc
-                    _ => None,
-                };
-                if let Some((precharge, vcomh)) = override_regs {
-                    self.0.send_commands(DataFormat::U8(&[0xD9, precharge]))?;
-                    return self.0.send_commands(DataFormat::U8(&[0xDB, vcomh]));
-                }
+        if let DataFormat::U8(bytes) = cmd
+            && bytes.len() == 2
+            && bytes[0] == 0xD9
+        {
+            let override_regs: Option<(u8, u8)> = match bytes[1] {
+                0x11 => Some((0x22, 0x00)), // Dimmest: safe 0x22 pre-charge, VCOMH=0.65*Vcc
+                0x31 => Some((0x22, 0x00)), // Dim:     safe 0x22 pre-charge, VCOMH=0.65*Vcc
+                0x51 => Some((0x22, 0x20)), // Normal:  safe 0x22 pre-charge, VCOMH=0.77*Vcc
+                0xF1 => Some((0xF1, 0x30)), // Brightest: Phase1=1, Phase2=15, VCOMH=0.83*Vcc
+                _ => None,
+            };
+            if let Some((precharge, vcomh)) = override_regs {
+                self.0.send_commands(DataFormat::U8(&[0xD9, precharge]))?;
+                return self.0.send_commands(DataFormat::U8(&[0xDB, vcomh]));
             }
         }
         self.0.send_commands(cmd)
@@ -516,9 +517,9 @@ pub async fn display_task(i2c: SharedI2c) {
 #[cfg(feature = "board-v2")]
 #[task]
 pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
+    use crate::Irqs;
     use crate::board;
     use crate::power::{self, RailLease};
-    use crate::Irqs;
 
     if let Some(saved) = crate::storage::read_display_brightness()
         .await
@@ -634,38 +635,37 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 if show_logo_on_wake {
                     show_logo_on_wake = false;
                     render_logo(&mut display);
-                    let logo_deadline = Instant::now() + embassy_time::Duration::from_millis(LOGO_DISPLAY_MS);
+                    let logo_deadline =
+                        Instant::now() + embassy_time::Duration::from_millis(LOGO_DISPLAY_MS);
                     while display_on {
                         let now = Instant::now();
                         if now >= logo_deadline {
                             break;
                         }
                         match select(DISPLAY_COMMANDS.receive(), Timer::at(logo_deadline)).await {
-                            Either::First(cmd) => {
-                                match cmd {
-                                    DisplayCommand::TurnOff => {
-                                        turn_display_off(&mut display, &mut display_on);
-                                        last_applied_brightness = None;
-                                        current_page = DisplayPage::Main;
-                                    }
-                                    DisplayCommand::SetFindMyAddress(addr) => {
-                                        findmy_addr = Some(addr);
-                                    }
-                                    DisplayCommand::ClearFindMyAddress => {
-                                        findmy_addr = None;
-                                        current_page = DisplayPage::Main;
-                                    }
-                                    DisplayCommand::BrightnessChanged => {
-                                        sync_brightness_from_globals(
-                                            &mut display,
-                                            &mut last_applied_brightness,
-                                            0,
-                                        )
-                                        .await;
-                                    }
-                                    _ => {}
+                            Either::First(cmd) => match cmd {
+                                DisplayCommand::TurnOff => {
+                                    turn_display_off(&mut display, &mut display_on);
+                                    last_applied_brightness = None;
+                                    current_page = DisplayPage::Main;
                                 }
-                            }
+                                DisplayCommand::SetFindMyAddress(addr) => {
+                                    findmy_addr = Some(addr);
+                                }
+                                DisplayCommand::ClearFindMyAddress => {
+                                    findmy_addr = None;
+                                    current_page = DisplayPage::Main;
+                                }
+                                DisplayCommand::BrightnessChanged => {
+                                    sync_brightness_from_globals(
+                                        &mut display,
+                                        &mut last_applied_brightness,
+                                        0,
+                                    )
+                                    .await;
+                                }
+                                _ => {}
+                            },
                             Either::Second(_) => break,
                         }
                     }
@@ -760,6 +760,9 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
     }
 }
 
+// The display pipeline threads the display, its styles and the mutable UI state
+// through each step; grouping them into a struct would only rename the same data.
+#[allow(clippy::too_many_arguments)]
 async fn handle_command<DI: WriteOnlyDataCommand>(
     cmd: DisplayCommand,
     display: &mut Display<DI>,
@@ -822,13 +825,7 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
                 info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
                 {
                     let telem = { *DISPLAY_TELEM.lock().await };
-                    apply_brightness_if_needed(
-                        display,
-                        last_applied_brightness,
-                        0,
-                        &info,
-                        &telem,
-                    );
+                    apply_brightness_if_needed(display, last_applied_brightness, 0, &info, &telem);
                 }
                 render_current_page(
                     display,
@@ -1001,6 +998,7 @@ fn render_logo<DI: WriteOnlyDataCommand>(display: &mut Display<DI>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_current_page<DI: WriteOnlyDataCommand>(
     display: &mut Display<DI>,
     text_style: &MonoTextStyle<'_, BinaryColor>,
@@ -1098,8 +1096,8 @@ fn draw_top_bar<DI: WriteOnlyDataCommand>(
         let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
             .into_styled(on_fill)
             .draw(display);
-        let _ = Text::with_text_style(badge, Point::new(2, 1), inv_text, text_settings)
-            .draw(display);
+        let _ =
+            Text::with_text_style(badge, Point::new(2, 1), inv_text, text_settings).draw(display);
     } else {
         let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
             .into_styled(on_stroke)
@@ -1361,7 +1359,7 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
             "SLEEP MOV"
         });
         if info.keep_alive_remaining_s > 0 {
-            let _ = write!(foot, " K{}m", (info.keep_alive_remaining_s + 59) / 60);
+            let _ = write!(foot, " K{}m", info.keep_alive_remaining_s.div_ceil(60));
         }
         let _ = Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings)
             .draw(display);
@@ -1377,8 +1375,8 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
         } else {
             let _ = spd.push_str("--.-");
         }
-        let _ = Text::with_text_style(&spd, Point::new(2, 15), big_style, text_settings)
-            .draw(display);
+        let _ =
+            Text::with_text_style(&spd, Point::new(2, 15), big_style, text_settings).draw(display);
 
         let mut sub = String::<14>::new();
         if info.location_valid {
@@ -1431,7 +1429,7 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
                 foot,
                 "{}dB K:{}m",
                 telem.sky.max_snr,
-                (info.keep_alive_remaining_s + 59) / 60
+                info.keep_alive_remaining_s.div_ceil(60)
             );
         } else if info.location_valid {
             if info.altitude >= 10_000.0 {
@@ -1450,11 +1448,7 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
                 );
             }
         } else {
-            let _ = write!(
-                foot,
-                "{}dB VIS:{}",
-                telem.sky.max_snr, telem.sky.visible
-            );
+            let _ = write!(foot, "{}dB VIS:{}", telem.sky.max_snr, telem.sky.visible);
         }
         let _ = Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings)
             .draw(display);
@@ -1501,12 +1495,10 @@ fn render_gnss_page<DI: WriteOnlyDataCommand>(
         .into_styled(on_stroke)
         .draw(display);
     draw_px(display, CX, CY);
-    let _ = Text::with_text_style("N", Point::new(1, 14), *text_style, text_settings)
-        .draw(display);
+    let _ = Text::with_text_style("N", Point::new(1, 14), *text_style, text_settings).draw(display);
 
     // Plot live satellites
-    for i in 0..(telem.sky.sky_count as usize) {
-        let sat = telem.sky.sky_sats[i];
+    for sat in telem.sky.sky_sats.iter().take(telem.sky.sky_count as usize) {
         if sat.elev > 90 || sat.az >= 360 {
             continue;
         }
@@ -1536,8 +1528,8 @@ fn render_gnss_page<DI: WriteOnlyDataCommand>(
     } else {
         let _ = hdr.push_str("SNR --/--dB");
     }
-    let _ = Text::with_text_style(&hdr, Point::new(46, 14), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&hdr, Point::new(46, 14), *text_style, text_settings).draw(display);
 
     // Top-6 C/N0 bar chart with 30 dB-Hz dashed reference line
     const BX0: i32 = 46;
@@ -1568,10 +1560,15 @@ fn render_gnss_page<DI: WriteOnlyDataCommand>(
     }
 
     // Right-edge SAT used/visible
-    let _ = Text::with_text_style("SAT", Point::new(98, 26), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style("SAT", Point::new(98, 26), *text_style, text_settings).draw(display);
     let mut sat_ratio = String::<8>::new();
-    let _ = write!(sat_ratio, "{}/{}", info.satellites.min(99), telem.sky.visible);
+    let _ = write!(
+        sat_ratio,
+        "{}/{}",
+        info.satellites.min(99),
+        telem.sky.visible
+    );
     let _ = Text::with_text_style(&sat_ratio, Point::new(98, 37), *text_style, text_settings)
         .draw(display);
 
@@ -1590,8 +1587,8 @@ fn render_gnss_page<DI: WriteOnlyDataCommand>(
     } else {
         let _ = foot.push_str(" H:--");
     }
-    let _ = Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&foot, Point::new(2, 54), *text_style, text_settings).draw(display);
 
     draw_page_dots(display, DisplayPage::Gnss);
     flush_display(display);
@@ -1643,8 +1640,8 @@ fn render_location_page<DI: WriteOnlyDataCommand>(
     } else {
         let _ = mid.push_str("E2:--  E3:--");
     }
-    let _ = Text::with_text_style(&mid, Point::new(4, 41), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&mid, Point::new(4, 41), *text_style, text_settings).draw(display);
 
     // Bottom: Flash capacity progress bar (v2 W25Q128) or voltage/temp fallback
     let (used_kb, total_kb) = flash_usage_kb();
@@ -1717,11 +1714,10 @@ fn draw_photo_row<DI: WriteOnlyDataCommand>(
         let _ = Rectangle::new(Point::new(1, y), Size::new(20, 9))
             .into_styled(on_fill)
             .draw(display);
-        let _ = Text::with_text_style(tag, Point::new(2, y), inv_text, text_settings)
-            .draw(display);
+        let _ = Text::with_text_style(tag, Point::new(2, y), inv_text, text_settings).draw(display);
     } else {
-        let _ = Text::with_text_style(tag, Point::new(2, y), *text_style, text_settings)
-            .draw(display);
+        let _ =
+            Text::with_text_style(tag, Point::new(2, y), *text_style, text_settings).draw(display);
     }
 
     let mut s_buf = String::<8>::new();
@@ -1731,8 +1727,8 @@ fn draw_photo_row<DI: WriteOnlyDataCommand>(
 
     let mut span = String::<16>::new();
     let _ = write!(span, "{}-{}", s_buf, e_buf);
-    let _ = Text::with_text_style(&span, Point::new(24, y), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&span, Point::new(24, y), *text_style, text_settings).draw(display);
 }
 
 fn render_sun_page<DI: WriteOnlyDataCommand>(
@@ -1807,14 +1803,19 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
     // Row 1 (y=14): Window tag + Live solar elevation + Phase pill
     let mut hdr = String::<16>::new();
     let _ = write!(hdr, "SUN {}", sp.window.tag());
-    let _ = Text::with_text_style(&hdr, Point::new(2, 14), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&hdr, Point::new(2, 14), *text_style, text_settings).draw(display);
 
     let mut elev_str = String::<10>::new();
     let _ = write!(elev_str, "{:+.1}", sp.elevation_deg);
     let elev_x = 48;
-    let _ = Text::with_text_style(&elev_str, Point::new(elev_x, 14), *text_style, text_settings)
-        .draw(display);
+    let _ = Text::with_text_style(
+        &elev_str,
+        Point::new(elev_x, 14),
+        *text_style,
+        text_settings,
+    )
+    .draw(display);
     let deg_x = elev_x + text_width(text_style, &elev_str) + 1;
     draw_degree_mark(display, deg_x, 15);
 
@@ -1842,18 +1843,22 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
     fmt_opt_hm(sp.sun_event_min, &mut t1);
     fmt_opt_hm(sp.civil_min, &mut t2);
     let mut row2 = String::<24>::new();
-    let sun_lbl = if sp.window.is_morning() { "RISE" } else { "SET " };
+    let sun_lbl = if sp.window.is_morning() {
+        "RISE"
+    } else {
+        "SET "
+    };
     let _ = write!(row2, "{} {}  CIV {}", sun_lbl, t1, t2);
-    let _ = Text::with_text_style(&row2, Point::new(1, 23), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&row2, Point::new(1, 23), *text_style, text_settings).draw(display);
 
     // Row 3 (y=32): Twilight group line 2 — Nautical (-12 deg) + Astronomical (-18 deg)
     fmt_opt_hm(sp.nautical_min, &mut t1);
     fmt_opt_hm(sp.astro_min, &mut t2);
     let mut row3 = String::<24>::new();
     let _ = write!(row3, "NAU  {}  AST {}", t1, t2);
-    let _ = Text::with_text_style(&row3, Point::new(1, 32), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&row3, Point::new(1, 32), *text_style, text_settings).draw(display);
 
     // Divider separating Twilight (top) from Photography Hours (bottom)
     let _ = Line::new(Point::new(0, 41), Point::new(SCREEN_WIDTH - 1, 41))
@@ -1865,17 +1870,50 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
     let in_blue = sp.phase == SolarPhase::BlueHour;
     let in_gold = sp.phase == SolarPhase::GoldenHour;
     if sp.window.is_morning() {
-        draw_photo_row(display, text_style, text_settings, 43, "BLU", sp.blue_hour, in_blue);
-        draw_photo_row(display, text_style, text_settings, 52, "GLD", sp.golden_hour, in_gold);
+        draw_photo_row(
+            display,
+            text_style,
+            text_settings,
+            43,
+            "BLU",
+            sp.blue_hour,
+            in_blue,
+        );
+        draw_photo_row(
+            display,
+            text_style,
+            text_settings,
+            52,
+            "GLD",
+            sp.golden_hour,
+            in_gold,
+        );
     } else {
-        draw_photo_row(display, text_style, text_settings, 43, "GLD", sp.golden_hour, in_gold);
-        draw_photo_row(display, text_style, text_settings, 52, "BLU", sp.blue_hour, in_blue);
+        draw_photo_row(
+            display,
+            text_style,
+            text_settings,
+            43,
+            "GLD",
+            sp.golden_hour,
+            in_gold,
+        );
+        draw_photo_row(
+            display,
+            text_style,
+            text_settings,
+            52,
+            "BLU",
+            sp.blue_hour,
+            in_blue,
+        );
     }
 
     draw_page_dots(display, DisplayPage::Sun);
     flush_display(display);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_findmy_page<DI: WriteOnlyDataCommand>(
     display: &mut Display<DI>,
     text_style: &MonoTextStyle<'_, BinaryColor>,
@@ -1893,12 +1931,12 @@ fn render_findmy_page<DI: WriteOnlyDataCommand>(
     let status = findmy_status_text(info, findmy_addr);
     let mut line1 = String::<22>::new();
     let _ = write!(line1, "FM:{}", status);
-    let _ = Text::with_text_style(&line1, Point::new(2, 15), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&line1, Point::new(2, 15), *text_style, text_settings).draw(display);
 
     let mac = format_findmy_mac(findmy_addr);
-    let _ = Text::with_text_style(&mac, Point::new(2, 27), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&mac, Point::new(2, 27), *text_style, text_settings).draw(display);
 
     let _ = Line::new(Point::new(0, 39), Point::new(SCREEN_WIDTH - 1, 39))
         .into_styled(on_stroke)
@@ -1931,8 +1969,8 @@ fn render_findmy_page<DI: WriteOnlyDataCommand>(
     if info.temperature_c.is_finite() {
         let _ = write!(env, " {:.1}C", info.temperature_c);
     }
-    let _ = Text::with_text_style(&env, Point::new(2, 54), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&env, Point::new(2, 54), *text_style, text_settings).draw(display);
 
     draw_page_dots(display, DisplayPage::FindMy);
     flush_display(display);
@@ -1965,18 +2003,18 @@ fn render_diag_page<DI: WriteOnlyDataCommand>(
         fault_prefix,
         diag_code
     );
-    let _ = Text::with_text_style(&line1, Point::new(2, 15), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&line1, Point::new(2, 15), *text_style, text_settings).draw(display);
 
     let mut line2 = String::<24>::new();
     let _ = write!(line2, "PC:0x{:08X}", crash_pc);
-    let _ = Text::with_text_style(&line2, Point::new(2, 24), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&line2, Point::new(2, 24), *text_style, text_settings).draw(display);
 
     let mut line3 = String::<24>::new();
     let _ = write!(line3, "LR:0x{:08X}", crash_lr);
-    let _ = Text::with_text_style(&line3, Point::new(2, 33), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&line3, Point::new(2, 33), *text_style, text_settings).draw(display);
 
     let mut line4 = String::<24>::new();
     let _ = write!(
@@ -1984,8 +2022,8 @@ fn render_diag_page<DI: WriteOnlyDataCommand>(
         "TR:{:02X}-{:02X}-{:02X}-{:02X}",
         trace[0], trace[1], trace[2], trace[3]
     );
-    let _ = Text::with_text_style(&line4, Point::new(2, 42), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&line4, Point::new(2, 42), *text_style, text_settings).draw(display);
 
     let up = Instant::now().as_secs();
     let d = up / 86_400;
@@ -1994,8 +2032,8 @@ fn render_diag_page<DI: WriteOnlyDataCommand>(
     let s = up % 60;
     let mut line5 = String::<24>::new();
     let _ = write!(line5, "UP:{}d {:02}:{:02}:{:02}", d, h, m, s);
-    let _ = Text::with_text_style(&line5, Point::new(2, 52), *text_style, text_settings)
-        .draw(display);
+    let _ =
+        Text::with_text_style(&line5, Point::new(2, 52), *text_style, text_settings).draw(display);
 
     draw_page_dots(display, DisplayPage::Diag);
     flush_display(display);

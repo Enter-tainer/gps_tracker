@@ -4,12 +4,12 @@
 //! (checksums, weak sky, oversized lines).
 
 use firmware_sim::battery::calc::{
-    adc_raw_to_mv, estimate_battery_level, BatteryEma, LowBatteryGuard, VBAT_MV_PER_LSB,
+    BatteryEma, LowBatteryGuard, VBAT_MV_PER_LSB, adc_raw_to_mv, estimate_battery_level,
 };
 use firmware_sim::gnss::nmea_stream::{
-    format_nmea_command, is_fix_quality_good, trim_crlf, verify_nmea_sentence, FixTracker,
-    GsvSnrTracker, NmeaLineBuffer, MAX_EPE_2D_FOR_VALID_FIX_M, MAX_HDOP_WITH_EPE_M,
-    MIN_HDOP_FOR_VALID_FIX, NMEA_MAX_LEN,
+    FixTracker, GsvSnrTracker, MAX_EPE_2D_FOR_VALID_FIX_M, MAX_HDOP_WITH_EPE_M,
+    MIN_HDOP_FOR_VALID_FIX, NMEA_MAX_LEN, NmeaLineBuffer, format_nmea_command, is_fix_quality_good,
+    trim_crlf, verify_nmea_sentence,
 };
 use firmware_sim::power_core::{AcquirePlan, RailCore, RailLease, ReleasePlan};
 use firmware_sim::storage::gpz::{
@@ -71,7 +71,10 @@ fn battery_level_table_boundaries_and_interpolation() {
     let mut previous = -1.0;
     for mv in (3200..=4300).step_by(10) {
         let pct = estimate_battery_level(mv as f32);
-        assert!(pct >= previous, "level dropped at {mv} mV: {pct} < {previous}");
+        assert!(
+            pct >= previous,
+            "level dropped at {mv} mV: {pct} < {previous}"
+        );
         assert!((0.0..=100.0).contains(&pct));
         previous = pct;
     }
@@ -130,7 +133,10 @@ fn rail_core_disabled_revision_ignores_arbitration() {
     assert!(rail.is_rail_on());
     assert_eq!(rail.release(RailLease::Gps, 10), ReleasePlan::KeepOn);
     assert!(rail.is_rail_on());
-    assert_eq!(rail.plan_acquire(RailLease::Oled, 30), AcquirePlan::AlreadyOn);
+    assert_eq!(
+        rail.plan_acquire(RailLease::Oled, 30),
+        AcquirePlan::AlreadyOn
+    );
 }
 
 #[test]
@@ -255,12 +261,17 @@ fn nmea_line_buffer_oversize_drops_only_that_line() {
     for _ in 0..NMEA_MAX_LEN {
         assert!(buffer.push_byte(b'B').is_none());
     }
-    assert!(buffer.push_byte(b'\n').is_none(), "oversized line must be dropped");
+    assert!(
+        buffer.push_byte(b'\n').is_none(),
+        "oversized line must be dropped"
+    );
     let line = sentence("GPGGA,120000.00,3054.4440,N,10100.0000,E,1,08,1.0,3600.0,M,0.0,M,,");
     for &byte in line.iter().take(line.len() - 1) {
         buffer.push_byte(byte);
     }
-    let parsed = buffer.push_byte(b'\n').expect("line survives the previous overflow");
+    let parsed = buffer
+        .push_byte(b'\n')
+        .expect("line survives the previous overflow");
     assert_eq!(parsed, &line[..line.len() - 2]);
 }
 
@@ -272,7 +283,12 @@ fn fix_quality_rejects_bad_inputs() {
     assert!(!is_fix_quality_good(true, 0.0, 8, None));
     assert!(!is_fix_quality_good(true, f32::NAN, 8, None));
     assert!(is_fix_quality_good(true, MIN_HDOP_FOR_VALID_FIX, 4, None));
-    assert!(!is_fix_quality_good(true, MIN_HDOP_FOR_VALID_FIX + 0.01, 20, None));
+    assert!(!is_fix_quality_good(
+        true,
+        MIN_HDOP_FOR_VALID_FIX + 0.01,
+        20,
+        None
+    ));
     // With a horizontal-accuracy estimate the HDOP limit relaxes to 3.5 and the
     // EPE itself must be finite, non-negative and <= 15 m.
     assert!(is_fix_quality_good(
@@ -281,7 +297,12 @@ fn fix_quality_rejects_bad_inputs() {
         8,
         Some(MAX_EPE_2D_FOR_VALID_FIX_M)
     ));
-    assert!(!is_fix_quality_good(true, 1.0, 8, Some(MAX_EPE_2D_FOR_VALID_FIX_M + 0.1)));
+    assert!(!is_fix_quality_good(
+        true,
+        1.0,
+        8,
+        Some(MAX_EPE_2D_FOR_VALID_FIX_M + 0.1)
+    ));
     assert!(!is_fix_quality_good(true, 1.0, 8, Some(f32::NAN)));
     assert!(!is_fix_quality_good(true, 1.0, 8, Some(-1.0)));
 }
@@ -289,11 +310,9 @@ fn fix_quality_rejects_bad_inputs() {
 #[test]
 fn fix_tracker_weak_sky_and_invalid_fix() {
     let mut tracker = FixTracker::new();
-    let gga_invalid = sentence(
-        "GPGGA,120000.00,3054.4440,N,10100.0000,E,0,08,1.0,3600.0,M,0.0,M,,",
-    );
-    let rmc_inactive =
-        sentence("GPRMC,120000.00,V,3054.4440,N,10100.0000,E,0.0,0.0,150526,,,A");
+    let gga_invalid =
+        sentence("GPGGA,120000.00,3054.4440,N,10100.0000,E,0,08,1.0,3600.0,M,0.0,M,,");
+    let rmc_inactive = sentence("GPRMC,120000.00,V,3054.4440,N,10100.0000,E,0.0,0.0,150526,,,A");
     tracker.feed_line(&gga_invalid, 1_000);
     tracker.feed_line(&rmc_inactive, 1_000);
     assert!(!tracker.gga_fix_valid);
@@ -328,6 +347,3 @@ fn fix_tracker_weak_sky_and_invalid_fix() {
     let (strong, max_snr) = gsv.count_strong(22, 400 + 10_000);
     assert_eq!((strong, max_snr), (0, 0));
 }
-
-
-

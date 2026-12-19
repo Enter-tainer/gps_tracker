@@ -4,28 +4,27 @@
 #![cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 
 use super::agnss::{
-    AgnssInfoSnapshot, AGNSS_ERR_BUSY, AGNSS_ERR_INVALID_FORMAT, AGNSS_ERR_LOW_BATTERY,
-    AGNSS_ERR_NONE, AGNSS_ERR_STORAGE, AGNSS_ERR_UART_TIMEOUT, AGNSS_ERR_VERIFY_MISMATCH,
-    AGNSS_PROTOCOL_LC76G_EPO, AGNSS_STATE_FAILED, AGNSS_STATE_IDLE, AGNSS_STATE_INJECTING,
-    AGNSS_STATE_UPLOADING, AGNSS_STATE_VERIFIED_OK,
+    AGNSS_ERR_BUSY, AGNSS_ERR_INVALID_FORMAT, AGNSS_ERR_LOW_BATTERY, AGNSS_ERR_NONE,
+    AGNSS_ERR_STORAGE, AGNSS_ERR_UART_TIMEOUT, AGNSS_ERR_VERIFY_MISMATCH, AGNSS_PROTOCOL_LC76G_EPO,
+    AGNSS_STATE_FAILED, AGNSS_STATE_IDLE, AGNSS_STATE_INJECTING, AGNSS_STATE_UPLOADING,
+    AGNSS_STATE_VERIFIED_OK, AgnssInfoSnapshot,
 };
 use super::epo_codec::EpocV1Decoder;
 use super::epo_frame::{
-    aggregate_pair470_validity, build_sv_bitmask_header, encode_data_frame, encode_end_frame,
-    encode_start_frame, flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off,
-    format_pair470_query, format_pair472_erase, format_pair590_utc, format_pair600_pos,
-    parse_pair470, plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record,
-    verify_pair470_against_sent, BinaryAckParser, EpoConstellation, Pair470Status,
-    EPO_RECORD_BYTES, MAX_EPO_BUNDLE_BYTES, MAX_EPO_FRAME_BYTES, MSG_ID_EPO_DATA, MSG_ID_EPO_END,
-    MSG_ID_EPO_START,
+    BinaryAckParser, EPO_RECORD_BYTES, EpoConstellation, MAX_EPO_BUNDLE_BYTES, MAX_EPO_FRAME_BYTES,
+    MSG_ID_EPO_DATA, MSG_ID_EPO_END, MSG_ID_EPO_START, Pair470Status, aggregate_pair470_validity,
+    build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
+    flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off, format_pair470_query,
+    format_pair472_erase, format_pair590_utc, format_pair600_pos, parse_pair470,
+    plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
 };
-use super::nmea_stream::{parse_pair_ack, NmeaLineBuffer};
+use super::nmea_stream::{NmeaLineBuffer, parse_pair_ack};
 use crate::storage;
 
 const EPO_STAGE_BUF_BYTES: usize = 4096;
@@ -152,10 +151,8 @@ impl Lc76gAgnssState {
 
 static LC76G_AGNSS: Mutex<CriticalSectionRawMutex, Lc76gAgnssState> =
     Mutex::new(Lc76gAgnssState::new());
-static EPO_STAGE: Mutex<CriticalSectionRawMutex, EpoStageBuf> =
-    Mutex::new(EpoStageBuf::new());
-static EPO_CODEC: Mutex<CriticalSectionRawMutex, EpocV1Decoder> =
-    Mutex::new(EpocV1Decoder::new());
+static EPO_STAGE: Mutex<CriticalSectionRawMutex, EpoStageBuf> = Mutex::new(EpoStageBuf::new());
+static EPO_CODEC: Mutex<CriticalSectionRawMutex, EpocV1Decoder> = Mutex::new(EpocV1Decoder::new());
 static EPO_INJECT_SCRATCH: Mutex<CriticalSectionRawMutex, EpoInjectScratch> =
     Mutex::new(EpoInjectScratch::new());
 static ABORT_UPLOAD_REQ: AtomicBool = AtomicBool::new(false);
@@ -463,13 +460,7 @@ pub async fn has_pending_injection() -> bool {
     st.pending_injection && !st.injecting
 }
 
-pub async fn update_ref_from_fix(
-    unix_ts: u32,
-    lat: f64,
-    lon: f64,
-    alt_m: f32,
-    now_ms: u64,
-) {
+pub async fn update_ref_from_fix(unix_ts: u32, lat: f64, lon: f64, alt_m: f32, now_ms: u64) {
     let mut st = LC76G_AGNSS.lock().await;
     st.ref_utc_anchor = Some((unix_ts as u64, now_ms));
     if lat.is_finite() && lon.is_finite() && alt_m.is_finite() {
@@ -482,9 +473,9 @@ pub async fn update_ref_from_fix(
 
 async fn take_ref_aiding(now_ms: u64) -> (Option<u64>, Option<(i32, i32, i32, u32)>) {
     let st = LC76G_AGNSS.lock().await;
-    let utc = st
-        .ref_utc_anchor
-        .map(|(anchor_s, anchor_ms)| anchor_s.saturating_add(now_ms.saturating_sub(anchor_ms) / 1000));
+    let utc = st.ref_utc_anchor.map(|(anchor_s, anchor_ms)| {
+        anchor_s.saturating_add(now_ms.saturating_sub(anchor_ms) / 1000)
+    });
     (utc, st.ref_pos)
 }
 
@@ -570,16 +561,16 @@ pub(super) async fn send_ref_aiding<U: EpoUart>(uart: &mut U, line_buf: &mut Nme
 
     if let Some(utc) = utc_opt {
         if let Some(len) = format_pair590_utc(utc, &mut cmd) {
-            let ack = send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 590, PAIR_CMD_TIMEOUT_MS)
-                .await;
+            let ack =
+                send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 590, PAIR_CMD_TIMEOUT_MS).await;
             defmt::info!("LC76G $PAIR590 utc={} ack={:?}", utc, ack);
         }
     }
 
     if let Some((lat_e7, lon_e7, alt_dm, acc_m)) = pos_opt {
         if let Some(len) = format_pair600_pos(lat_e7, lon_e7, alt_dm, acc_m, &mut cmd) {
-            let ack = send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 600, PAIR_CMD_TIMEOUT_MS)
-                .await;
+            let ack =
+                send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 600, PAIR_CMD_TIMEOUT_MS).await;
             defmt::info!(
                 "LC76G $PAIR600 lat_e7={} lon_e7={} ack={:?}",
                 lat_e7,
@@ -709,13 +700,14 @@ async fn query_all_pair470<U: EpoUart>(
 /// Query LC76G's internal Flash EPO status (`$PAIR470`) at most once after boot,
 /// piggybacking on a normal LC76G power-on (zero extra wakeups, zero LittleFS writes).
 #[allow(dead_code)]
-pub(super) async fn probe_once_after_boot<U: EpoUart>(
-    uart: &mut U,
-    line_buf: &mut NmeaLineBuffer,
-) {
+pub(super) async fn probe_once_after_boot<U: EpoUart>(uart: &mut U, line_buf: &mut NmeaLineBuffer) {
     {
         let st = LC76G_AGNSS.lock().await;
-        if st.probed_since_boot || st.injecting || st.pending_injection || st.state != AGNSS_STATE_IDLE {
+        if st.probed_since_boot
+            || st.injecting
+            || st.pending_injection
+            || st.state != AGNSS_STATE_IDLE
+        {
             return;
         }
     }
@@ -793,7 +785,11 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
                 return;
             };
             if n == 0 || n % EPO_RECORD_BYTES != 0 {
-                defmt::warn!("LC76G EPO pre-scan short/unaligned read {} at {}", n, offset);
+                defmt::warn!(
+                    "LC76G EPO pre-scan short/unaligned read {} at {}",
+                    n,
+                    offset
+                );
                 drop(scratch);
                 finish_injection_error(AGNSS_ERR_STORAGE).await;
                 return;
@@ -1124,7 +1120,8 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
                             total_sent
                         );
                         // Best-effort 1202 close + $PAIR470 dump so LC76G leaves binary mode cleanly.
-                        if let Some(end_len) = encode_end_frame(target_sys, &mut scratch.frame_buf) {
+                        if let Some(end_len) = encode_end_frame(target_sys, &mut scratch.frame_buf)
+                        {
                             let _ = send_binary_frame_and_wait_ack(
                                 uart,
                                 &mut ack_parser,

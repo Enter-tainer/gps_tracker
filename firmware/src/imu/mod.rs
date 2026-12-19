@@ -118,15 +118,15 @@ mod v1_imu {
 #[cfg(feature = "board-v2")]
 mod v2_imu {
     use super::*;
+    use crate::Irqs;
     use crate::ble;
     use crate::board::{self, AonImuPeripherals};
     use crate::button;
-    use crate::Irqs;
-    use embassy_futures::select::{select, select3, Either3};
+    use embassy_futures::select::{Either3, select, select3};
     use embassy_nrf::gpio::{Input, Pull};
     use embassy_nrf::twim;
     use embassy_time::{Duration, Instant};
-    use lis2dw12::{Lis2dw12, LIS2DW12_ADDR_HIGH, LIS2DW12_ADDR_LOW, LIS2DW12_WHO_AM_I};
+    use lis2dw12::{LIS2DW12_ADDR_HIGH, LIS2DW12_ADDR_LOW, LIS2DW12_WHO_AM_I, Lis2dw12};
 
     async fn probe_imu(twi: &mut twim::Twim<'_>) -> Option<u8> {
         for addr in [LIS2DW12_ADDR_HIGH, LIS2DW12_ADDR_LOW] {
@@ -276,7 +276,10 @@ mod v2_imu {
                     } else {
                         None
                     };
-                    let used_offset = match dev.configure_sleep_interrupts_with_baseline(sleep_baseline).await {
+                    let used_offset = match dev
+                        .configure_sleep_interrupts_with_baseline(sleep_baseline)
+                        .await
+                    {
                         Ok(flag) => flag,
                         Err(e) => {
                             defmt::warn!("LIS2DW12 sleep cfg error: {:?}", defmt::Debug2Format(&e));
@@ -363,7 +366,8 @@ mod v2_imu {
                                                     x_g: 0.0,
                                                     y_g: 0.0,
                                                     z_g: 0.0,
-                                                }; 4];
+                                                };
+                                                    4];
                                                 let mut n_samples: usize = 0;
                                                 let mut next_at = Instant::now();
 

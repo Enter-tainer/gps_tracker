@@ -4,11 +4,11 @@ use firmware_sim::ble_mux::parse_telemetry_req;
 use firmware_sim::gnss::caps::L76K_CAPS;
 use firmware_sim::gnss::nmea_stream::NmeaLineBuffer;
 use firmware_sim::gnss::nmea_tap::{
-    line_matches, sanitize_mask, NmeaTap, TAP_FRAME_MAX, TAP_MASK_ALL, TAP_MASK_DEFAULT,
-    TAP_MASK_GGA, TAP_MASK_GSA, TAP_MASK_GSV, TAP_MASK_PQTMEPE, TAP_MASK_RMC, TAP_MAX_LINE,
-    TAP_MAX_SECONDS, TAP_QUEUE_DEPTH,
+    NmeaTap, TAP_FRAME_MAX, TAP_MASK_ALL, TAP_MASK_DEFAULT, TAP_MASK_GGA, TAP_MASK_GSA,
+    TAP_MASK_GSV, TAP_MASK_PQTMEPE, TAP_MASK_RMC, TAP_MAX_LINE, TAP_MAX_SECONDS, TAP_QUEUE_DEPTH,
+    line_matches, sanitize_mask,
 };
-use firmware_sim::gnss::state_machine::{SmAction, SmCore, SmState, STILLNESS_SLEEP_SECS};
+use firmware_sim::gnss::state_machine::{STILLNESS_SLEEP_SECS, SmAction, SmCore, SmState};
 
 fn sentence(body: &str) -> String {
     let mut checksum = 0u8;
@@ -19,7 +19,7 @@ fn sentence(body: &str) -> String {
 }
 
 fn gsv(talker: &str, in_view: u8, sats: &[(u16, u8, u16, u8)]) -> String {
-    let mut body = format!("{talker}GSV,{},1,{in_view}", (sats.len() + 3) / 4.max(1));
+    let mut body = format!("{talker}GSV,{},1,{in_view}", sats.len().div_ceil(4));
     for (prn, elev, az, snr) in sats {
         body.push_str(&format!(",{prn},{elev},{az},{snr}"));
     }
@@ -144,7 +144,10 @@ fn passive_mode_forwards_selected_sentences_without_holding_gps_awake() {
             break;
         }
     }
-    assert!(slept, "passive tap must never keep GPS awake during stillness");
+    assert!(
+        slept,
+        "passive tap must never keep GPS awake during stillness"
+    );
 }
 
 #[test]
@@ -215,8 +218,14 @@ fn clear_wake_lease_keeps_passive_forwarding_while_disable_stops_all() {
     assert!(!tap.is_wake_active(5_000));
     assert_eq!(sanitize_mask(0xE0), 0);
     assert_eq!(sanitize_mask(0xFF), TAP_MASK_ALL);
-    assert!(line_matches(b"$PQTMEPE,2,3.1,2.8,4.2,4.2,5.9*00", TAP_MASK_PQTMEPE));
-    assert!(!line_matches(b"$PQTMEPE,2,3.1,2.8,4.2,4.2,5.9*00", TAP_MASK_GSV));
+    assert!(line_matches(
+        b"$PQTMEPE,2,3.1,2.8,4.2,4.2,5.9*00",
+        TAP_MASK_PQTMEPE
+    ));
+    assert!(!line_matches(
+        b"$PQTMEPE,2,3.1,2.8,4.2,4.2,5.9*00",
+        TAP_MASK_GSV
+    ));
 }
 
 #[test]
@@ -255,7 +264,11 @@ fn backpressure_drops_oldest_and_preserves_newest_exact_bytes() {
 #[test]
 fn v1_and_v2_multi_constellation_sentences_pass_verbatim() {
     let mut host = TapHost::new();
-    host.tap.configure(TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_GSA, 0, 0);
+    host.tap.configure(
+        TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_GSA,
+        0,
+        0,
+    );
     let stream = format!(
         "{}{}{}{}{}{}{}{}",
         gsv("GP", 4, &[(2, 67, 229, 45), (193, 48, 180, 36)]),

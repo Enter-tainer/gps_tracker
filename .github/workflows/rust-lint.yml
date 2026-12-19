@@ -1,0 +1,139 @@
+name: Rust Lint & Format
+
+# rustfmt is enforced for every Rust crate in the repo; clippy runs one matrix
+# entry per Cargo workspace/package root because they are independent projects
+# (each has its own Cargo.lock and target directory).
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - "firmware/**"
+      - "gpsl0/**"
+      - "tools/ble_sim/**"
+      - "tools/firmware_sim/**"
+      - "tools/timezone_tests/**"
+      - "bench/power-off/**"
+      - "rustfmt.toml"
+      - ".github/workflows/rust-lint.yml"
+  pull_request:
+    paths:
+      - "firmware/**"
+      - "gpsl0/**"
+      - "tools/ble_sim/**"
+      - "tools/firmware_sim/**"
+      - "tools/timezone_tests/**"
+      - "bench/power-off/**"
+      - "rustfmt.toml"
+      - ".github/workflows/rust-lint.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: |
+          for dir in \
+            firmware \
+            gpsl0 \
+            tools/ble_sim \
+            tools/firmware_sim \
+            tools/timezone_tests \
+            bench/power-off \
+            tools/firmware_sim/labwired/probe-rtc; do
+            echo "::group::cargo fmt --check ($dir)"
+            (cd "$dir" && cargo fmt --all --check)
+            echo "::endgroup::"
+          done
+
+  # Host-side crates: lint every target, including tests and benches.
+  clippy-host:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gpsl0
+            dir: gpsl0
+            args: --workspace --all-targets --locked
+          - name: ble-sim
+            dir: tools/ble_sim
+            args: --all-targets --locked
+          - name: firmware-sim
+            dir: tools/firmware_sim
+            args: --all-targets --locked
+          - name: timezone-tests
+            dir: tools/timezone_tests
+            args: --all-targets --locked
+
+    name: clippy (${{ matrix.name }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }} -> ${{ matrix.dir }}/target
+
+      - name: Run clippy
+        working-directory: ${{ matrix.dir }}
+        run: cargo clippy ${{ matrix.args }} -- -D warnings
+
+  # Bare-metal crates: each has a `.cargo/config.toml` selecting thumbv7em.
+  # No `--all-targets`: `#[test]` targets cannot build for a no_std target.
+  clippy-embedded:
+    # Pin 24.04: nrf-mpsl-sys generates bindings with bindgen at build time and
+    # the 26.04 image's libclang breaks the firmware build (see build-firmware-uf2.yml).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: firmware
+            dir: firmware
+          - name: power-off-bench
+            dir: bench/power-off
+          - name: probe-rtc
+            dir: tools/firmware_sim/labwired/probe-rtc
+
+    name: clippy (${{ matrix.name }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: thumbv7em-none-eabihf
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }} -> ${{ matrix.dir }}/target
+
+      - name: Run clippy
+        working-directory: ${{ matrix.dir }}
+        run: cargo clippy --locked -- -D warnings

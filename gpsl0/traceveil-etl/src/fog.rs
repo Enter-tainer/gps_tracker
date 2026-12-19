@@ -255,7 +255,11 @@ pub fn decode_fog_pack(bytes: &[u8]) -> Result<FogPack, String> {
     let total_cells = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
 
     let expected = 16usize
-        .checked_add(tile_count.checked_mul(8 + FOG_BITMASK_BYTES).ok_or("Fog pack overflow")?)
+        .checked_add(
+            tile_count
+                .checked_mul(8 + FOG_BITMASK_BYTES)
+                .ok_or("Fog pack overflow")?,
+        )
         .ok_or("Fog pack overflow")?;
     if bytes.len() < expected {
         return Err(format!(
@@ -334,10 +338,26 @@ pub fn decode_track_tiles_bin(bytes: &[u8]) -> Result<BTreeMap<u32, RasterizedTr
     let mut map = BTreeMap::new();
     let mut off = 4usize;
     for _ in 0..count {
-        let tile_key = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        let point_count = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
-        let first_ts = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]]);
-        let last_ts = u32::from_le_bytes([bytes[off + 12], bytes[off + 13], bytes[off + 14], bytes[off + 15]]);
+        let tile_key =
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let point_count = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let first_ts = u32::from_le_bytes([
+            bytes[off + 8],
+            bytes[off + 9],
+            bytes[off + 10],
+            bytes[off + 11],
+        ]);
+        let last_ts = u32::from_le_bytes([
+            bytes[off + 12],
+            bytes[off + 13],
+            bytes[off + 14],
+            bytes[off + 15],
+        ]);
         let mut bitmask = [0u8; FOG_BITMASK_BYTES];
         bitmask.copy_from_slice(&bytes[off + 16..off + TRACK_TILE_BIN_STRIDE]);
         off += TRACK_TILE_BIN_STRIDE;
@@ -375,9 +395,9 @@ pub fn render_fog_tile_rgba(
 ) -> Vec<u8> {
     const DIM: usize = 256;
     let (r, g, b): (u8, u8, u8) = match style {
-        1 => (51, 65, 85),    // soft slate mist
-        2 => (2, 6, 23),      // deep midnight
-        _ => (15, 23, 42),    // classic dark fog
+        1 => (51, 65, 85), // soft slate mist
+        2 => (2, 6, 23),   // deep midnight
+        _ => (15, 23, 42), // classic dark fog
     };
     let a = opacity;
     // Premultiplied RGBA for CoreGraphics / CGImage / MKTileOverlay
@@ -386,7 +406,7 @@ pub fn render_fog_tile_rgba(
     let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
 
     let mut rgba = vec![0u8; DIM * DIM * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = pr;
         px[1] = pg;
         px[2] = pb;
@@ -484,10 +504,8 @@ pub fn render_fog_tile_rgba(
                 if hit[row + cx] != 0 {
                     feathered[row + cx] = 1.0;
                 } else {
-                    let cardinal = hit[row + cx - 1]
-                        + hit[row + cx + 1]
-                        + hit[row_u + cx]
-                        + hit[row_d + cx];
+                    let cardinal =
+                        hit[row + cx - 1] + hit[row + cx + 1] + hit[row_u + cx] + hit[row_d + cx];
                     let diag = hit[row_u + cx - 1]
                         + hit[row_u + cx + 1]
                         + hit[row_d + cx - 1]
@@ -505,10 +523,9 @@ pub fn render_fog_tile_rgba(
         for cy in 1..(gh.saturating_sub(1)) {
             let row = cy * gw;
             for cx in 1..(gw.saturating_sub(1)) {
-                glow_tmp[row + cx] =
-                    0.25 * feathered[row + cx - 1]
-                        + 0.50 * feathered[row + cx]
-                        + 0.25 * feathered[row + cx + 1];
+                glow_tmp[row + cx] = 0.25 * feathered[row + cx - 1]
+                    + 0.50 * feathered[row + cx]
+                    + 0.25 * feathered[row + cx + 1];
             }
         }
         let mut glow = vec![0.0f32; gw * gh];
@@ -517,10 +534,9 @@ pub fn render_fog_tile_rgba(
             let row_u = (cy - 1) * gw;
             let row_d = (cy + 1) * gw;
             for cx in 1..(gw.saturating_sub(1)) {
-                glow[row + cx] =
-                    0.25 * glow_tmp[row_u + cx]
-                        + 0.50 * glow_tmp[row + cx]
-                        + 0.25 * glow_tmp[row_d + cx];
+                glow[row + cx] = 0.25 * glow_tmp[row_u + cx]
+                    + 0.50 * glow_tmp[row + cx]
+                    + 0.25 * glow_tmp[row_d + cx];
             }
         }
 
@@ -545,15 +561,15 @@ pub fn render_fog_tile_rgba(
                 let c10 = feathered[row0 + ix + 1];
                 let c01 = feathered[row1 + ix];
                 let c11 = feathered[row1 + ix + 1];
-                let core = (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty)
-                    + (c01 * (1.0 - tx) + c11 * tx) * ty;
+                let core =
+                    (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) + (c01 * (1.0 - tx) + c11 * tx) * ty;
 
                 let g00 = glow[row0 + ix];
                 let g10 = glow[row0 + ix + 1];
                 let g01 = glow[row1 + ix];
                 let g11 = glow[row1 + ix + 1];
-                let gl = (g00 * (1.0 - tx) + g10 * tx) * (1.0 - ty)
-                    + (g01 * (1.0 - tx) + g11 * tx) * ty;
+                let gl =
+                    (g00 * (1.0 - tx) + g10 * tx) * (1.0 - ty) + (g01 * (1.0 - tx) + g11 * tx) * ty;
 
                 // Boost core slightly so connected corridors erase crisply to 100% while edges feather softly
                 let core_curved = (core * 1.18).clamp(0.0, 1.0);
@@ -612,7 +628,8 @@ pub fn render_fog_tile_rgba(
                 return;
             }
             let (t_dx21, t_dy21) = if use_gcj02 && z <= 9 {
-                let (t_lat, t_lon) = tile_xy_to_lat_lon(tile.tx as f64 + 0.5, tile.ty as f64 + 0.5, FOG_TILE_ZOOM);
+                let (t_lat, t_lon) =
+                    tile_xy_to_lat_lon(tile.tx as f64 + 0.5, tile.ty as f64 + 0.5, FOG_TILE_ZOOM);
                 let (g_lat, g_lon) = wgs84_to_gcj02(t_lat, t_lon);
                 let (wf_x, wf_y) = lat_lon_to_tile_fractional(t_lat, t_lon, FOG_CELL_ZOOM);
                 let (gf_x, gf_y) = lat_lon_to_tile_fractional(g_lat, g_lon, FOG_CELL_ZOOM);
@@ -633,8 +650,8 @@ pub fn render_fog_tile_rgba(
             let base_gx = (tile.tx * FOG_SUBGRID_SIZE) as f64 + t_dx21;
             let base_gy = (tile.ty * FOG_SUBGRID_SIZE) as f64 + t_dy21;
 
-            for byte_idx in 0..FOG_BITMASK_BYTES {
-                let mut b = tile.bitmask[byte_idx];
+            for (byte_idx, &mask) in tile.bitmask.iter().enumerate() {
+                let mut b = mask;
                 if b == 0 {
                     continue;
                 }
@@ -700,8 +717,7 @@ pub fn render_fog_tile_rgba(
         }
     }
 
-    for i in 0..(DIM * DIM) {
-        let erase = clear_strength[i];
+    for (i, &erase) in clear_strength.iter().enumerate() {
         if erase <= 0.002 {
             continue;
         }

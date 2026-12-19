@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use crate::coord::{decode_tile_key, lat_lon_to_tile_fractional, tile_xy_to_lat_lon, wgs84_to_gcj02};
+use crate::coord::{
+    decode_tile_key, lat_lon_to_tile_fractional, tile_xy_to_lat_lon, wgs84_to_gcj02,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct RingPoint {
@@ -363,7 +365,7 @@ fn parse_named_layer(buf: &[u8], target_name: &str) -> Option<(f64, Vec<DecodedP
             continue;
         }
         if let Some(rk) = rid_key_idx {
-            for pair in tags.chunks_exact(2) {
+            for pair in tags.as_chunks::<2>().0 {
                 if pair[0] as usize == rk {
                     if let Some(&Some(v)) = values.get(pair[1] as usize) {
                         prop_rid = Some(v);
@@ -563,7 +565,10 @@ pub fn classify_mvt_tile(mvt_bytes: &[u8], z15_keys: &[u32]) -> Vec<(u32, u32)> 
 
 // MARK: - MVT Administrative Region Tile Rasterizer (Web-Parity Choropleth for iOS MKTileOverlay)
 
-fn parse_mvt_layer_by_name(mvt_bytes: &[u8], target_name: &str) -> Option<(f64, Vec<DecodedPolyFeature>)> {
+fn parse_mvt_layer_by_name(
+    mvt_bytes: &[u8],
+    target_name: &str,
+) -> Option<(f64, Vec<DecodedPolyFeature>)> {
     let mut off = 0usize;
     while off < mvt_bytes.len() {
         let tag = read_varint_u64(mvt_bytes, &mut off)?;
@@ -586,7 +591,9 @@ fn parse_mvt_layer_by_name(mvt_bytes: &[u8], target_name: &str) -> Option<(f64, 
 }
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+    ((a as f32) + ((b as f32) - (a as f32)) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 fn sample_color_ramp(heat: f32, stops: &[(f32, (u8, u8, u8))]) -> (u8, u8, u8) {
@@ -599,7 +606,11 @@ fn sample_color_ramp(heat: f32, stops: &[(f32, (u8, u8, u8))]) -> (u8, u8, u8) {
         let (h1, c1) = w[1];
         if h <= h1 {
             let t = ((h - h0) / (h1 - h0).max(1e-6)).clamp(0.0, 1.0);
-            return (lerp_u8(c0.0, c1.0, t), lerp_u8(c0.1, c1.1, t), lerp_u8(c0.2, c1.2, t));
+            return (
+                lerp_u8(c0.0, c1.0, t),
+                lerp_u8(c0.1, c1.1, t),
+                lerp_u8(c0.2, c1.2, t),
+            );
         }
     }
     stops[stops.len() - 1].1
@@ -680,10 +691,18 @@ fn fill_polygon_replace(
 
     for ring in rings {
         for &(x, y) in ring {
-            if x < min_x { min_x = x; }
-            if x > max_x { max_x = x; }
-            if y < min_y { min_y = y; }
-            if y > max_y { max_y = y; }
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
         }
     }
     if max_x < 0.0 || min_x >= dim as f32 || max_y < 0.0 || min_y >= dim as f32 {
@@ -743,6 +762,9 @@ fn fill_polygon_replace(
 }
 
 /// Draw a thick anti-aliased line segment over premultiplied RGBA (clipped & O(length * width)).
+// Rasterizing one segment needs its two endpoints, style and target buffer;
+// bundling them into a struct would only rename the arguments.
+#[allow(clippy::too_many_arguments)]
 fn stroke_segment(
     rgba: &mut [u8],
     dim: usize,
@@ -774,11 +796,19 @@ fn stroke_segment(
         }
         let r = q / p;
         if p < 0.0 {
-            if r > *t1 { return false; }
-            if r > *t0 { *t0 = r; }
+            if r > *t1 {
+                return false;
+            }
+            if r > *t0 {
+                *t0 = r;
+            }
         } else {
-            if r < *t0 { return false; }
-            if r < *t1 { *t1 = r; }
+            if r < *t0 {
+                return false;
+            }
+            if r < *t1 {
+                *t1 = r;
+            }
         }
         true
     };
@@ -828,9 +858,15 @@ fn stroke_segment(
             let x_mid = cx0 + (cy - cy0) * inv_cdy * cdx;
             let lo = (x_mid - x_half_span).max(seg_min_x);
             let hi = (x_mid + x_half_span).min(seg_max_x);
-            ((lo.floor() as i32).max(0), (hi.ceil() as i32).min(dim_i - 1))
+            (
+                (lo.floor() as i32).max(0),
+                (hi.ceil() as i32).min(dim_i - 1),
+            )
         } else {
-            ((seg_min_x.floor() as i32).max(0), (seg_max_x.ceil() as i32).min(dim_i - 1))
+            (
+                (seg_min_x.floor() as i32).max(0),
+                (seg_max_x.ceil() as i32).min(dim_i - 1),
+            )
         };
         if row_x0 > row_x1 {
             continue;
@@ -858,6 +894,9 @@ fn stroke_segment(
 
 /// Render an administrative region MVT tile (`l0`/`l1`/`l2`/`l3`) to premultiplied RGBA
 /// matching Web's `FogMapView` choropleth palette, opacity, borders, and GCJ-02 alignment.
+// The public tile renderer mirrors its inputs one-to-one (tile, layers, styles,
+// output size); a params struct would be an API break for no clarity.
+#[allow(clippy::too_many_arguments)]
 pub fn render_region_mvt_tile_rgba(
     visited_heats: &HashMap<u32, f32>,
     mvt_bytes: &[u8],
@@ -884,7 +923,7 @@ pub fn render_region_mvt_tile_rgba(
     let spg = ((sg as u16 * shroud_alpha as u16 + 127) / 255) as u8;
     let spb = ((sb as u16 * shroud_alpha as u16 + 127) / 255) as u8;
 
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = spr;
         px[1] = spg;
         px[2] = spb;

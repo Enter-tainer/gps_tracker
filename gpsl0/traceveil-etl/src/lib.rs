@@ -92,8 +92,16 @@ mod tests {
         let (fx, fy) = lat_lon_to_tile_fractional(g_lat, g_lon, 15);
         let rgba = render_fog_tile_rgba(&decoded, 15, fx as u32, fy as u32, true, 0, 180);
         assert_eq!(rgba.len(), 256 * 256 * 4);
-        let cleared_pixels = rgba.chunks_exact(4).filter(|px| px[3] == 0).count();
-        assert!(cleared_pixels > 0, "expected cleared fog pixels on Beijing tile");
+        let cleared_pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] == 0)
+            .count();
+        assert!(
+            cleared_pixels > 0,
+            "expected cleared fog pixels on Beijing tile"
+        );
     }
 
     #[test]
@@ -112,8 +120,8 @@ mod tests {
 
     #[test]
     fn test_mvt_render_offtile_negative_coords_no_panic() {
-        use std::collections::HashMap;
         use crate::mvt::render_region_mvt_tile_rgba;
+        use std::collections::HashMap;
 
         // Build minimal MVT v2 `l3` layer with a polygon extending off the left edge (x=-800..-100)
         // and another spanning -500..4800 to guard against i32->usize underflow in scanline fill.
@@ -133,7 +141,7 @@ mod tests {
             out.extend_from_slice(data);
         }
         fn pb_varint(field: u64, val: u64, out: &mut Vec<u8>) {
-            enc_varint((field << 3) | 0, out);
+            enc_varint(field << 3, out);
             enc_varint(val, out);
         }
 

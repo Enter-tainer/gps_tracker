@@ -1,4 +1,4 @@
-﻿//! GPZ v1 varint/ZigZag track point encoder, byte-by-byte stream decoder, and date/path utilities.
+//! GPZ v1 varint/ZigZag track point encoder, byte-by-byte stream decoder, and date/path utilities.
 
 use chrono::{DateTime, Datelike};
 use libm::{round, roundf};
@@ -58,11 +58,11 @@ impl GpsDataEncoder {
         self.buffer_len = 0;
         let mut use_full = false;
 
-        if self.is_first_point {
-            use_full = true;
-        } else if self.full_block_interval == 1 {
-            use_full = true;
-        } else if self.points_since_last_full_block >= self.full_block_interval - 1 {
+        // An interval of 1 makes every point a full block: saturating_sub(1) is 0
+        // and the counter check below is always true.
+        if self.is_first_point
+            || self.points_since_last_full_block >= self.full_block_interval.saturating_sub(1)
+        {
             use_full = true;
         }
 
@@ -172,6 +172,12 @@ pub struct GpzStreamDecoder {
     dalt: i32,
     prev: GpxPointInternal,
     has_prev: bool,
+}
+
+impl Default for GpzStreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GpzStreamDecoder {

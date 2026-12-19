@@ -5,14 +5,14 @@ use bt_hci::cmd::le::LeSetExtAdvEnable;
 use bt_hci::param::{AddrKind, BdAddr};
 use defmt::{info, unwrap, warn};
 use embassy_executor::Spawner;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::rng::Rng;
 use embassy_nrf::{bind_interrupts, peripherals};
 use embassy_time::{Duration, Timer};
 use heapless::Vec;
-use nrf_mpsl::{raw as mpsl_raw, MultiprotocolServiceLayer, Peripherals as MpslPeripherals};
+use nrf_mpsl::{MultiprotocolServiceLayer, Peripherals as MpslPeripherals, raw as mpsl_raw};
 use nrf_sdc::{self as sdc, Peripherals as SdcPeripherals};
 use p224::elliptic_curve::ops::Reduce;
 use p224::elliptic_curve::sec1::ToEncodedPoint;
@@ -231,7 +231,7 @@ async fn heartbeat_task(mut led: Output<'static>) -> ! {
         led.set_low();
         Timer::after_millis(900).await;
         tick += 1;
-        if tick % 10 == 0 {
+        if tick.is_multiple_of(10) {
             info!("heartbeat tick={}s", tick);
         }
     }
@@ -248,10 +248,9 @@ async fn main(spawner: Spawner) {
     interrupt::RNG.set_priority(Priority::P3);
     nrf_pac::POWER.dcdcen().write(|w| w.set_dcdcen(true));
 
-    info!(
-        "ble-dual-adv-test booted cleanly! VTOR=0x{:08x}",
-        unsafe { (*cortex_m::peripheral::SCB::PTR).vtor.read() }
-    );
+    info!("ble-dual-adv-test booted cleanly! VTOR=0x{:08x}", unsafe {
+        (*cortex_m::peripheral::SCB::PTR).vtor.read()
+    });
 
     let led = Output::new(p.P0_15, Level::Low, OutputDrive::Standard);
     spawner.spawn(unwrap!(heartbeat_task(led)));
@@ -264,33 +263,18 @@ async fn main(spawner: Spawner) {
         skip_wait_lfclk_started: false,
     };
 
-    let mpsl_p = MpslPeripherals::new(
-        p.RTC0,
-        p.TIMER0,
-        p.TEMP,
-        p.PPI_CH19,
-        p.PPI_CH30,
-        p.PPI_CH31,
-    );
+    let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
 
     static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
-    let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::new(mpsl_p, Irqs, lfclk_cfg)));
+    let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::new(
+        mpsl_p, Irqs, lfclk_cfg
+    )));
     info!("MPSL initialized successfully!");
     spawner.spawn(unwrap!(mpsl_task(mpsl)));
 
     let sdc_p = SdcPeripherals::new(
-        p.PPI_CH17,
-        p.PPI_CH18,
-        p.PPI_CH20,
-        p.PPI_CH21,
-        p.PPI_CH22,
-        p.PPI_CH23,
-        p.PPI_CH24,
-        p.PPI_CH25,
-        p.PPI_CH26,
-        p.PPI_CH27,
-        p.PPI_CH28,
-        p.PPI_CH29,
+        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
     );
 
     static RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
@@ -451,7 +435,11 @@ async fn main(spawner: Spawner) {
                                 reply.send().await;
                             }
                             if handle == rx_handle {
-                                info!("NUS RX write {} bytes: {:02x}", payload.len(), payload.as_slice());
+                                info!(
+                                    "NUS RX write {} bytes: {:02x}",
+                                    payload.len(),
+                                    payload.as_slice()
+                                );
                                 let mut resp = Vec::<u8, MAX_GATT_PAYLOAD>::new();
                                 if payload.as_slice() == [0x06, 0x00, 0x00] {
                                     let _ = resp.extend_from_slice(&[
@@ -460,7 +448,8 @@ async fn main(spawner: Spawner) {
                                 } else {
                                     let _ = resp.extend_from_slice(payload.as_slice());
                                 }
-                                if let Err(e) = server.nus.tx.notify(&gatt_conn, &resp, false).await {
+                                if let Err(e) = server.nus.tx.notify(&gatt_conn, &resp, false).await
+                                {
                                     warn!("NUS TX notify error: {:?}", e);
                                 }
                             }

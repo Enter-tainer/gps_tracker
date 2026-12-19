@@ -1,9 +1,9 @@
 use core::fmt;
 
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 #[cfg(feature = "decode")]
 use alloc::format;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 #[cfg(feature = "decode")]
 use crate::error::Gpsl0Error;
@@ -120,9 +120,7 @@ pub struct Crc32Hasher {
 impl Crc32Hasher {
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            state: 0xFFFF_FFFF,
-        }
+        Self { state: 0xFFFF_FFFF }
     }
 
     #[inline]
@@ -498,7 +496,7 @@ pub fn read_v1_header(bytes: &[u8]) -> Result<Gpsl0HeaderV1, Gpsl0Error> {
         )));
     }
     let coord_quantum = read_u32_le(bytes, 12);
-    if coord_quantum < 1 || coord_quantum > 10_000_000 || 10_000_000 % coord_quantum != 0 {
+    if !(1..=10_000_000).contains(&coord_quantum) || 10_000_000 % coord_quantum != 0 {
         return Err(Gpsl0Error::CorruptHeader(format!(
             "bad coord_quantum {coord_quantum}"
         )));
@@ -530,7 +528,7 @@ pub fn read_v1_header(bytes: &[u8]) -> Result<Gpsl0HeaderV1, Gpsl0Error> {
     if n_blocks > (1 << 22)
         || HEADER_SIZE_V1
             .checked_add(max_index_bytes)
-            .map_or(true, |end| end > bytes.len())
+            .is_none_or(|end| end > bytes.len())
     {
         return Err(Gpsl0Error::BadIndex(format!("bad n_blocks {n_blocks}")));
     }
@@ -717,7 +715,7 @@ pub fn read_v2_header(bytes: &[u8]) -> Result<Gpsl0HeaderV2, Gpsl0Error> {
     let coord_mode = ((flag_bits >> 3) & 3) as u8;
     // v2 reserves coord_mode 0=tn, 1=naive, 2=tn-clamped/damped, 3=d1
     let coord_quantum = read_u32_le(bytes, 12);
-    if coord_quantum < 1 || coord_quantum > 10_000_000 || 10_000_000 % coord_quantum != 0 {
+    if !(1..=10_000_000).contains(&coord_quantum) || 10_000_000 % coord_quantum != 0 {
         return Err(Gpsl0Error::CorruptHeader(format!(
             "bad coord_quantum {coord_quantum}"
         )));
@@ -734,7 +732,7 @@ pub fn read_v2_header(bytes: &[u8]) -> Result<Gpsl0HeaderV2, Gpsl0Error> {
             "bad alt_quantum {alt_quantum}"
         )));
     }
-    if block_points < 2 || block_points > (1 << 20) {
+    if !(2..=(1 << 20)).contains(&block_points) {
         return Err(Gpsl0Error::BadIndex(format!(
             "bad block_points {block_points}"
         )));
@@ -858,7 +856,9 @@ pub fn read_v2_block_index(
             .checked_add(dur)
             .ok_or_else(|| Gpsl0Error::BadIndex(format!("block {b} end_ts overflow")))?;
         if end_ts64 > (u32::MAX as u64) {
-            return Err(Gpsl0Error::BadIndex(format!("block {b} end_ts out of range")));
+            return Err(Gpsl0Error::BadIndex(format!(
+                "block {b} end_ts out of range"
+            )));
         }
         let end_ts = end_ts64 as u32;
         let byte_len_u64 = read_uvarint_u64(bytes, &mut pos)?;

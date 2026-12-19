@@ -245,7 +245,8 @@ pub fn classify_uploaded_track_regions(
         };
 
         if let Some(prev) = leaf_state_map.get_mut(&rid) {
-            let explored_area_km2 = ((prev.explored_area_km2 + delta.area_km2) * 1000.0).round() / 1000.0;
+            let explored_area_km2 =
+                ((prev.explored_area_km2 + delta.area_km2) * 1000.0).round() / 1000.0;
             let visit_days = prev.visit_days + u32::from(last_ts > prev.last_ts);
             prev.explored_cells += delta.cells;
             prev.explored_area_km2 = explored_area_km2;
@@ -378,7 +379,11 @@ pub fn classify_uploaded_track_regions(
                 explored_area_km2,
                 meta.area_km2,
             ),
-            first_ts: if acc.first_ts == u32::MAX { 0 } else { acc.first_ts },
+            first_ts: if acc.first_ts == u32::MAX {
+                0
+            } else {
+                acc.first_ts
+            },
             last_ts: acc.last_ts,
             bbox: meta.bbox,
         });
@@ -609,7 +614,11 @@ pub fn rebuild_visited_regions(
             visit_days,
             track_count,
             heat,
-            first_ts: if acc.first_ts == u32::MAX { 0 } else { acc.first_ts },
+            first_ts: if acc.first_ts == u32::MAX {
+                0
+            } else {
+                acc.first_ts
+            },
             last_ts: acc.last_ts,
             bbox: meta.bbox,
         });
@@ -629,7 +638,11 @@ pub fn rebuild_visited_regions(
                 r.rid,
                 r.track_id,
                 r.cell_count,
-                if r.first_ts == u32::MAX { 0 } else { r.first_ts },
+                if r.first_ts == u32::MAX {
+                    0
+                } else {
+                    r.first_ts
+                },
                 r.last_ts,
             )
         })

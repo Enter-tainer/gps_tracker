@@ -6,7 +6,7 @@
 //!   otherwise release to true Hi-Z, NEVER push-pull HIGH.
 
 #[cfg(feature = "board-v2")]
-use embassy_nrf::{peripherals, Peri};
+use embassy_nrf::{Peri, peripherals};
 #[cfg(feature = "board-v2")]
 use embassy_time::Timer;
 

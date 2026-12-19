@@ -135,14 +135,14 @@ pub use calc::estimate_battery_level;
 
 #[cfg(not(feature = "host-test"))]
 mod runtime {
-    use super::calc::{adc_raw_to_mv, estimate_battery_level, BatteryEma, LowBatteryGuard};
+    use super::calc::{BatteryEma, LowBatteryGuard, adc_raw_to_mv, estimate_battery_level};
+    use crate::Irqs;
     use crate::board::BOARD_CAPS;
     use crate::system_info::{GpsState, SYSTEM_INFO};
-    use crate::Irqs;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use embassy_nrf::Peri;
     use embassy_nrf::peripherals;
     use embassy_nrf::saadc::{ChannelConfig, Config, Oversample, Resolution, Saadc, Time};
-    use embassy_nrf::Peri;
     use embassy_time::{Duration, Timer};
 
     /// Minimum plausible LiPo/system voltage (nRF52840 POR floor is ~1.7V). Readings below this
@@ -205,7 +205,8 @@ mod runtime {
             info.battery_percent = 0;
             return;
         }
-        let mut guard = LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
+        let mut guard =
+            LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
         let low = guard.update(avg_mv);
         LOW_BATTERY.store(low, Ordering::Release);
         let pct = estimate_battery_level(avg_mv).clamp(0.0, 100.0) as u8;
@@ -233,7 +234,8 @@ mod runtime {
         mut bat_pin: Peri<'static, peripherals::P0_31>,
     ) {
         let mut ema = BatteryEma::new(0.2);
-        let mut guard = LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
+        let mut guard =
+            LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
         let mut last_low = is_low_battery();
         guard.seed(last_low);
         let mut bare_logged = false;
