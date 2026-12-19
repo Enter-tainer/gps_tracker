@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -69,17 +70,17 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import moe.mgt.traceveil.core.track.PreviewCoord
+import moe.mgt.traceveil.ui.explore.MapStyleChoice
+import moe.mgt.traceveil.ui.preview.MapPreviewPoint
+import moe.mgt.traceveil.ui.preview.MapPreviewProjection
+import moe.mgt.traceveil.ui.preview.MapPreviewRequest
+import moe.mgt.traceveil.ui.preview.MapPreviewSnapshotter
+import moe.mgt.traceveil.ui.preview.fitPreviewCamera
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 import moe.mgt.traceveil.ui.theme.TraceExtraColors
 
-/** Keys that decide which raster thumbnail should be shown (also the memory-cache identity). */
-private data class MiniMapLoadKey(
-    val cacheId: String,
-    val coords: List<PreviewCoord>,
-    val dark: Boolean,
-    val width: Int,
-    val height: Int,
-)
+/** Default wait for MapLibre's headless snapshotter before showing the offline route sketch. */
+private const val TRACK_PREVIEW_SNAPSHOT_TIMEOUT_MS: Long = 9_000L
 
 private sealed interface MiniMapThumbState {
     val layerKey: String
@@ -100,15 +101,15 @@ private sealed interface MiniMapThumbState {
 /**
  * Real map thumbnail for a local track card (iOS `TrackMiniMapPreview`, `MapViews.swift:401-530`).
  *
- * - **Ready**: a real OpenStreetMap raster basemap around the track's padded bounding box
- *   (1.48x, minimum 0.004°), fetched and composited by [MiniMapTileLoader]. The real WGS-84
- *   preview coordinates are then drawn on
- *   top in Web-Mercator space: iOS-style sky stroke with a white halo, soft keyline for busy
- *   maps, emerald start dot and rose end dot, with a short draw-in animation. A small
- *   "© OpenStreetMap contributors" attribution chip sits bottom-left.
+ * - **Ready**: a real OpenFreeMap vector map snapshot rendered headlessly by [MapPreviewSnapshotter]
+ *   with [styleChoice][MapStyleChoice] (same styles as Explore / Dashboard), fitted to the
+ *   track's padded bounding box by `fitPreviewCamera`. The real WGS-84 preview coordinates are
+ *   projected onto that snapshot with [MapPreviewProjection] and drawn on top: sky stroke with a
+ *   white halo and soft keyline, emerald start dot and rose end dot, with a short draw-in
+ *   animation. A two-line OpenFreeMap / OpenStreetMap attribution chip sits bottom-left.
  * - **Loading**: shimmering skeleton map blocks (no invented route or fake terrain), with a
- *   compact "正在加载地图…" chip.
- * - **Offline / tiles unavailable**: graceful stylised fallback on a plain gradient plate that
+ *   compact "正在加载地图…" chip while the snapshot renders.
+ * - **Offline / snapshot unavailable**: graceful stylised fallback on a plain gradient plate that
  *   still plots the real preview coordinates, clearly tagged 「离线示意 · 无地图底图」.
  *
  * The 「▶ 在探索地图回放」 pill stays top-right in every state; tapping anywhere replays the
@@ -118,6 +119,7 @@ private sealed interface MiniMapThumbState {
 internal fun TrackMiniMapPreview(
     cacheId: String,
     coords: List<PreviewCoord>,
+    styleChoice: MapStyleChoice,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -125,26 +127,43 @@ internal fun TrackMiniMapPreview(
     val dark = extra.isDark
     val shape = RoundedCornerShape(16.dp)
     val context = LocalContext.current
+    val density = LocalDensity.current.density
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
-    val loadKey = MiniMapLoadKey(
-        cacheId = cacheId,
-        coords = coords,
-        dark = dark,
-        width = viewSize.width,
-        height = viewSize.height,
-    )
+    val widthPx = viewSize.width
+    val heightPx = viewSize.height
+    // Request identity: style + fitted camera + physical viewport + density. The snapshotter's
+    // own cache key mirrors these fields, so identical requests reuse its memory/disk cache.
+    val request = remember(coords, styleChoice, widthPx, heightPx, density) {
+        if (coords.size >= 2 && widthPx > 0 && heightPx > 0 && density > 0f) {
+            fitPreviewCamera(coords, widthPx, heightPx, density)?.let { camera ->
+                MapPreviewRequest(
+                    style = styleChoice,
+                    camera = camera,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                )
+            }
+        } else {
+            null
+        }
+    }
+    val attributionLines = remember(styleChoice) { previewAttributionLines(styleChoice) }
 
-    var thumbState by remember(loadKey) { mutableStateOf<MiniMapThumbState>(MiniMapThumbState.Loading) }
-    LaunchedEffect(loadKey) {
-        if (loadKey.coords.size < 2 || loadKey.width <= 0 || loadKey.height <= 0) return@LaunchedEffect
+    var thumbState by remember(cacheId, request) { mutableStateOf<MiniMapThumbState>(MiniMapThumbState.Loading) }
+    LaunchedEffect(cacheId, request, widthPx, heightPx) {
+        val snapshotRequest = request
+        if (snapshotRequest == null) {
+            // A real viewport with no fittable camera (e.g. invalid coordinates) cannot render a
+            // basemap; show the offline route sketch instead of a never-ending skeleton.
+            if (widthPx > 0 && heightPx > 0) thumbState = MiniMapThumbState.Unavailable
+            return@LaunchedEffect
+        }
         val loaded = try {
-            MiniMapTileLoader.loadThumbnail(
+            MapPreviewSnapshotter.load(
                 context = context,
-                cacheId = loadKey.cacheId,
-                coords = loadKey.coords,
-                dark = loadKey.dark,
-                width = loadKey.width,
-                height = loadKey.height,
+                request = snapshotRequest,
+                timeoutMs = TRACK_PREVIEW_SNAPSHOT_TIMEOUT_MS,
             )
         } catch (e: CancellationException) {
             throw e
@@ -153,7 +172,6 @@ internal fun TrackMiniMapPreview(
         }
         thumbState = if (loaded != null) MiniMapThumbState.Ready(loaded) else MiniMapThumbState.Unavailable
     }
-    val mapCoords = coords
 
     val fallbackPlate = if (dark) {
         Brush.linearGradient(listOf(Color(0xFF0B1C22), Color(0xFF0F2A2E), Color(0xFF10272D)))
@@ -187,17 +205,21 @@ internal fun TrackMiniMapPreview(
                     dark = dark,
                     modifier = Modifier.fillMaxSize(),
                 )
-                is MiniMapThumbState.Ready -> MiniMapTilesLayer(
-                    image = state.image,
-                    mapCoords = mapCoords,
-                    width = loadKey.width,
-                    height = loadKey.height,
-                    dark = dark,
-                    extra = extra,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                is MiniMapThumbState.Ready -> {
+                    if (request != null) {
+                        MiniMapSnapshotLayer(
+                            image = state.image,
+                            mapCoords = coords,
+                            request = request,
+                            attributionLines = attributionLines,
+                            dark = dark,
+                            extra = extra,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
                 MiniMapThumbState.Unavailable -> MiniMapOfflineLayer(
-                    mapCoords = mapCoords,
+                    mapCoords = coords,
                     dark = dark,
                     extra = extra,
                     modifier = Modifier.fillMaxSize(),
@@ -215,27 +237,29 @@ internal fun TrackMiniMapPreview(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Real basemap layer (tiles + real track)
+// Real basemap layer (OpenFreeMap snapshot + real track projected with the shared camera)
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun MiniMapTilesLayer(
+private fun MiniMapSnapshotLayer(
     image: ImageBitmap,
     mapCoords: List<PreviewCoord>,
-    width: Int,
-    height: Int,
+    request: MapPreviewRequest,
+    attributionLines: List<String>,
     dark: Boolean,
     extra: TraceExtraColors,
     modifier: Modifier = Modifier,
 ) {
-    val viewport = remember(mapCoords, width, height) {
-        miniMapRegion(mapCoords)?.let { miniMapViewport(it, width, height) }
+    val camera = request.camera
+    val widthPx = request.widthPx
+    val heightPx = request.heightPx
+    val density = request.density
+    val pathPoints = remember(mapCoords, camera, widthPx, heightPx, density) {
+        val projection = MapPreviewProjection(camera, widthPx, heightPx, density)
+        mapCoords.map { coord -> projection.project(coord.lat, coord.lon) }
     }
-    val pathPoints = remember(viewport, mapCoords) {
-        if (viewport == null) emptyList() else mapCoords.map { viewport.project(it.lat, it.lon) }
-    }
-    val reveal = remember(image, mapCoords) { Animatable(0f) }
-    LaunchedEffect(image, mapCoords) {
+    val reveal = remember(image, mapCoords, camera, widthPx, heightPx, density) { Animatable(0f) }
+    LaunchedEffect(image, mapCoords, camera, widthPx, heightPx, density) {
         reveal.snapTo(0f)
         reveal.animateTo(
             targetValue = 1f,
@@ -246,8 +270,12 @@ private fun MiniMapTilesLayer(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .semantics { contentDescription = "轨迹地图缩略图，底图 $MINI_MAP_ATTRIBUTION" },
+                .semantics {
+                    contentDescription = "轨迹地图缩略图，底图 ${attributionLines.joinToString("，")}"
+                },
         ) {
+            // The snapshot bitmap may be rounded to whole dp by MapSnapshotter; stretch it to the
+            // current canvas while projecting the overlay with the request's physical viewport.
             val dstWidth = size.width.roundToInt().coerceAtLeast(1)
             val dstHeight = size.height.roundToInt().coerceAtLeast(1)
             drawImage(
@@ -265,6 +293,7 @@ private fun MiniMapTilesLayer(
             }
         }
         AttributionChip(
+            lines = attributionLines,
             dark = dark,
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -279,7 +308,7 @@ private fun MiniMapTilesLayer(
  * white rings. A faint dark keyline underneath keeps the halo legible on bright map labels.
  */
 private fun DrawScope.drawMapRoute(
-    points: List<MiniMapPoint>,
+    points: List<MapPreviewPoint>,
     progress: Float,
     dark: Boolean,
     extra: TraceExtraColors,
@@ -359,40 +388,40 @@ private fun DrawScope.drawMapEndpoint(
 }
 
 @Composable
-private fun AttributionChip(dark: Boolean, modifier: Modifier = Modifier) {
+private fun AttributionChip(
+    lines: List<String>,
+    dark: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (lines.isEmpty()) return
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(5.dp))
             .background(if (dark) Color(0xCC07161C) else Color(0xDBFFFFFF))
             .padding(horizontal = 5.dp, vertical = 2.dp),
     ) {
-        // Kept to two short stacked lines so the chip stays narrow at the bottom-left and does
-        // not cover route end markers near the horizontal centre of the thumbnail.
+        // Two short stacked credit lines (same text as Dashboard/Explore): OpenFreeMap map data
+        // first, OpenStreetMap contributors second. Keeps the chip narrow at the bottom-left.
         Column {
-            Text(
-                text = "© OpenStreetMap contributors",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 8.sp,
-                    lineHeight = 10.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.1.sp,
-                ),
-                color = if (dark) Color.White.copy(alpha = 0.88f) else Color(0xFF1F3438),
-                maxLines = 1,
-                softWrap = false,
-            )
-            Text(
-                text = "openstreetmap.de",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 7.sp,
-                    lineHeight = 8.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.1.sp,
-                ),
-                color = if (dark) Color.White.copy(alpha = 0.66f) else Color(0xFF1F3438).copy(alpha = 0.72f),
-                maxLines = 1,
-                softWrap = false,
-            )
+            lines.forEachIndexed { index, line ->
+                val primary = index == 0
+                Text(
+                    text = line,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = if (primary) 8.sp else 7.sp,
+                        lineHeight = if (primary) 10.sp else 8.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.1.sp,
+                    ),
+                    color = if (primary) {
+                        if (dark) Color.White.copy(alpha = 0.88f) else Color(0xFF1F3438)
+                    } else {
+                        if (dark) Color.White.copy(alpha = 0.66f) else Color(0xFF1F3438).copy(alpha = 0.72f)
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }

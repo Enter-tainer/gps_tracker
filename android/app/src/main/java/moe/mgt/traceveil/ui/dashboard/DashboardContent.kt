@@ -262,10 +262,6 @@ fun DashboardContent(
                     trailSegments = trailSegments,
                     epeMeters = lastEpe,
                     mapStyle = mapStyle,
-                    mvtFetcher = { z, x, y ->
-                        container.cloudSync.cachedRegionMvtTileSync(z, x, y)
-                            ?: runCatching { container.cloudSync.fetchRegionMvtTile(z, x, y) }.getOrDefault(ByteArray(0))
-                    },
                     onOpenLiveMap = {
                         haptics.hapticLight()
                         onOpenLiveMap()
@@ -917,7 +913,6 @@ private fun CoordinatesCard(
     trailSegments: List<List<PreviewCoord>>,
     epeMeters: Double?,
     mapStyle: MapStyleChoice,
-    mvtFetcher: suspend (z: Int, x: Int, y: Int) -> ByteArray,
     onOpenLiveMap: () -> Unit,
     onCopyCoordinates: (Double, Double) -> Unit,
     modifier: Modifier = Modifier,
@@ -976,7 +971,6 @@ private fun CoordinatesCard(
                 epeMeters = epeMeters,
                 trailSegments = trailSegments,
                 styleChoice = mapStyle,
-                mvtFetcher = mvtFetcher,
                 onClick = onOpenLiveMap,
                 modifier = Modifier
                     .fillMaxWidth()

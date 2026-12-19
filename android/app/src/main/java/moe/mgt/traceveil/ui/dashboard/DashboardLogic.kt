@@ -6,10 +6,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 import moe.mgt.traceveil.core.ble.AgnssInfo
 import moe.mgt.traceveil.core.ble.AgnssStateKind
@@ -23,10 +20,10 @@ import moe.mgt.traceveil.core.epo.CachedEpoBundle
 import moe.mgt.traceveil.core.epo.EpoCacheManager
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.components.Formatters
-import moe.mgt.traceveil.ui.files.MiniMapViewport
-import moe.mgt.traceveil.ui.files.miniMapRegion
-import moe.mgt.traceveil.ui.files.miniMapViewport
 import moe.mgt.traceveil.ui.explore.MapStyleChoice
+import moe.mgt.traceveil.ui.preview.MapPreviewCamera
+import moe.mgt.traceveil.ui.preview.MapPreviewProjection
+import moe.mgt.traceveil.ui.preview.previewCameraIsFinite
 
 /**
  * Pure view-model rules for the Device tab (DashboardView.swift + DeviceHubView.swift).
@@ -315,7 +312,7 @@ internal fun liveMapAttributionLines(style: MapStyleChoice): List<String> = when
 internal fun showLiveHeadingArrow(speedKmh: Float, courseDegrees: Float): Boolean =
     speedKmh.isFinite() && speedKmh >= LIVE_MAP_HEADING_MIN_SPEED_KMH && courseDegrees.isFinite()
 
-/** Maximum real trail points passed to the dashboard live minimap fit/draw. */
+/** Maximum real trail points passed to the dashboard live overlay. */
 internal const val MAX_LIVE_MAP_TRAIL_POINTS: Int = 160
 
 /** Returns [coord] when it is a finite WGS-84 coordinate, otherwise null. */
@@ -393,16 +390,14 @@ internal fun sampleTrailSegments(
 }
 
 /**
- * Real-only minimap model for the dashboard live card.
+ * Real-only overlay model for the dashboard live card.
  *
- * [fitCoords] are the real live fix plus the sampled real trail points used to fit the tiles
- * (never synthetic anchors). It always contains at least two entries when non-null because the
- * tile loader requires >= 2; a single real fix is repeated rather than inventing a second point.
- * [trail] only contains real trail segments with at least two points (nothing when no real trail
- * has been recorded yet). [marker] is the valid live fix, or null when the fix is absent/invalid.
+ * [trail] only contains real sampled trail segments with at least two points (nothing when no
+ * drawable real trail has been recorded yet). [marker] is the valid live fix, or null when the fix
+ * is absent/invalid. The model is null when neither a fix nor a drawable trail exists; no synthetic
+ * anchors or points are ever added.
  */
 internal data class LiveMapPath(
-    val fitCoords: List<PreviewCoord>,
     val trail: List<List<PreviewCoord>>,
     val marker: PreviewCoord?,
 )
@@ -415,107 +410,51 @@ internal fun buildLiveMapPath(
     val fix = currentFix?.let(::sanitizeLiveMapCoord)
     val sampled = sampleTrailSegments(trailSegments, maxTrailPoints.coerceAtLeast(2))
     val trail = sampled.filter { it.size >= 2 }
-    val fit = buildList {
-        if (fix != null) add(fix)
-        sampled.forEach { addAll(it) }
-    }
-    if (fit.isEmpty()) return null
-    val fitCoords = if (fit.size == 1) listOf(fit[0], fit[0]) else fit
-    return LiveMapPath(fitCoords = fitCoords, trail = trail, marker = fix)
+    if (fix == null && trail.isEmpty()) return null
+    return LiveMapPath(trail = trail, marker = fix)
 }
 
-/** A projected thumbnail pixel (origin at the top-left of the map card). */
+/** A projected map pixel (origin at the top-left of the cached snapshot/card). */
 internal data class LiveMapPxPoint(val x: Float, val y: Float)
 
-/** Projected real WGS-84 geometry used by the offline fallback canvas. */
+/** Real WGS-84 geometry projected into the cached snapshot's physical-pixel frame. */
 internal data class LiveMapGeometry(
     val trail: List<List<LiveMapPxPoint>>,
     val marker: LiveMapPxPoint?,
     val epeRadiusPx: Float?,
-    val viewport: MiniMapViewport?,
-    val markerCoord: PreviewCoord?,
-    val fitCoords: List<PreviewCoord>,
 )
 
 /**
- * Converts an EPE radius in real metres to canvas pixels for the offline fallback. Mirrors the
- * shared TraceveilMapView live layer range (drawn only for 1 m < EPE < 1000 m) and projects a
- * point [epeMeters] north of the fix through the same Web-Mercator viewport. Clamped to a small
- * visually readable minimum and a fraction of the shorter card side.
- */
-internal fun liveMapEpeRadiusPx(
-    viewport: MiniMapViewport,
-    lat: Double,
-    lon: Double,
-    epeMeters: Double?,
-    minPx: Float = 8f,
-    maxFraction: Float = 0.35f,
-): Float? {
-    if (epeMeters == null || !epeMeters.isFinite() || epeMeters <= 1.0 || epeMeters >= 1000.0) return null
-    if (!lat.isFinite() || !lon.isFinite()) return null
-    val center = viewport.project(lat, lon)
-    val north = viewport.project(lat + epeMeters / 111_320.0, lon)
-    val radius = hypot((north.x - center.x).toDouble(), (north.y - center.y).toDouble()).toFloat()
-    if (!radius.isFinite()) return null
-    val shortSide = min(viewport.width, viewport.height).toFloat()
-    if (shortSide <= 0f) return null
-    val upper = (shortSide * maxFraction.coerceIn(0.05f, 0.5f)).coerceAtLeast(1f)
-    val lower = minPx.coerceAtLeast(0f).coerceAtMost(upper)
-    return radius.coerceIn(lower, upper)
-}
-
-/**
- * Projects the real WGS-84 fix/trail of [path] into a Web-Mercator viewport of the given size
- * for the offline fallback canvas.
+ * Projects [path] and its real EPE radius through [MapPreviewProjection] for the exact camera,
+ * physical viewport and display density used to render the cached MapPreviewSnapshotter basemap.
+ * The same overlay function draws Ready and Unavailable states, so no fit-based OSM viewport or
+ * artificial EPE minimum/clamp is involved. Invalid cameras/sizes yield an empty geometry.
  */
 internal fun buildLiveMapGeometry(
     path: LiveMapPath,
     epeMeters: Double?,
+    camera: MapPreviewCamera?,
     widthPx: Int,
     heightPx: Int,
-    minEpePx: Float = 8f,
-    maxEpeFraction: Float = 0.35f,
+    density: Float,
 ): LiveMapGeometry {
-    val region = miniMapRegion(path.fitCoords)
-    val viewport = if (widthPx > 0 && heightPx > 0 && region != null) {
-        miniMapViewport(region, widthPx, heightPx)
-    } else {
-        null
+    if (
+        camera == null || !previewCameraIsFinite(camera) ||
+        widthPx <= 0 || heightPx <= 0 || !density.isFinite() || density <= 0f
+    ) {
+        return LiveMapGeometry(trail = emptyList(), marker = null, epeRadiusPx = null)
     }
-    val markerCoord = path.marker
-    val trail = if (viewport == null) {
-        emptyList()
-    } else {
-        path.trail.map { segment ->
-            segment.map { coord ->
-                val projected = viewport.project(coord.lat, coord.lon)
-                LiveMapPxPoint(projected.x, projected.y)
-            }
-        }
+    val projection = MapPreviewProjection(camera, widthPx, heightPx, density)
+    fun project(coord: PreviewCoord): LiveMapPxPoint {
+        val point = projection.project(coord.lat, coord.lon)
+        return LiveMapPxPoint(point.x, point.y)
     }
-    val markerPx = if (viewport != null && markerCoord != null) {
-        viewport.project(markerCoord.lat, markerCoord.lon).let { LiveMapPxPoint(it.x, it.y) }
-    } else {
-        null
-    }
-    val epeRadiusPx = if (viewport != null && markerCoord != null) {
-        liveMapEpeRadiusPx(
-            viewport = viewport,
-            lat = markerCoord.lat,
-            lon = markerCoord.lon,
-            epeMeters = epeMeters,
-            minPx = minEpePx,
-            maxFraction = maxEpeFraction,
-        )
-    } else {
-        null
-    }
+    val trail = path.trail.map { segment -> segment.map(::project) }
+    val markerPx = path.marker?.let(::project)
+    val epeRadiusPx = path.marker?.let { fix -> projection.epeRadiusPx(fix.lat, fix.lon, epeMeters) }
     return LiveMapGeometry(
         trail = trail,
         marker = markerPx,
         epeRadiusPx = epeRadiusPx,
-        viewport = viewport,
-        markerCoord = markerCoord,
-        fitCoords = path.fitCoords,
     )
 }

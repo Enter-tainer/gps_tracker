@@ -39,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -46,45 +47,59 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import moe.mgt.traceveil.core.track.PreviewCoord
-import moe.mgt.traceveil.ui.explore.MapCameraRequest
-import moe.mgt.traceveil.ui.explore.MapDataSnapshot
-import moe.mgt.traceveil.ui.explore.MapOverlayStrategy
 import moe.mgt.traceveil.ui.explore.MapStyleChoice
-import moe.mgt.traceveil.ui.explore.TraceveilMapView
+import moe.mgt.traceveil.ui.preview.MapPreviewRequest
+import moe.mgt.traceveil.ui.preview.MapPreviewSnapshotter
+import moe.mgt.traceveil.ui.preview.livePreviewCamera
+import moe.mgt.traceveil.ui.preview.previewRequestIsValid
+import moe.mgt.traceveil.ui.preview.updatedLivePreviewCamera
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 
 /**
- * Dashboard live mini-map: the SAME real MapLibre / OpenFreeMap renderer, live style setting
- * ([MapStyleChoice]) and live layers as Explore and [moe.mgt.traceveil.ui.explore.LiveTrackerMapSheet]
- * (blue live trail + EPE polygon + blue-white fix dot). No raster OSM thumbnail, grid or synthetic
- * trail is used here anymore.
+ * Dashboard live mini-map: a shared cached OpenFreeMap vector snapshot
+ * ([MapPreviewSnapshotter], same headless MapSnapshotter camera/zoom as the full sheet) with
+ * real-time Compose overlays drawn through [moe.mgt.traceveil.ui.preview.MapPreviewProjection].
+ * No live MapView is mounted here; the basemap stays stable while the fix moves inside the
+ * central safe area and is only re-requested when the camera recentres or style/size/density
+ * changes. Only the real live fix/trail/EPE are drawn on top: blue trail, EPE fill/outline,
+ * blue/white fix dot and the iOS-style sky heading arrow while moving (>= 1.5 km/h).
  *
  * The card is non-interactive: a transparent accessible overlay captures taps and opens the full
- * LiveTrackerMapSheet. When the tracker is genuinely moving (>= 1.5 km/h, iOS `TrackerPinView`),
- * the iOS-style sky course arrow is overlaid above the fix dot. While the style/tiles load, an
- * opaque neutral skeleton covers MapLibre (no fake map flash); after a timeout the card shows a
- * neutral offline fallback with only the real trail/fix/EPE.
+ * LiveTrackerMapSheet. Loading shows an opaque neutral skeleton; timeout/failure shows a neutral
+ * gradient with the same real-data overlay and retries periodically while composed.
  */
 
 private const val LIVE_MAP_ZOOM = 15.6
-private const val LIVE_STYLE_TIMEOUT_MS = 6_000L
+private const val LIVE_MAP_SNAPSHOT_TIMEOUT_MS = 6_000L
+private const val LIVE_MAP_SNAPSHOT_RETRY_MS = 8_000L
 
 // Shared live visual language: TraceveilMapView live layers + iOS TVTheme.sky heading arrow.
 private val LiveMapDotBlue = Color(0xFF2563EB)
 private val LiveMapBlue = Color(0xFF3B82F6)
 private val LiveMapHeadingSky = Color(0xFF0DA6E8)
 private val LiveMapKeyline = Color(0xFF021114)
+
+private sealed interface LiveMapSnapshotState {
+    data object Loading : LiveMapSnapshotState
+    data class Ready(val image: ImageBitmap) : LiveMapSnapshotState
+    data object Unavailable : LiveMapSnapshotState
+}
 
 @Composable
 internal fun LiveMiniMapPreview(
@@ -95,64 +110,99 @@ internal fun LiveMiniMapPreview(
     epeMeters: Double?,
     trailSegments: List<List<PreviewCoord>>,
     styleChoice: MapStyleChoice,
-    mvtFetcher: suspend (z: Int, x: Int, y: Int) -> ByteArray,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     val dark = extra.isDark
-    val density = LocalDensity.current
-    val minEpePx = with(density) { 14.dp.toPx() }
+    val density = LocalDensity.current.density
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
     val shape = RoundedCornerShape(18.dp)
 
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     val width = viewSize.width
     val height = viewSize.height
+
     val path = remember(latitude, longitude, trailSegments) {
         buildLiveMapPath(PreviewCoord(latitude, longitude), trailSegments)
     }
-    val geometry = remember(path, epeMeters, width, height, minEpePx) {
-        path?.let {
-            buildLiveMapGeometry(
-                path = it,
-                epeMeters = epeMeters,
+
+    // Stable snapshot camera: it follows the fix only after the fix leaves the central safe area
+    // (or when zoom/viewport/density invalidates it), so moving within that area reuses the same
+    // cached basemap while the Compose overlay moves on top of it.
+    var camera by remember { mutableStateOf(livePreviewCamera(latitude, longitude, LIVE_MAP_ZOOM)) }
+    LaunchedEffect(latitude, longitude, width, height, density) {
+        val updated = updatedLivePreviewCamera(
+            current = camera,
+            latitude = latitude,
+            longitude = longitude,
+            zoom = LIVE_MAP_ZOOM,
+            widthPx = width,
+            heightPx = height,
+            density = density,
+        )
+        if (updated != camera) camera = updated
+    }
+
+    val request = remember(styleChoice, camera, width, height, density) {
+        camera?.let { cam ->
+            MapPreviewRequest(
+                style = styleChoice,
+                camera = cam,
                 widthPx = width,
                 heightPx = height,
-                minEpePx = minEpePx,
-            )
+                density = density,
+            ).takeIf(::previewRequestIsValid)
         }
+    }
+
+    val geometry = remember(path, epeMeters, camera, width, height, density) {
+        path?.let { buildLiveMapGeometry(it, epeMeters, camera, width, height, density) }
     }
     val liveEpeText = if (geometry?.epeRadiusPx != null) epeMeters?.let(::epeLabel) else null
     val moving = showLiveHeadingArrow(speedKmh = speedKmh, courseDegrees = course)
     val headingDegrees = if (course.isFinite()) course else 0f
 
-    val cameraRequest = remember(latitude, longitude) {
-        MapCameraRequest.Centered(latitude, longitude, LIVE_MAP_ZOOM)
+    var snapshotState by remember(request) {
+        mutableStateOf<LiveMapSnapshotState>(LiveMapSnapshotState.Loading)
     }
-    val snapshot = remember(latitude, longitude, epeMeters, trailSegments) {
-        MapDataSnapshot(
-            strategy = MapOverlayStrategy.NONE,
-            liveCoord = PreviewCoord(latitude, longitude),
-            liveEpeMeters = epeMeters,
-            liveTrailSegments = trailSegments,
-        )
+    LaunchedEffect(request) {
+        val req = request ?: return@LaunchedEffect
+        while (isActive) {
+            val loaded = try {
+                MapPreviewSnapshotter.load(
+                    context = appContext,
+                    request = req,
+                    timeoutMs = LIVE_MAP_SNAPSHOT_TIMEOUT_MS,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (loaded != null) {
+                snapshotState = LiveMapSnapshotState.Ready(loaded)
+                break
+            }
+            snapshotState = LiveMapSnapshotState.Unavailable
+            // Keep the neutral fallback visible and retry periodically while the card is composed.
+            delay(LIVE_MAP_SNAPSHOT_RETRY_MS)
+        }
     }
 
-    var readyStyle by remember { mutableStateOf<MapStyleChoice?>(null) }
-    var timedOutStyle by remember { mutableStateOf<MapStyleChoice?>(null) }
-    LaunchedEffect(styleChoice) {
-        timedOutStyle = null
-        delay(LIVE_STYLE_TIMEOUT_MS)
-        if (readyStyle != styleChoice) timedOutStyle = styleChoice
+    val visibleState = when {
+        request != null -> snapshotState
+        width > 0 && height > 0 -> LiveMapSnapshotState.Unavailable
+        else -> LiveMapSnapshotState.Loading
     }
-    val mapReady = readyStyle == styleChoice
-    val timedOut = !mapReady && timedOutStyle == styleChoice
-
-    val description = when {
-        mapReady -> "实时地图预览，OpenFreeMap 底图 © OpenMapTiles / OpenStreetMap contributors，点击打开实时地图"
-        timedOut -> "离线，地图不可用，仅显示实时轨迹与定位，点击打开实时地图"
-        else -> "实时地图正在加载，点击打开实时地图"
+    val description = when (visibleState) {
+        is LiveMapSnapshotState.Ready ->
+            "实时地图预览，OpenFreeMap 底图 © OpenMapTiles / OpenStreetMap contributors，点击打开实时地图"
+        is LiveMapSnapshotState.Unavailable ->
+            "离线，地图不可用，仅显示实时轨迹与定位，点击打开实时地图"
+        LiveMapSnapshotState.Loading -> "实时地图正在加载，点击打开实时地图"
     }
 
     Box(
@@ -168,70 +218,72 @@ internal fun LiveMiniMapPreview(
             )
             .border(1.dp, cs.outlineVariant.copy(alpha = if (dark) 0.5f else 0.6f), shape),
     ) {
-        // Real MapLibre / OpenFreeMap map. Stays mounted under the opaque loading/offline
-        // overlays so it can finish loading and recover without recreating the card.
-        TraceveilMapView(
-            snapshot = snapshot,
-            styleChoice = styleChoice,
-            cameraRequest = cameraRequest,
-            mvtFetcher = mvtFetcher,
-            onZoomChanged = {},
-            onLongPressWgs = { _, _ -> },
-            onStyleLoaded = { readyStyle = styleChoice },
-            modifier = Modifier.matchParentSize(),
-        )
-
-        when {
-            mapReady -> {
-                // MapLibre draws the real trail, EPE polygon and blue/white live dot. Only the
-                // iOS-style course arrow (moving fix only) is overlaid above the centered fix.
-                if (moving) {
-                    Canvas(Modifier.matchParentSize()) {
-                        drawHeadingArrow(center = Offset(size.width / 2f, size.height / 2f), courseDegrees = headingDegrees)
-                    }
-                }
-            }
-            timedOut -> {
-                Canvas(Modifier.matchParentSize()) {
-                    val gradient = if (dark) {
-                        listOf(Color(0xFF0E1D1F), Color(0xFF13282B), Color(0xFF102126))
-                    } else {
-                        listOf(Color(0xFFE8EFEC), Color(0xFFF1F5F2))
-                    }
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colors = gradient,
-                            start = Offset.Zero,
-                            end = Offset(size.width, size.height),
-                        ),
+        when (val state = visibleState) {
+            LiveMapSnapshotState.Loading -> LiveMapLoadingLayer(Modifier.matchParentSize())
+            is LiveMapSnapshotState.Ready -> Canvas(Modifier.matchParentSize()) {
+                drawImage(
+                    image = state.image,
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(
+                        size.width.roundToInt().coerceAtLeast(1),
+                        size.height.roundToInt().coerceAtLeast(1),
+                    ),
+                )
+                geometry?.let {
+                    drawLiveOverlay(
+                        geometry = it,
+                        courseDegrees = headingDegrees,
+                        moving = moving,
+                        dark = dark,
+                        fallback = false,
                     )
-                    geometry?.let { drawOfflineRealOverlay(geometry = it, courseDegrees = headingDegrees, moving = moving, dark = dark) }
                 }
             }
-            else -> LiveMapLoadingLayer(Modifier.matchParentSize())
+            LiveMapSnapshotState.Unavailable -> Canvas(Modifier.matchParentSize()) {
+                val gradient = if (dark) {
+                    listOf(Color(0xFF0E1D1F), Color(0xFF13282B), Color(0xFF102126))
+                } else {
+                    listOf(Color(0xFFE8EFEC), Color(0xFFF1F5F2))
+                }
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = gradient,
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height),
+                    ),
+                )
+                geometry?.let {
+                    drawLiveOverlay(
+                        geometry = it,
+                        courseDegrees = headingDegrees,
+                        moving = moving,
+                        dark = dark,
+                        fallback = true,
+                    )
+                }
+            }
         }
 
         LiveMapTitleBadge(Modifier.align(Alignment.TopStart))
         LiveMapOpenAffordance(Modifier.align(Alignment.TopEnd))
 
-        when {
-            mapReady -> {
+        when (visibleState) {
+            is LiveMapSnapshotState.Ready -> {
                 if (liveEpeText != null) {
                     LiveMapEpeChip(liveEpeText, Modifier.align(Alignment.BottomStart))
                 }
                 LiveMapAttribution(styleChoice = styleChoice, dark = dark, modifier = Modifier.align(Alignment.BottomEnd))
             }
-            timedOut -> {
+            is LiveMapSnapshotState.Unavailable -> {
                 LiveMapOfflineChip(Modifier.align(Alignment.BottomStart))
                 if (liveEpeText != null) {
                     LiveMapEpeChip(liveEpeText, Modifier.align(Alignment.BottomEnd))
                 }
             }
-            else -> Unit
+            LiveMapSnapshotState.Loading -> Unit
         }
 
-        // Transparent non-interactive hit layer above the MapView: taps open the full sheet and
-        // parent scrolling/other controls are not panned/zoomed inside the card.
+        // Transparent non-interactive hit layer above the snapshot: taps open the full sheet.
         Box(
             modifier = Modifier
                 .matchParentSize()
@@ -242,7 +294,7 @@ internal fun LiveMiniMapPreview(
 }
 
 // ---------------------------------------------------------------------------
-// Overlay drawing (heading arrow + offline real-data fallback)
+// Overlay drawing (shared by Ready snapshot and neutral fallback)
 // ---------------------------------------------------------------------------
 
 /** iOS `TrackerPinView`: sky triangle above the pin, rotated by course, only while moving. */
@@ -270,31 +322,32 @@ private fun DrawScope.drawHeadingArrow(center: Offset, courseDegrees: Float) {
 }
 
 /**
- * Offline / style-unavailable fallback: real-only trail, fix dot, moving course arrow and EPE
- * ring on a neutral gradient. Mirrors the shared TraceveilMapView live layer colours and the
- * iOS pin semantics (blue halo, blue dot with white border, EPE only for 1 m < EPE < 1000 m).
+ * Draws the real WGS-84 geometry in the snapshot's physical-pixel frame. Both the Ready map and
+ * the neutral fallback use the same blue trail, real-metre EPE ring, blue/white fix dot and
+ * moving-only sky arrow as TraceveilMapView/LiveTrackerMapSheet. Only the neutral fallback adds
+ * a contrast halo behind the trail; over the cached basemap the blue line is drawn alone.
  */
-private fun DrawScope.drawOfflineRealOverlay(
+private fun DrawScope.drawLiveOverlay(
     geometry: LiveMapGeometry,
     courseDegrees: Float,
     moving: Boolean,
     dark: Boolean,
+    fallback: Boolean,
 ) {
     val markerPx = geometry.marker?.let { Offset(it.x, it.y) }
 
-    // EPE accuracy area (same range/colours as TraceveilMapView's tv-epe-fill).
+    // Real EPE accuracy radius (1 m < EPE < 1000 m), never clamped to an artificial minimum.
     if (markerPx != null && geometry.epeRadiusPx != null) {
         val radius = geometry.epeRadiusPx
         drawCircle(color = LiveMapBlue.copy(alpha = 0.14f), radius = radius, center = markerPx)
         drawCircle(
-            color = LiveMapHeadingSky.copy(alpha = 0.62f),
+            color = LiveMapBlue.copy(alpha = 0.55f),
             radius = radius,
             center = markerPx,
             style = Stroke(width = 1.2.dp.toPx()),
         )
     }
 
-    // Real trail polylines only, in TraceveilMapView's live trail colour (#3B82F6).
     geometry.trail.forEach { segment ->
         if (segment.size >= 2) {
             val first = segment.first()
@@ -304,18 +357,20 @@ private fun DrawScope.drawOfflineRealOverlay(
                     lineTo(segment[index].x, segment[index].y)
                 }
             }
-            // Contrast halo so the blue line stays legible on the neutral light/dark fallback.
-            drawPath(
-                path = path,
-                color = if (dark) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.72f),
-                style = Stroke(width = 6.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-            )
-            if (!dark) {
+            if (fallback) {
+                // Neutral fallback only: subtle contrast halo so blue stays legible without a map.
                 drawPath(
                     path = path,
-                    color = LiveMapKeyline.copy(alpha = 0.20f),
-                    style = Stroke(width = 5.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    color = if (dark) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.72f),
+                    style = Stroke(width = 6.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
                 )
+                if (!dark) {
+                    drawPath(
+                        path = path,
+                        color = LiveMapKeyline.copy(alpha = 0.20f),
+                        style = Stroke(width = 5.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+                }
             }
             drawPath(
                 path = path,
@@ -326,15 +381,14 @@ private fun DrawScope.drawOfflineRealOverlay(
     }
 
     if (markerPx != null) {
-        // iOS TrackerPinView: 28pt sky halo (24%), shadowed blue dot with white stroke.
-        drawCircle(color = LiveMapHeadingSky.copy(alpha = 0.24f), radius = 14.dp.toPx(), center = markerPx)
+        // tv-live-dot: circleRadius 8dp, #2563EB fill, white 3dp stroke (outer radius ~9.5dp).
+        drawCircle(color = LiveMapDotBlue, radius = 8.dp.toPx(), center = markerPx)
         drawCircle(
-            color = Color.Black.copy(alpha = 0.25f),
-            radius = 8.4.dp.toPx(),
-            center = Offset(markerPx.x, markerPx.y + 1.dp.toPx()),
+            color = Color.White,
+            radius = 8.dp.toPx(),
+            center = markerPx,
+            style = Stroke(width = 3.dp.toPx()),
         )
-        drawCircle(color = Color.White, radius = 8.2.dp.toPx(), center = markerPx)
-        drawCircle(color = LiveMapDotBlue, radius = 5.8.dp.toPx(), center = markerPx)
         if (moving) {
             drawHeadingArrow(center = markerPx, courseDegrees = courseDegrees)
         }

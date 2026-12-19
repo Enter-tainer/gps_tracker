@@ -5,6 +5,7 @@ import moe.mgt.traceveil.core.cloud.IngestAllResult
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.core.track.StoredTrackRecord
 import moe.mgt.traceveil.ui.components.Formatters
+import moe.mgt.traceveil.ui.explore.MapStyleChoice
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.max
@@ -72,6 +73,22 @@ internal fun isTrackFileName(name: String): Boolean {
 
 /** iOS `\ge` check for the mini map preview button. */
 internal fun hasPreview(record: StoredTrackRecord): Boolean = record.previewCoords.size >= 2
+
+/**
+ * Two-line basemap credit for local track thumbnails, matching the OpenFreeMap credit shown by
+ * Dashboard and Explore. Satellite snapshots use Esri World Imagery + OpenFreeMap labels; every
+ * vector style uses OpenFreeMap / OpenMapTiles. Both variants credit OpenStreetMap contributors.
+ */
+internal fun previewAttributionLines(style: MapStyleChoice): List<String> = when (style) {
+    MapStyleChoice.SATELLITE -> listOf(
+        "© Esri World Imagery · OpenFreeMap",
+        "© OpenStreetMap contributors",
+    )
+    else -> listOf(
+        "© OpenFreeMap · OpenMapTiles",
+        "© OpenStreetMap contributors",
+    )
+}
 
 internal fun downloadFailureMessage(detail: String): String = "下载失败: $detail"
 

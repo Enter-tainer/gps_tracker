@@ -69,6 +69,13 @@ CI 在 `ubuntu-24.04` 上使用 JDK 17、Android SDK（`android-37.0`、Build To
 
 Artifact 保留 14 天。PR 上新的推送会取消同一 PR 仍在运行的旧 Android CI，`master` / `main` 的推送不会互相取消。
 
+## 地图预览快照
+
+- 全屏地图与实时地图弹层使用 MapLibre + OpenFreeMap；Files 的本机/同步轨迹缩略图和设备页实时小地图的底图不再依赖 OSM 栅格瓦片，而是通过 MapLibre 13.8 的 headless `MapSnapshotter` 渲染同一套 OpenFreeMap 样式（`STYLE` 跟随设置，含卫星底图）。
+- `ui/preview/MapPreviewSnapshotter` 把渲染完成的静态位图按「样式 + 相机中心/缩放 + 视口尺寸 + 屏幕密度」缓存：内存 LRU 16 MB，磁盘 PNG LRU 32 MB（21 天过期，位于应用 `cacheDir/map_previews_v1`）。同一预览再次出现时直接读取位图，不再保留地图实例。
+- 轨迹、定位点、EPE 精度圈和移动方向箭头由 `MapPreviewProjection` 按同一 Web-Mercator 相机投影实时叠加；加载中显示中性骨架，离线且无缓存时显示真实轨迹/定位叠层与「离线 · 无地图底图」提示，不伪造路网或轨迹。
+- 底图署名：普通样式 `© OpenFreeMap · OpenMapTiles / © OpenStreetMap contributors`，卫星样式 `© Esri World Imagery · OpenFreeMap / © OpenStreetMap contributors`。
+
 ## 预编译原生库（`libgpsl0_ffi.so`）
 
 `android/app/src/main/jniLibs/` 下随仓库提交了两个预编译共享库：
