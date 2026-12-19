@@ -3,10 +3,9 @@
 //! Shared directly with `tools/firmware_sim` for deterministic host-side testing.
 //!
 //! Modes (persisted as a single byte in storage & exposed over BLE Mux v2):
-//! - `0 = Auto` (default): solar elevation + GNSS sky visibility
+//! - `0 = Auto` (default): solar elevation day/night policy
 //!   - Night (`solar_elevation < 0°`, or fallback local `19:00..06:30`) -> `Dim`
-//!   - Day + outdoor sky visible -> `Brightest`
-//!   - Day + indoor / GPS sleeping, or no time acquired yet -> `Normal`
+//!   - Day, or no time acquired yet -> `Normal`
 //! - `1 = Dim`: locked to `Dim`
 //! - `2 = Normal`: locked to `Normal`
 //! - `3 = Bright`: locked to `Brightest`
@@ -65,16 +64,16 @@ impl BrightnessMode {
     }
 }
 
-/// Hardware brightness level mapped to `ssd1306::prelude::Brightness`.
+/// Hardware brightness level mapped to SSD1306/SSD1315 registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectiveBrightness {
-    /// `precharge=1, contrast=0x00` (pre-sleep warning dim).
+    /// Pre-sleep warning dim (`Contrast=0x01, VCOMH=0x00, PreCharge=0x12`).
     Dimmest,
-    /// `precharge=2, contrast=0x2F` (night / manual Dim).
+    /// Night / manual Dim (`Contrast=0x0A, VCOMH=0x00, PreCharge=0x22`).
     Dim,
-    /// `precharge=2, contrast=0x5F` (indoor day / unknown time / manual Normal).
+    /// Daytime / unknown time / manual Normal (`Contrast=0x8F, VCOMH=0x20, PreCharge=0x22`).
     Normal,
-    /// `precharge=2, contrast=0xFF` (outdoor sunlight / manual Bright).
+    /// Manual Bright (`Contrast=0xFF, VCOMH=0x30, PreCharge=0xF1`).
     Brightest,
 }
 
@@ -87,8 +86,6 @@ pub struct AutoBrightnessContext {
     pub coords: Option<(f64, f64)>,
     /// Optional fallback local `(hour, minute)` when coordinates are unavailable.
     pub local_time_fallback: Option<(u8, u8)>,
-    /// True when GNSS is awake and either has a valid fix or sees strong open-sky signal.
-    pub sky_visible: bool,
 }
 
 #[inline]
@@ -575,13 +572,14 @@ pub fn compute_effective_brightness(
             if let (Some((year, month, day, hour, minute)), Some((lat, lon))) =
                 (ctx.utc_date_time, ctx.coords)
             {
-                if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                {
                     let elev = solar_elevation_deg(year, month, day, hour, minute, lat, lon);
-                    if elev < 0.0 {
-                        return EffectiveBrightness::Dim;
-                    }
-                    return if ctx.sky_visible {
-                        EffectiveBrightness::Brightest
+                    return if elev < 0.0 {
+                        EffectiveBrightness::Dim
                     } else {
                         EffectiveBrightness::Normal
                     };
@@ -589,11 +587,8 @@ pub fn compute_effective_brightness(
             }
 
             if let Some((hour, minute)) = ctx.local_time_fallback {
-                if is_fallback_night(hour, minute) {
-                    return EffectiveBrightness::Dim;
-                }
-                return if ctx.sky_visible {
-                    EffectiveBrightness::Brightest
+                return if is_fallback_night(hour, minute) {
+                    EffectiveBrightness::Dim
                 } else {
                     EffectiveBrightness::Normal
                 };

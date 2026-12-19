@@ -143,7 +143,7 @@ enum DisplayBrightnessMode: UInt8, CaseIterable, Identifiable, Sendable {
 
     var hint: String {
         switch self {
-        case .auto: return "依日出日落与室外星况自动切换低/中/高亮 · 息屏前 10 秒渐暗"
+        case .auto: return "依日出日落自动切换夜间低亮/白天标准 · 息屏前 10 秒渐暗"
         case .dim: return "固定低亮（夜间不刺眼） · 息屏前 10 秒渐暗"
         case .normal: return "固定标准亮度（室内省电均衡） · 息屏前 10 秒渐暗"
         case .bright: return "固定最高亮度（户外强光可视） · 息屏前 10 秒渐暗"

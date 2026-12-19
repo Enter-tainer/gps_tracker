@@ -124,7 +124,7 @@ const USB_ICON: [u8; 128] = [
 use crate::battery::estimate_battery_level;
 use crate::display_brightness::{
     compute_effective_brightness, compute_solar_panel, AutoBrightnessContext, BrightnessMode,
-    EffectiveBrightness, SolarPhase, SKY_VISIBLE_MIN_MAX_SNR, SKY_VISIBLE_MIN_TRACKED,
+    EffectiveBrightness, SolarPhase,
 };
 use crate::gnss as gps;
 use crate::system_info::{
@@ -158,9 +158,9 @@ impl<DI: WriteOnlyDataCommand> WriteOnlyDataCommand for BrightnessDi<DI> {
         if let DataFormat::U8(bytes) = cmd {
             if bytes.len() == 2 && bytes[0] == 0xD9 {
                 let override_regs: Option<(u8, u8)> = match bytes[1] {
-                    0x11 => Some((0x22, 0x00)), // Dimmest: safe 0x22 pre-charge, VCOMH=0.65*Vcc
-                    0x31 => Some((0x22, 0x00)), // Dim:     safe 0x22 pre-charge, VCOMH=0.65*Vcc
-                    0x51 => Some((0x22, 0x20)), // Normal:  safe 0x22 pre-charge, VCOMH=0.77*Vcc
+                    0x11 => Some((0x12, 0x00)), // Dimmest: Phase1=2, Phase2=1, VCOMH=0.65*Vcc
+                    0x31 => Some((0x22, 0x00)), // Dim:     Phase1=2, Phase2=2, VCOMH=0.65*Vcc
+                    0x51 => Some((0x22, 0x20)), // Normal:  Phase1=2, Phase2=2, VCOMH=0.77*Vcc
                     0xF1 => Some((0xF1, 0x30)), // Brightest: Phase1=1, Phase2=15, VCOMH=0.83*Vcc
                     _ => None,
                 };
@@ -257,10 +257,10 @@ fn to_ssd1306_brightness(level: EffectiveBrightness) -> Brightness {
     // High nibble tags (`1, 3, 5, 15`) are expanded by `BrightnessDi` into full
     // (Pre-Charge 0xD9, VCOMH 0xDB) register pairs, followed by Contrast 0x81 here.
     // Note: Contrast=0x00 turns many SSD1315/clone panels completely black (below diode
-    // turn-on current), so `Dimmest` uses non-zero `0x06` with `VCOMH=0x00` instead.
+    // turn-on current), so `Dimmest` uses the lowest non-zero step `0x01` + `VCOMH=0x00`.
     match level {
-        EffectiveBrightness::Dimmest => Brightness::custom(0x1, 0x06),
-        EffectiveBrightness::Dim => Brightness::custom(0x3, 0x28),
+        EffectiveBrightness::Dimmest => Brightness::custom(0x1, 0x01),
+        EffectiveBrightness::Dim => Brightness::custom(0x3, 0x0A),
         EffectiveBrightness::Normal => Brightness::custom(0x5, 0x8F),
         EffectiveBrightness::Brightest => Brightness::custom(0xF, 0xFF),
     }
@@ -294,16 +294,10 @@ fn build_brightness_context(
         telem.last_coords
     };
 
-    let sky_visible = info.gps_state != GpsState::S2IdleGpsOff
-        && (info.location_valid
-            || (telem.sky.max_snr >= SKY_VISIBLE_MIN_MAX_SNR
-                && telem.sky.tracked >= SKY_VISIBLE_MIN_TRACKED));
-
     AutoBrightnessContext {
         utc_date_time,
         coords,
         local_time_fallback: None,
-        sky_visible,
     }
 }
 

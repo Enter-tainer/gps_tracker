@@ -1814,7 +1814,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     0 && (
                     <div
                       className="inline-flex h-8 items-center rounded-md border border-border bg-muted/40 p-0.5 text-xs"
-                      title="OLED 亮度模式：自动模式依据日出日落与室内外星况调光，息屏前 10 秒统一渐暗"
+                      title="OLED 亮度模式：自动模式依日出日落切换夜间低亮/白天标准，息屏前 10 秒统一渐暗"
                     >
                       <span className="px-2 text-[11px] font-medium text-muted-foreground">
                         亮度

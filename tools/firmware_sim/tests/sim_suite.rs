@@ -3333,37 +3333,29 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
         "unexpected Beijing midnight solar elev: {bj_midnight}"
     );
 
-    // Auto mode: daytime + outdoor sky visible -> Brightest
-    let day_outdoor = AutoBrightnessContext {
+    // Auto mode: daytime -> Normal
+    let day_ctx = AutoBrightnessContext {
         utc_date_time: Some((2026, 6, 21, 4, 0)),
         coords: Some((39.9, 116.4)),
         local_time_fallback: None,
-        sky_visible: true,
     };
     assert_eq!(
-        compute_effective_brightness(BrightnessMode::Auto, 0, &day_outdoor),
-        EffectiveBrightness::Brightest
+        compute_effective_brightness(BrightnessMode::Auto, 0, &day_ctx),
+        EffectiveBrightness::Normal
     );
-
-    // Auto mode: daytime + indoor / GPS sleeping -> Normal
-    let day_indoor = AutoBrightnessContext {
-        sky_visible: false,
-        ..day_outdoor
-    };
     assert_eq!(
-        compute_effective_brightness(BrightnessMode::Auto, 5_000, &day_indoor),
+        compute_effective_brightness(BrightnessMode::Auto, 5_000, &day_ctx),
         EffectiveBrightness::Normal
     );
 
-    // Auto mode: nighttime (even outdoors with clear sky) -> Dim
-    let night_outdoor = AutoBrightnessContext {
+    // Auto mode: nighttime -> Dim
+    let night_ctx = AutoBrightnessContext {
         utc_date_time: Some((2026, 6, 21, 16, 0)),
         coords: Some((39.9, 116.4)),
         local_time_fallback: None,
-        sky_visible: true,
     };
     assert_eq!(
-        compute_effective_brightness(BrightnessMode::Auto, 0, &night_outdoor),
+        compute_effective_brightness(BrightnessMode::Auto, 0, &night_ctx),
         EffectiveBrightness::Dim
     );
 
@@ -3372,7 +3364,6 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
         utc_date_time: None,
         coords: None,
         local_time_fallback: Some((21, 15)),
-        sky_visible: true,
     };
     assert_eq!(
         compute_effective_brightness(BrightnessMode::Auto, 0, &local_night),
@@ -3388,7 +3379,6 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
     );
     let local_morning_day = AutoBrightnessContext {
         local_time_fallback: Some((6, 30)),
-        sky_visible: false,
         ..local_night
     };
     assert_eq!(
@@ -3405,15 +3395,15 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
 
     // Manual overrides ignore day/night context before dim-before-sleep
     assert_eq!(
-        compute_effective_brightness(BrightnessMode::Dim, 0, &day_outdoor),
+        compute_effective_brightness(BrightnessMode::Dim, 0, &day_ctx),
         EffectiveBrightness::Dim
     );
     assert_eq!(
-        compute_effective_brightness(BrightnessMode::Normal, 0, &day_outdoor),
+        compute_effective_brightness(BrightnessMode::Normal, 0, &day_ctx),
         EffectiveBrightness::Normal
     );
     assert_eq!(
-        compute_effective_brightness(BrightnessMode::Bright, 0, &night_outdoor),
+        compute_effective_brightness(BrightnessMode::Bright, 0, &night_ctx),
         EffectiveBrightness::Brightest
     );
 
@@ -3425,15 +3415,15 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
         BrightnessMode::Bright,
     ] {
         assert_ne!(
-            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS - 1, &day_outdoor),
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS - 1, &day_ctx),
             EffectiveBrightness::Dimmest
         );
         assert_eq!(
-            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS, &day_outdoor),
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS, &day_ctx),
             EffectiveBrightness::Dimmest
         );
         assert_eq!(
-            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS + 5_000, &night_outdoor),
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS + 5_000, &night_ctx),
             EffectiveBrightness::Dimmest
         );
     }
