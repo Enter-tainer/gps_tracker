@@ -7,10 +7,12 @@
     Produces:
       1. Host cdylib (JVM unit/integration tests):  gpsl0/target/release/gpsl0_ffi.dll (or .so/.dylib)
       2. Android arm64-v8a shared library:         android/app/src/main/jniLibs/arm64-v8a/libgpsl0_ffi.so
-         (copied only when its bytes changed)
+      3. Android x86_64 shared library (emulator): android/app/src/main/jniLibs/x86_64/libgpsl0_ffi.so
+         (each copied only when its bytes changed)
 
-    The Android build needs the `aarch64-linux-android` Rust target
-    (`rustup target add aarch64-linux-android`) and an installed Android NDK.
+    The Android build needs the `aarch64-linux-android` and `x86_64-linux-android`
+    Rust targets (`rustup target add aarch64-linux-android x86_64-linux-android`)
+    and an installed Android NDK.
     The NDK is located from -NdkHome, $env:ANDROID_NDK_HOME, android/local.properties
     (sdk.dir + ndk/<version>), or %LOCALAPPDATA%\Android\Sdk\ndk\<version>.
 
@@ -41,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $gpsl0Dir = Join-Path $repoRoot 'gpsl0'
-$jniLibsDir = Join-Path $repoRoot 'android\app\src\main\jniLibs\arm64-v8a'
+$jniLibsRoot = Join-Path $repoRoot 'android\app\src\main\jniLibs'
 $soTargetName = 'libgpsl0_ffi.so'
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -114,47 +116,75 @@ if (-not $SkipHost) {
 }
 
 if (-not $SkipAndroid) {
-    Write-Host '== Building Android arm64-v8a libgpsl0_ffi.so =='
-    $target = 'aarch64-linux-android'
+    $targets = @(
+        @{ Abi = 'arm64-v8a'; Target = 'aarch64-linux-android'; Linker = 'android-linker.cmd' },
+        @{ Abi = 'x86_64'; Target = 'x86_64-linux-android'; Linker = 'android-linker-x86_64.cmd' }
+    )
     $installed = (& rustup target list --installed 2>$null) -split "`r?`n"
-    if ($installed -notcontains $target) {
-        throw "Rust target $target is not installed. Run: rustup target add $target"
+    $missing = @($targets | Where-Object { $installed -notcontains $_.Target } | ForEach-Object { $_.Target })
+    if ($missing.Count -gt 0) {
+        throw "Rust Android target(s) not installed: $($missing -join ', '). Run: rustup target add $($missing -join ' ')"
     }
 
     $ndk = Resolve-Ndk
     Write-Host "Using NDK: $ndk"
     $env:ANDROID_NDK_HOME = $ndk
 
-    # Linker wrapper: clang.exe --target=aarch64-linux-android<ApiLevel> <rustc args>.
-    # Kept in scripts/android-linker.cmd (checked in) so the build is reproducible from the repo.
-    $linker = Join-Path $repoRoot 'scripts\android-linker.cmd'
-    if (-not (Test-Path $linker)) {
-        $linker = Join-Path $env:TEMP 'traceveil-android-linker.cmd'
-        "@echo off`r`n`"%ANDROID_NDK_HOME%\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe`" --target=aarch64-linux-android$ApiLevel -Wl,-z,max-page-size=16384 %*`r`n" |
-            Set-Content -Path $linker -Encoding ASCII
-    }
-    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $linker
-    # rustup target add ... is per-user; make sure the toolchain is visible to cargo.
-    Invoke-Cargo -CargoArgs @('build', '-p', 'gpsl0-ffi', '--release', '--target', $target)
+    # Never embed this machine's user/toolchain paths in the checked-in libraries:
+    # remap Rust panic-location paths to stable virtual prefixes and drop debug info.
+    $userHome = $env:USERPROFILE.TrimEnd('\')
+    $canonicalRepo = (Resolve-Path $repoRoot).Path
+    $remaps = @(
+        "--remap-path-prefix=$userHome\.cargo=/cargo",
+        "--remap-path-prefix=$userHome\.rustup=/rustup",
+        "--remap-path-prefix=$canonicalRepo=/src"
+    )
+    $env:RUSTFLAGS = (($remaps -join ' ') + ' -C strip=debuginfo')
 
-    $built = Join-Path $gpsl0Dir "target\$target\release\$soTargetName"
-    if (-not (Test-Path $built)) { throw "Expected library was not produced: $built" }
+    foreach ($entry in $targets) {
+        $abi = $entry.Abi
+        $target = $entry.Target
+        Write-Host "== Building Android $abi libgpsl0_ffi.so =="
+        $linker = Join-Path $repoRoot "scripts\$($entry.Linker)"
+        if (-not (Test-Path $linker)) {
+            throw "Linker wrapper not found: $linker"
+        }
+        $envVar = 'CARGO_TARGET_' + ($target.ToUpperInvariant().Replace('-', '_')) + '_LINKER'
+        Set-Item -Path "Env:$envVar" -Value $linker
+        Invoke-Cargo -CargoArgs @('build', '-p', 'gpsl0-ffi', '--release', '--target', $target)
 
-    New-Item -ItemType Directory -Force -Path $jniLibsDir | Out-Null
-    $dest = Join-Path $jniLibsDir $soTargetName
-    $needsCopy = $true
-    if (Test-Path $dest) {
-        $oldHash = (Get-FileHash $dest -Algorithm SHA256).Hash
-        $newHash = (Get-FileHash $built -Algorithm SHA256).Hash
-        if ($oldHash -eq $newHash) { $needsCopy = $false }
+        $built = Join-Path $gpsl0Dir "target\$target\release\$soTargetName"
+        if (-not (Test-Path $built)) { throw "Expected library was not produced: $built" }
+
+        $strip = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
+        if (Test-Path $strip) {
+            & $strip --strip-unneeded $built
+            if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed for $built (exit $LASTEXITCODE)" }
+        } else {
+            Write-Warning "llvm-strip not found under NDK: $strip (library keeps its symbol table)"
+        }
+        $builtText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($built))
+        if ($builtText.Contains($userHome) -or $builtText.Contains($canonicalRepo)) {
+            throw "Built library still embeds a local build path: $built"
+        }
+
+        $destDir = Join-Path $jniLibsRoot $abi
+        New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+        $dest = Join-Path $destDir $soTargetName
+        $needsCopy = $true
+        if (Test-Path $dest) {
+            $oldHash = (Get-FileHash $dest -Algorithm SHA256).Hash
+            $newHash = (Get-FileHash $built -Algorithm SHA256).Hash
+            if ($oldHash -eq $newHash) { $needsCopy = $false }
+        }
+        if ($needsCopy) {
+            Copy-Item -Path $built -Destination $dest -Force
+            Write-Host "Copied $built -> $dest"
+        } else {
+            Write-Host "Unchanged: $dest"
+        }
+        Write-Host "Android library: $dest ($((Get-Item $dest).Length) bytes)"
     }
-    if ($needsCopy) {
-        Copy-Item -Path $built -Destination $dest -Force
-        Write-Host "Copied $built -> $dest"
-    } else {
-        Write-Host "Unchanged: $dest"
-    }
-    Write-Host "Android library: $dest ($((Get-Item $dest).Length) bytes)"
 }
 
 Write-Host 'Done.'

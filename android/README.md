@@ -68,3 +68,31 @@ CI 在 `ubuntu-24.04` 上使用 JDK 17、Android SDK（`android-37.0`、Build To
 | `android-debug-apk` | `app-debug.apk` | 仅在全部步骤成功时上传；缺失则报错 |
 
 Artifact 保留 14 天。PR 上新的推送会取消同一 PR 仍在运行的旧 Android CI，`master` / `main` 的推送不会互相取消。
+
+## 预编译原生库（`libgpsl0_ffi.so`）
+
+`android/app/src/main/jniLibs/` 下随仓库提交了两个预编译共享库：
+
+| ABI | 路径 | 用途 |
+| --- | --- | --- |
+| `arm64-v8a` | `jniLibs/arm64-v8a/libgpsl0_ffi.so` | 真机 APK |
+| `x86_64` | `jniLibs/x86_64/libgpsl0_ffi.so` | 仅 `-PemulatorX64=true` 的模拟器调试包 |
+
+它们是由本仓库 `gpsl0/gpsl0-ffi` Rust 源码编译的 JNI 动态库（Android 端通过 JNA 调用，负责 GPZ 编解码、ETL/统计以及雾/行政区的原生渲染）。Android Gradle 构建不调用 Cargo/NDK，因此需要把产物放进 `jniLibs` 才能组装出可运行的 APK；`x86_64` 只是为模拟器验证保留，CI 的默认 `assembleDebug` 只用 `arm64-v8a`。
+
+重新生成（需 Rust 的 `aarch64-linux-android` / `x86_64-linux-android` target 与 Android NDK，命令在仓库根目录执行）：
+
+```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
+pwsh -NoProfile -File scripts/build-android-rust.ps1 -SkipHost
+# 省略 -SkipHost 会同时构建 JVM 单测用的 host 库；也可用 -NdkHome 显式指定 NDK
+```
+
+脚本用 `scripts/android-linker*.cmd` 作为链接器；编译时通过 `--remap-path-prefix` 去掉本机用户名/工具链/仓库路径，再用 NDK 的 `llvm-strip --strip-unneeded` 去除调试信息与不必要符号，并校验产物不含本机路径。仅当字节变化时才覆盖 `jniLibs`。
+
+当前产物（Rust 1.97.0 / NDK 26.3.11579264）：
+
+- `arm64-v8a/libgpsl0_ffi.so`：595,320 B，SHA-256 `EF6D9BAE242CED859B72B9CD08AD8B562F0D13DDF876F6B0D75C9914053BEBDF`
+- `x86_64/libgpsl0_ffi.so`：683,144 B，SHA-256 `9F0A200C3B7992F20D957ACE6B311F0C67DE9AC55EF50C8A7451E3458F1B9C85`
+
+共享 Rust FFI 为了 iOS 兼容仍保留一个历史坐标纠偏位置参数；Android 的 `FogRendererHandle` / `RegionRendererHandle` 固定传 `0`（原始 WGS-84），Kotlin 业务层不暴露该选项。
