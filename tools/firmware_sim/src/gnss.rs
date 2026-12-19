@@ -29,5 +29,3 @@ pub mod epo_frame;
 
 #[path = "../../../firmware/src/gnss/state_machine.rs"]
 pub mod state_machine;
-
-

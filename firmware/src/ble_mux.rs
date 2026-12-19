@@ -123,8 +123,12 @@ impl FrameHeader {
     }
 
     #[inline]
-    pub const fn to_bytes(&self) -> [u8; MUX_HDR_LEN] {
-        [((self.ch & 0x0F) << 4) | (self.flags & 0x0F), self.op, self.seq]
+    pub const fn to_bytes(self) -> [u8; MUX_HDR_LEN] {
+        [
+            ((self.ch & 0x0F) << 4) | (self.flags & 0x0F),
+            self.op,
+            self.seq,
+        ]
     }
 }
 
@@ -313,11 +317,7 @@ pub fn parse_telemetry_req(payload: &[u8]) -> Option<TelemetryReq> {
         return None;
     }
     let raw_ds = payload[0];
-    let sysinfo_interval_ds = if raw_ds == 0 {
-        0
-    } else {
-        raw_ds.clamp(5, 100)
-    };
+    let sysinfo_interval_ds = if raw_ds == 0 { 0 } else { raw_ds.clamp(5, 100) };
     let nmea_mask = payload[1];
     let nmea_wake_s = u16::from_le_bytes([payload[2], payload[3]]);
     Some(TelemetryReq {
@@ -414,6 +414,12 @@ impl<const N: usize> RpcReassembler<N> {
             self.reset();
             ReassembleOutcome::Complete(total)
         }
+    }
+}
+
+impl<const N: usize> Default for RpcReassembler<N> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -3,22 +3,22 @@ use core::cmp::min;
 
 use defmt::warn;
 use embassy_executor::task;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
+use embassy_nrf::Peri;
 use embassy_nrf::peripherals;
 use embassy_nrf::usb::vbus_detect::{SoftwareVbusDetect, VbusDetect};
-use embassy_nrf::Peri;
 use embassy_time::Timer;
 use embedded_sdmmc::{Block, BlockDevice, BlockIdx};
 use nrf_pac as pac;
 use nrf_usbd::Usbd;
 use static_cell::StaticCell;
+use usb_device::UsbError;
 use usb_device::class_prelude::*;
 use usb_device::prelude::*;
-use usb_device::UsbError;
-use usbd_storage::subclass::scsi::{Scsi, ScsiCommand};
 use usbd_storage::subclass::Command;
-use usbd_storage::transport::bbb::{BulkOnly, BulkOnlyError};
+use usbd_storage::subclass::scsi::{Scsi, ScsiCommand};
 use usbd_storage::transport::TransportError;
+use usbd_storage::transport::bbb::{BulkOnly, BulkOnlyError};
 
 use crate::storage;
 
@@ -68,7 +68,10 @@ pub fn init_vbus() -> &'static SoftwareVbusDetect {
 }
 
 #[task]
-pub async fn usb_msc_task(usbd: Peri<'static, peripherals::USBD>, vbus: &'static SoftwareVbusDetect) {
+pub async fn usb_msc_task(
+    usbd: Peri<'static, peripherals::USBD>,
+    vbus: &'static SoftwareVbusDetect,
+) {
     defmt::info!("USB MSC task start");
     let usb_bus = USB_BUS.init(UsbBusAllocator::new(Usbd::new(UsbdPeripheral::new(usbd))));
     let mut usb_buf = Some(USB_BUF.init([0; MSC_BUFFER_SIZE]) as &'static mut [u8]);
@@ -79,7 +82,11 @@ pub async fn usb_msc_task(usbd: Peri<'static, peripherals::USBD>, vbus: &'static
     let mut state = MscState::new();
 
     loop {
-        match select(vbus.wait_power_ready(), Timer::after_millis(USB_POWER_READY_TIMEOUT_MS)).await
+        match select(
+            vbus.wait_power_ready(),
+            Timer::after_millis(USB_POWER_READY_TIMEOUT_MS),
+        )
+        .await
         {
             Either::First(Ok(())) => {}
             Either::First(Err(())) => {
@@ -188,6 +195,9 @@ struct MscState {
     transfer: Option<Transfer>,
 }
 
+// no_heap: both variants hold fixed DMA buffers (the read path a whole 4 KiB
+// block), so boxing the large variant is not possible in this no_std build.
+#[allow(clippy::large_enum_variant)]
 enum Transfer {
     Read(ReadTransfer),
     Write(WriteTransfer),
@@ -226,14 +236,19 @@ impl MscState {
 fn handle_scsi_command<Bus, Buf>(
     mut cmd: Command<ScsiCommand, Scsi<BulkOnly<'_, Bus, Buf>>>,
     state: &mut MscState,
-)
-where
+) where
     Bus: UsbBus,
     Buf: BorrowMut<[u8]>,
 {
     if cmd.lun != 0 {
         warn!("Invalid LUN: {}", cmd.lun);
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_INVALID_COMMAND,
+            0,
+        );
         return;
     }
 
@@ -252,8 +267,7 @@ where
                         data[1] = 0x00;
                         data[3] = VPD_PAGES.len() as u8;
                         data[4..].copy_from_slice(&VPD_PAGES);
-                        if !write_scsi_response(cmd, state, &data, alloc_len, "inquiry_vpd0")
-                        {
+                        if !write_scsi_response(cmd, state, &data, alloc_len, "inquiry_vpd0") {
                             return;
                         }
                     }
@@ -263,13 +277,18 @@ where
                         data[1] = 0x80;
                         data[3] = SERIAL.len() as u8;
                         data[4..].copy_from_slice(&SERIAL);
-                        if !write_scsi_response(cmd, state, &data, alloc_len, "inquiry_vpd80")
-                        {
+                        if !write_scsi_response(cmd, state, &data, alloc_len, "inquiry_vpd80") {
                             return;
                         }
                     }
                     _ => {
-                        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
+                        fail_with_sense(
+                            state,
+                            cmd,
+                            SENSE_KEY_ILLEGAL_REQUEST,
+                            ASC_INVALID_COMMAND,
+                            0,
+                        );
                     }
                 }
                 return;
@@ -284,9 +303,7 @@ where
             data[8..16].copy_from_slice(b"GPS     ");
             data[16..32].copy_from_slice(b"TRACKER SD CARD ");
             data[32..36].copy_from_slice(b"1.00");
-            if !write_scsi_response(cmd, state, &data, alloc_len, "inquiry") {
-                return;
-            }
+            if !write_scsi_response(cmd, state, &data, alloc_len, "inquiry") {}
         }
         ScsiCommand::TestUnitReady => {
             if num_blocks().is_some() {
@@ -365,19 +382,23 @@ where
         }
         ScsiCommand::Read { lba, len } => handle_read(cmd, state, lba, len),
         ScsiCommand::Write { lba, len } => handle_write(cmd, state, lba, len),
-        ScsiCommand::Unknown { cmd: raw_cmd } => match raw_cmd {
-            SCSI_CMD_START_STOP_UNIT
-            | SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL
-            | SCSI_CMD_VERIFY_10
-            | SCSI_CMD_SYNCHRONIZE_CACHE => {
-                cmd.pass();
-            }
-            _ => {
-                fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
-            }
-        },
+        ScsiCommand::Unknown {
+            cmd:
+                SCSI_CMD_START_STOP_UNIT
+                | SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL
+                | SCSI_CMD_VERIFY_10
+                | SCSI_CMD_SYNCHRONIZE_CACHE,
+        } => {
+            cmd.pass();
+        }
         _ => {
-            fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
+            fail_with_sense(
+                state,
+                cmd,
+                SENSE_KEY_ILLEGAL_REQUEST,
+                ASC_INVALID_COMMAND,
+                0,
+            );
         }
     }
 }
@@ -387,14 +408,19 @@ fn handle_read<Bus, Buf>(
     state: &mut MscState,
     lba: LbaType,
     len: LenType,
-)
-where
+) where
     Bus: UsbBus,
     Buf: BorrowMut<[u8]>,
 {
     let Some((lba, blocks)) = normalize_transfer(lba, len) else {
         warn!("Read normalize_transfer failed");
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_LBA_OUT_OF_RANGE,
+            0,
+        );
         return;
     };
     if blocks == 0 {
@@ -411,7 +437,13 @@ where
         }
     };
     if lba.saturating_add(blocks) > total_blocks {
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_LBA_OUT_OF_RANGE,
+            0,
+        );
         return;
     }
 
@@ -428,7 +460,13 @@ where
 
     let Some(Transfer::Read(transfer)) = state.transfer.as_mut() else {
         state.transfer = None;
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_INVALID_COMMAND,
+            0,
+        );
         return;
     };
 
@@ -483,14 +521,19 @@ fn handle_write<Bus, Buf>(
     state: &mut MscState,
     lba: LbaType,
     len: LenType,
-)
-where
+) where
     Bus: UsbBus,
     Buf: BorrowMut<[u8]>,
 {
     let Some((lba, blocks)) = normalize_transfer(lba, len) else {
         warn!("Write normalize_transfer failed");
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_LBA_OUT_OF_RANGE,
+            0,
+        );
         return;
     };
     if blocks == 0 {
@@ -507,7 +550,13 @@ where
         }
     };
     if lba.saturating_add(blocks) > total_blocks {
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_LBA_OUT_OF_RANGE,
+            0,
+        );
         return;
     }
 
@@ -522,7 +571,13 @@ where
 
     let Some(Transfer::Write(transfer)) = state.transfer.as_mut() else {
         state.transfer = None;
-        fail_with_sense(state, cmd, SENSE_KEY_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
+        fail_with_sense(
+            state,
+            cmd,
+            SENSE_KEY_ILLEGAL_REQUEST,
+            ASC_INVALID_COMMAND,
+            0,
+        );
         return;
     };
 
@@ -570,8 +625,7 @@ fn fail_with_sense<Bus, Buf>(
     key: u8,
     asc: u8,
     ascq: u8,
-)
-where
+) where
     Bus: UsbBus,
     Buf: BorrowMut<[u8]>,
 {
@@ -653,17 +707,17 @@ fn num_blocks() -> Option<u32> {
 }
 
 fn read_blocks(lba: u32, blocks: &mut [Block]) -> bool {
-    match storage::with_usb_card(|card| card.read(blocks, BlockIdx(lba))) {
-        Some(Ok(())) => true,
-        _ => false,
-    }
+    matches!(
+        storage::with_usb_card(|card| card.read(blocks, BlockIdx(lba))),
+        Some(Ok(()))
+    )
 }
 
 fn write_block(lba: u32, block: &Block) -> bool {
-    match storage::with_usb_card(|card| card.write(core::slice::from_ref(block), BlockIdx(lba))) {
-        Some(Ok(())) => true,
-        _ => false,
-    }
+    matches!(
+        storage::with_usb_card(|card| card.write(core::slice::from_ref(block), BlockIdx(lba))),
+        Some(Ok(()))
+    )
 }
 
 #[cfg(feature = "extended_addressing")]

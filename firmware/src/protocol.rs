@@ -13,15 +13,15 @@ use core::ops::AsyncFnMut;
 
 use crate::battery;
 use crate::ble_mux::{
-    self, encode_err_frame, encode_frame, pack_dir_entry, parse_telemetry_req, parse_up_data,
-    parse_up_start, FrameHeader, CAP_DISPLAY_BRIGHTNESS, CAP_GPSL0_DL, CAP_NMEA_TAP,
-    CAP_TRACK_PROFILE, CH_BULK_UP, CH_RPC, ERR_BUSY, ERR_INTERNAL, ERR_INVALID_ARG,
-    ERR_LOW_BATTERY, ERR_NOT_FOUND, ERR_OFFSET_MISMATCH, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE,
-    FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN, OP_DELETE_FILE, OP_GET_AGNSS_INFO,
-    OP_GET_BRIGHTNESS, OP_GET_FINDMY_STATUS, OP_GET_PROFILE, OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE,
-    OP_GPS_WAKEUP, OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS, OP_SET_BRIGHTNESS, OP_SET_PROFILE,
-    OP_SET_TELEMETRY, OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT, UP_DATA,
-    UP_FINISH, UP_FRAME_OVERHEAD, UP_START,
+    self, CAP_DISPLAY_BRIGHTNESS, CAP_GPSL0_DL, CAP_NMEA_TAP, CAP_TRACK_PROFILE, CH_BULK_UP,
+    CH_RPC, ERR_BUSY, ERR_INTERNAL, ERR_INVALID_ARG, ERR_LOW_BATTERY, ERR_NOT_FOUND,
+    ERR_OFFSET_MISMATCH, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE, FLAG_RESP, FrameHeader,
+    MAX_GATT_PAYLOAD, MUX_HDR_LEN, OP_DELETE_FILE, OP_GET_AGNSS_INFO, OP_GET_BRIGHTNESS,
+    OP_GET_FINDMY_STATUS, OP_GET_PROFILE, OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE, OP_GPS_WAKEUP,
+    OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS, OP_SET_BRIGHTNESS, OP_SET_PROFILE,
+    OP_SET_TELEMETRY, OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT, UP_DATA, UP_FINISH,
+    UP_FRAME_OVERHEAD, UP_START, encode_err_frame, encode_frame, pack_dir_entry,
+    parse_telemetry_req, parse_up_data, parse_up_start,
 };
 #[cfg(feature = "board-v1")]
 use crate::bmp280;
@@ -30,10 +30,10 @@ use crate::display_brightness::BrightnessMode;
 #[cfg(feature = "findmy")]
 use crate::findmy;
 use crate::gnss as gps;
-use crate::gnss::nmea_tap;
 use crate::gnss::AGNSS_INFO_SERIALIZED_LEN;
+use crate::gnss::nmea_tap;
 use crate::storage;
-use crate::system_info::{serialize_system_info, SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN};
+use crate::system_info::{SYSTEM_INFO, SYSTEM_INFO_SERIALIZED_LEN, serialize_system_info};
 
 #[cfg(feature = "gps-l76k")]
 const CASIC_INIT_CREDIT_BYTES: u32 = 4096;
@@ -96,7 +96,10 @@ pub async fn snapshot_sys_info(out: &mut [u8; SYSTEM_INFO_SERIALIZED_LEN]) -> us
     serialize_system_info(&info, out)
 }
 
-#[cfg(any(feature = "gps-l76k", all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+#[cfg(any(
+    feature = "gps-l76k",
+    all(feature = "board-v2", feature = "gps-lc76g-pa")
+))]
 fn map_agnss_err(err_code: u8) -> u8 {
     match err_code {
         1 => ERR_STORAGE,
@@ -169,7 +172,15 @@ impl ProtocolState {
             }
             OP_SET_TELEMETRY => {
                 let Some(req) = parse_telemetry_req(payload) else {
-                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    emit_err(
+                        CH_RPC,
+                        FLAG_RESP,
+                        hdr.op,
+                        hdr.seq,
+                        ERR_INVALID_ARG,
+                        &mut emit,
+                    )
+                    .await;
                     return RpcEffect::None;
                 };
                 let eff_mask = nmea_tap::sanitize_mask(req.nmea_mask);
@@ -196,7 +207,15 @@ impl ProtocolState {
             OP_DELETE_FILE => {
                 let path = parse_path_bytes(payload);
                 if path.is_empty() || path == b"/" {
-                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    emit_err(
+                        CH_RPC,
+                        FLAG_RESP,
+                        hdr.op,
+                        hdr.seq,
+                        ERR_INVALID_ARG,
+                        &mut emit,
+                    )
+                    .await;
                 } else if storage::delete_file(path).await {
                     emit_rpc_payload(hdr.op, hdr.seq, &[], max_payload, &mut emit).await;
                 } else {
@@ -209,7 +228,15 @@ impl ProtocolState {
             }
             OP_GPS_KEEP_ALIVE => {
                 if payload.len() < 2 {
-                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    emit_err(
+                        CH_RPC,
+                        FLAG_RESP,
+                        hdr.op,
+                        hdr.seq,
+                        ERR_INVALID_ARG,
+                        &mut emit,
+                    )
+                    .await;
                 } else {
                     let minutes = u16::from_le_bytes([payload[0], payload[1]]);
                     gps::set_gps_keep_alive(minutes).await;
@@ -227,9 +254,20 @@ impl ProtocolState {
                 emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
             }
             OP_SET_PROFILE => {
-                let Some(profile) = payload.first().copied().and_then(gps::TrackProfile::from_u8)
+                let Some(profile) = payload
+                    .first()
+                    .copied()
+                    .and_then(gps::TrackProfile::from_u8)
                 else {
-                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    emit_err(
+                        CH_RPC,
+                        FLAG_RESP,
+                        hdr.op,
+                        hdr.seq,
+                        ERR_INVALID_ARG,
+                        &mut emit,
+                    )
+                    .await;
                     return RpcEffect::None;
                 };
                 let id = profile.as_u8();
@@ -243,7 +281,15 @@ impl ProtocolState {
             }
             OP_SET_BRIGHTNESS => {
                 let Some(mode) = payload.first().copied().and_then(BrightnessMode::from_u8) else {
-                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    emit_err(
+                        CH_RPC,
+                        FLAG_RESP,
+                        hdr.op,
+                        hdr.seq,
+                        ERR_INVALID_ARG,
+                        &mut emit,
+                    )
+                    .await;
                     return RpcEffect::None;
                 };
                 let id = mode.as_u8();
@@ -254,7 +300,15 @@ impl ProtocolState {
             #[cfg(feature = "findmy")]
             OP_WRITE_FINDMY_KEYS => {
                 if payload.len() != storage::FINDMY_KEY_SIZE {
-                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    emit_err(
+                        CH_RPC,
+                        FLAG_RESP,
+                        hdr.op,
+                        hdr.seq,
+                        ERR_INVALID_ARG,
+                        &mut emit,
+                    )
+                    .await;
                 } else {
                     let mut keys = [0u8; storage::FINDMY_KEY_SIZE];
                     keys.copy_from_slice(payload);
@@ -291,10 +345,26 @@ impl ProtocolState {
             }
             #[cfg(not(feature = "findmy"))]
             OP_WRITE_FINDMY_KEYS | OP_READ_FINDMY_KEYS | OP_GET_FINDMY_STATUS => {
-                emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_UNSUPPORTED, &mut emit).await;
+                emit_err(
+                    CH_RPC,
+                    FLAG_RESP,
+                    hdr.op,
+                    hdr.seq,
+                    ERR_UNSUPPORTED,
+                    &mut emit,
+                )
+                .await;
             }
             _ => {
-                emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_UNSUPPORTED, &mut emit).await;
+                emit_err(
+                    CH_RPC,
+                    FLAG_RESP,
+                    hdr.op,
+                    hdr.seq,
+                    ERR_UNSUPPORTED,
+                    &mut emit,
+                )
+                .await;
             }
         }
         effect
@@ -333,9 +403,12 @@ impl ProtocolState {
                         }
                         cursor = 0;
                     }
-                    if let Some(written) =
-                        pack_dir_entry(is_dir, entry_slice, size, &mut payload_buf[cursor..payload_cap])
-                    {
+                    if let Some(written) = pack_dir_entry(
+                        is_dir,
+                        entry_slice,
+                        size,
+                        &mut payload_buf[cursor..payload_cap],
+                    ) {
                         cursor += written;
                     }
                 }
@@ -505,8 +578,7 @@ impl ProtocolState {
         self.up_err = None;
         let max_chunk = max_payload
             .saturating_sub(UP_FRAME_OVERHEAD)
-            .min(gps::MAX_AGNSS_MESSAGE_SIZE)
-            .max(16) as u16;
+            .clamp(16, gps::MAX_AGNSS_MESSAGE_SIZE) as u16;
         let mut rsp = [0u8; 7];
         rsp[0..4].copy_from_slice(&CASIC_INIT_CREDIT_BYTES.to_le_bytes());
         rsp[4..6].copy_from_slice(&max_chunk.to_le_bytes());
@@ -711,11 +783,7 @@ impl ProtocolState {
 }
 
 fn parse_path_bytes(payload: &[u8]) -> &[u8] {
-    if payload.is_empty() {
-        b"/"
-    } else {
-        payload
-    }
+    if payload.is_empty() { b"/" } else { payload }
 }
 
 async fn emit_rpc_payload<E>(op: u8, seq: u8, data: &[u8], max_payload: usize, emit: &mut E)
@@ -724,11 +792,14 @@ where
 {
     let chunk_cap = max_payload
         .saturating_sub(MUX_HDR_LEN)
-        .min(ble_mux::MAX_MUX_PAYLOAD)
-        .max(1);
+        .clamp(1, ble_mux::MAX_MUX_PAYLOAD);
     let mut frame = [0u8; MAX_GATT_PAYLOAD];
     if data.is_empty() {
-        if let Some(n) = encode_frame(FrameHeader::new(CH_RPC, FLAG_RESP, op, seq), &[], &mut frame) {
+        if let Some(n) = encode_frame(
+            FrameHeader::new(CH_RPC, FLAG_RESP, op, seq),
+            &[],
+            &mut frame,
+        ) {
             emit(&frame[..n]).await;
         }
         return;

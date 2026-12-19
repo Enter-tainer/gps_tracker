@@ -6,4 +6,3 @@ pub mod filter;
 
 #[path = "../../../firmware/src/imu/lis2dw12.rs"]
 pub mod lis2dw12;
-

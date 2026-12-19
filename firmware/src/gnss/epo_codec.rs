@@ -14,7 +14,7 @@
 
 #![allow(dead_code)]
 
-use super::epo_frame::{EpoConstellation, EPO_RECORD_BYTES, MAX_EPO_BUNDLE_BYTES};
+use super::epo_frame::{EPO_RECORD_BYTES, EpoConstellation, MAX_EPO_BUNDLE_BYTES};
 
 pub const EPOC_MAGIC: [u8; 4] = *b"EPC1";
 pub const EPOC_VERSION: u8 = 1;
@@ -49,8 +49,12 @@ pub enum EpocError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodeState {
-    StreamHeader { filled: usize },
-    BlockHeader { filled: usize },
+    StreamHeader {
+        filled: usize,
+    },
+    BlockHeader {
+        filled: usize,
+    },
     BlockPayload {
         constellation: u8,
         block_flags: u8,
@@ -58,7 +62,9 @@ enum DecodeState {
         comp_len: usize,
         filled: usize,
     },
-    Trailer { filled: usize },
+    Trailer {
+        filled: usize,
+    },
     Done,
 }
 
@@ -207,6 +213,12 @@ pub struct EpocV1Decoder {
     crc32: u32,
 }
 
+impl Default for EpocV1Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EpocV1Decoder {
     pub const fn new() -> Self {
         Self {
@@ -282,7 +294,8 @@ impl EpocV1Decoder {
                         if self.hdr_buf[5] != 0 {
                             return Err(EpocError::InvalidHeader);
                         }
-                        let max_recs = u16::from_le_bytes([self.hdr_buf[6], self.hdr_buf[7]]) as usize;
+                        let max_recs =
+                            u16::from_le_bytes([self.hdr_buf[6], self.hdr_buf[7]]) as usize;
                         if max_recs == 0 || max_recs > EPOC_MAX_BLOCK_RECORDS {
                             return Err(EpocError::InvalidHeader);
                         }
@@ -294,11 +307,12 @@ impl EpocV1Decoder {
                         ]);
                         if stream_raw_bytes == 0
                             || stream_raw_bytes > MAX_EPO_BUNDLE_BYTES
-                            || stream_raw_bytes % (EPO_RECORD_BYTES as u32) != 0
+                            || !stream_raw_bytes.is_multiple_of(EPO_RECORD_BYTES as u32)
                         {
                             return Err(EpocError::InvalidHeader);
                         }
-                        if self.expected_raw_bytes > 0 && stream_raw_bytes != self.expected_raw_bytes
+                        if self.expected_raw_bytes > 0
+                            && stream_raw_bytes != self.expected_raw_bytes
                         {
                             return Err(EpocError::SizeMismatch);
                         }
@@ -516,7 +530,9 @@ impl EpocV1Decoder {
         out[68..72].copy_from_slice(&xor.to_le_bytes());
 
         self.crc32 = crc32_update(self.crc32, out);
-        self.emitted_raw_bytes = self.emitted_raw_bytes.saturating_add(EPO_RECORD_BYTES as u32);
+        self.emitted_raw_bytes = self
+            .emitted_raw_bytes
+            .saturating_add(EPO_RECORD_BYTES as u32);
         self.emit_idx += 1;
         Ok(true)
     }

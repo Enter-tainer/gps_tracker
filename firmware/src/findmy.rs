@@ -16,7 +16,7 @@
 //! - BLE address = first 6 bytes of Pᵢ.x, payload = remaining 22 bytes
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
@@ -184,7 +184,7 @@ async fn advance_sk(start_sk: &[u8; 32], start_counter: u32, target_counter: u32
         let derived = kdf(&sk, b"update", 32);
         sk.copy_from_slice(&derived.as_slice()[..32]);
         steps += 1;
-        if steps % KDF_YIELD_INTERVAL == 0 {
+        if steps.is_multiple_of(KDF_YIELD_INTERVAL) {
             yield_now().await;
         }
     }
@@ -622,12 +622,17 @@ pub async fn findmy_task() {
                 break 0;
             }
             set_diag_state(FindMyDiagState::WaitingGpsTime);
-            if let Some(unix_ts) = unix_ts_with_fallback(&mut time_anchor).await {
-                if let Some(c) = counter_from_unix(unix_ts) {
-                    break c;
-                }
+            if let Some(unix_ts) = unix_ts_with_fallback(&mut time_anchor).await
+                && let Some(c) = counter_from_unix(unix_ts)
+            {
+                break c;
             }
-            match select(FINDMY_WAKE_SIGNAL.wait(), Timer::after(Duration::from_secs(5))).await {
+            match select(
+                FINDMY_WAKE_SIGNAL.wait(),
+                Timer::after(Duration::from_secs(5)),
+            )
+            .await
+            {
                 Either::First(()) | Either::Second(()) => {}
             }
         };
@@ -652,7 +657,11 @@ pub async fn findmy_task() {
                     ble::set_findmy_adv(None);
                     set_diag_state(FindMyDiagState::WaitingGpsTime);
                     defmt::warn!("FindMy: waiting for initial GPS time");
-                    let _ = select(FINDMY_WAKE_SIGNAL.wait(), Timer::after(Duration::from_secs(10))).await;
+                    let _ = select(
+                        FINDMY_WAKE_SIGNAL.wait(),
+                        Timer::after(Duration::from_secs(10)),
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -663,7 +672,11 @@ pub async fn findmy_task() {
                     ble::set_findmy_adv(None);
                     set_diag_state(FindMyDiagState::WaitingGpsTime);
                     defmt::warn!("FindMy: unix time before epoch, retrying in 10s");
-                    let _ = select(FINDMY_WAKE_SIGNAL.wait(), Timer::after(Duration::from_secs(10))).await;
+                    let _ = select(
+                        FINDMY_WAKE_SIGNAL.wait(),
+                        Timer::after(Duration::from_secs(10)),
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -682,7 +695,10 @@ pub async fn findmy_task() {
                     addr: ble_addr,
                 }));
                 last_published_counter = Some((key_gen, new_counter));
-                defmt::info!("FindMy: advertising concurrently (counter={})", current_counter);
+                defmt::info!(
+                    "FindMy: advertising concurrently (counter={})",
+                    current_counter
+                );
             }
             set_diag_state(FindMyDiagState::Advertising);
 

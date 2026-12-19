@@ -13,13 +13,13 @@
 //!   and combine header + first payload chunk when assembling the output.
 
 use gpsl0_core::container::{
-    write_v2_header_and_index, ByteSink, Gpsl0BlockEntry, SliceOverflow, SliceSink,
+    ByteSink, Gpsl0BlockEntry, SliceOverflow, SliceSink, write_v2_header_and_index,
 };
 use gpsl0_core::error::StreamError;
 use gpsl0_core::pred::round_div_half_up_pos;
 use gpsl0_core::stream::{StreamV3Options, StreamingEncoderV3};
 
-use super::gpz::{format_track_cpath, GpzStreamDecoder};
+use super::gpz::{GpzStreamDecoder, format_track_cpath};
 use super::nor_w25q128::NorError;
 
 pub const COMP_PAY_TMP: &[u8] = b"/_comp.pay\0";
@@ -121,7 +121,12 @@ pub struct CompactStats {
 
 #[allow(async_fn_in_trait)]
 pub trait CompactFs {
-    async fn read_chunk(&mut self, path_cstr: &[u8], offset: u32, out: &mut [u8]) -> Result<usize, NorError>;
+    async fn read_chunk(
+        &mut self,
+        path_cstr: &[u8],
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<usize, NorError>;
     async fn with_append_session<R>(
         &mut self,
         path_cstr: &[u8],
@@ -130,6 +135,7 @@ pub trait CompactFs {
     async fn write_new_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError>;
     async fn remove(&mut self, path_cstr: &[u8]) -> Result<(), NorError>;
     async fn file_size(&mut self, path_cstr: &[u8]) -> Option<u32>;
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_compaction(
         &mut self,
         src_cstr: &[u8],
@@ -430,13 +436,13 @@ async fn encode_gpz_prefix<F: CompactFs>(
     }
 
     // Spilled path C: flush trailing payload to COMP_PAY_TMP, then assemble header + payload -> `out_cstr`.
-    if stage_len > 0 {
-        if let Err(e) = flush_stage_to_pay(fs, &mut spilled, &stage_buf[..stage_len]).await {
-            if spilled {
-                let _ = fs.remove(COMP_PAY_TMP).await;
-            }
-            return Err(e);
+    if stage_len > 0
+        && let Err(e) = flush_stage_to_pay(fs, &mut spilled, &stage_buf[..stage_len]).await
+    {
+        if spilled {
+            let _ = fs.remove(COMP_PAY_TMP).await;
         }
+        return Err(e);
     }
 
     // Combine header + first payload chunk into one 4 KiB write to avoid an inline->CTZ promotion erase.

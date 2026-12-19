@@ -5,16 +5,30 @@
 #[cfg(all(not(feature = "host-test"), feature = "board-v1", feature = "board-v2"))]
 compile_error!("Enable exactly one of `board-v1` or `board-v2`.");
 
-#[cfg(all(not(feature = "host-test"), not(any(feature = "board-v1", feature = "board-v2"))))]
+#[cfg(all(
+    not(feature = "host-test"),
+    not(any(feature = "board-v1", feature = "board-v2"))
+))]
 compile_error!("Enable either `board-v1` or `board-v2`.");
 
-#[cfg(all(not(feature = "host-test"), feature = "gps-lc76g-pa", feature = "gps-l76k"))]
+#[cfg(all(
+    not(feature = "host-test"),
+    feature = "gps-lc76g-pa",
+    feature = "gps-l76k"
+))]
 compile_error!("Enable exactly one of `gps-lc76g-pa` or `gps-l76k`.");
 
-#[cfg(all(not(feature = "host-test"), not(any(feature = "gps-lc76g-pa", feature = "gps-l76k"))))]
+#[cfg(all(
+    not(feature = "host-test"),
+    not(any(feature = "gps-lc76g-pa", feature = "gps-l76k"))
+))]
 compile_error!("Enable either `gps-lc76g-pa` or `gps-l76k`.");
 
-#[cfg(all(not(feature = "host-test"), feature = "board-v1", feature = "gps-lc76g-pa"))]
+#[cfg(all(
+    not(feature = "host-test"),
+    feature = "board-v1",
+    feature = "gps-lc76g-pa"
+))]
 compile_error!("`gps-lc76g-pa` requires `board-v2` hardware.");
 
 #[allow(dead_code)]

@@ -4,12 +4,12 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use embassy_embedded_hal::SetConfig;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 use embassy_nrf::gpio::Output;
 use embassy_nrf::spim::{self, Spim};
-use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex};
 use embassy_sync::mutex::{Mutex, MutexGuard};
 use embassy_sync::signal::Signal;
 use embassy_time::{Delay, Instant, Timer};
@@ -23,8 +23,8 @@ use libm::{round, roundf};
 use static_cell::ConstStaticCell;
 
 use super::gpsl0_compact::{
-    compact_gpz_file_with_ext, compact_gpz_snapshot_to_tmp, should_compact_on_demand, CompactFs,
-    COMP_DL_TMP,
+    COMP_DL_TMP, CompactFs, compact_gpz_file_with_ext, compact_gpz_snapshot_to_tmp,
+    should_compact_on_demand,
 };
 use super::gpz::format_track_cpath;
 use super::nor_w25q128::NorError;
@@ -111,7 +111,7 @@ pub fn set_gps_time(year: u16, month: u8, day: u8, hour: u8, minute: u8, second:
         advance_today_ymd(year, month, day);
     }
     // FAT timestamp format (2-second resolution)
-    let fat_year = if year >= 1980 { year - 1980 } else { 0 };
+    let fat_year = year.saturating_sub(1980);
     let packed: u32 = ((fat_year as u32 & 0x7F) << 25)
         | ((month as u32 & 0x0F) << 21)
         | ((day as u32 & 0x1F) << 16)
@@ -312,9 +312,7 @@ pub async fn list_dir_next(path: &[u8]) -> ListDirOutcome {
 
 pub async fn open_file(path: &[u8]) -> Option<u32> {
     let mut logger = lock_sd_logger().await;
-    let Some(logger) = logger.as_mut() else {
-        return None;
-    };
+    let logger = logger.as_mut()?;
     let _diag = crate::diag::DiagScope::enter(crate::diag::SD_BLE_IO);
     logger.open_transfer_file(path)
 }
@@ -362,27 +360,27 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<(u32, bool)> {
         }
 
         // Check sibling .gl0 if .gpz was requested.
-        if is_gpz {
-            if let Some((y, m, d)) = ymd_opt {
-                let mut sib_cpath = [0u8; 32];
-                let _ = format_track_cpath(y, m, d, b"gl0", &mut sib_cpath);
-                if let Ok((dir_path, sib_name)) = split_cstr_dir_and_name(&sib_cpath) {
-                    if let Ok((dir, is_root)) = logger.open_dir_from_path(dir_path.as_bytes()) {
-                        let exists = logger
-                            .volume_mgr
-                            .find_directory_entry(dir, sib_name)
-                            .ok()
-                            .filter(|e| !e.attributes.is_directory())
-                            .is_some();
-                        logger.close_dir_if_needed(dir, is_root);
-                        if exists {
-                            let len = sib_cpath
-                                .iter()
-                                .position(|&b| b == 0)
-                                .unwrap_or(sib_cpath.len());
-                            return logger.open_transfer_file(&sib_cpath[..len]).map(|sz| (sz, true));
-                        }
-                    }
+        if is_gpz && let Some((y, m, d)) = ymd_opt {
+            let mut sib_cpath = [0u8; 32];
+            let _ = format_track_cpath(y, m, d, b"gl0", &mut sib_cpath);
+            if let Ok((dir_path, sib_name)) = split_cstr_dir_and_name(&sib_cpath)
+                && let Ok((dir, is_root)) = logger.open_dir_from_path(dir_path.as_bytes())
+            {
+                let exists = logger
+                    .volume_mgr
+                    .find_directory_entry(dir, sib_name)
+                    .ok()
+                    .filter(|e| !e.attributes.is_directory())
+                    .is_some();
+                logger.close_dir_if_needed(dir, is_root);
+                if exists {
+                    let len = sib_cpath
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(sib_cpath.len());
+                    return logger
+                        .open_transfer_file(&sib_cpath[..len])
+                        .map(|sz| (sz, true));
                 }
             }
         }
@@ -398,30 +396,29 @@ pub async fn open_file_compressed(path: &[u8]) -> Option<(u32, bool)> {
         let src_size = src_entry?.size;
 
         // Single-slot cache hit: open _DL.GL0 directly from root directory.
-        if let Some(cache) = logger.dl_cache.as_ref() {
-            if cache.src_cpath_len == clen
-                && cache.src_cpath[..clen] == cpath[..clen]
-                && cache.src_size == src_size
+        if let Some(cache) = logger.dl_cache.as_ref()
+            && cache.src_cpath_len == clen
+            && cache.src_cpath[..clen] == cpath[..clen]
+            && cache.src_size == src_size
+        {
+            let expected_out = cache.out_size;
+            if let Ok(file) =
+                logger
+                    .volume_mgr
+                    .open_file_in_dir(logger.root_dir, SD_DL_TMP_FAT, Mode::ReadOnly)
             {
-                let expected_out = cache.out_size;
-                if let Ok(file) =
-                    logger
-                        .volume_mgr
-                        .open_file_in_dir(logger.root_dir, SD_DL_TMP_FAT, Mode::ReadOnly)
-                {
-                    let actual_sz = logger.volume_mgr.file_length(file).ok();
-                    if actual_sz == Some(expected_out) {
-                        logger.transfer.open_file = Some(file);
-                        logger.transfer.open_ymd = ymd_opt;
-                        defmt::debug!(
-                            "SD on-demand GPSL0 cache hit: {}B -> {}B",
-                            src_size,
-                            expected_out
-                        );
-                        return Some((expected_out, true));
-                    }
-                    let _ = logger.volume_mgr.close_file(file);
+                let actual_sz = logger.volume_mgr.file_length(file).ok();
+                if actual_sz == Some(expected_out) {
+                    logger.transfer.open_file = Some(file);
+                    logger.transfer.open_ymd = ymd_opt;
+                    defmt::debug!(
+                        "SD on-demand GPSL0 cache hit: {}B -> {}B",
+                        src_size,
+                        expected_out
+                    );
+                    return Some((expected_out, true));
                 }
+                let _ = logger.volume_mgr.close_file(file);
             }
         }
 
@@ -540,9 +537,7 @@ pub const FINDMY_SK_CACHE_SIZE: usize = 36;
 /// Read FindMy key material from SD card (`/FINDMY.KEY`).
 pub async fn read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
     let mut logger = lock_sd_logger().await;
-    let Some(logger) = logger.as_mut() else {
-        return None;
-    };
+    let logger = logger.as_mut()?;
     let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.read_findmy_keys()
 }
@@ -573,9 +568,7 @@ pub async fn delete_findmy_sk_cache() -> bool {
 /// Read FindMy SK cache from SD card (`/FINDMY.SKC`).
 pub async fn read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
     let mut logger = lock_sd_logger().await;
-    let Some(logger) = logger.as_mut() else {
-        return None;
-    };
+    let logger = logger.as_mut()?;
     let _diag = crate::diag::DiagScope::enter(crate::diag::SD_FM_RW);
     logger.read_findmy_sk_cache()
 }
@@ -593,9 +586,7 @@ pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
 /// Read persisted GNSS track profile from SD card (`/PROFILE.CFG`).
 pub async fn read_track_profile() -> Option<u8> {
     let mut logger = lock_sd_logger().await;
-    let Some(logger) = logger.as_mut() else {
-        return None;
-    };
+    let logger = logger.as_mut()?;
     logger.read_track_profile()
 }
 
@@ -611,9 +602,7 @@ pub async fn write_track_profile(profile_id: u8) -> bool {
 /// Read persisted OLED brightness mode from SD card (`/DISP.CFG`).
 pub async fn read_display_brightness() -> Option<u8> {
     let mut logger = lock_sd_logger().await;
-    let Some(logger) = logger.as_mut() else {
-        return None;
-    };
+    let logger = logger.as_mut()?;
     logger.read_display_brightness()
 }
 
@@ -653,7 +642,10 @@ fn create_logger(
     let volume = match volume_mgr.open_raw_volume(VolumeIdx(0)) {
         Ok(volume) => volume,
         Err(e) => {
-            defmt::warn!("sim sd: open_raw_volume failed: {:?}", defmt::Debug2Format(&e));
+            defmt::warn!(
+                "sim sd: open_raw_volume failed: {:?}",
+                defmt::Debug2Format(&e)
+            );
             return None;
         }
     };
@@ -832,7 +824,9 @@ impl SdLogger {
         }
         self.on_demand_aborted = true;
         self.dl_cache = None;
-        let _ = self.volume_mgr.delete_file_in_dir(self.root_dir, SD_DL_TMP_FAT);
+        let _ = self
+            .volume_mgr
+            .delete_file_in_dir(self.root_dir, SD_DL_TMP_FAT);
         self.finish_listing();
         let _ = self.volume_mgr.close_dir(self.root_dir);
         let _ = self.volume_mgr.close_volume(self.volume);
@@ -863,7 +857,11 @@ impl SdLogger {
         let year_dir = match self.volume_mgr.open_dir(self.root_dir, year_str) {
             Ok(dir) => dir,
             Err(_) => {
-                if self.volume_mgr.make_dir_in_dir(self.root_dir, year_str).is_err() {
+                if self
+                    .volume_mgr
+                    .make_dir_in_dir(self.root_dir, year_str)
+                    .is_err()
+                {
                     return Err(());
                 }
                 match self.volume_mgr.open_dir(self.root_dir, year_str) {
@@ -876,7 +874,11 @@ impl SdLogger {
         let month_dir = match self.volume_mgr.open_dir(year_dir, month_str) {
             Ok(month_dir) => month_dir,
             Err(_) => {
-                if self.volume_mgr.make_dir_in_dir(year_dir, month_str).is_err() {
+                if self
+                    .volume_mgr
+                    .make_dir_in_dir(year_dir, month_str)
+                    .is_err()
+                {
                     let _ = self.volume_mgr.close_dir(year_dir);
                     return Err(());
                 }
@@ -896,21 +898,22 @@ impl SdLogger {
 
     fn open_log_file_for_current_date(&mut self) -> Option<RawFile> {
         let (year, month, day) = self.current_date_parts()?;
-        
+
         // 确保日志目录存在
         let log_dir = self.ensure_log_directory(year, month).ok()?;
-        
+
         // 构建文件名（不包含路径）
         let filename = build_bare_filename(year, month, day);
-        
+
         // 在日志目录中打开文件
-        let file = self.volume_mgr
+        let file = self
+            .volume_mgr
             .open_file_in_dir(log_dir, filename.as_str(), Mode::ReadWriteCreateOrAppend)
             .ok()?;
-        
+
         // 关闭目录（文件打开后会保持目录打开状态）
         let _ = self.volume_mgr.close_dir(log_dir);
-        
+
         Some(file)
     }
 
@@ -953,10 +956,10 @@ impl SdLogger {
             altitude_m_scaled_1e1: round_f32(altitude_m * 10.0) as i32,
         };
 
-        if let Some(ymd) = unix_to_date(timestamp) {
-            if self.compacting_ymd == Some(ymd) {
-                self.compacting_aborted = true;
-            }
+        if let Some(ymd) = unix_to_date(timestamp)
+            && self.compacting_ymd == Some(ymd)
+        {
+            self.compacting_aborted = true;
         }
 
         if !self.rotate_log_file_if_needed(timestamp) {
@@ -1178,8 +1181,7 @@ impl SdLogger {
         {
             Ok(file) => file,
             Err(err) => {
-                let should_retry =
-                    matches!(err, Error::TooManyOpenFiles | Error::FileAlreadyOpen);
+                let should_retry = matches!(err, Error::TooManyOpenFiles | Error::FileAlreadyOpen);
                 if should_retry {
                     let _ = self.flush_cache();
                     self.close_current_file();
@@ -1263,9 +1265,9 @@ impl SdLogger {
                 self.on_demand_aborted = true;
             }
         }
-        let invalidate_cache = self.dl_cache.as_ref().map_or(false, |c| {
+        let invalidate_cache = self.dl_cache.as_ref().is_some_and(|c| {
             let match_path = core::str::from_utf8(&c.src_cpath[..c.src_cpath_len])
-                .map_or(false, |s| s.trim_matches('/').eq_ignore_ascii_case(trimmed));
+                .is_ok_and(|s| s.trim_matches('/').eq_ignore_ascii_case(trimmed));
             match_path || (parsed_ymd.is_some() && c.ymd == parsed_ymd)
         });
         self.close_current_file();
@@ -1293,13 +1295,12 @@ impl SdLogger {
             return false;
         }
 
-        let ok = self
-            .volume_mgr
-            .delete_file_in_dir(dir, file_name)
-            .is_ok();
+        let ok = self.volume_mgr.delete_file_in_dir(dir, file_name).is_ok();
         if ok && invalidate_cache {
             self.dl_cache = None;
-            let _ = self.volume_mgr.delete_file_in_dir(self.root_dir, SD_DL_TMP_FAT);
+            let _ = self
+                .volume_mgr
+                .delete_file_in_dir(self.root_dir, SD_DL_TMP_FAT);
         }
         if ok && deleting_current {
             self.cache_len = 0;
@@ -1496,12 +1497,12 @@ impl SdLogger {
             if !entry.attributes.is_directory() || should_skip_entry(entry) {
                 return;
             }
-            if entry.name.extension().is_empty() {
-                if let Some(y) = parse_u16_digits(entry.name.base_name()) {
-                    if (2020..=2099).contains(&y) && !years.contains(&y) {
-                        let _ = years.push(y);
-                    }
-                }
+            if entry.name.extension().is_empty()
+                && let Some(y) = parse_u16_digits(entry.name.base_name())
+                && (2020..=2099).contains(&y)
+                && !years.contains(&y)
+            {
+                let _ = years.push(y);
             }
         });
         years.sort_unstable();
@@ -1517,14 +1518,13 @@ impl SdLogger {
                 if !entry.attributes.is_directory() || should_skip_entry(entry) {
                     return;
                 }
-                if entry.name.extension().is_empty() {
-                    if let Some(m) = parse_u16_digits(entry.name.base_name()) {
-                        if (1..=12).contains(&m) {
-                            let m_u8 = m as u8;
-                            if !months.contains(&m_u8) {
-                                let _ = months.push(m_u8);
-                            }
-                        }
+                if entry.name.extension().is_empty()
+                    && let Some(m) = parse_u16_digits(entry.name.base_name())
+                    && (1..=12).contains(&m)
+                {
+                    let m_u8 = m as u8;
+                    if !months.contains(&m_u8) {
+                        let _ = months.push(m_u8);
                     }
                 }
             });
@@ -1555,12 +1555,12 @@ impl SdLogger {
                     if ymd >= today || Some(ymd) == skip_open {
                         return;
                     }
-                    if let Some(a) = after {
-                        if ymd <= a {
-                            return;
-                        }
+                    if let Some(a) = after
+                        && ymd <= a
+                    {
+                        return;
                     }
-                    if best_day.map_or(true, |cur| d < cur) {
+                    if best_day.is_none_or(|cur| d < cur) {
                         best_day = Some(d);
                     }
                 });
@@ -1692,12 +1692,20 @@ impl CompactFs for SdCompactFs {
             logger.close_dir_if_needed(dir, is_root);
             return Ok(0);
         }
-        if offset > 0 && logger.volume_mgr.file_seek_from_start(file, offset).is_err() {
+        if offset > 0
+            && logger
+                .volume_mgr
+                .file_seek_from_start(file, offset)
+                .is_err()
+        {
             let _ = logger.volume_mgr.close_file(file);
             logger.close_dir_if_needed(dir, is_root);
             return Err(NorError::BusError);
         }
-        let res = logger.volume_mgr.read(file, out).map_err(|_| NorError::BusError);
+        let res = logger
+            .volume_mgr
+            .read(file, out)
+            .map_err(|_| NorError::BusError);
         let _ = logger.volume_mgr.close_file(file);
         logger.close_dir_if_needed(dir, is_root);
         res
@@ -1718,16 +1726,17 @@ impl CompactFs for SdCompactFs {
         let (dir, is_root) = logger
             .open_dir_from_path(dir_path.as_bytes())
             .map_err(|_| NorError::NotFound)?;
-        let file = match logger
-            .volume_mgr
-            .open_file_in_dir(dir, file_name, Mode::ReadWriteCreateOrAppend)
-        {
-            Ok(file) => file,
-            Err(_) => {
-                logger.close_dir_if_needed(dir, is_root);
-                return Err(NorError::BusError);
-            }
-        };
+        let file =
+            match logger
+                .volume_mgr
+                .open_file_in_dir(dir, file_name, Mode::ReadWriteCreateOrAppend)
+            {
+                Ok(file) => file,
+                Err(_) => {
+                    logger.close_dir_if_needed(dir, is_root);
+                    return Err(NorError::BusError);
+                }
+            };
         let result = {
             let mut write_fn = |chunk: &[u8]| -> Result<(), NorError> {
                 logger
@@ -1837,16 +1846,17 @@ impl CompactFs for SdCompactFs {
         let (tmp_dir, tmp_is_root) = logger
             .open_dir_from_path(tmp_out_dir_path.as_bytes())
             .map_err(|_| NorError::NotFound)?;
-        let tmp_file = match logger
-            .volume_mgr
-            .open_file_in_dir(tmp_dir, tmp_out_name, Mode::ReadOnly)
-        {
-            Ok(file) => file,
-            Err(_) => {
-                logger.close_dir_if_needed(tmp_dir, tmp_is_root);
-                return Err(NorError::NotFound);
-            }
-        };
+        let tmp_file =
+            match logger
+                .volume_mgr
+                .open_file_in_dir(tmp_dir, tmp_out_name, Mode::ReadOnly)
+            {
+                Ok(file) => file,
+                Err(_) => {
+                    logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+                    return Err(NorError::NotFound);
+                }
+            };
         let total_len = logger.volume_mgr.file_length(tmp_file).unwrap_or(0);
 
         let dst_dir = match logger.ensure_log_directory(year, month) {
@@ -1892,7 +1902,8 @@ impl CompactFs for SdCompactFs {
                 }
             }
         }
-        let flush_ok = copy_ok && copied == total_len && logger.volume_mgr.flush_file(dst_file).is_ok();
+        let flush_ok =
+            copy_ok && copied == total_len && logger.volume_mgr.flush_file(dst_file).is_ok();
         let _ = logger.volume_mgr.close_file(dst_file);
         let _ = logger.volume_mgr.close_file(tmp_file);
 
@@ -1909,13 +1920,12 @@ impl CompactFs for SdCompactFs {
         let _ = logger.volume_mgr.delete_file_in_dir(tmp_dir, tmp_out_name);
         logger.close_dir_if_needed(tmp_dir, tmp_is_root);
 
-        if !tmp_pay_cstr.is_empty() {
-            if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
-                if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
-                    let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
-                    logger.close_dir_if_needed(pay_dir, pay_is_root);
-                }
-            }
+        if !tmp_pay_cstr.is_empty()
+            && let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr)
+            && let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes())
+        {
+            let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+            logger.close_dir_if_needed(pay_dir, pay_is_root);
         }
         Ok(())
     }
@@ -1936,15 +1946,13 @@ impl CompactFs for SdCompactFs {
         logger.close_current_file();
 
         if tmp_out_cstr == dst_tmp_cstr {
-            if !tmp_pay_cstr.is_empty() {
-                if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
-                    if let Ok((pay_dir, pay_is_root)) =
-                        logger.open_dir_from_path(pay_dir_path.as_bytes())
-                    {
-                        let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
-                        logger.close_dir_if_needed(pay_dir, pay_is_root);
-                    }
-                }
+            if !tmp_pay_cstr.is_empty()
+                && let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr)
+                && let Ok((pay_dir, pay_is_root)) =
+                    logger.open_dir_from_path(pay_dir_path.as_bytes())
+            {
+                let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+                logger.close_dir_if_needed(pay_dir, pay_is_root);
             }
             return Ok(());
         }
@@ -1955,16 +1963,17 @@ impl CompactFs for SdCompactFs {
         let (tmp_dir, tmp_is_root) = logger
             .open_dir_from_path(tmp_out_dir_path.as_bytes())
             .map_err(|_| NorError::NotFound)?;
-        let tmp_file = match logger
-            .volume_mgr
-            .open_file_in_dir(tmp_dir, tmp_out_name, Mode::ReadOnly)
-        {
-            Ok(file) => file,
-            Err(_) => {
-                logger.close_dir_if_needed(tmp_dir, tmp_is_root);
-                return Err(NorError::NotFound);
-            }
-        };
+        let tmp_file =
+            match logger
+                .volume_mgr
+                .open_file_in_dir(tmp_dir, tmp_out_name, Mode::ReadOnly)
+            {
+                Ok(file) => file,
+                Err(_) => {
+                    logger.close_dir_if_needed(tmp_dir, tmp_is_root);
+                    return Err(NorError::NotFound);
+                }
+            };
         let total_len = logger.volume_mgr.file_length(tmp_file).unwrap_or(0);
 
         let (dst_dir, dst_is_root) = match logger.open_dir_from_path(dst_dir_path.as_bytes()) {
@@ -2026,13 +2035,12 @@ impl CompactFs for SdCompactFs {
         let _ = logger.volume_mgr.delete_file_in_dir(tmp_dir, tmp_out_name);
         logger.close_dir_if_needed(tmp_dir, tmp_is_root);
 
-        if !tmp_pay_cstr.is_empty() {
-            if let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr) {
-                if let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes()) {
-                    let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
-                    logger.close_dir_if_needed(pay_dir, pay_is_root);
-                }
-            }
+        if !tmp_pay_cstr.is_empty()
+            && let Ok((pay_dir_path, pay_name)) = split_cstr_dir_and_name(tmp_pay_cstr)
+            && let Ok((pay_dir, pay_is_root)) = logger.open_dir_from_path(pay_dir_path.as_bytes())
+        {
+            let _ = logger.volume_mgr.delete_file_in_dir(pay_dir, pay_name);
+            logger.close_dir_if_needed(pay_dir, pay_is_root);
         }
         Ok(())
     }
@@ -2155,20 +2163,20 @@ pub async fn compaction_task() {
                     Some(logger) => {
                         let _diag = crate::diag::DiagScope::enter(crate::diag::SD_CMP_FIND);
                         let skip_open = logger.transfer.open_ymd;
-                        let target = logger.find_oldest_pending_gpz(today, skip_open, failed_after_ymd);
+                        let target =
+                            logger.find_oldest_pending_gpz(today, skip_open, failed_after_ymd);
                         if let Some((y, m, d)) = target {
                             logger.compacting_ymd = Some((y, m, d));
                             logger.compacting_aborted = false;
                             // Clean any interrupted .gl0 for this date while .gpz is still intact.
                             let mut dst_cpath = [0u8; 32];
                             let _ = format_track_cpath(y, m, d, b"gl0", &mut dst_cpath);
-                            if let Ok((dir_path, dst_name)) = split_cstr_dir_and_name(&dst_cpath) {
-                                if let Ok((dir, is_root)) =
+                            if let Ok((dir_path, dst_name)) = split_cstr_dir_and_name(&dst_cpath)
+                                && let Ok((dir, is_root)) =
                                     logger.open_dir_from_path(dir_path.as_bytes())
-                                {
-                                    let _ = logger.volume_mgr.delete_file_in_dir(dir, dst_name);
-                                    logger.close_dir_if_needed(dir, is_root);
-                                }
+                            {
+                                let _ = logger.volume_mgr.delete_file_in_dir(dir, dst_name);
+                                logger.close_dir_if_needed(dir, is_root);
                             }
                         }
                         target
@@ -2183,7 +2191,9 @@ pub async fn compaction_task() {
 
             defmt::info!("Compacting SD {:04}-{:02}-{:02}.gpz -> .gl0", y, m, d);
             let t0 = Instant::now();
-            let res = compact_gpz_file_with_ext(&mut fs, encoder, read_buf, stage_buf, y, m, d, b"gl0").await;
+            let res =
+                compact_gpz_file_with_ext(&mut fs, encoder, read_buf, stage_buf, y, m, d, b"gl0")
+                    .await;
             let elapsed_ms = t0.elapsed().as_millis();
 
             {
@@ -2470,11 +2480,11 @@ impl GpsDataEncoder {
         self.buffer_len = 0;
         let mut use_full = false;
 
-        if self.is_first_point {
-            use_full = true;
-        } else if self.full_block_interval == 1 {
-            use_full = true;
-        } else if self.points_since_last_full_block >= self.full_block_interval - 1 {
+        // An interval of 1 makes every point a full block: saturating_sub(1) is 0
+        // and the counter check below is always true.
+        if self.is_first_point
+            || self.points_since_last_full_block >= self.full_block_interval.saturating_sub(1)
+        {
             use_full = true;
         }
 
@@ -2561,68 +2571,100 @@ impl GpsDataEncoder {
 fn build_log_filename(year: u16, month: u8, day: u8) -> Filename {
     let mut buf = [0u8; 32];
     let mut pos = 0;
-    
+
     // 构建路径: YYYY/MM/YYYYMMDD.gpz
     let year_digits = year_to_digits(year);
     let month_digits = two_digits(month);
     let day_digits = two_digits(day);
-    
+
     // 年份目录 (YYYY)
-    buf[pos] = year_digits[0]; pos += 1;
-    buf[pos] = year_digits[1]; pos += 1;
-    buf[pos] = year_digits[2]; pos += 1;
-    buf[pos] = year_digits[3]; pos += 1;
-    buf[pos] = b'/'; pos += 1;
-    
+    buf[pos] = year_digits[0];
+    pos += 1;
+    buf[pos] = year_digits[1];
+    pos += 1;
+    buf[pos] = year_digits[2];
+    pos += 1;
+    buf[pos] = year_digits[3];
+    pos += 1;
+    buf[pos] = b'/';
+    pos += 1;
+
     // 月份目录 (MM)
-    buf[pos] = month_digits[0]; pos += 1;
-    buf[pos] = month_digits[1]; pos += 1;
-    buf[pos] = b'/'; pos += 1;
-    
+    buf[pos] = month_digits[0];
+    pos += 1;
+    buf[pos] = month_digits[1];
+    pos += 1;
+    buf[pos] = b'/';
+    pos += 1;
+
     // 文件名: YYYYMMDD
-    buf[pos] = year_digits[0]; pos += 1;
-    buf[pos] = year_digits[1]; pos += 1;
-    buf[pos] = year_digits[2]; pos += 1;
-    buf[pos] = year_digits[3]; pos += 1;
-    buf[pos] = month_digits[0]; pos += 1;
-    buf[pos] = month_digits[1]; pos += 1;
-    buf[pos] = day_digits[0]; pos += 1;
-    buf[pos] = day_digits[1]; pos += 1;
-    
+    buf[pos] = year_digits[0];
+    pos += 1;
+    buf[pos] = year_digits[1];
+    pos += 1;
+    buf[pos] = year_digits[2];
+    pos += 1;
+    buf[pos] = year_digits[3];
+    pos += 1;
+    buf[pos] = month_digits[0];
+    pos += 1;
+    buf[pos] = month_digits[1];
+    pos += 1;
+    buf[pos] = day_digits[0];
+    pos += 1;
+    buf[pos] = day_digits[1];
+    pos += 1;
+
     // 扩展名 .gpz
-    buf[pos] = b'.'; pos += 1;
-    buf[pos] = LOG_EXTENSION[0]; pos += 1;
-    buf[pos] = LOG_EXTENSION[1]; pos += 1;
-    buf[pos] = LOG_EXTENSION[2]; pos += 1;
-    
+    buf[pos] = b'.';
+    pos += 1;
+    buf[pos] = LOG_EXTENSION[0];
+    pos += 1;
+    buf[pos] = LOG_EXTENSION[1];
+    pos += 1;
+    buf[pos] = LOG_EXTENSION[2];
+    pos += 1;
+
     Filename { buf, len: pos }
 }
 
 fn build_bare_filename(year: u16, month: u8, day: u8) -> Filename {
     let mut buf = [0u8; 32];
     let mut pos = 0;
-    
+
     // 构建文件名: YYYYMMDD.gpz (无路径)
     let year_digits = year_to_digits(year);
     let month_digits = two_digits(month);
     let day_digits = two_digits(day);
-    
+
     // 文件名: YYYYMMDD
-    buf[pos] = year_digits[0]; pos += 1;
-    buf[pos] = year_digits[1]; pos += 1;
-    buf[pos] = year_digits[2]; pos += 1;
-    buf[pos] = year_digits[3]; pos += 1;
-    buf[pos] = month_digits[0]; pos += 1;
-    buf[pos] = month_digits[1]; pos += 1;
-    buf[pos] = day_digits[0]; pos += 1;
-    buf[pos] = day_digits[1]; pos += 1;
-    
+    buf[pos] = year_digits[0];
+    pos += 1;
+    buf[pos] = year_digits[1];
+    pos += 1;
+    buf[pos] = year_digits[2];
+    pos += 1;
+    buf[pos] = year_digits[3];
+    pos += 1;
+    buf[pos] = month_digits[0];
+    pos += 1;
+    buf[pos] = month_digits[1];
+    pos += 1;
+    buf[pos] = day_digits[0];
+    pos += 1;
+    buf[pos] = day_digits[1];
+    pos += 1;
+
     // 扩展名 .gpz
-    buf[pos] = b'.'; pos += 1;
-    buf[pos] = LOG_EXTENSION[0]; pos += 1;
-    buf[pos] = LOG_EXTENSION[1]; pos += 1;
-    buf[pos] = LOG_EXTENSION[2]; pos += 1;
-    
+    buf[pos] = b'.';
+    pos += 1;
+    buf[pos] = LOG_EXTENSION[0];
+    pos += 1;
+    buf[pos] = LOG_EXTENSION[1];
+    pos += 1;
+    buf[pos] = LOG_EXTENSION[2];
+    pos += 1;
+
     Filename { buf, len: pos }
 }
 
@@ -2689,7 +2731,7 @@ fn unix_to_date(timestamp: u32) -> Option<(u16, u8, u8)> {
 }
 
 fn is_leap_year(year: u16) -> bool {
-    year % 4 == 0
+    year.is_multiple_of(4)
 }
 
 fn round_f64(value: f64) -> f64 {
@@ -2699,5 +2741,3 @@ fn round_f64(value: f64) -> f64 {
 fn round_f32(value: f32) -> f32 {
     roundf(value)
 }
-
-

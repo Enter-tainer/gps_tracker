@@ -224,9 +224,8 @@ async fn main(_spawner: Spawner) {
     flash.transfer_cmd(&[CMD_READ_SFDP, 0, 0, 0, 0], &mut sfdp_hdr);
     let mut sfdp_p0 = [0u8; 8];
     if &sfdp_hdr[0..4] == b"SFDP" {
-        let ptr = (sfdp_hdr[12] as u32)
-            | ((sfdp_hdr[13] as u32) << 8)
-            | ((sfdp_hdr[14] as u32) << 16);
+        let ptr =
+            (sfdp_hdr[12] as u32) | ((sfdp_hdr[13] as u32) << 8) | ((sfdp_hdr[14] as u32) << 16);
         flash.transfer_cmd(
             &[
                 CMD_READ_SFDP,
@@ -239,8 +238,8 @@ async fn main(_spawner: Spawner) {
         );
     }
 
-    let density_bits = u32::from_le_bytes([sfdp_p0[4], sfdp_p0[5], sfdp_p0[6], sfdp_p0[7]])
-        .saturating_add(1);
+    let density_bits =
+        u32::from_le_bytes([sfdp_p0[4], sfdp_p0[5], sfdp_p0[6], sfdp_p0[7]]).saturating_add(1);
     let sfdp_mib = density_bits / (8 * 1024 * 1024);
 
     info!(
@@ -271,7 +270,10 @@ async fn main(_spawner: Spawner) {
     );
 
     if (sr1 & 0x7C) != 0 {
-        warn!("SR1 has block-protect bits set (0x{:02x}); writes may fail!", sr1);
+        warn!(
+            "SR1 has block-protect bits set (0x{:02x}); writes may fail!",
+            sr1
+        );
     }
 
     // 2. Pass 1: Full 16 MiB scan to map blank vs LittleFS-used sectors
@@ -298,10 +300,7 @@ async fn main(_spawner: Spawner) {
     let read_kbs = (16_384u64 * 1000) / scan_ms;
     info!(
         "Pass 1 (16 MiB scan): {} ms ({} KB/s), used/protected={} sectors, blank_to_test={} sectors",
-        scan_ms,
-        read_kbs,
-        used_count,
-        blank_count
+        scan_ms, read_kbs, used_count, blank_count
     );
 
     // 3. Pass 2: Program address-unique PRNG across ALL blank sectors
@@ -321,7 +320,12 @@ async fn main(_spawner: Spawner) {
             feed_wdt_if_running();
         }
         if sec > 0 && sec % 512 == 0 {
-            info!("  Pass 2 progress: sector {}/{} ({} ms)", sec, TOTAL_SECTORS, prog_start.elapsed().as_millis());
+            info!(
+                "  Pass 2 progress: sector {}/{} ({} ms)",
+                sec,
+                TOTAL_SECTORS,
+                prog_start.elapsed().as_millis()
+            );
         }
         for pg in 0..PAGES_PER_SECTOR {
             fill_pattern(sec, pg, &mut page_buf);
@@ -340,15 +344,14 @@ async fn main(_spawner: Spawner) {
         }
     }
     let prog_ms = prog_start.elapsed().as_millis().max(1);
-    let prog_avg_us = if prog_pages > 0 { prog_sum_us / prog_pages } else { 0 };
+    let prog_avg_us = if prog_pages > 0 {
+        prog_sum_us / prog_pages
+    } else {
+        0
+    };
     info!(
         "Pass 2 (Program {} pages): {} ms, wait_ready min={} avg={} max={} us, timeouts={}",
-        prog_pages,
-        prog_ms,
-        prog_min_us,
-        prog_avg_us,
-        prog_max_us,
-        prog_timeouts
+        prog_pages, prog_ms, prog_min_us, prog_avg_us, prog_max_us, prog_timeouts
     );
 
     // 4. Pass 3: Deferred full readback verification (catches address wrap/fake size & bit-flips)
@@ -450,11 +453,19 @@ async fn main(_spawner: Spawner) {
             }
         }
         if blk > 0 && blk % 64 == 0 {
-            info!("  Pass 4 erase progress: block {}/256 ({} ms)", blk, erase_start.elapsed().as_millis());
+            info!(
+                "  Pass 4 erase progress: block {}/256 ({} ms)",
+                blk,
+                erase_start.elapsed().as_millis()
+            );
         }
     }
     let e4k_avg = if e4k_cnt > 0 { e4k_sum_ms / e4k_cnt } else { 0 };
-    let e64k_avg = if e64k_cnt > 0 { e64k_sum_ms / e64k_cnt } else { 0 };
+    let e64k_avg = if e64k_cnt > 0 {
+        e64k_sum_ms / e64k_cnt
+    } else {
+        0
+    };
     info!(
         "Pass 4 (Erase): {} ms total, 4K(n={}): min={} avg={} max={} ms, 64K(n={}): min={} avg={} max={} ms, timeouts={}",
         erase_start.elapsed().as_millis(),

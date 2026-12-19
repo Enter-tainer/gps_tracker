@@ -89,7 +89,7 @@ fn transition_at(index: usize) -> Option<(u32, i16)> {
 }
 
 fn lookup_tz_id(lat: f32, lon: f32) -> u16 {
-    if !(lat >= -90.0 && lat < 90.0 && lon >= -180.0 && lon < 180.0) {
+    if !((-90.0..90.0).contains(&lat) && (-180.0..180.0).contains(&lon)) {
         return 0;
     }
     let lat_idx = (lat + 90.0) as usize;
@@ -218,6 +218,9 @@ impl TzCache {
     }
 
     /// Get UTC offset for coordinates and UTC date/time.
+    // Calendar fields are passed one by one from the GPS date/time; a struct
+    // would only add a constructor at every call site.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_offset(
         &mut self,
         lat: f32,
@@ -262,7 +265,7 @@ pub fn date_time_to_unix_timestamp(
     minute: u8,
     second: u8,
 ) -> Option<u32> {
-    if year < 1970 || year > 2100 {
+    if !(1970..=2100).contains(&year) {
         return None;
     }
     if month == 0 || month > 12 {
@@ -279,7 +282,7 @@ pub fn date_time_to_unix_timestamp(
         base_year_minus_one / 4 - base_year_minus_one / 100 + base_year_minus_one / 400;
     let mut days = (year as u32 - 1970) * 365 + (leap_years - base_leaps);
 
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let mut days_in_month = [0u8, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     if is_leap {
         days_in_month[2] = 29;

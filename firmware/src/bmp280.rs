@@ -1,8 +1,8 @@
 use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
 use embassy_executor::task;
 use embassy_nrf::twim;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::Timer;
 use libm::powf;
@@ -34,8 +34,7 @@ impl Bmp280Data {
     }
 }
 
-pub static BMP280_DATA: Mutex<CriticalSectionRawMutex, Bmp280Data> =
-    Mutex::new(Bmp280Data::new());
+pub static BMP280_DATA: Mutex<CriticalSectionRawMutex, Bmp280Data> = Mutex::new(Bmp280Data::new());
 
 #[task]
 pub async fn bmp280_task(mut i2c: SharedI2c) {
@@ -62,10 +61,9 @@ pub async fn bmp280_task(mut i2c: SharedI2c) {
     loop {
         if bmp.trigger_measurement(&mut i2c).is_ok() {
             Timer::after_millis(BMP280_FORCED_MEAS_DELAY_MS).await;
-            if let (Ok(temp), Ok(press)) = (
-                bmp.read_temperature(&mut i2c),
-                bmp.read_pressure(&mut i2c),
-            ) {
+            if let (Ok(temp), Ok(press)) =
+                (bmp.read_temperature(&mut i2c), bmp.read_pressure(&mut i2c))
+            {
                 let temperature_c = temp as f32 / 100.0;
                 let pressure_pa = press as f32 / 256.0;
                 let altitude_m = pressure_to_altitude(pressure_pa);

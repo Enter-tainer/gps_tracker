@@ -38,9 +38,7 @@ macro_rules! define_test_pool {
         struct $state_type {
             free: [bool; $cap],
         }
-        static $state_static: Mutex<$state_type> = Mutex::new($state_type {
-            free: [true; $cap],
-        });
+        static $state_static: Mutex<$state_type> = Mutex::new($state_type { free: [true; $cap] });
         static $oom_static: AtomicUsize = AtomicUsize::new(0);
 
         pub struct $pkt_name {
@@ -104,6 +102,9 @@ macro_rules! define_test_pool {
         }
 
         mod $mod_name {
+            // Test-only pool: each test exercises a different subset of the
+            // generated GATT server helpers, so unused ones are expected.
+            #![allow(dead_code)]
             use super::*;
             #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
             pub struct TestNusService {
@@ -125,9 +126,36 @@ macro_rules! define_test_pool {
     };
 }
 
-define_test_pool!(Pool16Mux, Pkt16Mux, Pool16MuxState, POOL16_MUX_STATE, POOL16_MUX_OOM, mod_server_16_mux, Server16Mux, 16);
-define_test_pool!(Pool8Abort, Pkt8Abort, Pool8AbortState, POOL8_ABORT_STATE, POOL8_ABORT_OOM, mod_server_8_abort, Server8Abort, 8);
-define_test_pool!(Pool8Disc, Pkt8Disc, Pool8DiscState, POOL8_DISC_STATE, POOL8_DISC_OOM, mod_server_8_disc, Server8Disc, 8);
+define_test_pool!(
+    Pool16Mux,
+    Pkt16Mux,
+    Pool16MuxState,
+    POOL16_MUX_STATE,
+    POOL16_MUX_OOM,
+    mod_server_16_mux,
+    Server16Mux,
+    16
+);
+define_test_pool!(
+    Pool8Abort,
+    Pkt8Abort,
+    Pool8AbortState,
+    POOL8_ABORT_STATE,
+    POOL8_ABORT_OOM,
+    mod_server_8_abort,
+    Server8Abort,
+    8
+);
+define_test_pool!(
+    Pool8Disc,
+    Pkt8Disc,
+    Pool8DiscState,
+    POOL8_DISC_STATE,
+    POOL8_DISC_OOM,
+    mod_server_8_disc,
+    Server8Disc,
+    8
+);
 
 fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed | 1;
@@ -294,9 +322,11 @@ async fn run_mux_server_conn<'a, P: PacketPool>(
                         rsp[1..3].copy_from_slice(&att_mtu.to_le_bytes());
                         rsp[3..5].copy_from_slice(&max_p.to_le_bytes());
                         rsp[5..9].copy_from_slice(&CAP_NMEA_TAP.to_le_bytes());
-                        if let Some(n) =
-                            encode_frame(FrameHeader::new(CH_RPC, FLAG_RESP, OP_HELLO, hdr.seq), &rsp, &mut out)
-                        {
+                        if let Some(n) = encode_frame(
+                            FrameHeader::new(CH_RPC, FLAG_RESP, OP_HELLO, hdr.seq),
+                            &rsp,
+                            &mut out,
+                        ) {
                             push_ch(&tx_ctrl, &out[..n]).await;
                         }
                     }
@@ -406,8 +436,9 @@ async fn run_mux_server_conn<'a, P: PacketPool>(
                     break;
                 }
                 if st.offset >= st.total_size {
-                    let n = encode_down_data_frame(st.xfer_id, FLAG_FIN, st.offset, &[], &mut frame)
-                        .unwrap();
+                    let n =
+                        encode_down_data_frame(st.xfer_id, FLAG_FIN, st.offset, &[], &mut frame)
+                            .unwrap();
                     let mut v: heapless::Vec<u8, MAX_GATT_PAYLOAD> = heapless::Vec::new();
                     let _ = v.extend_from_slice(&frame[..n]);
                     tx_bulk.send(v).await;
@@ -522,12 +553,24 @@ fn mux_v2_1mib_download_with_concurrent_rpc_and_nmea_resume() {
         let fw_fut = async {
             let (adv_buf, adv_len, scan_buf, scan_len) = encode_nus_adv_and_scan_data();
             let (fm_payload, fm_addr, _) = derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 0, 0);
-            let sets = build_dual_sets(&adv_buf[..adv_len], &scan_buf[..scan_len], &fm_payload, fm_addr);
+            let sets = build_dual_sets(
+                &adv_buf[..adv_len],
+                &scan_buf[..scan_len],
+                &fm_payload,
+                fm_addr,
+            );
             let mut handles = AdvertisementSet::handles(&sets);
             let adv = peripheral.advertise_ext(&sets, &mut handles).await.unwrap();
             let conn = adv.accept().await.unwrap();
             let gatt_conn = conn.with_attribute_server(&server).unwrap();
-            run_mux_server_conn(&gatt_conn, rx_handle, &server.nus.tx, &file_data, &retry_counter).await;
+            run_mux_server_conn(
+                &gatt_conn,
+                rx_handle,
+                &server.nus.tx,
+                &file_data,
+                &retry_counter,
+            )
+            .await;
         };
 
         let central_fut = async {
@@ -537,8 +580,12 @@ fn mux_v2_1mib_download_with_concurrent_rpc_and_nmea_resume() {
 
             // 1. HELLO reports real ATT_MTU=247.
             let mut buf = [0u8; MAX_GATT_PAYLOAD];
-            let n = encode_frame(FrameHeader::new(CH_RPC, 0, OP_HELLO, 1), &[PROTO_VERSION], &mut buf)
-                .unwrap();
+            let n = encode_frame(
+                FrameHeader::new(CH_RPC, 0, OP_HELLO, 1),
+                &[PROTO_VERSION],
+                &mut buf,
+            )
+            .unwrap();
             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..n]);
             let (_, pdu) = sim.wait_tx_att_pdu(Duration::from_secs(2)).await.unwrap();
             let (hdr, body) = decode_notify_mux(&pdu, tx_handle);
@@ -551,14 +598,21 @@ fn mux_v2_1mib_download_with_concurrent_rpc_and_nmea_resume() {
             open_p.extend_from_slice(&0u32.to_le_bytes());
             open_p.extend_from_slice(&16384u32.to_le_bytes());
             open_p.extend_from_slice(b"/1mib.gpz");
-            let n = encode_frame(FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 7), &open_p, &mut buf)
-                .unwrap();
+            let n = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 7),
+                &open_p,
+                &mut buf,
+            )
+            .unwrap();
             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..n]);
 
             let (_, open_pdu) = sim.wait_tx_att_pdu(Duration::from_secs(2)).await.unwrap();
             let (oh, ob) = decode_notify_mux(&open_pdu, tx_handle);
             assert_eq!(oh, FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_OPEN, 7));
-            assert_eq!(u32::from_le_bytes(ob[0..4].try_into().unwrap()) as usize, file_data.len());
+            assert_eq!(
+                u32::from_le_bytes(ob[0..4].try_into().unwrap()) as usize,
+                file_data.len()
+            );
 
             // Stream all 1 MiB while firing 5 concurrent OP_GET_SYS_INFO RPCs mid-download!
             let mut received = Vec::with_capacity(file_data.len());
@@ -602,7 +656,9 @@ fn mux_v2_1mib_download_with_concurrent_rpc_and_nmea_resume() {
                             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..cn]);
                             since_credit = 0;
 
-                            if rpcs_sent < 5 && received.len() >= ((rpcs_sent as usize) + 1) * 180_000 {
+                            if rpcs_sent < 5
+                                && received.len() >= ((rpcs_sent as usize) + 1) * 180_000
+                            {
                                 rpcs_sent += 1;
                                 let rn = encode_frame(
                                     FrameHeader::new(CH_RPC, 0, OP_GET_SYS_INFO, 10 + rpcs_sent),
@@ -625,8 +681,14 @@ fn mux_v2_1mib_download_with_concurrent_rpc_and_nmea_resume() {
             assert_eq!(received.len(), file_data.len());
             assert_eq!(received, *file_data);
             assert_eq!(rpcs_sent, 5);
-            assert_eq!(rpcs_seen, 5, "all 5 interleaved RPCs must complete during bulk download");
-            assert_eq!(nmea_seen_during_bulk, 0, "NMEA must pause during bulk download");
+            assert_eq!(
+                rpcs_seen, 5,
+                "all 5 interleaved RPCs must complete during bulk download"
+            );
+            assert_eq!(
+                nmea_seen_during_bulk, 0,
+                "NMEA must pause during bulk download"
+            );
 
             let (_, nmea_pdu) = sim.wait_tx_att_pdu(Duration::from_secs(2)).await.unwrap();
             let (nh, np) = decode_notify_mux(&nmea_pdu, tx_handle);
@@ -677,7 +739,12 @@ fn mux_v2_mid_download_abort_and_clean_restart() {
         let fw_fut = async {
             let (adv_buf, adv_len, scan_buf, scan_len) = encode_nus_adv_and_scan_data();
             let (fm_payload, fm_addr, _) = derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 0, 0);
-            let sets = build_dual_sets(&adv_buf[..adv_len], &scan_buf[..scan_len], &fm_payload, fm_addr);
+            let sets = build_dual_sets(
+                &adv_buf[..adv_len],
+                &scan_buf[..scan_len],
+                &fm_payload,
+                fm_addr,
+            );
             let mut handles = AdvertisementSet::handles(&sets);
             let adv = peripheral.advertise_ext(&sets, &mut handles).await.unwrap();
             let conn = adv.accept().await.unwrap();
@@ -696,8 +763,12 @@ fn mux_v2_mid_download_abort_and_clean_restart() {
             open_p.extend_from_slice(&0u32.to_le_bytes());
             open_p.extend_from_slice(&16384u32.to_le_bytes());
             open_p.extend_from_slice(b"/track.gpz");
-            let n = encode_frame(FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 1), &open_p, &mut buf)
-                .unwrap();
+            let n = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 1),
+                &open_p,
+                &mut buf,
+            )
+            .unwrap();
             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..n]);
 
             let mut data_pkts = 0;
@@ -709,8 +780,12 @@ fn mux_v2_mid_download_abort_and_clean_restart() {
                 }
             }
 
-            let an = encode_frame(FrameHeader::new(CH_BULK_DOWN, 0, DOWN_ABORT, 1), &[], &mut buf)
-                .unwrap();
+            let an = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, 0, DOWN_ABORT, 1),
+                &[],
+                &mut buf,
+            )
+            .unwrap();
             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..an]);
 
             loop {
@@ -726,8 +801,12 @@ fn mux_v2_mid_download_abort_and_clean_restart() {
             open2.extend_from_slice(&60_000u32.to_le_bytes());
             open2.extend_from_slice(&16384u32.to_le_bytes());
             open2.extend_from_slice(b"/track.gpz");
-            let n2 = encode_frame(FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 2), &open2, &mut buf)
-                .unwrap();
+            let n2 = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 2),
+                &open2,
+                &mut buf,
+            )
+            .unwrap();
             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..n2]);
 
             let mut tail = Vec::new();
@@ -791,7 +870,12 @@ fn mux_v2_hard_disconnect_mid_burst_leaks_zero_packets() {
         let fw_fut = async {
             let (adv_buf, adv_len, scan_buf, scan_len) = encode_nus_adv_and_scan_data();
             let (fm_payload, fm_addr, _) = derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 0, 0);
-            let sets = build_dual_sets(&adv_buf[..adv_len], &scan_buf[..scan_len], &fm_payload, fm_addr);
+            let sets = build_dual_sets(
+                &adv_buf[..adv_len],
+                &scan_buf[..scan_len],
+                &fm_payload,
+                fm_addr,
+            );
             let mut handles = AdvertisementSet::handles(&sets);
             let adv = peripheral.advertise_ext(&sets, &mut handles).await.unwrap();
             let conn = adv.accept().await.unwrap();
@@ -810,8 +894,12 @@ fn mux_v2_hard_disconnect_mid_burst_leaks_zero_packets() {
             open_p.extend_from_slice(&0u32.to_le_bytes());
             open_p.extend_from_slice(&32768u32.to_le_bytes());
             open_p.extend_from_slice(b"/big.gpz");
-            let n = encode_frame(FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 1), &open_p, &mut buf)
-                .unwrap();
+            let n = encode_frame(
+                FrameHeader::new(CH_BULK_DOWN, 0, DOWN_OPEN, 1),
+                &open_p,
+                &mut buf,
+            )
+            .unwrap();
             inject_att_write_cmd(&sim, 1, rx_handle, &buf[..n]);
 
             let _ = sim.wait_tx_att_pdu(Duration::from_secs(2)).await;
@@ -830,5 +918,9 @@ fn mux_v2_hard_disconnect_mid_burst_leaks_zero_packets() {
             _ = app_fut => {}
         }
     });
-    assert_eq!(Pool8Disc::available(), 8, "zero leaked packets after hard disconnect");
+    assert_eq!(
+        Pool8Disc::available(),
+        8,
+        "zero leaked packets after hard disconnect"
+    );
 }

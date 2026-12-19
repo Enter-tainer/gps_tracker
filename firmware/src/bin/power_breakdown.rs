@@ -34,9 +34,9 @@ use embassy_nrf::gpio::{Flex, Input, Level, Output, OutputDrive, Pin, Pull};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::rng::Rng;
 use embassy_nrf::spim::{self, Frequency, MODE_0};
-use embassy_nrf::{bind_interrupts, peripherals, twim, Peri};
+use embassy_nrf::{Peri, bind_interrupts, peripherals, twim};
 use embassy_time::{Duration, Timer};
-use nrf_mpsl::{raw as mpsl_raw, MultiprotocolServiceLayer, Peripherals as MpslPeripherals};
+use nrf_mpsl::{MultiprotocolServiceLayer, Peripherals as MpslPeripherals, raw as mpsl_raw};
 use nrf_pac::gpio::vals::{Dir, Drive, Input as PacInput, Pull as PacPull, Sense};
 use nrf_sdc::{self as sdc, Peripherals as SdcPeripherals};
 use static_cell::StaticCell;
@@ -211,7 +211,10 @@ fn imu_twim_cfg() -> twim::Config {
 
 async fn imu_set_power_down(twi: &mut twim::Twim<'_>) {
     let mut who = [0u8; 1];
-    let ok = twi.write_read(LIS2DW12_ADDR, &[0x0F], &mut who).await.is_ok();
+    let ok = twi
+        .write_read(LIS2DW12_ADDR, &[0x0F], &mut who)
+        .await
+        .is_ok();
     info!("LIS2DW12 probe ok={} WHO_AM_I=0x{:02x}", ok, who[0]);
     let _ = twi.write(LIS2DW12_ADDR, &[0x21, 0x40]).await;
     Timer::after_millis(5).await;
@@ -446,14 +449,7 @@ async fn main(spawner: Spawner) {
     let (_wdt, [wdt_handle]) = unwrap!(embassy_nrf::wdt::Watchdog::try_new::<_, 1>(p.WDT, wdt_cfg));
     spawner.spawn(unwrap!(wdt_task(wdt_handle)));
 
-    let mpsl_p = MpslPeripherals::new(
-        p.RTC0,
-        p.TIMER0,
-        p.TEMP,
-        p.PPI_CH19,
-        p.PPI_CH30,
-        p.PPI_CH31,
-    );
+    let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let lfclk_cfg = mpsl_raw::mpsl_clock_lfclk_cfg_t {
         source: mpsl_raw::MPSL_CLOCK_LF_SRC_XTAL as u8,
         rc_ctiv: 0,
@@ -517,7 +513,9 @@ async fn main(spawner: Spawner) {
     ];
     let fm_addr: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0xC1];
 
-    info!("=== STAGE 2 (2 blinks): + Sleep IMU 25Hz HPF + WDT + MPSL idle (BLE adv OFF, REG1=DCDC) ===");
+    info!(
+        "=== STAGE 2 (2 blinks): + Sleep IMU 25Hz HPF + WDT + MPSL idle (BLE adv OFF, REG1=DCDC) ==="
+    );
     blink_stage(&mut led, 2).await;
     wait_button_click(&mut btn).await;
 
