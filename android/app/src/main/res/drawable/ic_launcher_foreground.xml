@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Traceveil radar roundel (matches the iOS AppIcon artwork) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M54,36 A18,18 0 1,1 53.99,36 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,46 A8,8 0 1,1 53.99,46 Z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M46,52.6h16v2.8h-16z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M52.6,46h2.8v16h-2.8z" />
+</vector>

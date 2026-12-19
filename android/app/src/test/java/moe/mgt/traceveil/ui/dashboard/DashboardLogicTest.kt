@@ -1,0 +1,419 @@
+package moe.mgt.traceveil.ui.dashboard
+
+import java.time.Instant
+import kotlin.math.abs
+import moe.mgt.traceveil.core.ble.AgnssInfo
+import moe.mgt.traceveil.core.ble.AgnssStateKind
+import moe.mgt.traceveil.core.ble.ConnectionPhase
+import moe.mgt.traceveil.core.ble.GpsStateKind
+import moe.mgt.traceveil.core.ble.SysInfo
+import moe.mgt.traceveil.core.ble.TrackProfile
+import moe.mgt.traceveil.core.epo.CachedEpoBundle
+import moe.mgt.traceveil.core.epo.EpoCacheManager
+import moe.mgt.traceveil.core.epo.EpoManifest
+import moe.mgt.traceveil.core.track.PreviewCoord
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DashboardLogicTest {
+
+    private fun sysInfo(
+        latitude: Double = 31.230416,
+        longitude: Double = 121.473701,
+        altitude: Float = 12.5f,
+        satellites: Int = 18,
+        hdop: Float = 1.2f,
+        speed: Float = 12.34f,
+        course: Float = 45.4f,
+        dateTimeValid: Boolean = true,
+        locationValid: Boolean = true,
+        gpsState: GpsStateKind = GpsStateKind.TRACKING_FIXED,
+        keepAliveRemainingS: Int = 0,
+        batteryPercent: Int = 72,
+        isStationary: Boolean = false,
+        temperatureC: Float = 31.5f,
+        pressurePa: Float = 101_320f,
+        batteryVoltage: Float = 3.92f,
+    ) = SysInfo(
+        version = 1,
+        latitude = latitude,
+        longitude = longitude,
+        altitude = altitude,
+        satellites = satellites,
+        hdop = hdop,
+        speed = speed,
+        course = course,
+        year = 2026,
+        month = 12,
+        day = 19,
+        hour = 3,
+        minute = 5,
+        second = 44,
+        locationValid = locationValid,
+        dateTimeValid = dateTimeValid,
+        batteryVoltage = batteryVoltage,
+        gpsState = gpsState,
+        keepAliveRemainingS = keepAliveRemainingS,
+        batteryPercent = batteryPercent,
+        isStationary = isStationary,
+        temperatureC = temperatureC,
+        pressurePa = pressurePa,
+    )
+
+    private fun agnssInfo(
+        protocolId: Int = 1,
+        state: AgnssStateKind = AgnssStateKind.IDLE,
+        lastError: Int = 0,
+        totalRecords: Int = 0,
+        sentRecords: Int = 0,
+        verifiedGps: Int = 0,
+        verifiedGlonass: Int = 0,
+        verifiedGalileo: Int = 0,
+        verifiedBds: Int = 0,
+        startUtc: Long = 0,
+        expiresUtc: Long = 0,
+    ) = AgnssInfo(
+        version = 1,
+        protocolId = protocolId,
+        state = state,
+        lastError = lastError,
+        totalRecords = totalRecords,
+        sentRecords = sentRecords,
+        verifiedGps = verifiedGps,
+        verifiedGlonass = verifiedGlonass,
+        verifiedGalileo = verifiedGalileo,
+        verifiedBds = verifiedBds,
+        startUtc = startUtc,
+        expiresUtc = expiresUtc,
+    )
+
+    private fun bundle(records: Int = 100, generatedAt: String = "2026-12-19T03:05:44Z", fetchedAt: Long = 1_766_000_000_000L) =
+        CachedEpoBundle(
+            data = ByteArray(72 * records),
+            manifest = EpoManifest(generatedAt = generatedAt, records = records, bytes = 72 * records),
+            fetchedAt = fetchedAt,
+        )
+
+    // ------------------------------------------------------------------ hero
+
+    @Test
+    fun disconnectedHeroTitleMatchesIOS() {
+        assertEquals("未连接到追踪器", disconnectedHeroTitle(ConnectionPhase.Disconnected))
+        assertEquals("扫描设备中…", disconnectedHeroTitle(ConnectionPhase.Scanning))
+        assertEquals("正在连接 Traceveil…", disconnectedHeroTitle(ConnectionPhase.Connecting("Traceveil")))
+        assertEquals("握手初始化 Traceveil…", disconnectedHeroTitle(ConnectionPhase.Handshaking("Traceveil")))
+        assertEquals("Traceveil", disconnectedHeroTitle(ConnectionPhase.Connected("Traceveil")))
+    }
+
+    @Test
+    fun heroValuesFollowLocationValidity() {
+        val fixed = sysInfo()
+        assertEquals(GpsStateKind.TRACKING_FIXED, heroGpsState(fixed))
+        assertEquals("定位追踪", heroGpsStateLabel(fixed))
+        assertEquals("运动中", heroStationaryLabel(fixed))
+        assertEquals("静止", heroStationaryLabel(fixed.copy(isStationary = true)))
+        assertEquals("12.3", heroSpeedText(fixed))
+        assertEquals("NE 45°", heroCourseText(fixed))
+        assertEquals(fixed.formattedLocalTime, heroSecondaryText(fixed))
+
+        val negativeSpeed = sysInfo(speed = -3.5f)
+        assertEquals("0.0", heroSpeedText(negativeSpeed))
+
+        val noFix = sysInfo(locationValid = false, dateTimeValid = false)
+        assertNull(heroSpeedText(noFix))
+        assertNull(heroCourseText(noFix))
+        assertEquals("--:--:--", heroClockText(noFix))
+        assertEquals("----/--/--", heroSecondaryText(noFix))
+
+        assertNull(heroSpeedText(null))
+        assertNull(heroCourseText(null))
+        assertEquals("--:--:--", heroClockText(null))
+        assertEquals("等待时钟同步", heroSecondaryText(null))
+        assertEquals(GpsStateKind.INITIALIZING, heroGpsState(null))
+        assertEquals("初始化", heroGpsStateLabel(null))
+    }
+
+    // ------------------------------------------------------------- telemetry
+
+    @Test
+    fun batteryThresholdsMatchIOS() {
+        assertEquals(BatteryTier.LOW, batteryTier(20))
+        assertEquals(BatteryTier.MEDIUM, batteryTier(21))
+        assertEquals(BatteryTier.MEDIUM, batteryTier(45))
+        assertEquals(BatteryTier.NORMAL, batteryTier(46))
+
+        assertEquals(BatteryIconKind.LOW, batteryIconKind(20))
+        assertEquals(BatteryIconKind.MEDIUM, batteryIconKind(21))
+        assertEquals(BatteryIconKind.MEDIUM, batteryIconKind(60))
+        assertEquals(BatteryIconKind.FULL, batteryIconKind(61))
+    }
+
+    @Test
+    fun telemetryTileFormattingMatchesIOS() {
+        val info = sysInfo()
+        assertEquals("72%", batteryPercentText(info))
+        assertEquals("3.92 V", batteryVoltageText(info))
+        assertEquals("18 颗", satelliteCountText(info))
+        assertEquals("±3.2 m", accuracyDetailText(3.24, info))
+        assertEquals("HDOP 1.2", accuracyDetailText(null, info))
+        assertEquals("HDOP --", accuracyDetailText(null, info.copy(hdop = 99f)))
+        assertNull(accuracyDetailText(null, null))
+
+        assertEquals("12.5 m", altitudeValueText(info))
+        assertEquals("--", altitudeValueText(info.copy(locationValid = false)))
+        assertEquals("--", altitudeValueText(null))
+        assertEquals("1013.2 hPa", altitudeDetailText(info))
+        assertEquals("GNSS 椭球高", altitudeDetailText(info.copy(pressurePa = 900f)))
+        assertEquals("GNSS 椭球高", altitudeDetailText(info.copy(pressurePa = Float.NaN)))
+        assertEquals("GNSS 椭球高", altitudeDetailText(null))
+
+        assertEquals("31.5 °C", temperatureValueText(info))
+        assertEquals("--", temperatureValueText(info.copy(temperatureC = Float.NaN)))
+        assertEquals("--", temperatureValueText(null))
+        assertEquals("IMU 活跃", temperatureDetailText(info))
+        assertEquals("IMU 静止", temperatureDetailText(info.copy(isStationary = true)))
+        assertEquals("IMU 活跃", temperatureDetailText(null))
+
+        assertEquals("--", batteryPercentText(null))
+        assertNull(batteryVoltageText(null))
+        assertEquals("--", satelliteCountText(null))
+    }
+
+    // ----------------------------------------------------------- coordinates
+
+    @Test
+    fun coordinateFormattingAndCopyFeedback() {
+        assertEquals("31.230416, 121.473701", coordinatePairText(31.230416, 121.473701))
+        assertEquals("31.230416°", latitudeText(31.230416))
+        assertEquals("121.473701°", longitudeText(121.473701))
+        assertEquals("已复制坐标 31.230416, 121.473701", copyCoordinateFeedback(31.230416, 121.473701))
+    }
+
+    // -------------------------------------------------------- quick controls
+
+    @Test
+    fun keepAlivePresetsAndMessagesMatchIOS() {
+        assertEquals(
+            listOf("30 分" to 30, "1 小时" to 60, "2 小时" to 120, "4 小时" to 240, "8 小时" to 480, "12 小时" to 720),
+            KEEP_ALIVE_PRESETS,
+        )
+        assertEquals("3 小时", formatMinutesLabel(180))
+        assertEquals("1 小时", formatMinutesLabel(60))
+        assertEquals("1h 30m", formatMinutesLabel(90))
+        assertEquals("45 分钟", formatMinutesLabel(45))
+
+        assertEquals(15, clampCustomKeepAlive(0))
+        assertEquals(720, clampCustomKeepAlive(900))
+        assertEquals(195, stepCustomKeepAlive(180, KEEP_ALIVE_CUSTOM_STEP))
+        assertEquals(165, stepCustomKeepAlive(180, -KEEP_ALIVE_CUSTOM_STEP))
+        assertEquals(15, stepCustomKeepAlive(15, -KEEP_ALIVE_CUSTOM_STEP))
+        assertEquals(720, stepCustomKeepAlive(720, KEEP_ALIVE_CUSTOM_STEP))
+
+        assertEquals("已关闭 Keep-Alive", keepAliveSuccessMessage(0))
+        assertEquals("已开启保活 3 小时", keepAliveSuccessMessage(180))
+        assertNull(keepAliveGuardMessage(180, sysInfo(keepAliveRemainingS = 1)))
+        assertNull(keepAliveGuardMessage(0, sysInfo(keepAliveRemainingS = 0)))
+        assertEquals(
+            "设备未响应保活（请检查电量是否过低）",
+            keepAliveGuardMessage(180, sysInfo(keepAliveRemainingS = 0)),
+        )
+    }
+
+    @Test
+    fun profileButtonsUseIOSOrder() {
+        assertEquals(listOf(TrackProfile.WALK, TrackProfile.AUTO, TrackProfile.FLIGHT), PROFILE_BUTTON_ORDER)
+        assertEquals("步行", TrackProfile.WALK.shortTitle)
+        assertEquals("驾车·高铁", TrackProfile.AUTO.shortTitle)
+        assertEquals("飞行", TrackProfile.FLIGHT.shortTitle)
+    }
+
+    // -------------------------------------------------------------- A-GNSS
+
+    @Test
+    fun agnssStatusPillTextsCoverEveryValidityState() {
+        val nowSec = System.currentTimeMillis() / 1000
+        assertEquals("未注入", agnssStatusPillText(agnssInfo()))
+        assertEquals("写入中", agnssStatusPillText(agnssInfo(state = AgnssStateKind.INJECTING, totalRecords = 10, sentRecords = 2)))
+        assertEquals("写入失败", agnssStatusPillText(agnssInfo(state = AgnssStateKind.FAILED, lastError = 7)))
+        assertEquals("已生效", agnssStatusPillText(agnssInfo(verifiedGps = 4)))
+        assertEquals("已过期", agnssStatusPillText(agnssInfo(verifiedGps = 4, expiresUtc = nowSec - 60)))
+        assertEquals(
+            "有效",
+            agnssStatusPillText(agnssInfo(verifiedGps = 12, expiresUtc = nowSec + 3 * 86_400)),
+        )
+        assertEquals(
+            "即将过期",
+            agnssStatusPillText(agnssInfo(verifiedGps = 4, expiresUtc = nowSec + 6 * 3_600)),
+        )
+    }
+
+    @Test
+    fun agnssRefreshMessageMatchesIOS() {
+        assertEquals(
+            "L76K 正在注入 CASIC 星历 (3/12)",
+            agnssRefreshMessage(
+                agnssInfo(protocolId = 0, state = AgnssStateKind.INJECTING, totalRecords = 12, sentRecords = 3),
+            ).text,
+        )
+        assertEquals(
+            "L76K 就绪（CASIC 实时模式，不支持剩余时长查询）",
+            agnssRefreshMessage(agnssInfo(protocolId = 0)).text,
+        )
+        val epo = agnssRefreshMessage(agnssInfo(protocolId = 1, verifiedGps = 4))
+        assertFalse(epo.isError)
+        assertEquals("已刷新：星历已生效（旧版固件无到期时间）", epo.text)
+    }
+
+    @Test
+    fun casicAndEpoPushMessagesMatchIOS() {
+        assertEquals(
+            "已注入 24 条 CASIC 星历报文（含参考位置）",
+            casicPushSuccessMessage(24, hadLocation = true),
+        )
+        assertEquals(
+            "已注入 24 条 CASIC 星历报文（无定位，仅时间+星历）",
+            casicPushSuccessMessage(24, hadLocation = false),
+        )
+
+        val verified = epoPushOutcome(agnssInfo(state = AgnssStateKind.VERIFIED_OK, verifiedGps = 4))
+        assertFalse(verified.isError)
+        assertTrue(verified.isSuccess)
+        assertEquals("写入校验完成 · 星历已生效（旧版固件无到期时间）", verified.text)
+
+        val failed = epoPushOutcome(agnssInfo(state = AgnssStateKind.FAILED, lastError = 5))
+        assertTrue(failed.isError)
+        assertEquals("LC76G 写入校验失败 (错误码 5)", failed.text)
+
+        val unknown = epoPushOutcome(agnssInfo(state = AgnssStateKind.UPLOADING))
+        assertFalse(unknown.isError)
+        assertEquals("已下发至设备，请稍后点刷新确认结果", unknown.text)
+
+        val pending = epoPushOutcome(null)
+        assertFalse(pending.isError)
+        assertEquals("已下发至设备，请稍后点刷新确认结果", pending.text)
+    }
+
+    @Test
+    fun epoCacheUpdateOutcomeMapsEveryRefreshResult() {
+        val cached = bundle(records = 100)
+
+        val downloaded = epoCacheUpdateOutcome(EpoCacheManager.RefreshOutcome.Downloaded(cached))
+        assertTrue(downloaded.isSuccess)
+        assertFalse(downloaded.isError)
+        assertEquals("星历已缓存 (100 条记录)，后续可完全离线推送", downloaded.text)
+
+        val upToDate = epoCacheUpdateOutcome(EpoCacheManager.RefreshOutcome.AlreadyUpToDate(cached))
+        assertTrue(upToDate.isSuccess)
+        assertEquals("星历已缓存 (100 条记录)，后续可完全离线推送", upToDate.text)
+
+        val skippedWithCache = epoCacheUpdateOutcome(EpoCacheManager.RefreshOutcome.SkippedCooldown(cached))
+        assertTrue(skippedWithCache.isSuccess)
+        assertEquals("星历已缓存 (100 条记录)，后续可完全离线推送", skippedWithCache.text)
+
+        val skippedWithoutCache = epoCacheUpdateOutcome(EpoCacheManager.RefreshOutcome.SkippedCooldown(null))
+        assertFalse(skippedWithoutCache.isError)
+        assertEquals("星历更新仍在进行中，请稍后重试", skippedWithoutCache.text)
+
+        val failed = epoCacheUpdateOutcome(EpoCacheManager.RefreshOutcome.Failed("timeout"))
+        assertTrue(failed.isError)
+        assertEquals("下载失败: timeout", failed.text)
+    }
+
+    @Test
+    fun iso8601ParsingAndCacheTimestampLine() {
+        val parsed = parseIso8601Millis("2026-12-19T03:05:44Z")
+        assertEquals(Instant.parse("2026-12-19T03:05:44Z").toEpochMilli(), parsed)
+        assertEquals(
+            Instant.parse("2026-12-18T19:05:44Z").toEpochMilli(),
+            parseIso8601Millis("2026-12-19T03:05:44+08:00"),
+        )
+        assertNull(parseIso8601Millis(null))
+        assertNull(parseIso8601Millis(""))
+        assertNull(parseIso8601Millis("not-a-date"))
+
+        assertTrue(epoCacheTimestampLine(bundle(generatedAt = "2026-12-19T03:05:44Z")).startsWith("星历版本: "))
+        assertTrue(epoCacheTimestampLine(bundle(generatedAt = "garbage")).startsWith("缓存时间: "))
+        assertTrue(epoCacheTimestampLine(bundle(generatedAt = "")).startsWith("缓存时间: "))
+    }
+
+    // ---------------------------------------------------- LiveMiniMapPreview
+
+    @Test
+    fun trailPreviewSynthesisesAbstractTrailWithoutPoints() {
+        val w = 900f
+        val h = 520f
+        val preview = buildTrailPreview(31.230416, 121.473701, emptyList(), w, h, 3.5)
+        assertTrue(preview.synthetic)
+        assertEquals(1, preview.segments.size)
+        val points = preview.segments.single()
+        assertTrue(points.size >= 3)
+        points.forEach { p ->
+            assertTrue("x=${p.x} out of bounds", p.x >= -0.5f && p.x <= w + 0.5f)
+            assertTrue("y=${p.y} out of bounds", p.y >= -0.5f && p.y <= h + 0.5f)
+        }
+        assertEquals(preview.marker, points.last())
+        assertEquals("EPE ±3.5 m", preview.epeLabel)
+        assertTrue(preview.epeRadiusPx > 0f)
+        assertTrue(preview.epeRadiusPx <= minOf(w, h) * 0.26f + 0.01f)
+
+        val noEpe = buildTrailPreview(31.23, 121.47, emptyList(), w, h, null)
+        assertNull(noEpe.epeLabel)
+        assertTrue(noEpe.epeRadiusPx > 0f)
+    }
+
+    @Test
+    fun trailPreviewProjectsRealTrailAroundCurrentFix() {
+        val w = 800f
+        val h = 480f
+        val northOfFix = PreviewCoord(31.0005, 121.0)
+        val current = PreviewCoord(31.0, 121.0)
+        val preview = buildTrailPreview(
+            currentLat = 31.0,
+            currentLon = 121.0,
+            segments = listOf(listOf(current, northOfFix)),
+            widthPx = w,
+            heightPx = h,
+            epeMeters = 2.0,
+        )
+        assertFalse(preview.synthetic)
+        assertEquals(MapPoint(w / 2f, h / 2f), preview.marker)
+        val mapped = preview.segments.single()
+        assertEquals(2, mapped.size)
+        // current fix sits at the marker; the northern point is drawn above it.
+        assertEquals(preview.marker.x, mapped[0].x, 0.01f)
+        assertEquals(preview.marker.y, mapped[0].y, 0.01f)
+        assertTrue(mapped[1].y < preview.marker.y)
+        assertEquals(preview.marker.x, mapped[1].x, 0.05f)
+        mapped.forEach { p ->
+            assertTrue(abs(p.x) <= w && abs(p.y) <= h)
+        }
+        assertEquals("EPE ±2.0 m", preview.epeLabel)
+    }
+
+    @Test
+    fun trailPreviewHandlesDegenerateInput() {
+        // Single-point segments and invalid coordinates are ignored.
+        val preview = buildTrailPreview(
+            currentLat = 31.0,
+            currentLon = 121.0,
+            segments = listOf(
+                listOf(PreviewCoord(31.0, 121.0)),
+                listOf(PreviewCoord(Double.NaN, 121.0), PreviewCoord(31.1, 121.1)),
+            ),
+            widthPx = 300f,
+            heightPx = 172f,
+            epeMeters = Double.NaN,
+        )
+        assertTrue(preview.synthetic)
+        assertNull(preview.epeLabel)
+
+        // Extreme tiny canvas still yields finite, positive geometry.
+        val tiny = buildTrailPreview(0.0, 0.0, emptyList(), 1f, 1f, 5.0)
+        assertTrue(tiny.epeRadiusPx.isFinite() && tiny.epeRadiusPx > 0f)
+        assertNotNull(tiny.segments.firstOrNull())
+    }
+}

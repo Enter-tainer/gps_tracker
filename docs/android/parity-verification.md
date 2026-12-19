@@ -1,0 +1,126 @@
+# Traceveil Android 对等实现与验收记录
+
+更新：2026-12-19 15:40（Asia/Shanghai）
+
+## 1. 基线与范围
+
+- 工作树：`.agents/worktrees/feat/android-traceveil`，分支 `feat/android-traceveil`。
+- 基线已 fast-forward 到最新 `origin/master`：`6704085 feat(display): OLED auto-brightness, pre-sleep dim, BLE control & Sun/Photo twilight page (#72)`，其父提交包含 `0e95339 fix(ios): prevent ExploreDrawerShell drag gesture from intercepting playback slider (#73)`。
+- Android 工程位于 `android/`，包名/namespace/applicationId 为 `moe.mgt.traceveil`，Kotlin + Jetpack Compose + Material 3 1.5.0 Expressive、MapLibre Android 13.8.0、OpenFreeMap、OkHttp、DataStore，以及原有 Rust `gpsl0-ffi`（JNA）ETL/迷雾/行政区/坐标能力。
+- 历史规格盘点见 `parity-core.md` / `parity-data.md` / `parity-ui.md`，核心/云/原生实现笔记见 `cloud-impl-notes.md`、`epo-findmy-notes.md`、`native-track-notes.md`，master 亮度功能移植见 `master-catchup-6704085.md`。
+
+## 2. 本轮用户反馈与审计修复
+
+### 2.1 1214 轨迹断线（按 Web 语义修复）
+
+- 根因：Web `FogMapView.tsx` 的选中轨迹遍历**全部点**，只在相邻点 `haversine > 2000m` 时断段；Android 之前为了调试性能改成 `stride = size/900` 抽样并用 0.025° 经纬度阈值，导致高速段被人为切碎。
+- 修复：`ExploreModels.buildTrackSegments` 对常规轨迹（≤30000 点）全点不抽样，严格按 2000m haversine 断段；>30000 点才做“保每段首尾、不桥接 gap”的分段抽稀。`ExploreScreen` 直接使用它。`TrackLineSegmentsTest` 4 个用例覆盖高速连续跑不断、>2km 跳变断开、常规不抽样、大轨迹分段抽稀。
+- 真机最终验收：选择云端 2026-12-14（13569 点，1137.41 km）后，橙色轨迹线连续，原来满屏虚线只剩两处真实数据空缺（沧州附近、上海以北），北京与上海两簇由实际长航段连接；无崩溃/内存问题。
+
+### 2.2 同步 → 本机离线缩略图不再是 placeholder
+
+- 根因：旧 `TrackMiniMapPreview` 只画抽象 Canvas 蓝图网格，没有真实底图和真实轨迹定位，看起来像占位图。
+- 修复：新增 `MiniMapMath.kt` / `MiniMapDiskCache.kt` / `MiniMapTileLoader.kt`，重写 `TrackMiniMapPreview.kt`：
+  - 真实栅格底图（OpenStreetMap 数据，`tile.openstreetmap.de`，描述性 User-Agent、并发 ≤4、内存 LRU + `cacheDir/minimap-tiles` 磁盘缓存 24 MB/21 天）。
+  - 按真实预览坐标 1.48× padding + 最小跨度拟合，绘制 iOS 风格白色外描边 + sky 轨迹线 + emerald 起点/rose 终点；真实 `gcjMode` 参与坐标与缓存。
+  - 明/暗两套合成，暗色保留可读对比；加载中为骨架 shimmer +「正在加载地图…」，离线/瓦片缺失为「离线示意 · 无地图底图」并保留真实轨迹轮廓，不再伪造地形与路线。
+  - 左下角两行紧凑署名 `© OpenStreetMap contributors / openstreetmap.de`，不遮挡终点标记；右上角保留「在探索地图回放」胶囊。
+- 验证：模拟器浅/暗真实地图截图（含 UI 加载、离线回退、点击缩略图回放、13 个 `MiniMapMathTest` 全过）；真机安装最终包后，「同步 → 本机离线 (2)」两条真实本地轨迹（20261218，7291 点，49.28 km）均显示真实中国东部路网底图 + 北京→上海真实轨迹、起终点与署名，无 placeholder。
+
+### 2.3 右上角连接胶囊点击后底栏“弹一下就消失”
+
+- 根因：`DevicePickerSheet` 的 `LaunchedEffect(phase)` 在**已连接**状态打开弹层时首次组合就满足 `Connected`，350 ms 后无条件 `onDismiss()`；未连接时不会触发，所以此前只测未连接未发现。
+- 修复：`DevicePickerSheet` 用生命周期感知状态 + `previousPhase` 跟踪打开期间观察到的上一阶段，只在打开后发生真实的“非 Connected → Connected”边沿时延时关闭；已连接时停留，可查看/断开/日志。`TraceveilRoot` 让 `openDevicePicker` 与 `openLiveMap` 互斥。纯函数 `shouldDismissPickerOnConnect` 及 4 个回归测试覆盖。
+- 验证：模拟器四个 Tab（设备/工具/同步/探索）点右上胶囊后弹层停留 >3 s、X/BACK/遮罩关闭正常；真机最终包未连接态点探索页胶囊打开并停留（截图核查），扫描可发现两台真实设备。**已连接打开**场景因安全约束不再连接真机追踪器，由边沿单测与代码路径验证。
+
+### 2.4 探索页右侧按钮布局
+
+- 根因：iOS 是 4 个独立 38pt 圆钮、间距 8；Android 为 48dp 触控盒加了 `spacedBy(8dp)`，视觉间隙变成 16dp，松散难看。
+- 修复：`MapRoundButton` 保持 48dp 触控盒 + 40dp 视觉圆盘，列改为 `spacedBy(0)` + `offset(x=4dp)`，得到 8dp 视觉间距与 14dp 右侧视觉内边距；图标、激活 sky 色与玻璃圆盘一致。3 钮（未连接/无实时定位）与 4 钮（含 FitAll/定位）共用同一尺寸公式；真机最终包 3 钮已确认紧凑，历史旧包 4 钮位置逻辑一致。
+
+### 2.5 左上模式胶囊
+
+- 根因：Material 3 `Surface(onClick)` 强制 48dp 最小交互布局，把外层玻璃胶囊撑到约 54dp，而选中 pill 底色只有约 30dp，上下露出明显死区。
+- 修复：自绘紧凑胶囊，外层 48dp（4dp inset + 40dp 选中胶囊），每项 `selectable(role=Role.Tab)`、16dp 图标、labelMedium SemiBold、选中 sky + onSky 高对比、未选 onSurface；保留 REGIONS 时 MINI→MEDIUM 自动展开行为。
+- 真机/模拟器最终浅/暗与选中态均紧凑清晰，告别空心感和白字浅蓝对比问题。
+
+### 2.6 行政区边界模糊 → MapLibre 原生 VectorSource / Vector Tiles
+
+- 根因：MapLibre 原生支持 vector tiles；旧实现却是 Rust `RegionRendererHandle` 把行政区 MVT 预先栅格化为 256px PNG，经本地 `/overlay` 作为 `RasterSource` 叠加，边界天然发糊。
+- 修复：
+  - `OverlayTileServer` 新增 `/regions/{z}/{x}/{y}.mvt` 原始矢量瓦片回环代理（缓存、空/海洋 204、z 0..10、越界 404），数据来自 `CloudSyncStore.cachedRegionMvtTileSync` / `fetchRegionMvtTile`。
+  - `TraceveilMapView` 使用 MapLibre `VectorSource` + l0..l3 `FillLayer`/`LineLayer`，WGS-84 下按 Web 色带/透明度/线宽/zoom 淡入淡出；visited 按 `rid` 的 heat 着色，unvisited 暗幕 + 淡边，selected 白边加粗。此前尝试的 feature-state 在 MapLibre 13.8 Android 上不可靠，已完全移除，改用纯样式 `match(rid)` 表达式。
+  - `MapDataSnapshot.usesNativeRegionVectors`：`HYBRID` 低 zoom 用矢量行政区、z≥11 交给精细街道迷雾 raster；`REGIONS_ONLY` 直接用矢量；GCJ-02 显示或缺少矢量上下文时回退旧 Rust raster 以保证坐标对齐。
+- 验证：
+  - 合成 5 个 visited + 1 unvisited MVT 的浅/暗色块、选中区域白框、模式切换与 crisp 边界截图与 `OverlayTileServerTest` 通过。
+  - **真机最终包真实云数据（137 条轨迹 / 487 km² / 420 区域）**：切到「智能混合」后，探索页低 zoom 显示清晰的省界/海岸线与按热度着色的山东、江苏、上海、安徽等区域；logcat 可见 `/regions/4/13/6.mvt` 实际请求，无 MapLibre 样式/解析错误。`全程精细` 模式仍按原设计只显示 Z15/Z21 精细街道迷雾（raster）。
+
+### 2.7 其他前期修复（保留）
+
+- 状态栏/导航栏图标明暗与顶部 112dp 渐变 scrim、浅色 EmptyState 对比度、GNSS 未连接暂停按钮禁用态、Files 空态按钮 onSecondary 文字、播放栏日期去重、相机 fit insets、抽屉裁剪防穿透、Explore 顶栏已登录设备名宽度上限。
+
+## 3. 最新 master 追赶
+
+### 3.1 `0e95339` 播放滑块/抽屉手势（已并入 Explore）
+
+- 新增 `isScrubbingPlayback`：Slider `onValueChange` 四舍五入并 clamp 到 `0..count-1`，拖动开始置位，`onValueChangeFinished` 清除；50ms 播放循环在拖动期间不推进，`stopPlayback`/换轨复位。横向拖动不会与抽屉拖拽抢手势，松手后从新位置继续播放。
+- `hasCloudStats = isSignedIn || cloudTracks.isNotEmpty()`；mini 高度：选中轨迹时 `hasCloudStats ? 184 : 132`，无选中 78；相机 bottom inset 同步。统计行/未登录提示作为可拖 header，`PlaybackBar` 移出 header `pointerInput` 作为 pinned controls 永远可点。
+- 模拟器真实本地轨迹验证：播放中横向拖动到 51/120、松手继续前进到 37/120 并保持完整橙线；见 `evidence/explore-local-track-scrub-light.png`。
+
+### 3.2 `6704085` OLED 亮度控制（已移植 App 端）
+
+- 协议：`CAP_DISPLAY_BRIGHTNESS = bit7`（标签「OLED 调光」），`OP_GET_BRIGHTNESS = 0x0E`、`OP_SET_BRIGHTNESS = 0x0F`，`DisplayBrightnessMode` 0..3（自动/低/中/高）含 iOS 对齐的 title/shortTitle/hint，payload 校验与 SET 回退；断开清空状态，握手含 bit7 时查询并记日志。
+- UI：Dashboard 设备控制卡在 `hello.isDisplayBrightness` 时显示「屏幕亮度 (OLED)」：当前模式琥珀胶囊 + 4 个等宽按钮（自动/低/中/高，选中琥珀、busy 全禁用、中文 contentDescription、360dp 宽度不截断）+ 提示文字；操作走既有 busy/toast/错误反馈。
+- 固件侧的 OLED 自动日夜亮度、息屏前 10 秒渐暗与 Sun/Photo 固件页面不属于 App 范围，未改固件。详见 `master-catchup-6704085.md`；新增 `DisplayBrightnessTest` 8 例 + `DashboardBrightnessTest` 2 例全部通过。**真实硬件 bit7 固件上的亮度切换未做设备验证**（追踪器固件可能尚无 bit7，且安全约束禁止再写入追踪器）。
+
+## 4. 构建与测试结果
+
+工作目录 `android/`，最终代码状态（2026-12-19 15:35）：
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 全量 JVM 单测 | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；23 suites，**278 tests，0 failures，0 errors，13 skipped** |
+| 最终 arm64 Debug APK | `.\gradlew.bat :app:assembleDebug --console=plain` | **BUILD SUCCESSFUL** |
+| 模拟器 x86_64 测试包 | `.\gradlew.bat -PemulatorX64=true :app:assembleDebug --console=plain` | 构建/安装/截图验证通过（仅测试用 x86_64 ABI） |
+
+- 13 skipped 全部来自 `RustNativeIntegrationTest`：Android Gradle 单测 JVM 默认不提供桌面 host JNA 动态库；代理此前另用宿主 DLL/JUnitCore 跑过原生 EPO/云/ETL 集成用例（见各自 notes）。App 内 arm64/x86_64 `.so` 已实际在真机/模拟器运行（连接、GPSL0 下载解码、迷雾/行政区 ETL 等）。
+- 最终 APK：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,526,935 bytes**，SHA-256 `4496285A3F36623D3BFDE1F4A18FBB84A41DE7848DFB4D48E8468BA5B80CB1C3`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so`），minSdk 26 / targetSdk & compileSdk 37。
+- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DevicePickerSheetTest` 4、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 1、`MiniMapMathTest` 13，全部通过。
+
+## 5. 真机与模拟器验收
+
+### 5.1 真机（Redmi K90，Android 17 API 37）
+
+- 最终 arm64 包 `adb install -r` 成功；冷启动 917 ms，登录态保留，首页正常，无 FATAL/AndroidRuntime 崩溃。
+- 真机最终包逐项实测：探索真实云数据矢量行政区清晰正常；云端 2026-12-14 轨迹连续显示（仅两处真实断点）；本机离线两条真实轨迹真实 OSM 缩略图（起点/终点/署名无遮挡）；本机离线空态按钮对比度正常；右上连接胶囊弹层停留；智能混合/全程精细模式切换正常。
+- 权限引导、GNSS 无连接暂停禁用、文件目录/下载/GPX 分享、Tools 等已在同之前真机轮次验证，后续改动未回退这些页面。
+- 说明：为保护用户隐私，真机真实账号/真实位置截图不纳入仓库，仅保留文字记录。
+
+### 5.2 模拟器（emulator-5554，浅色/暗色，未登录合成数据）
+
+- 真实 OSM 缩略图浅/暗加载、离线回退、点击回放：`evidence/files-real-osm-thumbnail-light.png`、`evidence/files-real-osm-thumbnail-dark.png`。
+- 合成行政区 MVT 矢量图层（浅色选中区域白框 + 热力填充）：`evidence/explore-vector-regions-synthetic-light.png`。
+- 本地西湖环湖轨迹播放中拖动：`evidence/explore-local-track-scrub-light.png`。
+- 四 Tab 连接弹层停留验证；无 BLE 硬件，未在模拟器验证真实连接/亮度 bit7。
+
+### 5.3 历史真机 BLE/云验证与安全披露
+
+- 在收到“禁止对桌上真实 tracker 做写操作”的明确要求**之前**：曾用真机 App 连接 `MGT Tracker V2-565A`，握手/遥测、唤醒 GPS 获取 SPS 定位、GNSS 真实卫星页、Live 地图、Flash 目录浏览、下载 `20261218.gpsl0` 3.4KB 并解码/导出 GPX/分享、A-GNSS 星历缓存均成功；期间对 V2-565A 执行过一次唤醒 GPS 和一次手动 EPO 推送（剩余从约 2d1h 增至约 3d1h，芯片校验成功）。
+- 收到禁止写要求后，未再唤醒 GPS、推送 EPO、操作 keepalive/FindMy 或写入设备文件；后续只做模拟器与手机本地只读/云端读取验证。最终安装重启 App 后为未连接状态。
+- 云端：用户已手工完成 Cloudflare Access 登录（`https://gpx.mgt.moe`），登录态在 `install -r` 后保留；137 条云端轨迹、487 km²、420 点亮区域在真机成功渲染/交互。
+
+## 6. 设计说明（Material 3 Expressive 适配）
+
+- 使用 Material 3 1.5.0 `MaterialExpressiveTheme` + `MotionScheme.expressive()`；深色为默认视觉，浅色随系统。
+- 原生/主题化组件：NavigationBar 风格胶囊底栏、SingleChoiceSegmentedButtonRow/SegmentedButton、Button/Outlined/FilledTonal、FilterChip/AssistChip 语义、ModalBottomSheet、DropdownMenu、Expressive Slider（点阵轨道）、Material Rounded 图标。地图 HUD、模式胶囊、连接胶囊为品牌化玻璃/渐变 Surface，但触控、选中态、对比度与尺寸遵循 MD 准则。
+- 地图右侧圆钮、顶栏模式胶囊按 MD 尺寸关系（48dp 触控/40dp 视觉）重做，非机械照搬 iOS 控件。
+
+## 7. 已知限制
+
+1. **GCJ-02 纠偏显示**：行政区叠加回退 Rust 栅格（需逐顶点偏移），边界不如 WGS-84 矢量清晰；默认 WGS-84 使用原生矢量。
+2. **全程精细模式**：仅绘制精细街道迷雾 raster，不含行政区热力填色/矢量边界（与 iOS 模式语义一致）；要清晰行政区边界请用「智能混合」或「足迹」模式。
+3. **真实 OLED bit7 硬件**：仅编译 + 单测 + 适配 UI，未在搭载新固件的实体追踪器上实际切换亮度；旧固件无 bit7 时自动隐藏该分区。
+4. **云 OAuth**：需要人工登录 Cloudflare Access，未做无人值守 OAuth 自动化；离线缓存/过期逻辑由既有云模块负责。
+5. **缩略图瓦片源**：使用社区 `tile.openstreetmap.de`（无 API key，必带署名/UA/限并发/缓存）。正式上架前应评估其用量政策或替换为商用/自建栅格源（仅需改 `MINI_MAP_TILE_URL` 与署名）。
+6. **发布构建**：交付为 debug APK（arm64-v8a），未做 release/R8/minify 与商店签名；x86_64 仅用于模拟器测试。
+7. 真实设备上的「已连接时打开设备选择器」因安全约束不再重连验证，由边沿逻辑单测与 iOS 对照覆盖；模拟器与最终真机已验证未连接路径。
