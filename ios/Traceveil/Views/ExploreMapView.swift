@@ -128,6 +128,7 @@ struct ExploreMapView: View {
     @State private var isLoadingTrackPoints = false
     @State private var playbackIndex: Int = 0
     @State private var isPlaying = false
+    @State private var isScrubbingPlayback = false
     @State private var playbackSpeed: Int = 8
     @State private var playbackTask: Task<Void, Never>?
 
@@ -638,7 +639,8 @@ struct ExploreMapView: View {
     // MARK: - 3-Detent Draggable Bottom Drawer
 
     private func bottomDrawer(totalHeight: CGFloat) -> some View {
-        let miniH: CGFloat = selectedTrack != nil ? 168 : 78
+        let hasCloudStats = cloudAuth.isSignedIn || !cloudSync.tracks.isEmpty
+        let miniH: CGFloat = selectedTrack != nil ? (hasCloudStats ? 184 : 132) : 78
         let mediumH: CGFloat = max(290, min(380, totalHeight * 0.44))
         let expandedH: CGFloat = max(440, totalHeight * 0.78)
 
@@ -649,26 +651,24 @@ struct ExploreMapView: View {
             expandedHeight: expandedH,
             maxHeight: totalHeight * 0.84
         ) {
-            if !cloudAuth.isSignedIn && cloudSync.tracks.isEmpty && selectedTrack == nil {
+            if !hasCloudStats && selectedTrack == nil {
                 unsignedHeroPrompt
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-            } else {
-                if cloudAuth.isSignedIn || !cloudSync.tracks.isEmpty {
-                    drawerHeaderStats
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, 8)
-                }
-
-                if let sel = selectedTrack {
-                    selectedTrackPlaybackBar(sel)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                }
+            } else if hasCloudStats {
+                drawerHeaderStats
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 8)
+            }
+        } pinnedControls: {
+            if let sel = selectedTrack {
+                selectedTrackPlaybackBar(sel)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
             }
         } expandedBody: {
-            if cloudAuth.isSignedIn || !cloudSync.tracks.isEmpty {
+            if hasCloudStats {
                 Divider()
                 drawerExpandedContent
             }
@@ -819,9 +819,12 @@ struct ExploreMapView: View {
                     Slider(
                         value: Binding(
                             get: { Double(playbackIndex) },
-                            set: { playbackIndex = Int($0.rounded()) }
+                            set: { playbackIndex = min(max(0, Int($0.rounded())), pts.count - 1) }
                         ),
-                        in: 0...Double(pts.count - 1)
+                        in: 0...Double(pts.count - 1),
+                        onEditingChanged: { editing in
+                            isScrubbingPlayback = editing
+                        }
                     )
                     .tint(.orange)
 
@@ -1232,6 +1235,7 @@ struct ExploreMapView: View {
             while !Task.isCancelled && isPlaying {
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 await MainActor.run {
+                    if isScrubbingPlayback { return }
                     guard let currentPts = selectedTrackPoints, currentPts.count >= 2 else {
                         stopPlayback()
                         return
@@ -1250,6 +1254,7 @@ struct ExploreMapView: View {
 
     private func stopPlayback() {
         isPlaying = false
+        isScrubbingPlayback = false
         playbackTask?.cancel()
         playbackTask = nil
     }
@@ -1277,13 +1282,14 @@ struct ExploreMapView: View {
 
 // MARK: - Isolated 120Hz GPU-Translated 3-Detent Drawer (Zero Relayout / Zero Release Jump)
 
-private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
+private struct ExploreDrawerShell<Header: View, PinnedControls: View, ExpandedBody: View>: View {
     @Binding var detent: DrawerDetent
     let miniHeight: CGFloat
     let mediumHeight: CGFloat
     let expandedHeight: CGFloat
     let maxHeight: CGFloat
     @ViewBuilder let header: () -> Header
+    @ViewBuilder let pinnedControls: () -> PinnedControls
     @ViewBuilder let expandedBody: () -> ExpandedBody
 
     /// Non-nil only while finger is actively dragging; cleared atomically inside the snap spring.
@@ -1362,6 +1368,11 @@ private struct ExploreDrawerShell<Header: View, ExpandedBody: View>: View {
                             }
                         }
                 )
+
+                // Always-visible interactive controls (e.g. playback scrubber) stay outside
+                // the drawer header's highPriorityGesture(DragGesture) so horizontal Slider
+                // scrubbing and button taps are never intercepted by drawer dragging.
+                pinnedControls()
 
                 expandedBody()
                     .opacity(expandProgress)
