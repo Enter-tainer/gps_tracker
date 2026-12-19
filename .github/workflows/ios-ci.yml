@@ -1,0 +1,117 @@
+name: iOS CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - "ios/**"
+      - "gpsl0/**"
+      - ".github/workflows/ios-ci.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+      - "gpsl0/**"
+      - ".github/workflows/ios-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The iOS app is an XcodeGen project that links Gpsl0FFI.xcframework, which is
+  # cross-compiled from gpsl0/ by ios/build_gpsl0_ios.sh. Both halves need a
+  # macOS runner with Xcode; the Rust targets are the device and simulator slices.
+  ios-build-and-test:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            gpsl0 -> gpsl0/target
+
+      - name: Install XcodeGen
+        run: brew install xcodegen swiftlint swiftformat
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          rustc --version
+          xcodegen --version
+          swiftlint version
+          swiftformat --version
+
+      # Advisory for now: both linters run against the existing sources and
+      # report in the job log, but do not fail the build yet. Once the first
+      # reports are triaged they can be made blocking (or gated with a
+      # SwiftLint baseline) without touching the rest of the workflow.
+      - name: SwiftLint (advisory)
+        continue-on-error: true
+        run: swiftlint lint --config ios/.swiftlint.yml ios/Traceveil ios/TraceveilTests
+
+      - name: SwiftFormat check (advisory)
+        continue-on-error: true
+        run: swiftformat --lint --config ios/.swiftformat ios/Traceveil ios/TraceveilTests
+
+      - name: Build Gpsl0FFI.xcframework
+        run: bash ios/build_gpsl0_ios.sh
+
+      - name: Generate Xcode project
+        run: cd ios && xcodegen generate
+
+      - name: Pick an available iPhone simulator
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime in sorted(devices):
+              for d in devices[runtime]:
+                  if d["name"].startswith("iPhone"):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit("no available iPhone simulator")
+          ')
+          echo "Using simulator: $UDID"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Run unit tests (simulator)
+        run: |
+          xcodebuild test \
+            -project ios/Traceveil.xcodeproj \
+            -scheme Traceveil \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath ios/build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      # Same unsigned Release device build as ios/build_and_sign.sh (minus the
+      # local resign step), so a broken device slice fails here too.
+      - name: Build unsigned device app
+        run: |
+          xcodebuild build \
+            -project ios/Traceveil.xcodeproj \
+            -scheme Traceveil \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath ios/build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
