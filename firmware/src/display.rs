@@ -158,9 +158,9 @@ impl<DI: WriteOnlyDataCommand> WriteOnlyDataCommand for BrightnessDi<DI> {
         if let DataFormat::U8(bytes) = cmd {
             if bytes.len() == 2 && bytes[0] == 0xD9 {
                 let override_regs: Option<(u8, u8)> = match bytes[1] {
-                    0x11 => Some((0x1F, 0x00)), // Dimmest: Phase1=15, Phase2=1, VCOMH=0.65*Vcc
-                    0x31 => Some((0x22, 0x00)), // Dim:     Phase1=2,  Phase2=2, VCOMH=0.65*Vcc
-                    0x51 => Some((0x22, 0x20)), // Normal:  Phase1=2,  Phase2=2, VCOMH=0.77*Vcc
+                    0x11 => Some((0x22, 0x00)), // Dimmest: safe 0x22 pre-charge, VCOMH=0.65*Vcc
+                    0x31 => Some((0x22, 0x00)), // Dim:     safe 0x22 pre-charge, VCOMH=0.65*Vcc
+                    0x51 => Some((0x22, 0x20)), // Normal:  safe 0x22 pre-charge, VCOMH=0.77*Vcc
                     0xF1 => Some((0xF1, 0x30)), // Brightest: Phase1=1, Phase2=15, VCOMH=0.83*Vcc
                     _ => None,
                 };
@@ -256,9 +256,11 @@ pub fn set_brightness_mode(mode: BrightnessMode) {
 fn to_ssd1306_brightness(level: EffectiveBrightness) -> Brightness {
     // High nibble tags (`1, 3, 5, 15`) are expanded by `BrightnessDi` into full
     // (Pre-Charge 0xD9, VCOMH 0xDB) register pairs, followed by Contrast 0x81 here.
+    // Note: Contrast=0x00 turns many SSD1315/clone panels completely black (below diode
+    // turn-on current), so `Dimmest` uses non-zero `0x06` with `VCOMH=0x00` instead.
     match level {
-        EffectiveBrightness::Dimmest => Brightness::custom(0x1, 0x00),
-        EffectiveBrightness::Dim => Brightness::custom(0x3, 0x18),
+        EffectiveBrightness::Dimmest => Brightness::custom(0x1, 0x06),
+        EffectiveBrightness::Dim => Brightness::custom(0x3, 0x28),
         EffectiveBrightness::Normal => Brightness::custom(0x5, 0x8F),
         EffectiveBrightness::Brightest => Brightness::custom(0xF, 0xFF),
     }
