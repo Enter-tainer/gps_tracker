@@ -15,34 +15,34 @@ enum ConstellationId: String, CaseIterable, Identifiable, Sendable {
 
     var shortName: String {
         switch self {
-        case .gp: return "GPS"
-        case .gb: return "BDS"
-        case .ga: return "GAL"
-        case .gl: return "GLO"
-        case .gq: return "QZS"
-        case .sb: return "SBAS"
+        case .gp: "GPS"
+        case .gb: "BDS"
+        case .ga: "GAL"
+        case .gl: "GLO"
+        case .gq: "QZS"
+        case .sb: "SBAS"
         }
     }
 
     var displayName: String {
         switch self {
-        case .gp: return "GPS"
-        case .gb: return "北斗"
-        case .ga: return "Galileo"
-        case .gl: return "GLONASS"
-        case .gq: return "QZSS"
-        case .sb: return "SBAS"
+        case .gp: "GPS"
+        case .gb: "北斗"
+        case .ga: "Galileo"
+        case .gl: "GLONASS"
+        case .gq: "QZSS"
+        case .sb: "SBAS"
         }
     }
 
     var color: Color {
         switch self {
-        case .gp: return Color(red: 0.23, green: 0.51, blue: 0.96)
-        case .gb: return Color(red: 0.96, green: 0.25, blue: 0.37)
-        case .ga: return Color(red: 0.96, green: 0.62, blue: 0.04)
-        case .gl: return Color(red: 0.06, green: 0.73, blue: 0.51)
-        case .gq: return Color(red: 0.55, green: 0.36, blue: 0.96)
-        case .sb: return Color(red: 0.02, green: 0.71, blue: 0.83)
+        case .gp: Color(red: 0.23, green: 0.51, blue: 0.96)
+        case .gb: Color(red: 0.96, green: 0.25, blue: 0.37)
+        case .ga: Color(red: 0.96, green: 0.62, blue: 0.04)
+        case .gl: Color(red: 0.06, green: 0.73, blue: 0.51)
+        case .gq: Color(red: 0.55, green: 0.36, blue: 0.96)
+        case .sb: Color(red: 0.02, green: 0.71, blue: 0.83)
         }
     }
 }
@@ -176,13 +176,13 @@ enum ParsedNmeaEvent: Sendable {
 enum NmeaParser {
     static func fixQualityLabel(_ quality: Int) -> String {
         switch quality {
-        case 0: return "无定位"
-        case 1: return "SPS 定位"
-        case 2: return "DGPS / SBAS"
-        case 4: return "RTK 固定"
-        case 5: return "RTK 浮点"
-        case 6: return "航位推算"
-        default: return "Fix(\(quality))"
+        case 0: "无定位"
+        case 1: "SPS 定位"
+        case 2: "DGPS / SBAS"
+        case 4: "RTK 固定"
+        case 5: "RTK 浮点"
+        case 6: "航位推算"
+        default: "Fix(\(quality))"
         }
     }
 
@@ -192,9 +192,9 @@ enum NmeaParser {
         if t == "GA" { return .ga }
         if t == "GL" { return .gl }
         if t == "GQ" { return .gq }
-        if (193...200).contains(prn) { return .gq }
-        if (65...96).contains(prn) { return .gl }
-        if (t == "GP" || t == "GN") && ((33...64).contains(prn) || (120...158).contains(prn)) {
+        if (193 ... 200).contains(prn) { return .gq }
+        if (65 ... 96).contains(prn) { return .gl }
+        if t == "GP" || t == "GN", (33 ... 64).contains(prn) || (120 ... 158).contains(prn) {
             return .sb
         }
         return .gp
@@ -327,7 +327,7 @@ enum NmeaParser {
             }
         }
 
-        return (0..<sectorCount).map { idx in
+        return (0 ..< sectorCount).map { idx in
             SectorSignal(
                 sectorIdx: idx,
                 startDeg: Double(idx) * step,
@@ -340,8 +340,7 @@ enum NmeaParser {
     }
 
     private static func parseDouble(_ raw: String?) -> Double? {
-        guard let s = raw?.trimmingCharacters(in: .whitespaces), !s.isEmpty else { return nil }
-        guard let v = Double(s), v.isFinite else { return nil }
+        guard let s = raw?.trimmingCharacters(in: .whitespaces), !s.isEmpty, let v = Double(s), v.isFinite else { return nil }
         return v
     }
 
@@ -352,8 +351,7 @@ enum NmeaParser {
         let deg = floor(val / 100.0)
         let min = val - deg * 100.0
         var dec = deg + min / 60.0
-        if h == "S" || h == "W" { dec = -dec }
-        else if h != "N" && h != "E" { return nil }
+        if h == "S" || h == "W" { dec = -dec } else if h != "N", h != "E" { return nil }
         return dec.isFinite ? dec : nil
     }
 
@@ -362,7 +360,8 @@ enum NmeaParser {
         let talker = String(fields[0].prefix(2)).uppercased()
         let satFieldCount = fields.count - 4
         let hasSignalId = satFieldCount > 0 && satFieldCount % 4 == 1
-        let signalId = hasSignalId ? (fields.last?.trimmingCharacters(in: .whitespaces).isEmpty == false ? fields.last?.trimmingCharacters(in: .whitespaces) : nil) : nil
+        let lastField = fields.last?.trimmingCharacters(in: .whitespaces)
+        let signalId = hasSignalId && lastField?.isEmpty == false ? lastField : nil
         let tupleEnd = hasSignalId ? fields.count - 1 : fields.count
 
         var sats: [SatRecord] = []
@@ -448,7 +447,7 @@ enum NmeaParser {
         let talker = String(fields[0].prefix(2)).uppercased()
         let fixType = Int(parseDouble(fields[2]) ?? 1)
         var prns: [Int] = []
-        for idx in 3...14 {
+        for idx in 3 ... 14 {
             if let p = parseDouble(fields[idx]), p > 0 {
                 prns.append(Int(p))
             }
@@ -500,10 +499,10 @@ final class GnssSkyModel: ObservableObject {
     @Published private(set) var trend: [Cn0TrendSample] = []
     @Published private(set) var positionHistory: [PositionSample] = []
     @Published private(set) var rawNmeaLines: [String] = []
-    @Published var baseline: BaselineSnapshot? = nil
-    @Published var lockedOrigin: (lat: Double, lon: Double)? = nil
-    @Published var ttffStartAt: Date? = nil
-    @Published private(set) var ttffCompletedS: Double? = nil
+    @Published var baseline: BaselineSnapshot?
+    @Published var lockedOrigin: (lat: Double, lon: Double)?
+    @Published var ttffStartAt: Date?
+    @Published private(set) var ttffCompletedS: Double?
     @Published var isPaused: Bool = false
 
     private var satMap: [String: SatRecord] = [:]
@@ -576,7 +575,7 @@ final class GnssSkyModel: ObservableObject {
 
         guard let event = NmeaParser.parseLine(line, now: now) else { return }
         switch event {
-        case .gsv(let recs):
+        case let .gsv(recs):
             for var sat in recs {
                 if let set = activePrnsByConst[sat.constellation], set.contains(sat.prn) {
                     sat.inUse = true
@@ -584,7 +583,7 @@ final class GnssSkyModel: ObservableObject {
                 satMap[sat.key] = sat
             }
             pruneAndPublish(now: now)
-        case .gga(let gga):
+        case let .gga(gga):
             lastGga = gga
             if let h = gga.hdop { hdop = h }
             if gga.fixQuality > 0 {
@@ -605,9 +604,9 @@ final class GnssSkyModel: ObservableObject {
                 }
             }
             maybeAppendTrend(now: now)
-        case .rmc(let rmc):
+        case let .rmc(rmc):
             lastRmc = rmc
-        case .gsa(let gsa):
+        case let .gsa(gsa):
             if let c = gsa.constellation {
                 activePrnsByConst[c] = Set(gsa.activePrns)
             }
@@ -622,7 +621,7 @@ final class GnssSkyModel: ObservableObject {
                 satMap[k] = sat
             }
             pruneAndPublish(now: now)
-        case .pqtmepe(let epe):
+        case let .pqtmepe(epe):
             lastEpe = epe
         }
     }

@@ -14,10 +14,12 @@ struct GnssSignalView: View {
 
     @State private var showRawNmea = false
     @State private var showSectorRadar = true
-    @State private var selectedConstellation: ConstellationId? = nil
+    @State private var selectedConstellation: ConstellationId?
     @State private var sortMode: SatSortMode = .cn0
     @State private var wakingGps = false
+}
 
+extension GnssSignalView {
     private var filteredSatellites: [SatRecord] {
         let base = selectedConstellation == nil
             ? sky.satellites
@@ -49,6 +51,7 @@ struct GnssSignalView: View {
         NmeaParser.computeDriftStats(samples: sky.positionHistory, lockedOrigin: sky.lockedOrigin)
     }
 
+    @ViewBuilder
     var body: some View {
         if embeddedInHub {
             signalScrollContent
@@ -456,8 +459,16 @@ struct GnssSignalView: View {
                         let c = CGPoint(x: size.width / 2, y: size.height / 2)
 
                         // Outer & mid reference rings
-                        ctx.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)), with: .color(.secondary.opacity(0.28)), lineWidth: 1)
-                        ctx.stroke(Path(ellipseIn: CGRect(x: c.x - r/2, y: c.y - r/2, width: r, height: r)), with: .color(.secondary.opacity(0.16)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        ctx.stroke(
+                            Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                            with: .color(.secondary.opacity(0.28)),
+                            lineWidth: 1
+                        )
+                        ctx.stroke(
+                            Path(ellipseIn: CGRect(x: c.x - r / 2, y: c.y - r / 2, width: r, height: r)),
+                            with: .color(.secondary.opacity(0.16)),
+                            style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                        )
 
                         var cross = Path()
                         cross.move(to: CGPoint(x: c.x - r, y: c.y)); cross.addLine(to: CGPoint(x: c.x + r, y: c.y))
@@ -467,9 +478,17 @@ struct GnssSignalView: View {
                         // CEP95 & CEP50 circles
                         if drift.points.count >= 5 {
                             let r95 = min(r, CGFloat(drift.cep95M / drift.scaleM) * r)
-                            ctx.stroke(Path(ellipseIn: CGRect(x: c.x - r95, y: c.y - r95, width: r95 * 2, height: r95 * 2)), with: .color(TVTheme.amber.opacity(0.8)), style: StrokeStyle(lineWidth: 1.2, dash: [3, 2]))
+                            ctx.stroke(
+                                Path(ellipseIn: CGRect(x: c.x - r95, y: c.y - r95, width: r95 * 2, height: r95 * 2)),
+                                with: .color(TVTheme.amber.opacity(0.8)),
+                                style: StrokeStyle(lineWidth: 1.2, dash: [3, 2])
+                            )
                             let r50 = min(r, CGFloat(drift.cep50M / drift.scaleM) * r)
-                            ctx.stroke(Path(ellipseIn: CGRect(x: c.x - r50, y: c.y - r50, width: r50 * 2, height: r50 * 2)), with: .color(TVTheme.emerald.opacity(0.9)), lineWidth: 1.3)
+                            ctx.stroke(
+                                Path(ellipseIn: CGRect(x: c.x - r50, y: c.y - r50, width: r50 * 2, height: r50 * 2)),
+                                with: .color(TVTheme.emerald.opacity(0.9)),
+                                lineWidth: 1.3
+                            )
                         }
 
                         // Drift points (fading from old to new)
@@ -759,7 +778,7 @@ struct SkyPlotCanvas: View {
                 let fillCol = TVTheme.cn0Color(sat.cn0)
 
                 // Outer halo ring for satellites actively used in the fix (matches Web AntennaPanel)
-                if sat.inUse && tracked {
+                if sat.inUse, tracked {
                     let haloR = dotR + 3.2
                     let haloRect = CGRect(x: cx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2)
                     ctx.stroke(Path(ellipseIn: haloRect), with: .color(constColor.opacity(0.8)), lineWidth: 1.3)
@@ -825,7 +844,7 @@ enum ConstellationShapes {
             p.closeSubpath()
         case .gq:
             let hr = r * 1.15
-            for i in 0..<6 {
+            for i in 0 ..< 6 {
                 let angle = (Double(i) * 60.0 - 30.0) * .pi / 180.0
                 let pt = CGPoint(x: c.x + CGFloat(cos(angle)) * hr, y: c.y + CGFloat(sin(angle)) * hr)
                 if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }

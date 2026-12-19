@@ -6,56 +6,56 @@ import SwiftUI
 /// Coordinate display correction mode for Apple MapKit (China mainland uses AMap / GCJ-02).
 /// Stored GPZ/GPSL0/GPX files always remain pure WGS-84; conversion is view-layer only.
 enum GcjCorrectionMode: String, CaseIterable, Identifiable {
-    case auto = "auto"
+    case auto
     case forceOn = "on"
-    case off = "off"
+    case off
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .auto: return "火星纠偏：自动"
-        case .forceOn: return "火星纠偏：开启"
-        case .off: return "原始 WGS-84"
+        case .auto: "火星纠偏：自动"
+        case .forceOn: "火星纠偏：开启"
+        case .off: "原始 WGS-84"
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .auto: return "纠偏:自动"
-        case .forceOn: return "纠偏:开"
-        case .off: return "WGS-84"
+        case .auto: "纠偏:自动"
+        case .forceOn: "纠偏:开"
+        case .off: "WGS-84"
         }
     }
 }
 
 enum AppleMapStyleChoice: String, CaseIterable, Identifiable {
-    case standard = "standard"
-    case hybrid = "hybrid"
-    case imagery = "imagery"
+    case standard
+    case hybrid
+    case imagery
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .standard: return "标准"
-        case .hybrid: return "卫星混合"
-        case .imagery: return "纯卫星"
+        case .standard: "标准"
+        case .hybrid: "卫星混合"
+        case .imagery: "纯卫星"
         }
     }
 
     var mapStyle: MapStyle {
         switch self {
-        case .standard: return .standard(elevation: .realistic)
-        case .hybrid: return .hybrid(elevation: .realistic)
-        case .imagery: return .imagery(elevation: .realistic)
+        case .standard: .standard(elevation: .realistic)
+        case .hybrid: .hybrid(elevation: .realistic)
+        case .imagery: .imagery(elevation: .realistic)
         }
     }
 }
 
 enum CoordTransform {
     private static let pi = Double.pi
-    private static let a = 6378245.0
+    private static let a = 6_378_245.0
     private static let ee = 0.00669342162296594323
 
     /// Rough bounding box check matching `frontend/src/utils/coordTransform.ts`.
@@ -80,7 +80,7 @@ enum CoordTransform {
     }
 
     static func wgs84ToGcj02(lat: Double, lon: Double, ignoreBounds: Bool = false) -> (lat: Double, lon: Double) {
-        if !ignoreBounds && outOfChina(lat: lat, lon: lon) {
+        if !ignoreBounds, outOfChina(lat: lat, lon: lon) {
             return (lat, lon)
         }
         var dLat = transformLat(lon - 105.0, lat - 35.0)
@@ -104,9 +104,9 @@ enum CoordTransform {
 
     static func shouldApplyGcj(lat: Double, lon: Double, mode: GcjCorrectionMode) -> Bool {
         switch mode {
-        case .auto: return !outOfChina(lat: lat, lon: lon)
-        case .forceOn: return true
-        case .off: return false
+        case .auto: !outOfChina(lat: lat, lon: lon)
+        case .forceOn: true
+        case .off: false
         }
     }
 

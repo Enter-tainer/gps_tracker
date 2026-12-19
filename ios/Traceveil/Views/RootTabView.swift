@@ -57,7 +57,7 @@ struct RootTabView: View {
                 appInForeground: scenePhase != .background,
                 liveTabVisible: selectedTab == 0 || selectedTab == 1
             )
-            if !didInitialCloudRefresh && cloudAuth.isSignedIn {
+            if !didInitialCloudRefresh, cloudAuth.isSignedIn {
                 didInitialCloudRefresh = true
                 Task { await cloudSync.refreshFromCloud(trackStore: trackStore) }
             }

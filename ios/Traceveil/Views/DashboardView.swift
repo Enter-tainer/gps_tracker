@@ -63,7 +63,11 @@ struct DashboardView: View {
         }
         .background(TVTheme.groupedBg)
     }
+}
 
+// MARK: - Dashboard sections
+
+extension DashboardView {
     // MARK: - Disconnected State
 
     private var disconnectedHero: some View {
@@ -342,7 +346,7 @@ struct DashboardView: View {
         ("2 小时", 120),
         ("4 小时", 240),
         ("8 小时", 480),
-        ("12 小时", 720),
+        ("12 小时", 720)
     ]
 
     private var quickControlsCard: some View {
@@ -555,7 +559,7 @@ struct DashboardView: View {
                     HStack(spacing: 8) {
                         Stepper(
                             value: $customKeepAliveMinutes,
-                            in: 15...720,
+                            in: 15 ... 720,
                             step: 15
                         ) {
                             Text("自定义 \(formatMinutesLabel(customKeepAliveMinutes))")
@@ -586,7 +590,7 @@ struct DashboardView: View {
     }
 
     private func formatMinutesLabel(_ minutes: Int) -> String {
-        if minutes >= 60 && minutes % 60 == 0 {
+        if minutes >= 60, minutes % 60 == 0 {
             return "\(minutes / 60) 小时"
         }
         if minutes > 60 {

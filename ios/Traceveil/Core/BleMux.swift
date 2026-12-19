@@ -2,110 +2,6 @@ import Foundation
 
 // MARK: - BLE Constants & Mux v2 Wire Definitions
 
-enum BleConstants {
-    static let uartServiceUUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
-    static let uartTxCharUUID  = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
-    static let uartRxCharUUID  = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
-
-    static let protoVersion: UInt8 = 2
-    static let muxHeaderLen = 3
-    static let maxGattPayload = 244
-    static let sysInfoPayloadLen = 63
-    static let findMyKeySize = 68
-
-    static let defaultDownCreditBytes: UInt32 = 16_384
-    static let downCreditRefillThreshold: UInt32 = 8_192
-
-    enum NmeaMask {
-        static let gsv: UInt8 = 0x01
-        static let gga: UInt8 = 0x02
-        static let rmc: UInt8 = 0x04
-        static let gsa: UInt8 = 0x08
-        static let pqtmepe: UInt8 = 0x10
-        static let `default`: UInt8 = 0x1F
-    }
-}
-
-enum MuxChannel: UInt8 {
-    case rpc = 0
-    case bulkDown = 1
-    case bulkUp = 2
-    case telem = 3
-}
-
-struct MuxFlags: OptionSet {
-    let rawValue: UInt8
-    static let fin  = MuxFlags(rawValue: 0x01)
-    static let err  = MuxFlags(rawValue: 0x02)
-    static let more = MuxFlags(rawValue: 0x04)
-    static let resp = MuxFlags(rawValue: 0x08)
-}
-
-struct DeviceCapabilities: OptionSet, Sendable {
-    let rawValue: UInt32
-    static let boardV2    = DeviceCapabilities(rawValue: 1 << 0)
-    static let lc76gEpo   = DeviceCapabilities(rawValue: 1 << 1)
-    static let epocV1     = DeviceCapabilities(rawValue: 1 << 2)
-    static let findMy     = DeviceCapabilities(rawValue: 1 << 3)
-    static let nmeaTap    = DeviceCapabilities(rawValue: 1 << 4)
-    static let gpsl0Dl    = DeviceCapabilities(rawValue: 1 << 5)
-    static let trackProfile = DeviceCapabilities(rawValue: 1 << 6)
-    static let displayBrightness = DeviceCapabilities(rawValue: 1 << 7)
-
-    var labels: [String] {
-        var list: [String] = []
-        list.append(contains(.boardV2) ? "Board v2" : "Board v1")
-        list.append(contains(.lc76gEpo) ? "LC76G EPO" : "L76K CASIC")
-        if contains(.epocV1) { list.append("EPOC v1") }
-        if contains(.findMy) { list.append("Find My") }
-        if contains(.nmeaTap) { list.append("NMEA Tap") }
-        if contains(.gpsl0Dl) { list.append("GPSL0") }
-        if contains(.trackProfile) { list.append("Profile") }
-        if contains(.displayBrightness) { list.append("OLED 调光") }
-        return list
-    }
-}
-
-enum TrackProfile: UInt8, CaseIterable, Identifiable, Sendable {
-    case auto = 0
-    case walk = 1
-    case flight = 2
-
-    var id: UInt8 { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "驾车 / 高铁"
-        case .walk: return "步行"
-        case .flight: return "飞行"
-        }
-    }
-
-    var shortTitle: String {
-        switch self {
-        case .auto: return "驾车·高铁"
-        case .walk: return "步行"
-        case .flight: return "飞行"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .auto: return "car.fill"
-        case .walk: return "figure.walk"
-        case .flight: return "airplane"
-        }
-    }
-
-    var hint: String {
-        switch self {
-        case .auto: return "通用/高铁模式 · 支持最高 400 km/h，静止 60s 休眠"
-        case .walk: return "步行/徒步模式 · 严格精度门限，适合慢速移动"
-        case .flight: return "航空高动态模式 · 支持 1200 km/h，放宽窗边精度且禁 ALP"
-        }
-    }
-}
-
 enum DisplayBrightnessMode: UInt8, CaseIterable, Identifiable, Sendable {
     case auto = 0
     case dim = 1
@@ -116,37 +12,37 @@ enum DisplayBrightnessMode: UInt8, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .auto: return "自动调光"
-        case .dim: return "低亮 (Dim)"
-        case .normal: return "标准 (Normal)"
-        case .bright: return "高亮 (Bright)"
+        case .auto: "自动调光"
+        case .dim: "低亮 (Dim)"
+        case .normal: "标准 (Normal)"
+        case .bright: "高亮 (Bright)"
         }
     }
 
     var shortTitle: String {
         switch self {
-        case .auto: return "自动"
-        case .dim: return "低"
-        case .normal: return "中"
-        case .bright: return "高"
+        case .auto: "自动"
+        case .dim: "低"
+        case .normal: "中"
+        case .bright: "高"
         }
     }
 
     var icon: String {
         switch self {
-        case .auto: return "sun.horizon.fill"
-        case .dim: return "moon.fill"
-        case .normal: return "sun.min.fill"
-        case .bright: return "sun.max.fill"
+        case .auto: "sun.horizon.fill"
+        case .dim: "moon.fill"
+        case .normal: "sun.min.fill"
+        case .bright: "sun.max.fill"
         }
     }
 
     var hint: String {
         switch self {
-        case .auto: return "依日出日落自动切换夜间低亮/白天标准 · 息屏前 10 秒渐暗"
-        case .dim: return "固定低亮（夜间不刺眼） · 息屏前 10 秒渐暗"
-        case .normal: return "固定标准亮度（室内省电均衡） · 息屏前 10 秒渐暗"
-        case .bright: return "固定最高亮度（户外强光可视） · 息屏前 10 秒渐暗"
+        case .auto: "依日出日落自动切换夜间低亮/白天标准 · 息屏前 10 秒渐暗"
+        case .dim: "固定低亮（夜间不刺眼） · 息屏前 10 秒渐暗"
+        case .normal: "固定标准亮度（室内省电均衡） · 息屏前 10 秒渐暗"
+        case .bright: "固定最高亮度（户外强光可视） · 息屏前 10 秒渐暗"
         }
     }
 }
@@ -202,15 +98,15 @@ enum MuxErrorCode: UInt8 {
 
     var name: String {
         switch self {
-        case .invalidArg: return "INVALID_ARG"
-        case .notFound: return "NOT_FOUND"
-        case .busy: return "BUSY"
-        case .storage: return "STORAGE"
-        case .lowBattery: return "LOW_BATTERY"
-        case .offsetMismatch: return "OFFSET_MISMATCH"
-        case .aborted: return "ABORTED"
-        case .unsupported: return "UNSUPPORTED"
-        case .internal: return "INTERNAL"
+        case .invalidArg: "INVALID_ARG"
+        case .notFound: "NOT_FOUND"
+        case .busy: "BUSY"
+        case .storage: "STORAGE"
+        case .lowBattery: "LOW_BATTERY"
+        case .offsetMismatch: "OFFSET_MISMATCH"
+        case .aborted: "ABORTED"
+        case .unsupported: "UNSUPPORTED"
+        case .internal: "INTERNAL"
         }
     }
 
@@ -258,23 +154,23 @@ enum GpsStateKind: UInt8, Sendable {
 
     var label: String {
         switch self {
-        case .initializing: return "初始化"
-        case .searching: return "搜星中"
-        case .idleOff: return "休眠待机"
-        case .trackingFixed: return "定位追踪"
-        case .analyzingStillness: return "静止检测"
-        case .agnssProcessing: return "星历注入"
+        case .initializing: "初始化"
+        case .searching: "搜星中"
+        case .idleOff: "休眠待机"
+        case .trackingFixed: "定位追踪"
+        case .analyzingStillness: "静止检测"
+        case .agnssProcessing: "星历注入"
         }
     }
 
     var shortBadge: String {
         switch self {
-        case .initializing: return "INIT"
-        case .searching: return "SRCH"
-        case .idleOff: return "SLEEP"
-        case .trackingFixed: return "FIX"
-        case .analyzingStillness: return "STILL"
-        case .agnssProcessing: return "AGNSS"
+        case .initializing: "INIT"
+        case .searching: "SRCH"
+        case .idleOff: "SLEEP"
+        case .trackingFixed: "FIX"
+        case .analyzingStillness: "STILL"
+        case .agnssProcessing: "AGNSS"
         }
     }
 }
@@ -344,11 +240,11 @@ enum AgnssStateKind: UInt8, Sendable {
 
     var label: String {
         switch self {
-        case .idle: return "空闲"
-        case .uploading: return "上传中"
-        case .injecting: return "写入模块中"
-        case .verifiedOk: return "已验证生效"
-        case .failed: return "注入失败"
+        case .idle: "空闲"
+        case .uploading: "上传中"
+        case .injecting: "写入模块中"
+        case .verifiedOk: "已验证生效"
+        case .failed: "注入失败"
         }
     }
 }
@@ -445,21 +341,20 @@ struct AgnssInfo: Sendable, Equatable {
             ("GPS", verifiedGps),
             ("BDS", verifiedBds),
             ("GAL", verifiedGalileo),
-            ("GLO", verifiedGlonass),
+            ("GLO", verifiedGlonass)
         ]
-        return items.map { (label, sets) in
+        return items.map { label, sets in
             guard sets > 0 else {
                 return ConstellationValidity(id: label, label: label, sets: 0, expiresDate: nil, remainingSeconds: nil)
             }
-            let expUtc: UInt32
-            if label == "GPS" && expiresUtc > 0 {
-                expUtc = expiresUtc
-            } else if sets == verifiedGps && expiresUtc > 0 {
-                expUtc = expiresUtc
+            let expUtc: UInt32 = if label == "GPS", expiresUtc > 0 {
+                expiresUtc
+            } else if sets == verifiedGps, expiresUtc > 0 {
+                expiresUtc
             } else if startUtc > 0 {
-                expUtc = startUtc &+ UInt32(sets) &* 21_600
+                startUtc &+ UInt32(sets) &* 21600
             } else {
-                expUtc = 0
+                0
             }
             let expDate = expUtc > 0 ? Date(timeIntervalSince1970: TimeInterval(expUtc)) : nil
             let rem = expDate.map { $0.timeIntervalSince(now) }
@@ -497,9 +392,9 @@ struct AgnssInfo: Sendable, Equatable {
     func needsAutoRenew(now: Date = Date(), thresholdSeconds: TimeInterval = 24 * 3600) -> Bool {
         switch validityStatus(now: now, soonThresholdSeconds: thresholdSeconds) {
         case .empty, .expired, .partialExpired, .expiringSoon:
-            return true
+            true
         case .injecting, .failed, .valid, .verifiedNoTimestamp:
-            return false
+            false
         }
     }
 
@@ -516,14 +411,14 @@ struct AgnssInfo: Sendable, Equatable {
             return "未注入星历"
         case .expired:
             return "星历已全部过期"
-        case .partialExpired(let maxRem):
+        case let .partialExpired(maxRem):
             return "部分星座已过期 · 最长剩 \(Self.formatRemainingDuration(maxRem))"
-        case .expiringSoon(let minRem, let maxRem):
+        case let .expiringSoon(minRem, maxRem):
             if maxRem < 24 * 3600 {
                 return "即将过期 · 剩余 \(Self.formatRemainingDuration(maxRem))"
             }
             return "部分星座即将过期 · 最短剩 \(Self.formatRemainingDuration(minRem))"
-        case .valid(let minRem, let maxRem):
+        case let .valid(minRem, maxRem):
             if maxRem - minRem > 12 * 3600 {
                 return "全星座有效 · 最长剩 \(Self.formatRemainingDuration(maxRem))"
             }
@@ -537,7 +432,7 @@ struct AgnssInfo: Sendable, Equatable {
         switch validityStatus(now: now) {
         case .empty:
             return "推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒"
-        case .valid(let minRem, let maxRem):
+        case let .valid(minRem, maxRem):
             if let exp = expiresDate {
                 if maxRem - minRem > 12 * 3600 {
                     let shortest = constellationValidities(now: now)
@@ -550,7 +445,7 @@ struct AgnssInfo: Sendable, Equatable {
                 return "有效期至 \(Self.formatExpiryDate(exp)) · 芯片 Flash 已校验"
             }
             return nil
-        case .expiringSoon(_, let maxRem), .partialExpired(let maxRem):
+        case let .expiringSoon(_, maxRem), let .partialExpired(maxRem):
             if let exp = expiresDate, maxRem > 0 {
                 return "GPS/GLO 最长有效至 \(Self.formatExpiryDate(exp)) · 建议及时续期"
             }
@@ -568,7 +463,7 @@ struct AgnssInfo: Sendable, Equatable {
     static func formatCompactRemaining(_ seconds: TimeInterval) -> String {
         if seconds <= 0 { return "已过期" }
         if seconds >= 24 * 3600 {
-            let days = seconds / 86_400
+            let days = seconds / 86400
             return String(format: "剩 %.1f 天", days)
         }
         let hours = Int(seconds / 3600)
@@ -685,16 +580,27 @@ enum BleMuxError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .malformedFrame(let msg): return "协议帧异常: \(msg)"
-        case .rpcFailed(let op, let code):
-            return "RPC 0x\(String(format: "%02X", op)) 失败: \(MuxErrorCode.describe(code))"
-        case .disconnected: return "设备已断开连接"
-        case .timeout(let msg): return "操作超时: \(msg)"
-        case .busy(let msg): return msg
-        case .offsetMismatch(let exp, let got): return "偏移校验不匹配 (期望 \(exp), 实际 \(got))"
-        case .aborted: return "传输已中止"
+        case let .malformedFrame(msg): "协议帧异常: \(msg)"
+        case let .rpcFailed(op, code):
+            "RPC 0x\(String(format: "%02X", op)) 失败: \(MuxErrorCode.describe(code))"
+        case .disconnected: "设备已断开连接"
+        case let .timeout(msg): "操作超时: \(msg)"
+        case let .busy(msg): msg
+        case let .offsetMismatch(exp, got): "偏移校验不匹配 (期望 \(exp), 实际 \(got))"
+        case .aborted: "传输已中止"
         }
     }
+}
+
+/// Fields of an upstream transfer start (UP_START) request.
+struct UpStartPayload {
+    let profileCode: UInt8
+    let totalBytes: UInt32
+    let compressed: Bool
+    let refUtcSec: UInt64?
+    let refLat: Double?
+    let refLon: Double?
+    let refAltM: Double?
 }
 
 enum BleMuxCodec {
@@ -739,7 +645,7 @@ enum BleMuxCodec {
         while offset < payload.count {
             let end = min(offset + chunkCap, payload.count)
             let flags: MuxFlags = end < payload.count ? .more : []
-            let slice = payload.subdata(in: offset..<end)
+            let slice = payload.subdata(in: offset ..< end)
             frames.append(encodeFrame(channel: .rpc, flags: flags, op: op.rawValue, seq: seq, payload: slice))
             offset = end
         }
@@ -862,11 +768,11 @@ enum BleMuxCodec {
             let nameLen = Int(payload[payload.startIndex + offset + 1])
             offset += 2
             guard offset + nameLen <= payload.count else { break }
-            let nameSlice = payload.subdata(in: offset..<(offset + nameLen))
+            let nameSlice = payload.subdata(in: offset ..< (offset + nameLen))
             let name = String(data: nameSlice, encoding: .utf8) ?? ""
             offset += nameLen
 
-            var size: UInt32? = nil
+            var size: UInt32?
             if !isDir {
                 guard offset + 4 <= payload.count else { break }
                 size = payload.readUInt32LE(at: offset)
@@ -916,30 +822,22 @@ enum BleMuxCodec {
         return (payload.readUInt32LE(at: 0), Data(payload.dropFirst(4)))
     }
 
-    static func encodeUpStartPayload(
-        profileCode: UInt8,
-        totalBytes: UInt32,
-        compressed: Bool,
-        refUtcSec: UInt64?,
-        refLat: Double?,
-        refLon: Double?,
-        refAltM: Double?
-    ) -> Data {
+    static func encodeUpStartPayload(_ request: UpStartPayload) -> Data {
         var out = Data(capacity: 26)
-        let hasUtc = (refUtcSec ?? 0) > 0
-        let hasPos = refLat != nil && refLon != nil
+        let hasUtc = (request.refUtcSec ?? 0) > 0
+        let hasPos = request.refLat != nil && request.refLon != nil
         var flags: UInt8 = 0
         if hasUtc { flags |= 0x01 }
         if hasPos { flags |= 0x02 }
-        if compressed { flags |= 0x04 }
+        if request.compressed { flags |= 0x04 }
 
-        out.append(profileCode)
+        out.append(request.profileCode)
         out.append(flags)
-        out.appendUInt32LE(totalBytes)
-        out.appendUInt64LE(hasUtc ? (refUtcSec ?? 0) : 0)
-        out.appendInt32LE(hasPos ? Int32((refLat! * 1e7).rounded()) : 0)
-        out.appendInt32LE(hasPos ? Int32((refLon! * 1e7).rounded()) : 0)
-        let altScaled: Int32 = (hasPos && refAltM != nil) ? Int32((refAltM! * 10.0).rounded()) : 0
+        out.appendUInt32LE(request.totalBytes)
+        out.appendUInt64LE(hasUtc ? (request.refUtcSec ?? 0) : 0)
+        out.appendInt32LE(hasPos ? Int32((request.refLat! * 1e7).rounded()) : 0)
+        out.appendInt32LE(hasPos ? Int32((request.refLon! * 1e7).rounded()) : 0)
+        let altScaled: Int32 = (hasPos && request.refAltM != nil) ? Int32((request.refAltM! * 10.0).rounded()) : 0
         out.appendInt32LE(altScaled)
         return out
     }

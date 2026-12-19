@@ -29,8 +29,8 @@ enum TrackCodecError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .emptyInput: return "轨迹文件为空"
-        case .gpsl0DecodeFailed(let msg): return "GPSL0 解码失败: \(msg)"
+        case .emptyInput: "轨迹文件为空"
+        case let .gpsl0DecodeFailed(msg): "GPSL0 解码失败: \(msg)"
         }
     }
 }
@@ -71,7 +71,7 @@ enum TrackCodec {
         let status = body.readUInt32LE(at: 0)
         if status != 0 {
             let msgLen = Int(body.readUInt32LE(at: 4))
-            let msgData = body.subdata(in: 8..<min(body.count, 8 + msgLen))
+            let msgData = body.subdata(in: 8 ..< min(body.count, 8 + msgLen))
             let msg = String(data: msgData, encoding: .utf8) ?? "Unknown GPSL0 error"
             throw TrackCodecError.gpsl0DecodeFailed(msg)
         }
@@ -93,7 +93,7 @@ enum TrackCodec {
         let lonOff = latOff + outPoints * 4
         let altOff = lonOff + outPoints * 4
 
-        for i in 0..<outPoints {
+        for i in 0 ..< outPoints {
             let ts = body.readUInt32LE(at: tOff + i * 4)
             let lat = body.readInt32LE(at: latOff + i * 4)
             let lon = body.readInt32LE(at: lonOff + i * 4)

@@ -3,10 +3,10 @@ import UIKit
 
 enum TVTheme {
     static let emerald = Color(red: 0.06, green: 0.73, blue: 0.51)
-    static let sky     = Color(red: 0.05, green: 0.65, blue: 0.91)
-    static let amber   = Color(red: 0.96, green: 0.62, blue: 0.04)
-    static let rose    = Color(red: 0.96, green: 0.25, blue: 0.37)
-    static let indigo  = Color(red: 0.39, green: 0.40, blue: 0.95)
+    static let sky = Color(red: 0.05, green: 0.65, blue: 0.91)
+    static let amber = Color(red: 0.96, green: 0.62, blue: 0.04)
+    static let rose = Color(red: 0.96, green: 0.25, blue: 0.37)
+    static let indigo = Color(red: 0.39, green: 0.40, blue: 0.95)
 
     static let surface = Color(.secondarySystemGroupedBackground)
     static let groupedBg = Color(.systemGroupedBackground)
@@ -20,12 +20,12 @@ enum TVTheme {
 
     static func gpsStateColor(_ state: GpsStateKind) -> Color {
         switch state {
-        case .trackingFixed: return emerald
-        case .searching: return sky
-        case .agnssProcessing: return indigo
-        case .analyzingStillness: return amber
-        case .idleOff: return .secondary
-        case .initializing: return amber
+        case .trackingFixed: emerald
+        case .searching: sky
+        case .agnssProcessing: indigo
+        case .analyzingStillness: amber
+        case .idleOff: .secondary
+        case .initializing: amber
         }
     }
 
@@ -43,11 +43,7 @@ enum TVTheme {
 }
 
 struct TVCard<Content: View>: View {
-    let content: Content
-
-    init(@ViewBuilder content: () -> Content) {
-        self.content = content()
-    }
+    @ViewBuilder let content: Content
 
     var body: some View {
         content

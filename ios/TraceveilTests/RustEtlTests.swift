@@ -1,11 +1,11 @@
-import XCTest
 @testable import Traceveil
+import XCTest
 
 final class RustEtlTests: XCTestCase {
     private func sampleTrackPoints() -> [GpsPoint] {
         var pts: [GpsPoint] = []
         let t0: UInt32 = 1_710_000_000
-        for i in 0..<120 {
+        for i in 0 ..< 120 {
             let lat = 31.2304 + Double(i) * 0.00008
             let lon = 121.4737 + Double(i) * 0.00006
             let alt = 15.0 + Double(i / 4)
@@ -59,29 +59,35 @@ final class RustEtlTests: XCTestCase {
         XCTAssertGreaterThan(handle.stats.exploredAreaKm2, 0)
 
         // Render tile covering Shanghai at Z14 (high-res bilinear path) & Z12 (macro blur path)
-        let pngZ14 = handle.renderTilePNG(z: 14, x: 13721, y: 6689, useGcj02: true, style: .dark, opacity: 215)
+        let pngZ14 = handle.renderTilePNG(
+            FogTileRenderRequest(z: 14, x: 13721, y: 6689, useGcj02: true, style: .dark, opacity: 215)
+        )
         XCTAssertNotNil(pngZ14)
         XCTAssertEqual(pngZ14?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
 
-        let pngZ12 = handle.renderTilePNG(z: 12, x: 3430, y: 1672, useGcj02: true, style: .dark, opacity: 215)
+        let pngZ12 = handle.renderTilePNG(
+            FogTileRenderRequest(z: 12, x: 3430, y: 1672, useGcj02: true, style: .dark, opacity: 215)
+        )
         XCTAssertNotNil(pngZ12)
         XCTAssertEqual(pngZ12?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
 
         // Region choropleth renderer handle (empty ocean tile returns valid dark shroud PNG)
         let regionHandle = RegionRendererHandle(visitedRegions: [])
         let regionPng = regionHandle.renderRegionTilePNG(
-            mvtData: Data(),
-            layerId: 1,
-            tileZ: 4,
-            tileX: 13,
-            tileY: 6,
-            mvtZ: 4,
-            mvtX: 13,
-            mvtY: 6,
-            useGcj02: true,
-            shroudAlpha: 180,
-            selectedRid: 0,
-            outSize: 256
+            RegionTileRenderRequest(
+                mvtData: Data(),
+                layerId: 1,
+                tileZ: 4,
+                tileX: 13,
+                tileY: 6,
+                mvtZ: 4,
+                mvtX: 13,
+                mvtY: 6,
+                useGcj02: true,
+                shroudAlpha: 180,
+                selectedRid: 0,
+                outSize: 256
+            )
         )
         XCTAssertNotNil(regionPng)
         XCTAssertEqual(regionPng?.prefix(4), Data([0x89, 0x50, 0x4E, 0x47]))
@@ -100,12 +106,12 @@ final class RustEtlTests: XCTestCase {
             nameZh: "中国", nameEn: "China",
             directChildCount: 34, leafChildCount: 2800,
             litDirectChildren: 5, litLeafChildren: 42,
-            areaKm2: 9600000, exploredCells: 1200, exploredAreaKm2: 0.3,
+            areaKm2: 9_600_000, exploredCells: 1200, exploredAreaKm2: 0.3,
             visitDays: 10, trackCount: 8, heat: 0.4,
-            firstTs: 1700000000, lastTs: 1710000000, bbox: [73, 18, 135, 53]
+            firstTs: 1_700_000_000, lastTs: 1_710_000_000, bbox: [73, 18, 135, 53]
         )
         let data = try JSONEncoder().encode(country)
-        let json = String(decoding: data, as: UTF8.self)
+        let json = try XCTUnwrap(String(bytes: data, encoding: .utf8))
         XCTAssertTrue(json.contains("\"parentRid\":null"), "parentRid must encode explicitly as null, got: \(json)")
     }
 }

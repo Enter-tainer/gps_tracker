@@ -13,10 +13,10 @@ enum RustEtlError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .nullResult: return "Rust FFI 返回空指针"
-        case .truncatedResult: return "Rust FFI 返回数据截断"
-        case .rustError(let msg): return "Rust ETL 错误: \(msg)"
-        case .jsonDecodeFailed(let msg): return "Rust ETL JSON 解析失败: \(msg)"
+        case .nullResult: "Rust FFI 返回空指针"
+        case .truncatedResult: "Rust FFI 返回数据截断"
+        case let .rustError(msg): "Rust ETL 错误: \(msg)"
+        case let .jsonDecodeFailed(msg): "Rust ETL JSON 解析失败: \(msg)"
         }
     }
 }
@@ -69,9 +69,9 @@ enum FogRenderStyle: UInt32, CaseIterable, Identifiable, Codable {
 
     var label: String {
         switch self {
-        case .dark: return "暗幕"
-        case .midnight: return "深海蓝"
-        case .paper: return "羊皮纸"
+        case .dark: "暗幕"
+        case .midnight: "深海蓝"
+        case .paper: "羊皮纸"
         }
     }
 }
@@ -143,10 +143,10 @@ struct CloudVisitedRegion: Codable, Identifiable, Hashable, Sendable {
 
     var levelLabel: String {
         switch level {
-        case 0: return "国家/地区"
-        case 1: return "省/州"
-        case 2: return "城市"
-        default: return "区/县"
+        case 0: "国家/地区"
+        case 1: "省/州"
+        case 2: "城市"
+        default: "区/县"
         }
     }
 
@@ -206,21 +206,21 @@ final class FogRendererHandle: @unchecked Sendable {
 
     init(fogPackData: Data) {
         if fogPackData.isEmpty {
-            self.rawHandle = tv_fog_handle_new(nil, 0)
+            rawHandle = tv_fog_handle_new(nil, 0)
         } else {
-            self.rawHandle = fogPackData.withUnsafeBytes { raw in
+            rawHandle = fogPackData.withUnsafeBytes { raw in
                 let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
                 return tv_fog_handle_new(ptr, UInt32(fogPackData.count))
             }
         }
 
-        if let h = self.rawHandle,
+        if let h = rawHandle,
            let res = tv_fog_handle_stats_json(h),
            let data = try? RustEtlBridge.consumeBytesResult(res),
            let decoded = try? JSONDecoder().decode(FogStats.self, from: data) {
-            self.stats = decoded
+            stats = decoded
         } else {
-            self.stats = FogStats(version: 1, tileCount: 0, totalCells: 0, exploredAreaKm2: 0)
+            stats = FogStats(version: 1, tileCount: 0, totalCells: 0, exploredAreaKm2: 0)
         }
     }
 
@@ -231,33 +231,19 @@ final class FogRendererHandle: @unchecked Sendable {
     }
 
     /// Render a 256×256 premultiplied RGBA fog tile directly as a `CGImage` (zero PNG encode/decode overhead).
-    func renderTileCGImage(
-        z: Int,
-        x: Int,
-        y: Int,
-        useGcj02: Bool,
-        style: FogRenderStyle,
-        opacity: UInt8
-    ) -> CGImage? {
-        guard let h = rawHandle, z >= 0, x >= 0, y >= 0 else { return nil }
-        guard let resPtr = tv_fog_handle_render_tile(
-            h,
-            UInt32(z),
-            UInt32(x),
-            UInt32(y),
-            useGcj02 ? 1 : 0,
-            style.rawValue,
-            UInt32(opacity)
-        ) else {
-            return nil
-        }
-
-        guard let rgba = try? RustEtlBridge.consumeBytesResult(resPtr),
-              rgba.count == 256 * 256 * 4 else {
-            return nil
-        }
-
-        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+    func renderTileCGImage(_ request: FogTileRenderRequest) -> CGImage? {
+        guard let h = rawHandle, request.z >= 0, request.x >= 0, request.y >= 0, let resPtr = tv_fog_handle_render_tile(
+                  h,
+                  UInt32(request.z),
+                  UInt32(request.x),
+                  UInt32(request.y),
+                  request.useGcj02 ? 1 : 0,
+                  request.style.rawValue,
+                  UInt32(request.opacity)
+              ),
+              let rgba = try? RustEtlBridge.consumeBytesResult(resPtr),
+              rgba.count == 256 * 256 * 4,
+              let provider = CGDataProvider(data: rgba as CFData) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         return CGImage(
@@ -276,15 +262,8 @@ final class FogRendererHandle: @unchecked Sendable {
     }
 
     /// Render a 256×256 premultiplied RGBA fog tile as PNG data.
-    func renderTilePNG(
-        z: Int,
-        x: Int,
-        y: Int,
-        useGcj02: Bool,
-        style: FogRenderStyle,
-        opacity: UInt8
-    ) -> Data? {
-        guard let cg = renderTileCGImage(z: z, x: x, y: y, useGcj02: useGcj02, style: style, opacity: opacity) else {
+    func renderTilePNG(_ request: FogTileRenderRequest) -> Data? {
+        guard let cg = renderTileCGImage(request) else {
             return nil
         }
         return UIImage(cgImage: cg).pngData()
@@ -298,11 +277,11 @@ final class RegionRendererHandle: @unchecked Sendable {
 
     init(visitedRegions: [CloudVisitedRegion]) {
         if visitedRegions.isEmpty {
-            self.rawHandle = tv_region_state_new(nil, nil, 0)
+            rawHandle = tv_region_state_new(nil, nil, 0)
         } else {
             let rids = visitedRegions.map { UInt32(max(0, $0.rid)) }
             let heats = visitedRegions.map { Float($0.heat) }
-            self.rawHandle = rids.withUnsafeBufferPointer { rBuf in
+            rawHandle = rids.withUnsafeBufferPointer { rBuf in
                 heats.withUnsafeBufferPointer { hBuf in
                     tv_region_state_new(rBuf.baseAddress, hBuf.baseAddress, UInt32(visitedRegions.count))
                 }
@@ -318,48 +297,34 @@ final class RegionRendererHandle: @unchecked Sendable {
 
     /// Render an administrative region MVT tile directly to a premultiplied RGBA `CGImage` (`outSize` = 256 or 512).
     /// Pass empty `mvtData` for ocean/empty tiles to emit the uniform dark shroud.
-    func renderRegionTileCGImage(
-        mvtData: Data,
-        layerId: UInt32,
-        tileZ: Int,
-        tileX: Int,
-        tileY: Int,
-        mvtZ: Int,
-        mvtX: Int,
-        mvtY: Int,
-        useGcj02: Bool,
-        shroudAlpha: UInt8,
-        selectedRid: UInt32,
-        outSize: Int = 512
-    ) -> CGImage? {
-        guard let h = rawHandle, tileZ >= 0, tileX >= 0, tileY >= 0, mvtZ >= 0, mvtX >= 0, mvtY >= 0 else {
+    func renderRegionTileCGImage(_ request: RegionTileRenderRequest) -> CGImage? {
+        guard let h = rawHandle,
+              request.tileZ >= 0, request.tileX >= 0, request.tileY >= 0,
+              request.mvtZ >= 0, request.mvtX >= 0, request.mvtY >= 0 else {
             return nil
         }
-        let dim = max(64, min(512, outSize))
-        let resPtr: UnsafeMutablePointer<UInt8>?
-        if mvtData.isEmpty {
-            resPtr = tv_render_region_mvt_tile(
-                h, nil, 0, layerId,
-                UInt32(tileZ), UInt32(tileX), UInt32(tileY),
-                UInt32(mvtZ), UInt32(mvtX), UInt32(mvtY),
-                useGcj02 ? 1 : 0, UInt32(shroudAlpha), selectedRid, UInt32(dim)
+        let dim = max(64, min(512, request.outSize))
+        let resPtr: UnsafeMutablePointer<UInt8>? = if request.mvtData.isEmpty {
+            tv_render_region_mvt_tile(
+                h, nil, 0, request.layerId,
+                UInt32(request.tileZ), UInt32(request.tileX), UInt32(request.tileY),
+                UInt32(request.mvtZ), UInt32(request.mvtX), UInt32(request.mvtY),
+                request.useGcj02 ? 1 : 0, UInt32(request.shroudAlpha), request.selectedRid, UInt32(dim)
             )
         } else {
-            resPtr = mvtData.withUnsafeBytes { raw in
+            request.mvtData.withUnsafeBytes { raw in
                 let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
                 return tv_render_region_mvt_tile(
-                    h, ptr, UInt32(mvtData.count), layerId,
-                    UInt32(tileZ), UInt32(tileX), UInt32(tileY),
-                    UInt32(mvtZ), UInt32(mvtX), UInt32(mvtY),
-                    useGcj02 ? 1 : 0, UInt32(shroudAlpha), selectedRid, UInt32(dim)
+                    h, ptr, UInt32(request.mvtData.count), request.layerId,
+                    UInt32(request.tileZ), UInt32(request.tileX), UInt32(request.tileY),
+                    UInt32(request.mvtZ), UInt32(request.mvtX), UInt32(request.mvtY),
+                    request.useGcj02 ? 1 : 0, UInt32(request.shroudAlpha), request.selectedRid, UInt32(dim)
                 )
             }
         }
         guard let rgba = try? RustEtlBridge.consumeBytesResult(resPtr),
-              rgba.count == dim * dim * 4 else {
-            return nil
-        }
-        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+              rgba.count == dim * dim * 4,
+              let provider = CGDataProvider(data: rgba as CFData) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         return CGImage(
@@ -378,34 +343,8 @@ final class RegionRendererHandle: @unchecked Sendable {
     }
 
     /// Render an administrative region MVT tile to premultiplied RGBA PNG (`outSize` = 256 or 512).
-    func renderRegionTilePNG(
-        mvtData: Data,
-        layerId: UInt32,
-        tileZ: Int,
-        tileX: Int,
-        tileY: Int,
-        mvtZ: Int,
-        mvtX: Int,
-        mvtY: Int,
-        useGcj02: Bool,
-        shroudAlpha: UInt8,
-        selectedRid: UInt32,
-        outSize: Int = 512
-    ) -> Data? {
-        guard let cg = renderRegionTileCGImage(
-            mvtData: mvtData,
-            layerId: layerId,
-            tileZ: tileZ,
-            tileX: tileX,
-            tileY: tileY,
-            mvtZ: mvtZ,
-            mvtX: mvtX,
-            mvtY: mvtY,
-            useGcj02: useGcj02,
-            shroudAlpha: shroudAlpha,
-            selectedRid: selectedRid,
-            outSize: outSize
-        ) else {
+    func renderRegionTilePNG(_ request: RegionTileRenderRequest) -> Data? {
+        guard let cg = renderRegionTileCGImage(request) else {
             return nil
         }
         return UIImage(cgImage: cg).pngData()
@@ -445,7 +384,7 @@ enum RustEtlBridge {
         var lats = [Int32](repeating: 0, count: n)
         var lons = [Int32](repeating: 0, count: n)
         var alts = [Int32](repeating: 0, count: n)
-        for i in 0..<n {
+        for i in 0 ..< n {
             let p = points[i]
             ts[i] = Int32(bitPattern: p.timestamp)
             lats[i] = p.lat1e7
@@ -479,7 +418,7 @@ enum RustEtlBridge {
         let status = body.readUInt32LE(at: 0)
         if status != 0 {
             let msgLen = Int(body.readUInt32LE(at: 4))
-            let msgData = body.subdata(in: 8..<min(body.count, 8 + msgLen))
+            let msgData = body.subdata(in: 8 ..< min(body.count, 8 + msgLen))
             throw RustEtlError.rustError(String(data: msgData, encoding: .utf8) ?? "decodeGpz failed")
         }
         let n = Int(body.readUInt32LE(at: 4))
@@ -491,7 +430,7 @@ enum RustEtlBridge {
         let latOff = tOff + n * 4
         let lonOff = latOff + n * 4
         let altOff = lonOff + n * 4
-        for i in 0..<n {
+        for i in 0 ..< n {
             points.append(GpsPoint(
                 timestamp: body.readUInt32LE(at: tOff + i * 4),
                 lat1e7: body.readInt32LE(at: latOff + i * 4),
@@ -546,7 +485,7 @@ enum RustEtlBridge {
         var out: [RasterizedTileHeader] = []
         out.reserveCapacity(count)
         var off = 4
-        for _ in 0..<count {
+        for _ in 0 ..< count {
             let key = trackTilesBin.readUInt32LE(at: off)
             let pts = trackTilesBin.readUInt32LE(at: off + 4)
             let firstTs = trackTilesBin.readUInt32LE(at: off + 8)
@@ -590,7 +529,7 @@ enum RustEtlBridge {
         guard bin.count >= 4 + count * 8 else { return [] }
         var pairs: [(UInt32, UInt32)] = []
         pairs.reserveCapacity(count)
-        for i in 0..<count {
+        for i in 0 ..< count {
             let k = bin.readUInt32LE(at: 4 + i * 8)
             let rid = bin.readUInt32LE(at: 8 + i * 8)
             pairs.append((k, rid))
@@ -599,32 +538,25 @@ enum RustEtlBridge {
     }
 
     /// Run incremental administrative region classification & parent rollup in Rust.
-    static func classifyTrackRegions(
-        trackStartTime: Int,
-        trackEndTime: Int,
-        trackTilesBin: Data,
-        tileKeyToRid: [UInt32: UInt32],
-        metaFileData: Data,
-        existingVisited: [CloudVisitedRegion]
-    ) throws -> TrackRegionClassificationResult {
+    static func classifyTrackRegions(_ request: TrackRegionClassificationRequest) throws -> TrackRegionClassificationResult {
         // Embed the raw metaFile JSON object directly to avoid re-parsing 40k+ compact region rows in Swift.
-        let pairsJson = try JSONSerialization.data(withJSONObject: tileKeyToRid.map { [Int($0.key), Int($0.value)] })
-        let visitedJson = try JSONEncoder().encode(existingVisited)
+        let pairsJson = try JSONSerialization.data(withJSONObject: request.tileKeyToRid.map { [Int($0.key), Int($0.value)] })
+        let visitedJson = try JSONEncoder().encode(request.existingVisited)
 
         var req = Data()
-        req.append(Data("{\"trackStartTime\":\(trackStartTime),\"trackEndTime\":\(trackEndTime),\"tileKeyToRid\":".utf8))
+        req.append(Data("{\"trackStartTime\":\(request.trackStartTime),\"trackEndTime\":\(request.trackEndTime),\"tileKeyToRid\":".utf8))
         req.append(pairsJson)
         req.append(Data(",\"metaFile\":".utf8))
-        req.append(metaFileData)
+        req.append(request.metaFileData)
         req.append(Data(",\"existingVisited\":".utf8))
         req.append(visitedJson)
         req.append(Data("}".utf8))
 
         let outBytes = try req.withUnsafeBytes { reqRaw in
-            try trackTilesBin.withUnsafeBytes { tilesRaw in
+            try request.trackTilesBin.withUnsafeBytes { tilesRaw in
                 let reqPtr = reqRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
                 let tilesPtr = tilesRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                let res = tv_classify_track_regions_json(reqPtr, UInt32(req.count), tilesPtr, UInt32(trackTilesBin.count))
+                let res = tv_classify_track_regions_json(reqPtr, UInt32(req.count), tilesPtr, UInt32(request.trackTilesBin.count))
                 return try consumeBytesResult(res)
             }
         }
@@ -648,9 +580,9 @@ enum RustEtlBridge {
 
         var keys: [Int] = []
         let r = max(0, min(4, radiusTiles))
-        for dx in -r...r {
+        for dx in -r ... r {
             let tx = (cx + dx + (1 << 15)) & ((1 << 15) - 1)
-            for dy in -r...r {
+            for dy in -r ... r {
                 let ty = cy + dy
                 guard ty >= 0, ty < (1 << 15) else { continue }
                 keys.append((tx << 16) | ty)
@@ -658,4 +590,42 @@ enum RustEtlBridge {
         }
         return keys
     }
+}
+
+// MARK: - Render / classification requests
+
+/// Tile coordinates and style for one fog tile render.
+struct FogTileRenderRequest {
+    let z: Int
+    let x: Int
+    let y: Int
+    let useGcj02: Bool
+    let style: FogRenderStyle
+    let opacity: UInt8
+}
+
+/// Tile coordinates, MVT payload and styling for one administrative-region tile render.
+struct RegionTileRenderRequest {
+    let mvtData: Data
+    let layerId: UInt32
+    let tileZ: Int
+    let tileX: Int
+    let tileY: Int
+    let mvtZ: Int
+    let mvtX: Int
+    let mvtY: Int
+    let useGcj02: Bool
+    let shroudAlpha: UInt8
+    let selectedRid: UInt32
+    var outSize: Int = 512
+}
+
+/// Inputs of one incremental region classification pass.
+struct TrackRegionClassificationRequest {
+    let trackStartTime: Int
+    let trackEndTime: Int
+    let trackTilesBin: Data
+    let tileKeyToRid: [UInt32: UInt32]
+    let metaFileData: Data
+    let existingVisited: [CloudVisitedRegion]
 }

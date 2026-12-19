@@ -4,3 +4,9 @@
 # Apply:       swiftformat --config ios/.swiftformat ios/Traceveil ios/TraceveilTests
 
 --indent 4
+--swift-version 5.10
+
+# Keep SwiftFormat and SwiftLint in agreement: SwiftLint's `trailing_comma` and
+# `opening_brace` rules reject the trailing commas and wrapped braces that these
+# SwiftFormat rules would otherwise add.
+--disable trailingCommas,wrapMultilineStatementBraces

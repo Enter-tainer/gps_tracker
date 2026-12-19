@@ -58,16 +58,13 @@ jobs:
           swiftlint version
           swiftformat --version
 
-      # Advisory for now: both linters run against the existing sources and
-      # report in the job log, but do not fail the build yet. Once the first
-      # reports are triaged they can be made blocking (or gated with a
-      # SwiftLint baseline) without touching the rest of the workflow.
-      - name: SwiftLint (advisory)
-        continue-on-error: true
-        run: swiftlint lint --config ios/.swiftlint.yml ios/Traceveil ios/TraceveilTests
+      # Blocking: the sources are clean under both linters, so any new violation
+      # fails this job. SwiftLint runs with --strict so warnings (not just
+      # errors) are enforced too.
+      - name: SwiftLint
+        run: swiftlint lint --strict --config ios/.swiftlint.yml ios/Traceveil ios/TraceveilTests
 
-      - name: SwiftFormat check (advisory)
-        continue-on-error: true
+      - name: SwiftFormat check
         run: swiftformat --lint --config ios/.swiftformat ios/Traceveil ios/TraceveilTests
 
       - name: Build Gpsl0FFI.xcframework
