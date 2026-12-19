@@ -90,6 +90,8 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -421,7 +423,7 @@ private fun FixAndStreamCard(
 
     SectionCard(
         modifier = modifier.animateContentSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1486,7 +1488,7 @@ private fun Cn0BarsCard(
                 )
             },
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
         TraceSegmentedControl(
             options = GnssSatSort.entries.map { it.label },
             selectedIndex = safeSortIndex,
@@ -1497,7 +1499,7 @@ private fun Cn0BarsCard(
                 }
             },
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
         if (shown.isEmpty()) {
             SatelliteEmptyState(
                 connected = connected,
@@ -1505,7 +1507,9 @@ private fun Cn0BarsCard(
                 filtered = activeConstellation != null,
             )
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Dense single-line rows mirror the iOS satellite list: one row shows identity,
+            // signal band, C/N0 bar + value, elevation and lock state without three-line cards.
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 shown.forEach { sat ->
                     key(sat.key) {
                         SatelliteRow(sat = sat)
@@ -1513,7 +1517,7 @@ private fun Cn0BarsCard(
                 }
             }
             if (sorted.size > shown.size) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = "仅显示信号最强的 20 颗 · 共 ${sorted.size} 颗",
                     style = MaterialTheme.typography.bodySmall,
@@ -1537,140 +1541,121 @@ private fun SatelliteRow(sat: SatRecord) {
         targetValue = ((sat.cn0 ?: 0).coerceIn(0, 55) / 55f),
         label = "cn0_bar_${sat.key}",
     )
-    val rowColor = lerp(
+    val baseRowColor = lerp(
         cs.surfaceContainerHigh,
         constellationTint,
         if (extra.isDark) 0.10f else 0.055f,
-    ).copy(alpha = 0.62f)
-    val rowBorder = lerp(cs.outlineVariant, constellationTint, 0.28f).copy(alpha = 0.42f)
+    )
+    val rowColor = (if (sat.inUse) lerp(baseRowColor, extra.emerald, 0.10f) else baseRowColor)
+        .copy(alpha = if (extra.isDark) 0.62f else 0.72f)
+    val elevationText = formatElevation(sat.elevation)
+    val cn0Text = sat.cn0?.toString() ?: "--"
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(28.dp)
+            .clearAndSetSemantics {
+                contentDescription = buildString {
+                    append(satellitePrnLabel(sat))
+                    sat.signalLabel?.let { append("，").append(it) }
+                    append("，信噪比 ").append(cn0Text).append(" dB-Hz")
+                    append("，仰角 ").append(elevationText)
+                    append(if (sat.inUse) "，参与解算" else "，未参与解算")
+                }
+            },
+        shape = RoundedCornerShape(8.dp),
         color = rowColor,
-        border = BorderStroke(1.dp, rowBorder),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ConstellationGlyph(constellation = sat.constellation, size = 16.dp)
-                Spacer(Modifier.width(6.dp))
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ConstellationGlyph(constellation = sat.constellation, size = 12.dp)
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = satellitePrnLabel(sat),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                ),
+                color = cs.onSurface,
+                maxLines = 1,
+                modifier = Modifier.width(48.dp),
+            )
+            val signalLabel = sat.signalLabel
+            if (signalLabel != null) {
+                Spacer(Modifier.width(4.dp))
                 Text(
-                    text = satellitePrnLabel(sat),
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = cs.onSurface,
-                    maxLines = 1,
-                )
-                val signalLabel = sat.signalLabel
-                if (signalLabel != null) {
-                    Spacer(Modifier.width(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = cs.onSurface.copy(alpha = 0.06f),
-                        contentColor = neutral,
-                    ) {
-                        Text(
-                            text = signalLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                            ),
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                            maxLines = 1,
-                        )
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                if (sat.inUse) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = "参与解算",
-                        tint = extra.emerald,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(Modifier.width(3.dp))
-                    Text(
-                        text = "解算中",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = extra.emerald,
-                        maxLines = 1,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.RadioButtonUnchecked,
-                        contentDescription = "未参与解算",
-                        tint = neutral.copy(alpha = 0.55f),
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(7.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(10.dp)
-                        .clip(CircleShape)
-                        .background(cs.onSurface.copy(alpha = 0.07f)),
-                ) {
-                    if (ratio > 0.001f) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(ratio.coerceIn(0f, 1f))
-                                .clip(CircleShape)
-                                .background(strengthTint),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = sat.cn0?.toString() ?: "--",
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                    ),
-                    color = strengthTint,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(3.dp))
-                Text(
-                    text = "dB-Hz",
+                    text = signalLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 8.5.sp,
+                        lineHeight = 10.sp,
                     ),
                     color = neutral,
                     maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(cs.onSurface.copy(alpha = 0.06f))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
                 )
             }
-            Spacer(Modifier.height(5.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(6.dp)
+                    .clip(CircleShape)
+                    .background(cs.onSurface.copy(alpha = 0.07f)),
             ) {
-                Text(
-                    text = "仰角 ${formatElevation(sat.elevation)}",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                    ),
-                    color = neutral,
-                    maxLines = 1,
-                )
-                Text(
-                    text = "方位 ${formatAzimuth(sat.azimuth)}",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                    ),
-                    color = neutral,
-                    maxLines = 1,
-                )
+                if (ratio > 0.001f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(ratio.coerceIn(0f, 1f))
+                            .clip(CircleShape)
+                            .background(strengthTint),
+                    )
+                }
             }
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = cn0Text,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                ),
+                color = strengthTint,
+                maxLines = 1,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(24.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = elevationText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    lineHeight = 13.sp,
+                ),
+                color = neutral,
+                maxLines = 1,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(28.dp),
+            )
+            Spacer(Modifier.width(3.dp))
+            Icon(
+                imageVector = if (sat.inUse) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = if (sat.inUse) extra.emerald else neutral.copy(alpha = 0.45f),
+                modifier = Modifier.size(14.dp),
+            )
         }
     }
 }

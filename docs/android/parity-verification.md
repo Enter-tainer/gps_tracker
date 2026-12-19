@@ -1,6 +1,6 @@
 # Traceveil Android 对等实现与验收记录
 
-更新：2026-12-19 16:25（Asia/Shanghai）
+更新：2026-12-19 16:36（Asia/Shanghai）
 
 ## 1. 基线与范围
 
@@ -83,6 +83,13 @@
   - 分享/导出在 `cacheDir/shared/` 原子生成带安全标题的副本：GPX `<safeBase>.gpx`、原始文件 `<safeBase>_<unixSeconds>.<ext>`，处理非法字符/保留名/同名冲突/24 文件或 24h 清理，保留原文件字节；`ExportNamesTest` 8、`ExportStagingTest` 9。
   - Auto Backup/设备迁移规则（API≤30 backup_rules + API31+ data_extraction_rules）排除 `traceveil_cloud` 凭据 prefs、`CloudCache`、`epo` 缓存；保留本地离线轨迹与设置；`ExportBackupPolicyTest` 5 例校验常量与实际文件名一致。
 
+### 2.9 GNSS 卫星列表紧凑化（对齐 iOS 一屏信息密度）
+
+- 反馈：Android 卫星列表一行占三行高度（大圆角卡片：标题/利用率一行、粗进度条+dB-Hz 一行、仰角/方位一行），一屏只能看到 3–4 颗；iOS 是单行细条列表，一屏可看约 20 颗。
+- 修复：`GnssSignalScreen.kt` 的 `SatelliteRow` 重做为单行 28dp 紧凑数据条（圆角 8dp、行距 2dp、卡片内边距收缩为 14/12dp）：12dp 星座图标 + 等宽 PRN（固定 48dp 对齐）、信号频段小徽标、6dp 细 C/N0 强度条、带色数值（固定 24dp 右对齐）、仰角（固定 28dp 右对齐）、参与解算实心绿勾/未参与空心圆；移除重复的「解算中」文案与列表中的方位列（与 iOS 一致，方位仍在天空图/其他视图中），整行增加合并语义描述（PRN、频段、信噪比、仰角、是否参与解算）。
+- 保留：C/N0 / 星座 / 仰角三种排序、细分段控件、前 20 颗上限与计数提示、空态、NMEA 暂停/连接状态逻辑全部不变。
+- 验证：用临时 debug 预览页（仅模拟器验证，已删除、不随 APK 发布）填 20 颗合成卫星截图，浅/暗两主题 20 行全部在一屏内清晰可读、无截断/重叠；真实全量单测 351 通过后重建最终 arm64 包并安装真机（保持停止，不主动触发自动重连）。截图：`evidence/gnss-satellite-list-compact-light.png`、`evidence/gnss-satellite-list-compact-dark.png`。
+
 ## 3. 最新 master 追赶
 
 ### 3.1 `0e95339` 播放滑块/抽屉手势（已并入 Explore）
@@ -109,7 +116,7 @@
 | Android Lint | `.\gradlew.bat :app:lintDebug --console=plain` | **BUILD SUCCESSFUL**；**0 errors / 44 warnings**，主要是版本升级建议（UseKtx 18、GradleDependency 11、NewerVersionAvailable 6 等）与 `MiniMapTileLoader` 的 3 条 LogNotTimber，无阻断问题 |
 
 - 13 skipped 全部来自 `RustNativeIntegrationTest`：Android Gradle 单测 JVM 默认不提供桌面 host JNA 动态库；代理此前另用宿主 DLL/JUnitCore 跑过原生 EPO/云/ETL 集成用例（见各自 notes）。App 内 arm64/x86_64 `.so` 已实际在真机/模拟器运行（连接、GPSL0 下载解码、迷雾/行政区 ETL 等）。
-- 最终 APK（16:18 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,296,679 bytes**，SHA-256 `1B84E169C36329C5A5B069E131EE809B9EE8B34BC5BE56CE93C3A18A63C9C016`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37。
+- 最终 APK（16:35 卫星列表紧凑化后 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,296,679 bytes**，SHA-256 `8DC89CD21183F0C48FE2FFDDFF481B3045A4882FD835FE7C466F8B80C6C82A79`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37。
 - 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DevicePickerSheetTest` 8、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 3、`MiniMapMathTest` 13、`GcjDisplayModeTest` 4、`BleStateMachinesTest` 20、`RootLifecycleTest` 3、`AppContainerTest` 5、`FilesExportTest`（ExportNames 8 / ExportStaging 9 / ExportBackupPolicy 5）、云测试套件扩充，全部通过。
 
 ## 5. 真机与模拟器验收
