@@ -67,9 +67,9 @@ impl BrightnessMode {
 /// Hardware brightness level mapped to SSD1306/SSD1315 registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectiveBrightness {
-    /// Pre-sleep warning dim (`Contrast=0x01, VCOMH=0x00, PreCharge=0x12`).
+    /// Pre-sleep warning dim (`Contrast=0x06, VCOMH=0x00, PreCharge=0x22`).
     Dimmest,
-    /// Night / manual Dim (`Contrast=0x0A, VCOMH=0x00, PreCharge=0x22`).
+    /// Night / manual Dim (`Contrast=0x28, VCOMH=0x00, PreCharge=0x22`).
     Dim,
     /// Daytime / unknown time / manual Normal (`Contrast=0x8F, VCOMH=0x20, PreCharge=0x22`).
     Normal,
