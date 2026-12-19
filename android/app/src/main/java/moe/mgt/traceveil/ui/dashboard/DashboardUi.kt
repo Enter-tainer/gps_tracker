@@ -49,14 +49,18 @@ internal object HeroPalette {
 }
 
 /** GPS state colours on the hero. Mirrors Theme.swift `gpsStateColor` with hero contrast. */
-internal fun gpsStateHeroColor(state: GpsStateKind, extra: TraceExtraColors): Color = when (state) {
-    GpsStateKind.TRACKING_FIXED -> HeroPalette.Emerald
-    GpsStateKind.SEARCHING -> HeroPalette.Sky
-    GpsStateKind.AGNSS_PROCESSING -> HeroPalette.Indigo
-    GpsStateKind.ANALYZING_STILLNESS -> HeroPalette.Amber
-    GpsStateKind.IDLE_OFF -> extra.heroMuted
-    GpsStateKind.INITIALIZING -> HeroPalette.Amber
-}
+internal fun gpsStateHeroColor(
+    state: GpsStateKind,
+    extra: TraceExtraColors,
+): Color =
+    when (state) {
+        GpsStateKind.TRACKING_FIXED -> HeroPalette.Emerald
+        GpsStateKind.SEARCHING -> HeroPalette.Sky
+        GpsStateKind.AGNSS_PROCESSING -> HeroPalette.Indigo
+        GpsStateKind.ANALYZING_STILLNESS -> HeroPalette.Amber
+        GpsStateKind.IDLE_OFF -> extra.heroMuted
+        GpsStateKind.INITIALIZING -> HeroPalette.Amber
+    }
 
 // ---------------------------------------------------------------------------
 // Haptics: light / success / error mapped to Compose's HapticFeedbackType
@@ -123,12 +127,13 @@ internal fun FilledActionButton(
     val fg = if (accentLook) contentColor else cs.onSurfaceVariant.copy(alpha = 0.6f)
     CompositionLocalProvider(LocalContentColor provides fg) {
         Row(
-            modifier = modifier
-                .height(height)
-                .clip(shape)
-                .background(bg)
-                .clickable(enabled = enabled && !loading, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
-                .padding(horizontal = 12.dp),
+            modifier =
+                modifier
+                    .height(height)
+                    .clip(shape)
+                    .background(bg)
+                    .clickable(enabled = enabled && !loading, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+                    .padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -180,13 +185,14 @@ internal fun TintedOutlineButton(
     val borderColor = if (accentLook) tint.copy(alpha = borderAlpha) else cs.outlineVariant.copy(alpha = 0.4f)
     CompositionLocalProvider(LocalContentColor provides fg) {
         Row(
-            modifier = modifier
-                .height(height)
-                .clip(shape)
-                .background(bg)
-                .border(1.dp, borderColor, shape)
-                .clickable(enabled = enabled && !loading, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
-                .padding(horizontal = horizontalPadding),
+            modifier =
+                modifier
+                    .height(height)
+                    .clip(shape)
+                    .background(bg)
+                    .border(1.dp, borderColor, shape)
+                    .clickable(enabled = enabled && !loading, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+                    .padding(horizontal = horizontalPadding),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -229,13 +235,14 @@ internal fun SquareIconButton(
     val cs = MaterialTheme.colorScheme
     val fg = if (enabled) tint else cs.onSurfaceVariant.copy(alpha = 0.4f)
     Box(
-        modifier = modifier
-            .size(size)
-            .clip(shape)
-            .background(if (enabled) background else cs.onSurface.copy(alpha = 0.025f))
-            .border(1.dp, if (enabled) borderColor else cs.outlineVariant.copy(alpha = 0.28f), shape)
-            .clickable(enabled = enabled && !loading, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
-            .semantics { this.contentDescription = contentDescription },
+        modifier =
+            modifier
+                .size(size)
+                .clip(shape)
+                .background(if (enabled) background else cs.onSurface.copy(alpha = 0.025f))
+                .border(1.dp, if (enabled) borderColor else cs.outlineVariant.copy(alpha = 0.28f), shape)
+                .clickable(enabled = enabled && !loading, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+                .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
         if (loading) {

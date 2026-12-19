@@ -1,22 +1,30 @@
 package moe.mgt.traceveil.core.epo
 
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import moe.mgt.traceveil.core.location.PhoneLocationFix
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * CASIC A-GNSS 错误。文案与 iOS `CasicAgnssError.errorDescription` 逐字一致。
  */
-sealed class CasicAgnssError(message: String) : Exception(message) {
-    class HttpError(val statusCode: Int) : CasicAgnssError("CASIC 星历服务器返回 HTTP $statusCode")
+sealed class CasicAgnssError(
+    message: String,
+) : Exception(message) {
+    class HttpError(
+        val statusCode: Int,
+    ) : CasicAgnssError("CASIC 星历服务器返回 HTTP $statusCode")
+
     data object EmptyPayload : CasicAgnssError("未获取到 CASIC 星历数据")
+
     data object NoValidPackets : CasicAgnssError("星历数据包校验失败，未解析到有效 CASIC 报文")
 
     /** Android 新增：OkHttp 传输层失败（iOS 对应 URLSession 的 URLError）。 */
-    class NetworkError(val detail: String) : CasicAgnssError("CASIC 星历下载失败: $detail")
+    class NetworkError(
+        val detail: String,
+    ) : CasicAgnssError("CASIC 星历下载失败: $detail")
 }
 
 /**
@@ -42,8 +50,12 @@ object CasicAgnssCodec {
      * `(messageId << 24) + (classId << 16) + length + Σ readU32LE(payload[4i..])`，
      * payload 末尾不足 4 字节的余数被忽略。
      */
-    fun calculateChecksum(classId: Int, messageId: Int, length: Int, payload: ByteArray): UInt =
-        calculateChecksum(classId, messageId, length, payload, 0, payload.size)
+    fun calculateChecksum(
+        classId: Int,
+        messageId: Int,
+        length: Int,
+        payload: ByteArray,
+    ): UInt = calculateChecksum(classId, messageId, length, payload, 0, payload.size)
 
     private fun calculateChecksum(
         classId: Int,
@@ -65,7 +77,11 @@ object CasicAgnssCodec {
     }
 
     /** 组装一个 CASIC 二进制帧：`BA CE | len u16 LE | classId | messageId | payload | checksum u32 LE`。 */
-    fun buildPacket(classId: Int, messageId: Int, payload: ByteArray): ByteArray {
+    fun buildPacket(
+        classId: Int,
+        messageId: Int,
+        payload: ByteArray,
+    ): ByteArray {
         val len = payload.size and 0xFFFF
         val checksum = calculateChecksum(classId, messageId, len, payload)
         val out = ByteArray(10 + payload.size)
@@ -118,16 +134,26 @@ object CasicAgnssCodec {
 
         val payload = ByteArray(56)
         var o = 0
-        EpoCodec.writeU64LE(payload, o, lat.toRawBits()); o += 8
-        EpoCodec.writeU64LE(payload, o, lon.toRawBits()); o += 8
-        EpoCodec.writeU64LE(payload, o, alt.toRawBits()); o += 8
-        EpoCodec.writeU64LE(payload, o, timeOfWeek.toRawBits()); o += 8
-        EpoCodec.writeU32LE(payload, o, freqBias.toRawBits()); o += 4
-        EpoCodec.writeU32LE(payload, o, posAcc.toRawBits()); o += 4
-        EpoCodec.writeU32LE(payload, o, timeAcc.toRawBits()); o += 4
-        EpoCodec.writeU32LE(payload, o, freqAcc.toRawBits()); o += 4
-        EpoCodec.writeU32LE(payload, o, reserved); o += 4
-        EpoCodec.writeU16LE(payload, o, gpsWeek); o += 2
+        EpoCodec.writeU64LE(payload, o, lat.toRawBits())
+        o += 8
+        EpoCodec.writeU64LE(payload, o, lon.toRawBits())
+        o += 8
+        EpoCodec.writeU64LE(payload, o, alt.toRawBits())
+        o += 8
+        EpoCodec.writeU64LE(payload, o, timeOfWeek.toRawBits())
+        o += 8
+        EpoCodec.writeU32LE(payload, o, freqBias.toRawBits())
+        o += 4
+        EpoCodec.writeU32LE(payload, o, posAcc.toRawBits())
+        o += 4
+        EpoCodec.writeU32LE(payload, o, timeAcc.toRawBits())
+        o += 4
+        EpoCodec.writeU32LE(payload, o, freqAcc.toRawBits())
+        o += 4
+        EpoCodec.writeU32LE(payload, o, reserved)
+        o += 4
+        EpoCodec.writeU16LE(payload, o, gpsWeek)
+        o += 2
         payload[o++] = timerSource.toByte()
         payload[o] = flags.toByte()
 
@@ -180,36 +206,40 @@ object CasicAgnssCodec {
         endpointUrl: String = ENDPOINT_URL,
         httpClient: OkHttpClient = defaultClient,
     ): List<ByteArray> {
-        val request = Request.Builder()
-            .url(endpointUrl)
-            .header("Cache-Control", "no-cache")
-            .header("User-Agent", USER_AGENT)
-            .build()
+        val request =
+            Request
+                .Builder()
+                .url(endpointUrl)
+                .header("Cache-Control", "no-cache")
+                .header("User-Agent", USER_AGENT)
+                .build()
         val client = httpClient.newBuilder().callTimeout(20, TimeUnit.SECONDS).build()
 
-        val rawData: ByteArray = try {
-            awaitHttpResponse(client, request).use { resp ->
-                if (resp.code !in 200..299) throw CasicAgnssError.HttpError(resp.code)
-                resp.body?.bytes() ?: ByteArray(0)
+        val rawData: ByteArray =
+            try {
+                awaitHttpResponse(client, request).use { resp ->
+                    if (resp.code !in 200..299) throw CasicAgnssError.HttpError(resp.code)
+                    resp.body?.bytes() ?: ByteArray(0)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CasicAgnssError) {
+                throw e
+            } catch (e: IOException) {
+                throw CasicAgnssError.NetworkError(e.message ?: e.javaClass.simpleName)
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: CasicAgnssError) {
-            throw e
-        } catch (e: IOException) {
-            throw CasicAgnssError.NetworkError(e.message ?: e.javaClass.simpleName)
-        }
         if (rawData.isEmpty()) throw CasicAgnssError.EmptyPayload
 
         val parsed = parsePackets(rawData)
         if (parsed.isEmpty()) throw CasicAgnssError.NoValidPackets
 
-        val aidIni = createAidIniPacket(
-            latitude = location?.latitude,
-            longitude = location?.longitude,
-            altitude = location?.altitude,
-            nowEpochSec = nowEpochSec,
-        )
+        val aidIni =
+            createAidIniPacket(
+                latitude = location?.latitude,
+                longitude = location?.longitude,
+                altitude = location?.altitude,
+                nowEpochSec = nowEpochSec,
+            )
         val all = ArrayList<ByteArray>(1 + minOf(parsed.size, MAX_PACKETS - 1))
         all.add(aidIni)
         all.addAll(parsed.take(MAX_PACKETS - 1))

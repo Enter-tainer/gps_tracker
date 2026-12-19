@@ -28,9 +28,12 @@ fun ByteArray.readU64LE(offset: Int): Long {
 }
 
 fun ByteArray.readF32LE(offset: Int): Float = Float.fromBits(readU32IntLE(offset))
+
 fun ByteArray.readF64LE(offset: Int): Double = Double.fromBits(readU64LE(offset))
 
-class LeWriter(initialCapacity: Int = 32) {
+class LeWriter(
+    initialCapacity: Int = 32,
+) {
     private var buf = ByteArray(initialCapacity)
     var size: Int = 0
         private set
@@ -42,8 +45,19 @@ class LeWriter(initialCapacity: Int = 32) {
         buf = buf.copyOf(n)
     }
 
-    fun u8(v: Int): LeWriter { ensure(1); buf[size++] = (v and 0xFF).toByte(); return this }
-    fun u16(v: Int): LeWriter { ensure(2); buf[size++] = (v and 0xFF).toByte(); buf[size++] = ((v ushr 8) and 0xFF).toByte(); return this }
+    fun u8(v: Int): LeWriter {
+        ensure(1)
+        buf[size++] = (v and 0xFF).toByte()
+        return this
+    }
+
+    fun u16(v: Int): LeWriter {
+        ensure(2)
+        buf[size++] = (v and 0xFF).toByte()
+        buf[size++] = ((v ushr 8) and 0xFF).toByte()
+        return this
+    }
+
     fun u32(v: Long): LeWriter {
         ensure(4)
         buf[size++] = (v and 0xFF).toByte()
@@ -52,13 +66,30 @@ class LeWriter(initialCapacity: Int = 32) {
         buf[size++] = ((v ushr 24) and 0xFF).toByte()
         return this
     }
+
     fun u32(v: Int): LeWriter = u32(v.toLong() and 0xFFFF_FFFFL)
+
     fun i32(v: Int): LeWriter = u32(v)
-    fun u64(v: Long): LeWriter { u32(v and 0xFFFF_FFFFL); u32((v ushr 32) and 0xFFFF_FFFFL); return this }
+
+    fun u64(v: Long): LeWriter {
+        u32(v and 0xFFFF_FFFFL)
+        u32((v ushr 32) and 0xFFFF_FFFFL)
+        return this
+    }
+
     fun f32(v: Float): LeWriter = u32(v.toRawBits())
+
     fun f64(v: Double): LeWriter = u64(v.toRawBits())
-    fun bytes(v: ByteArray): LeWriter { ensure(v.size); v.copyInto(buf, size); size += v.size; return this }
+
+    fun bytes(v: ByteArray): LeWriter {
+        ensure(v.size)
+        v.copyInto(buf, size)
+        size += v.size
+        return this
+    }
+
     fun ascii(v: String): LeWriter = bytes(v.toByteArray(StandardCharsets.UTF_8))
+
     fun toByteArray(): ByteArray = buf.copyOf(size)
 }
 

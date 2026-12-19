@@ -30,12 +30,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowBack
@@ -57,8 +57,8 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Route
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Straighten
 import androidx.compose.material.icons.rounded.Terrain
@@ -102,12 +102,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -116,7 +117,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -152,21 +152,37 @@ import kotlin.math.roundToInt
 private enum class ExploreDrawerDetent { MINI, MEDIUM, EXPANDED }
 
 /** Saves the active camera request (including its token) across tab switches/configuration changes. */
-private val MapCameraRequestSaver: Saver<MapCameraRequest?, String> = Saver(
-    save = { req ->
-        when (req) {
-            null -> ""
-            is MapCameraRequest.Centered ->
-                listOf<Any>("C", req.lat, req.lon, req.zoom, req.token).joinToString("|")
-            is MapCameraRequest.Fitting ->
-                listOf<Any>(
-                    "F", req.minLat, req.maxLat, req.minLon, req.maxLon, req.padding,
-                    req.insetLeftDp, req.insetTopDp, req.insetRightDp, req.insetBottomDp, req.token,
-                ).joinToString("|")
-        }
-    },
-    restore = { raw -> decodeCameraRequest(raw) },
-)
+private val MapCameraRequestSaver: Saver<MapCameraRequest?, String> =
+    Saver(
+        save = { req ->
+            when (req) {
+                null -> {
+                    ""
+                }
+
+                is MapCameraRequest.Centered -> {
+                    listOf<Any>("C", req.lat, req.lon, req.zoom, req.token).joinToString("|")
+                }
+
+                is MapCameraRequest.Fitting -> {
+                    listOf<Any>(
+                        "F",
+                        req.minLat,
+                        req.maxLat,
+                        req.minLon,
+                        req.maxLon,
+                        req.padding,
+                        req.insetLeftDp,
+                        req.insetTopDp,
+                        req.insetRightDp,
+                        req.insetBottomDp,
+                        req.token,
+                    ).joinToString("|")
+                }
+            }
+        },
+        restore = { raw -> decodeCameraRequest(raw) },
+    )
 
 private fun decodeCameraRequest(raw: String): MapCameraRequest? {
     if (raw.isEmpty()) return null
@@ -179,6 +195,7 @@ private fun decodeCameraRequest(raw: String): MapCameraRequest? {
             val zoom = p[3].toDoubleOrNull() ?: return null
             MapCameraRequest.Centered(lat, lon, zoom, p[4])
         }
+
         "F" -> {
             if (p.size != 11) return null
             val minLat = p[1].toDoubleOrNull() ?: return null
@@ -192,45 +209,53 @@ private fun decodeCameraRequest(raw: String): MapCameraRequest? {
             val bottom = p[9].toIntOrNull() ?: return null
             MapCameraRequest.Fitting(minLat, maxLat, minLon, maxLon, padding, left, top, right, bottom, p[10])
         }
-        else -> null
+
+        else -> {
+            null
+        }
     }
 }
 
 /** Saves the raw WGS-84 spatial-query pin (lat, lon); null/empty means no pin. */
-private val PreviewPinSaver: Saver<PreviewCoord?, String> = Saver(
-    save = { p -> if (p == null) "" else "${p.lat}|${p.lon}" },
-    restore = { raw ->
-        if (raw.isEmpty()) null else {
-            val p = raw.split('|')
-            val lat = p.getOrNull(0)?.toDoubleOrNull()
-            val lon = p.getOrNull(1)?.toDoubleOrNull()
-            if (p.size == 2 && lat != null && lon != null) PreviewCoord(lat, lon) else null
-        }
-    },
-)
+private val PreviewPinSaver: Saver<PreviewCoord?, String> =
+    Saver(
+        save = { p -> if (p == null) "" else "${p.lat}|${p.lon}" },
+        restore = { raw ->
+            if (raw.isEmpty()) {
+                null
+            } else {
+                val p = raw.split('|')
+                val lat = p.getOrNull(0)?.toDoubleOrNull()
+                val lon = p.getOrNull(1)?.toDoubleOrNull()
+                if (p.size == 2 && lat != null && lon != null) PreviewCoord(lat, lon) else null
+            }
+        },
+    )
 
 /** Saves completed spatial-query matches so the restored pin banner keeps its result list. */
-private val SpatialMatchesSaver = listSaver<List<SpatialQueryMatch>, String>(
-    save = { list ->
-        list.map { "${it.trackId}\u001F${it.matchedPoints}\u001F${it.firstTs}\u001F${it.lastTs}" }
-    },
-    restore = { saved ->
-        saved.mapNotNull { row ->
-            val p = row.split('\u001F')
-            if (p.size != 4) return@mapNotNull null
-            val matched = p[1].toLongOrNull() ?: return@mapNotNull null
-            val first = p[2].toLongOrNull() ?: return@mapNotNull null
-            val last = p[3].toLongOrNull() ?: return@mapNotNull null
-            SpatialQueryMatch(p[0], matched, first, last)
-        }
-    },
-)
+private val SpatialMatchesSaver =
+    listSaver<List<SpatialQueryMatch>, String>(
+        save = { list ->
+            list.map { "${it.trackId}\u001F${it.matchedPoints}\u001F${it.firstTs}\u001F${it.lastTs}" }
+        },
+        restore = { saved ->
+            saved.mapNotNull { row ->
+                val p = row.split('\u001F')
+                if (p.size != 4) return@mapNotNull null
+                val matched = p[1].toLongOrNull() ?: return@mapNotNull null
+                val first = p[2].toLongOrNull() ?: return@mapNotNull null
+                val last = p[3].toLongOrNull() ?: return@mapNotNull null
+                SpatialQueryMatch(p[0], matched, first, last)
+            }
+        },
+    )
 
 /** Saves region drill-down as an ordered list of rids; region objects are re-resolved from cloud state. */
-private val RegionRidStackSaver = listSaver<List<Int>, Int>(
-    save = { it },
-    restore = { it },
-)
+private val RegionRidStackSaver =
+    listSaver<List<Int>, Int>(
+        save = { it },
+        restore = { it },
+    )
 
 data class ActiveExploreTrack(
     val id: String,
@@ -247,17 +272,29 @@ data class ActiveExploreTrack(
     val cloudTrack: CloudTrackMetadata? = null,
 ) {
     companion object {
-        fun fromCloud(tr: CloudTrackMetadata) = ActiveExploreTrack(
-            id = tr.id, title = tr.title, date = tr.date, distanceM = tr.distanceM, elevGainM = tr.elevGainM,
-            minLat = tr.minLat, maxLat = tr.maxLat, minLon = tr.minLon, maxLon = tr.maxLon,
-            isLocalOffline = false, cloudTrack = tr,
-        )
+        fun fromCloud(tr: CloudTrackMetadata) =
+            ActiveExploreTrack(
+                id = tr.id,
+                title = tr.title,
+                date = tr.date,
+                distanceM = tr.distanceM,
+                elevGainM = tr.elevGainM,
+                minLat = tr.minLat,
+                maxLat = tr.maxLat,
+                minLon = tr.minLon,
+                maxLon = tr.maxLon,
+                isLocalOffline = false,
+                cloudTrack = tr,
+            )
 
         fun fromLocal(rec: StoredTrackRecord): ActiveExploreTrack {
             val coords = rec.previewCoords
-            val date = if (rec.stats.startTimestamp != null && rec.stats.startTimestamp!! > 0) {
-                Formatters.dateOnly(rec.stats.startTimestamp!! * 1000L)
-            } else Formatters.dateOnly(rec.downloadedAt)
+            val date =
+                if (rec.stats.startTimestamp != null && rec.stats.startTimestamp!! > 0) {
+                    Formatters.dateOnly(rec.stats.startTimestamp!! * 1000L)
+                } else {
+                    Formatters.dateOnly(rec.downloadedAt)
+                }
             return ActiveExploreTrack(
                 id = "local-${rec.id}",
                 title = rec.displayTitle,
@@ -288,7 +325,8 @@ fun ExploreScreen(
     val blePhase by container.ble.phase.collectAsStateWithLifecycle()
     val sysInfo by container.ble.sysInfo.collectAsStateWithLifecycle()
     val liveTrail by container.ble.liveTrailSegments.collectAsStateWithLifecycle()
-    val skyState by container.ble.skyModel.state.collectAsStateWithLifecycle()
+    val skyState by container.ble.skyModel.state
+        .collectAsStateWithLifecycle()
     val authState by container.cloudAuth.state.collectAsStateWithLifecycle()
     val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
     val fogStyle by container.settings.fogStyle.collectAsStateWithLifecycle()
@@ -321,9 +359,10 @@ fun ExploreScreen(
     var regionParentRids by rememberSaveable(stateSaver = RegionRidStackSaver) {
         mutableStateOf<List<Int>>(emptyList())
     }
-    val regionParentStack: List<CloudVisitedRegion> = remember(regionParentRids, cloudState.visitedRegions) {
-        regionParentRids.mapNotNull { rid -> cloudState.visitedRegions.firstOrNull { it.rid == rid } }
-    }
+    val regionParentStack: List<CloudVisitedRegion> =
+        remember(regionParentRids, cloudState.visitedRegions) {
+            regionParentRids.mapNotNull { rid -> cloudState.visitedRegions.firstOrNull { it.rid == rid } }
+        }
     var selectedRegionRid by rememberSaveable { mutableIntStateOf(0) }
 
     var spatialQueryPin by rememberSaveable(stateSaver = PreviewPinSaver) { mutableStateOf<PreviewCoord?>(null) }
@@ -344,22 +383,46 @@ fun ExploreScreen(
     var didInitialAutoFit by rememberSaveable { mutableStateOf(false) }
     val hasCloudStats = authState.isSignedIn || cloudState.tracks.isNotEmpty()
 
-    fun fitWgsBounds(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double, padding: Int = 120) {
+    fun fitWgsBounds(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        padding: Int = 120,
+    ) {
         // The map fills the whole Explore canvas, but the HUD covers the top strip and the
         // three-detent drawer covers the bottom. Fit inside the visible map window so markers
         // and track vertices never land under the status bar, HUD or bottom sheet.
-        val bottomInsetDp = when (detent) {
-            ExploreDrawerDetent.MINI -> if (selectedTrack != null) {
-                if (hasCloudStats) 184 else 132
-            } else 94
-            ExploreDrawerDetent.MEDIUM -> 360
-            ExploreDrawerDetent.EXPANDED -> 560
-        }
-        cameraRequest = MapCameraRequest.Fitting(
-            minLat = min(minLat, maxLat), maxLat = max(minLat, maxLat),
-            minLon = min(minLon, maxLon), maxLon = max(minLon, maxLon), padding = padding,
-            insetLeftDp = 22, insetTopDp = 154, insetRightDp = 84, insetBottomDp = bottomInsetDp,
-        )
+        val bottomInsetDp =
+            when (detent) {
+                ExploreDrawerDetent.MINI -> {
+                    if (selectedTrack != null) {
+                        if (hasCloudStats) 184 else 132
+                    } else {
+                        94
+                    }
+                }
+
+                ExploreDrawerDetent.MEDIUM -> {
+                    360
+                }
+
+                ExploreDrawerDetent.EXPANDED -> {
+                    560
+                }
+            }
+        cameraRequest =
+            MapCameraRequest.Fitting(
+                minLat = min(minLat, maxLat),
+                maxLat = max(minLat, maxLat),
+                minLon = min(minLon, maxLon),
+                maxLon = max(minLon, maxLon),
+                padding = padding,
+                insetLeftDp = 22,
+                insetTopDp = 154,
+                insetRightDp = 84,
+                insetBottomDp = bottomInsetDp,
+            )
     }
 
     fun stopPlayback() {
@@ -409,8 +472,10 @@ fun ExploreScreen(
                 selectedTrackPoints = pts
                 playbackIndex = 0
                 if (pts.isNotEmpty()) {
-                    val minLat = pts.minOf { it.latitude }; val maxLat = pts.maxOf { it.latitude }
-                    val minLon = pts.minOf { it.longitude }; val maxLon = pts.maxOf { it.longitude }
+                    val minLat = pts.minOf { it.latitude }
+                    val maxLat = pts.maxOf { it.latitude }
+                    val minLon = pts.minOf { it.longitude }
+                    val maxLon = pts.maxOf { it.longitude }
                     fitWgsBounds(minLat, maxLat, minLon, maxLon, 140)
                 }
                 isLoadingTrackPoints = false
@@ -427,10 +492,15 @@ fun ExploreScreen(
 
     fun fitAllTracks() {
         if (cloudState.tracks.isEmpty()) return
-        var minLat = 90.0; var maxLat = -90.0; var minLon = 180.0; var maxLon = -180.0
+        var minLat = 90.0
+        var maxLat = -90.0
+        var minLon = 180.0
+        var maxLon = -180.0
         for (tr in cloudState.tracks) {
-            minLat = min(minLat, tr.minLat); maxLat = max(maxLat, tr.maxLat)
-            minLon = min(minLon, tr.minLon); maxLon = max(maxLon, tr.maxLon)
+            minLat = min(minLat, tr.minLat)
+            maxLat = max(maxLat, tr.maxLat)
+            minLon = min(minLon, tr.minLon)
+            maxLon = max(maxLon, tr.maxLon)
         }
         if (minLat <= maxLat && minLon <= maxLon) fitWgsBounds(minLat, maxLat, minLon, maxLon, 110)
     }
@@ -441,7 +511,10 @@ fun ExploreScreen(
         spatialQueryJob = null
     }
 
-    fun runSpatialQuery(wgsLat: Double, wgsLon: Double) {
+    fun runSpatialQuery(
+        wgsLat: Double,
+        wgsLon: Double,
+    ) {
         cancelSpatialQuery()
         val generation = spatialQueryGeneration
         spatialQueryPin = PreviewCoord(wgsLat, wgsLon)
@@ -455,27 +528,28 @@ fun ExploreScreen(
         }
         spatialQueryCompleted = false
         isQueryingSpatial = true
-        spatialQueryJob = scope.launch {
-            try {
-                val result = container.cloudSync.querySpatial(wgsLat, wgsLon, 1)
-                if (generation != spatialQueryGeneration) return@launch
-                spatialQueryMatches = result
-                spatialQueryError = null
-                spatialQueryCompleted = true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (generation != spatialQueryGeneration) return@launch
-                spatialQueryMatches = emptyList()
-                spatialQueryError = e.message?.takeIf { it.isNotBlank() } ?: "空间查询失败，请稍后重试"
-                spatialQueryCompleted = true
-            } finally {
-                if (generation == spatialQueryGeneration) {
-                    isQueryingSpatial = false
-                    spatialQueryJob = null
+        spatialQueryJob =
+            scope.launch {
+                try {
+                    val result = container.cloudSync.querySpatial(wgsLat, wgsLon, 1)
+                    if (generation != spatialQueryGeneration) return@launch
+                    spatialQueryMatches = result
+                    spatialQueryError = null
+                    spatialQueryCompleted = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (generation != spatialQueryGeneration) return@launch
+                    spatialQueryMatches = emptyList()
+                    spatialQueryError = e.message?.takeIf { it.isNotBlank() } ?: "空间查询失败，请稍后重试"
+                    spatialQueryCompleted = true
+                } finally {
+                    if (generation == spatialQueryGeneration) {
+                        isQueryingSpatial = false
+                        spatialQueryJob = null
+                    }
                 }
             }
-        }
     }
 
     // If Explore is re-entered while a spatial query was in flight, its saved pin has
@@ -554,7 +628,10 @@ fun ExploreScreen(
             delay(50)
             if (isScrubbingPlayback) continue
             val pts = selectedTrackPoints ?: break
-            if (pts.size < 2) { isPlaying = false; break }
+            if (pts.size < 2) {
+                isPlaying = false
+                break
+            }
             val next = playbackIndex + max(1, playbackSpeed)
             if (next >= pts.size - 1) {
                 playbackIndex = pts.size - 1
@@ -565,135 +642,208 @@ fun ExploreScreen(
         }
     }
 
-    val liveCoord: PreviewCoord? = sysInfo?.takeIf { it.locationValid && it.latitude != 0.0 && it.longitude != 0.0 }
-        ?.let { PreviewCoord(it.latitude, it.longitude) } ?: container.ble.lastLiveTrailCoord
-    val requestedOverlayStrategy: MapOverlayStrategy = when (mode) {
-        ExploreMode.FOG -> if (fogLod == FogLodPreference.HYBRID) MapOverlayStrategy.HYBRID else MapOverlayStrategy.FINE_ONLY
-        ExploreMode.REGIONS -> MapOverlayStrategy.REGIONS_ONLY
-        ExploreMode.TRACKS -> MapOverlayStrategy.NONE
-    }
+    val liveCoord: PreviewCoord? =
+        sysInfo
+            ?.takeIf { it.locationValid && it.latitude != 0.0 && it.longitude != 0.0 }
+            ?.let { PreviewCoord(it.latitude, it.longitude) } ?: container.ble.lastLiveTrailCoord
+    val requestedOverlayStrategy: MapOverlayStrategy =
+        when (mode) {
+            ExploreMode.FOG -> if (fogLod == FogLodPreference.HYBRID) MapOverlayStrategy.HYBRID else MapOverlayStrategy.FINE_ONLY
+            ExploreMode.REGIONS -> MapOverlayStrategy.REGIONS_ONLY
+            ExploreMode.TRACKS -> MapOverlayStrategy.NONE
+        }
     // Fog / visited-region shading belongs to the signed-in or cached cloud world. With no cloud
     // data at all (fresh install, logged out) the OpenFreeMap basemap stays crisp and readable;
     // an empty Rust region state would otherwise dim the whole map and draw stray heat outlines.
-    val hasCloudOverlayContext = authState.isSignedIn ||
-        cloudState.tracks.isNotEmpty() ||
-        cloudState.visitedRegions.isNotEmpty() ||
-        cloudState.stats != null ||
-        cloudState.fogRevision > 0L ||
-        cloudState.regionRevision > 0L ||
-        (runCatching { container.cloudSync.fogStats.tileCount }.getOrNull() ?: 0L) > 0L
+    val hasCloudOverlayContext =
+        authState.isSignedIn ||
+            cloudState.tracks.isNotEmpty() ||
+            cloudState.visitedRegions.isNotEmpty() ||
+            cloudState.stats != null ||
+            cloudState.fogRevision > 0L ||
+            cloudState.regionRevision > 0L ||
+            (runCatching { container.cloudSync.fogStats.tileCount }.getOrNull() ?: 0L) > 0L
     val activeOverlayStrategy: MapOverlayStrategy =
         if (hasCloudOverlayContext) requestedOverlayStrategy else MapOverlayStrategy.NONE
-    val activeLodBadgeText: String? = when (activeOverlayStrategy) {
-        MapOverlayStrategy.NONE -> null
-        MapOverlayStrategy.FINE_ONLY -> "精细街道迷雾"
-        MapOverlayStrategy.HYBRID -> when {
-            currentZoom >= 10.5f -> "精细街道迷雾"
-            currentZoom < 3.5f -> "国家足迹"
-            currentZoom < 5.5f -> "省级足迹"
-            currentZoom < 7.5f -> "城市足迹"
-            else -> "区县足迹"
+    val activeLodBadgeText: String? =
+        when (activeOverlayStrategy) {
+            MapOverlayStrategy.NONE -> {
+                null
+            }
+
+            MapOverlayStrategy.FINE_ONLY -> {
+                "精细街道迷雾"
+            }
+
+            MapOverlayStrategy.HYBRID -> {
+                when {
+                    currentZoom >= 10.5f -> "精细街道迷雾"
+                    currentZoom < 3.5f -> "国家足迹"
+                    currentZoom < 5.5f -> "省级足迹"
+                    currentZoom < 7.5f -> "城市足迹"
+                    else -> "区县足迹"
+                }
+            }
+
+            MapOverlayStrategy.REGIONS_ONLY -> {
+                when {
+                    currentZoom < 3.5f -> "国家足迹"
+                    currentZoom < 5.5f -> "省级足迹"
+                    currentZoom < 7.5f -> "城市足迹"
+                    else -> "区县足迹"
+                }
+            }
         }
-        MapOverlayStrategy.REGIONS_ONLY -> when {
-            currentZoom < 3.5f -> "国家足迹"
-            currentZoom < 5.5f -> "省级足迹"
-            currentZoom < 7.5f -> "城市足迹"
-            else -> "区县足迹"
-        }
-    }
 
     // Geometry snapshots (computed only when relevant inputs change).
-    val overviewSegments: List<List<PreviewCoord>> = remember(cloudState.tracks, mode) {
-        if (mode != ExploreMode.TRACKS) emptyList() else cloudState.tracks.flatMap { tr ->
-            tr.overviewCoords.mapNotNull { seg ->
-                if (seg.size < 2) null else seg.mapNotNull { c -> if (c.size >= 2) PreviewCoord(c[1], c[0]) else null }
-            }
-        }
-    }
-    val selectedSegments: List<List<PreviewCoord>> = remember(selectedTrack?.id, selectedTrackPoints, isLoadingTrackPoints) {
-        val pts = selectedTrackPoints
-        if (pts != null && pts.size >= 2) {
-            // Web parity: every fix, breaking only on a real >2 km haversine discontinuity.
-            buildTrackSegments(pts)
-        } else {
-            val fallback = selectedTrack
-            when {
-                fallback == null -> emptyList()
-                fallback.cloudTrack != null -> fallback.cloudTrack.overviewCoords.mapNotNull { seg ->
-                    if (seg.size < 2) null else seg.mapNotNull { c -> if (c.size >= 2) PreviewCoord(c[1], c[0]) else null }
+    val overviewSegments: List<List<PreviewCoord>> =
+        remember(cloudState.tracks, mode) {
+            if (mode != ExploreMode.TRACKS) {
+                emptyList()
+            } else {
+                cloudState.tracks.flatMap { tr ->
+                    tr.overviewCoords.mapNotNull { seg ->
+                        if (seg.size < 2) null else seg.mapNotNull { c -> if (c.size >= 2) PreviewCoord(c[1], c[0]) else null }
+                    }
                 }
-                else -> listOf(fallback.localRecord?.previewCoords ?: emptyList())
             }
         }
-    }
-    val playbackPoint: PreviewCoord? = selectedTrackPoints?.takeIf { it.isNotEmpty() }
-        ?.let { pts -> pts[playbackIndex.coerceIn(0, pts.size - 1)] }
-        ?.let { PreviewCoord(it.latitude, it.longitude) }
-    val startPoint: PreviewCoord? = selectedTrackPoints?.takeIf { it.size >= 2 }
-        ?.let { val p = it.first(); PreviewCoord(p.latitude, p.longitude) }
-        ?: selectedTrack?.cloudTrack?.overviewCoords?.firstOrNull()?.takeIf { it.size >= 2 }
-            ?.let { PreviewCoord(it.first()[1], it.first()[0]) }
-        ?: selectedTrack?.localRecord?.previewCoords?.takeIf { it.size >= 2 }?.firstOrNull()
-    val endPoint: PreviewCoord? = selectedTrackPoints?.takeIf { it.size >= 2 }
-        ?.let { val p = it.last(); PreviewCoord(p.latitude, p.longitude) }
-        ?: selectedTrack?.cloudTrack?.overviewCoords?.lastOrNull()?.takeIf { it.size >= 2 }
-            ?.let { PreviewCoord(it.last()[1], it.last()[0]) }
-        ?: selectedTrack?.localRecord?.previewCoords?.takeIf { it.size >= 2 }?.lastOrNull()
+    val selectedSegments: List<List<PreviewCoord>> =
+        remember(selectedTrack?.id, selectedTrackPoints, isLoadingTrackPoints) {
+            val pts = selectedTrackPoints
+            if (pts != null && pts.size >= 2) {
+                // Web parity: every fix, breaking only on a real >2 km haversine discontinuity.
+                buildTrackSegments(pts)
+            } else {
+                val fallback = selectedTrack
+                when {
+                    fallback == null -> {
+                        emptyList()
+                    }
 
-    val mapSnapshot = MapDataSnapshot(
-        strategy = activeOverlayStrategy,
-        fogHandle = container.cloudSync.fogHandle,
-        regionHandle = container.cloudSync.regionHandle,
-        visitedRegions = cloudState.visitedRegions,
-        fogStyle = fogStyle,
-        fogOpacity = fogOpacity,
-        selectedRegionRid = if (mode == ExploreMode.REGIONS) selectedRegionRid else 0,
-        overviewSegments = overviewSegments,
-        selectedSegments = selectedSegments,
-        playbackPoint = playbackPoint,
-        liveCoord = liveCoord,
-        liveEpeMeters = skyState.lastEpe?.epe2dM,
-        liveTrailSegments = liveTrail,
-        queryPin = spatialQueryPin,
-        startPoint = startPoint,
-        endPoint = endPoint,
-    )
+                    fallback.cloudTrack != null -> {
+                        fallback.cloudTrack.overviewCoords.mapNotNull { seg ->
+                            if (seg.size < 2) null else seg.mapNotNull { c -> if (c.size >= 2) PreviewCoord(c[1], c[0]) else null }
+                        }
+                    }
 
-    val currentLevelRegions: List<CloudVisitedRegion> = remember(cloudState.visitedRegions, regionParentStack, searchText) {
-        val all = cloudState.visitedRegions
-        val targetParentId = regionParentStack.lastOrNull()?.rid
-        val list = if (targetParentId != null) all.filter { it.parentRid == targetParentId } else {
-            val roots = all.filter { it.level == 0 || it.parentRid == null }
-            if (roots.isEmpty()) all else roots
+                    else -> {
+                        listOf(fallback.localRecord?.previewCoords ?: emptyList())
+                    }
+                }
+            }
         }
-        val q = searchText.trim().lowercase()
-        val filtered = if (q.isEmpty()) list else list.filter { it.nameZh.lowercase().contains(q) || it.nameEn.lowercase().contains(q) }
-        filtered.sortedWith(compareByDescending<CloudVisitedRegion> { it.heat }.thenByDescending { it.exploredAreaKm2 })
-    }
-    val filteredTracks: List<CloudTrackMetadata> = remember(cloudState.tracks, searchText) {
-        val q = searchText.trim().lowercase()
-        if (q.isEmpty()) cloudState.tracks else cloudState.tracks.filter {
-            it.title.lowercase().contains(q) || it.date.lowercase().contains(q) || it.id.lowercase().contains(q)
+    val playbackPoint: PreviewCoord? =
+        selectedTrackPoints
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { pts -> pts[playbackIndex.coerceIn(0, pts.size - 1)] }
+            ?.let { PreviewCoord(it.latitude, it.longitude) }
+    val startPoint: PreviewCoord? =
+        selectedTrackPoints
+            ?.takeIf { it.size >= 2 }
+            ?.let {
+                val p = it.first()
+                PreviewCoord(p.latitude, p.longitude)
+            }
+            ?: selectedTrack
+                ?.cloudTrack
+                ?.overviewCoords
+                ?.firstOrNull()
+                ?.takeIf { it.size >= 2 }
+                ?.let { PreviewCoord(it.first()[1], it.first()[0]) }
+            ?: selectedTrack
+                ?.localRecord
+                ?.previewCoords
+                ?.takeIf { it.size >= 2 }
+                ?.firstOrNull()
+    val endPoint: PreviewCoord? =
+        selectedTrackPoints
+            ?.takeIf { it.size >= 2 }
+            ?.let {
+                val p = it.last()
+                PreviewCoord(p.latitude, p.longitude)
+            }
+            ?: selectedTrack
+                ?.cloudTrack
+                ?.overviewCoords
+                ?.lastOrNull()
+                ?.takeIf { it.size >= 2 }
+                ?.let { PreviewCoord(it.last()[1], it.last()[0]) }
+            ?: selectedTrack
+                ?.localRecord
+                ?.previewCoords
+                ?.takeIf { it.size >= 2 }
+                ?.lastOrNull()
+
+    val mapSnapshot =
+        MapDataSnapshot(
+            strategy = activeOverlayStrategy,
+            fogHandle = container.cloudSync.fogHandle,
+            regionHandle = container.cloudSync.regionHandle,
+            visitedRegions = cloudState.visitedRegions,
+            fogStyle = fogStyle,
+            fogOpacity = fogOpacity,
+            selectedRegionRid = if (mode == ExploreMode.REGIONS) selectedRegionRid else 0,
+            overviewSegments = overviewSegments,
+            selectedSegments = selectedSegments,
+            playbackPoint = playbackPoint,
+            liveCoord = liveCoord,
+            liveEpeMeters = skyState.lastEpe?.epe2dM,
+            liveTrailSegments = liveTrail,
+            queryPin = spatialQueryPin,
+            startPoint = startPoint,
+            endPoint = endPoint,
+        )
+
+    val currentLevelRegions: List<CloudVisitedRegion> =
+        remember(cloudState.visitedRegions, regionParentStack, searchText) {
+            val all = cloudState.visitedRegions
+            val targetParentId = regionParentStack.lastOrNull()?.rid
+            val list =
+                if (targetParentId != null) {
+                    all.filter { it.parentRid == targetParentId }
+                } else {
+                    val roots = all.filter { it.level == 0 || it.parentRid == null }
+                    if (roots.isEmpty()) all else roots
+                }
+            val q = searchText.trim().lowercase()
+            val filtered = if (q.isEmpty()) list else list.filter { it.nameZh.lowercase().contains(q) || it.nameEn.lowercase().contains(q) }
+            filtered.sortedWith(compareByDescending<CloudVisitedRegion> { it.heat }.thenByDescending { it.exploredAreaKm2 })
         }
-    }
+    val filteredTracks: List<CloudTrackMetadata> =
+        remember(cloudState.tracks, searchText) {
+            val q = searchText.trim().lowercase()
+            if (q.isEmpty()) {
+                cloudState.tracks
+            } else {
+                cloudState.tracks.filter {
+                    it.title.lowercase().contains(q) || it.date.lowercase().contains(q) || it.id.lowercase().contains(q)
+                }
+            }
+        }
 
     BoxWithConstraints(modifier.fillMaxSize().clipToBounds()) {
         val totalHeight = maxHeight
-        val miniHeight = if (selectedTrack != null) {
-            if (hasCloudStats) 184.dp else 132.dp
-        } else 78.dp
+        val miniHeight =
+            if (selectedTrack != null) {
+                if (hasCloudStats) 184.dp else 132.dp
+            } else {
+                78.dp
+            }
         val mediumHeight = maxOf(290.dp, minOf(380.dp, totalHeight * 0.44f))
         val expandedHeight = maxOf(440.dp, totalHeight * 0.78f)
         val maxDrawerHeight = totalHeight * 0.84f
         val sheetHeight = minOf(maxDrawerHeight, expandedHeight)
         val maxOffsetPx = with(density) { (sheetHeight - miniHeight).coerceAtLeast(0.dp).toPx() }
-        fun targetOffsetPx(d: ExploreDrawerDetent): Float = with(density) {
-            when (d) {
-                ExploreDrawerDetent.MINI -> (sheetHeight - miniHeight).coerceAtLeast(0.dp).toPx()
-                ExploreDrawerDetent.MEDIUM -> (sheetHeight - mediumHeight).coerceAtLeast(0.dp).toPx()
-                ExploreDrawerDetent.EXPANDED -> 0f
+
+        fun targetOffsetPx(d: ExploreDrawerDetent): Float =
+            with(density) {
+                when (d) {
+                    ExploreDrawerDetent.MINI -> (sheetHeight - miniHeight).coerceAtLeast(0.dp).toPx()
+                    ExploreDrawerDetent.MEDIUM -> (sheetHeight - mediumHeight).coerceAtLeast(0.dp).toPx()
+                    ExploreDrawerDetent.EXPANDED -> 0f
+                }
             }
-        }
         val offset = remember { Animatable(targetOffsetPx(detent)) }
         var draggingDrawer by remember { mutableStateOf(false) }
         LaunchedEffect(detent, miniHeight, mediumHeight, expandedHeight) {
@@ -756,11 +906,12 @@ fun ExploreScreen(
                     Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         ExploreMode.entries.forEach { m ->
                             val selected = mode == m
-                            val icon = when (m) {
-                                ExploreMode.FOG -> Icons.Rounded.Cloud
-                                ExploreMode.REGIONS -> Icons.Rounded.Public
-                                ExploreMode.TRACKS -> Icons.Rounded.Timeline
-                            }
+                            val icon =
+                                when (m) {
+                                    ExploreMode.FOG -> Icons.Rounded.Cloud
+                                    ExploreMode.REGIONS -> Icons.Rounded.Public
+                                    ExploreMode.TRACKS -> Icons.Rounded.Timeline
+                                }
                             val onSky = MaterialTheme.colorScheme.onSecondary
                             Row(
                                 Modifier
@@ -773,10 +924,13 @@ fun ExploreScreen(
                                         onClick = {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             mode = m
-                                            if (m == ExploreMode.REGIONS && detent == ExploreDrawerDetent.MINI) detent = ExploreDrawerDetent.MEDIUM
+                                            if (m == ExploreMode.REGIONS &&
+                                                detent == ExploreDrawerDetent.MINI
+                                            ) {
+                                                detent = ExploreDrawerDetent.MEDIUM
+                                            }
                                         },
-                                    )
-                                    .padding(horizontal = 8.dp),
+                                    ).padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -821,7 +975,12 @@ fun ExploreScreen(
                             if (cloudState.isRefreshing) {
                                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = traceColors().sky)
                             } else {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新云端数据", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    contentDescription = "刷新云端数据",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp),
+                                )
                             }
                         }
                     }
@@ -846,7 +1005,9 @@ fun ExploreScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Box(
-                                    Modifier.size(6.dp).clip(CircleShape)
+                                    Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
                                         .background(if (activeLodBadgeText.contains("精细")) traceColors().sky else traceColors().emerald),
                                 )
                                 Text(activeLodBadgeText, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold))
@@ -861,7 +1022,9 @@ fun ExploreScreen(
                             error = spatialQueryError,
                             matches = spatialQueryMatches,
                             tracks = cloudState.tracks,
-                            onSelectMatch = { match -> cloudState.tracks.firstOrNull { it.id == match.trackId }?.let { selectCloudTrack(it) } },
+                            onSelectMatch = { match ->
+                                cloudState.tracks.firstOrNull { it.id == match.trackId }?.let { selectCloudTrack(it) }
+                            },
                             onClose = {
                                 cancelSpatialQuery()
                                 spatialQueryPin = null
@@ -891,7 +1054,16 @@ fun ExploreScreen(
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(choice.label, style = MaterialTheme.typography.bodyMedium)
                                             Spacer(Modifier.width(8.dp))
-                                            if (choice == mapStyle) Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = traceColors().emerald, modifier = Modifier.size(16.dp))
+                                            if (choice ==
+                                                mapStyle
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = traceColors().emerald,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
                                         }
                                     },
                                     onClick = {
@@ -902,7 +1074,12 @@ fun ExploreScreen(
                             }
                         }
                     }
-                    MapRoundButton(icon = Icons.Rounded.Tune, label = "地图与迷雾设置", active = activeOverlayStrategy != MapOverlayStrategy.NONE, onClick = { showFogSheet = true })
+                    MapRoundButton(
+                        icon = Icons.Rounded.Tune,
+                        label = "地图与迷雾设置",
+                        active = activeOverlayStrategy != MapOverlayStrategy.NONE,
+                        onClick = { showFogSheet = true },
+                    )
                     if (cloudState.tracks.isNotEmpty()) {
                         MapRoundButton(icon = Icons.Rounded.OpenInFull, label = "适配全部轨迹", active = false, onClick = { fitAllTracks() })
                     }
@@ -917,16 +1094,21 @@ fun ExploreScreen(
 
         // -------------------- Bottom 3-detent drawer --------------------
         Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = 10.dp)
-                .fillMaxWidth()
-                .height(sheetHeight)
-                .graphicsLayer { translationY = offset.value }
-                .shadow(14.dp, RoundedCornerShape(28.dp)),
+            modifier =
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 10.dp)
+                    .fillMaxWidth()
+                    .height(sheetHeight)
+                    .graphicsLayer { translationY = offset.value }
+                    .shadow(14.dp, RoundedCornerShape(28.dp)),
             shape = RoundedCornerShape(28.dp),
-            color = if (traceColors().isDark) MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.97f)
-            else MaterialTheme.colorScheme.surfaceBright.copy(alpha = 0.98f),
+            color =
+                if (traceColors().isDark) {
+                    MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.97f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceBright.copy(alpha = 0.98f)
+                },
             border = BorderStroke(1.dp, traceColors().glassBorder),
             tonalElevation = 0.dp,
         ) {
@@ -950,52 +1132,77 @@ fun ExploreScreen(
                                 onDragEnd = {
                                     draggingDrawer = false
                                     val current = offset.value
-                                    val nearest = listOf(ExploreDrawerDetent.EXPANDED, ExploreDrawerDetent.MEDIUM, ExploreDrawerDetent.MINI)
-                                        .minByOrNull { abs(targetOffsetPx(it) - current) } ?: ExploreDrawerDetent.MINI
+                                    val nearest =
+                                        listOf(ExploreDrawerDetent.EXPANDED, ExploreDrawerDetent.MEDIUM, ExploreDrawerDetent.MINI)
+                                            .minByOrNull { abs(targetOffsetPx(it) - current) } ?: ExploreDrawerDetent.MINI
                                     detent = nearest
                                     scope.launch {
-                                        offset.animateTo(targetOffsetPx(nearest), spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow))
+                                        offset
+                                            .animateTo(
+                                                targetOffsetPx(nearest),
+                                                spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
+                                            )
                                     }
                                 },
                                 onDragCancel = {
                                     draggingDrawer = false
-                                    scope.launch { offset.animateTo(targetOffsetPx(detent), spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow)) }
+                                    scope.launch {
+                                        offset
+                                            .animateTo(
+                                                targetOffsetPx(detent),
+                                                spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
+                                            )
+                                    }
                                 },
                             )
                         },
                 ) {
                     Box(
-                        Modifier.padding(top = 9.dp).align(Alignment.CenterHorizontally).size(width = 38.dp, height = 4.dp)
-                            .clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant),
+                        Modifier
+                            .padding(top = 9.dp)
+                            .align(Alignment.CenterHorizontally)
+                            .size(width = 38.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
                     )
                     val cycleDetent = {
-                        detent = when (detent) {
-                            ExploreDrawerDetent.MINI -> ExploreDrawerDetent.MEDIUM
-                            ExploreDrawerDetent.MEDIUM -> ExploreDrawerDetent.EXPANDED
-                            ExploreDrawerDetent.EXPANDED -> ExploreDrawerDetent.MINI
-                        }
+                        detent =
+                            when (detent) {
+                                ExploreDrawerDetent.MINI -> ExploreDrawerDetent.MEDIUM
+                                ExploreDrawerDetent.MEDIUM -> ExploreDrawerDetent.EXPANDED
+                                ExploreDrawerDetent.EXPANDED -> ExploreDrawerDetent.MINI
+                            }
                     }
                     if (!hasCloudStats && selectedTrack == null) {
                         UnsignedHeroPrompt(
-                            modifier = Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { cycleDetent() },
+                            modifier =
+                                Modifier.clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { cycleDetent() },
                             onLogin = onNavigateToCloudLogin,
                         )
                     } else if (hasCloudStats) {
                         val fogStats = runCatching { container.cloudSync.fogStats }.getOrNull()
-                        val area = if ((fogStats?.tileCount ?: 0L) > 0) fogStats!!.exploredAreaKm2 else (cloudState.stats?.exploredAreaKm2 ?: 0.0)
+                        val area =
+                            if ((fogStats?.tileCount ?: 0L) >
+                                0
+                            ) {
+                                fogStats!!.exploredAreaKm2
+                            } else {
+                                (cloudState.stats?.exploredAreaKm2 ?: 0.0)
+                            }
                         val leafRegions = cloudState.visitedRegions.count { it.level == 3 }
                         val regionDisplay = if (leafRegions > 0) leafRegions else cloudState.visitedRegions.size
                         DrawerHeaderStats(
                             areaKm2 = area,
                             trackCount = cloudState.tracks.size,
                             regionCount = regionDisplay,
-                            modifier = Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { cycleDetent() },
+                            modifier =
+                                Modifier.clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { cycleDetent() },
                         )
                     }
                 }
@@ -1010,7 +1217,9 @@ fun ExploreScreen(
                         isPlaying = isPlaying,
                         speed = playbackSpeed,
                         onTogglePlay = {
-                            if (isPlaying) stopPlayback() else {
+                            if (isPlaying) {
+                                stopPlayback()
+                            } else {
                                 val pts = selectedTrackPoints
                                 if (pts != null && pts.size >= 2) {
                                     if (playbackIndex >= pts.size - 1) playbackIndex = 0
@@ -1018,7 +1227,14 @@ fun ExploreScreen(
                                 }
                             }
                         },
-                        onCycleSpeed = { playbackSpeed = when (playbackSpeed) { 1 -> 8; 8 -> 32; else -> 1 } },
+                        onCycleSpeed = {
+                            playbackSpeed =
+                                when (playbackSpeed) {
+                                    1 -> 8;
+                                    8 -> 32;
+                                    else -> 1
+                                }
+                        },
                         onScrubStart = { isScrubbingPlayback = true },
                         onScrub = { playbackIndex = it.coerceIn(0, (selectedTrackPoints?.size ?: 1) - 1) },
                         onScrubFinished = { isScrubbingPlayback = false },
@@ -1089,10 +1305,17 @@ fun ExploreScreen(
 }
 
 @Composable
-private fun MapRoundButton(icon: ImageVector, label: String, active: Boolean, onClick: () -> Unit) {
+private fun MapRoundButton(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
     // 48 dp Material touch target around a compact 40 dp glass disc.
     Box(
-        Modifier.size(48.dp).clip(CircleShape)
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
             .clickable(role = Role.Button, onClickLabel = label, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1103,42 +1326,74 @@ private fun MapRoundButton(icon: ImageVector, label: String, active: Boolean, on
             shadowElevation = 5.dp,
         ) {
             Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-                Icon(icon, contentDescription = label, tint = if (active) traceColors().sky else MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(20.dp))
+                Icon(
+                    icon,
+                    contentDescription = label,
+                    tint = if (active) traceColors().sky else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun UnsignedHeroPrompt(modifier: Modifier = Modifier, onLogin: () -> Unit) {
+private fun UnsignedHeroPrompt(
+    modifier: Modifier = Modifier,
+    onLogin: () -> Unit,
+) {
     val extra = traceColors()
     Row(
         modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(extra.sky.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(extra.sky.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
             Icon(Icons.Rounded.Cloud, contentDescription = null, tint = extra.sky, modifier = Modifier.size(22.dp))
         }
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text("登录云端同步探索迷雾", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Text("支持 Cloudflare Access OAuth，离线缓存随时查看", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                "支持 Cloudflare Access OAuth，离线缓存随时查看",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         Spacer(Modifier.width(8.dp))
         Surface(onClick = onLogin, shape = CircleShape, color = extra.sky) {
-            Text("去登录", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onSecondary, modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp))
+            Text(
+                "去登录",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSecondary,
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+            )
         }
     }
 }
 
 @Composable
-private fun DrawerHeaderStats(areaKm2: Double, trackCount: Int, regionCount: Int, modifier: Modifier = Modifier) {
+private fun DrawerHeaderStats(
+    areaKm2: Double,
+    trackCount: Int,
+    regionCount: Int,
+    modifier: Modifier = Modifier,
+) {
     val extra = traceColors()
     Row(
         modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 4.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        MiniHeroStat(if (areaKm2 >= 100) String.format(Locale.US, "%.0f km²", areaKm2) else String.format(Locale.US, "%.1f km²", areaKm2), "已探索面积", extra.sky, Modifier.weight(1f))
+        MiniHeroStat(
+            if (areaKm2 >= 100) String.format(Locale.US, "%.0f km²", areaKm2) else String.format(Locale.US, "%.1f km²", areaKm2),
+            "已探索面积",
+            extra.sky,
+            Modifier.weight(1f),
+        )
         Box(Modifier.width(1.dp).height(26.dp).background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)))
         MiniHeroStat("$trackCount", "云端轨迹", extra.emerald, Modifier.weight(1f))
         Box(Modifier.width(1.dp).height(26.dp).background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)))
@@ -1147,9 +1402,20 @@ private fun DrawerHeaderStats(areaKm2: Double, trackCount: Int, regionCount: Int
 }
 
 @Composable
-private fun MiniHeroStat(value: String, label: String, color: Color, modifier: Modifier = Modifier) {
+private fun MiniHeroStat(
+    value: String,
+    label: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            value,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
 }
@@ -1172,14 +1438,24 @@ private fun PlaybackBar(
     val extra = traceColors()
     val cs = MaterialTheme.colorScheme
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 6.dp)
-            .clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh.copy(alpha = 0.7f))
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 6.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(cs.surfaceContainerHigh.copy(alpha = 0.7f))
             .padding(horizontal = 11.dp, vertical = 8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(track.title, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    Text(
+                        track.title,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     if (track.isLocalOffline) StatusPill("本机预览", extra.indigo, container = extra.indigo.copy(alpha = 0.16f))
                 }
                 Text(
@@ -1189,7 +1465,9 @@ private fun PlaybackBar(
                         add("爬升 ${track.elevGainM.toInt()}m")
                     }.joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
-                    color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (isLoading) {
@@ -1198,16 +1476,23 @@ private fun PlaybackBar(
             } else if (points != null && points.size >= 2) {
                 Surface(onClick = onTogglePlay, shape = CircleShape, color = extra.sky) {
                     Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                        Icon(if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, contentDescription = if (isPlaying) "暂停" else "播放", tint = MaterialTheme.colorScheme.onSecondary, modifier = Modifier.size(18.dp))
+                        Icon(
+                            if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            tint = MaterialTheme.colorScheme.onSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
                 Spacer(Modifier.width(6.dp))
                 Surface(onClick = onCycleSpeed, shape = CircleShape, color = cs.onSurface.copy(alpha = 0.08f)) {
                     Text(
-                        "${speed}×",
+                        "$speed×",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
-                            .semantics { contentDescription = "播放速度 ${speed}×，点按切换" },
+                        modifier =
+                            Modifier
+                                .padding(horizontal = 7.dp, vertical = 5.dp)
+                                .semantics { contentDescription = "播放速度 $speed×，点按切换" },
                     )
                 }
                 Spacer(Modifier.width(5.dp))
@@ -1220,16 +1505,21 @@ private fun PlaybackBar(
         if (pts != null && pts.size >= 2) {
             val idx = playbackIndex.coerceIn(0, pts.size - 1)
             val cur = pts[idx]
-            val speedKmh = remember(idx, pts) {
-                if (idx <= 0) 0.0 else {
-                    val prev = pts[idx - 1]
-                    val dt = if (cur.timestamp > prev.timestamp) (cur.timestamp - prev.timestamp).toDouble() else 0.0
-                    if (dt <= 0) 0.0 else {
-                        val d = CoordTransform.haversineMeters(prev.latitude, prev.longitude, cur.latitude, cur.longitude)
-                        (d / dt * 3.6).let { v -> if (v <= 350) v else 0.0 }
+            val speedKmh =
+                remember(idx, pts) {
+                    if (idx <= 0) {
+                        0.0
+                    } else {
+                        val prev = pts[idx - 1]
+                        val dt = if (cur.timestamp > prev.timestamp) (cur.timestamp - prev.timestamp).toDouble() else 0.0
+                        if (dt <= 0) {
+                            0.0
+                        } else {
+                            val d = CoordTransform.haversineMeters(prev.latitude, prev.longitude, cur.latitude, cur.longitude)
+                            (d / dt * 3.6).let { v -> if (v <= 350) v else 0.0 }
+                        }
                     }
                 }
-            }
             Spacer(Modifier.height(2.dp))
             Slider(
                 value = idx.toFloat(),
@@ -1240,14 +1530,40 @@ private fun PlaybackBar(
                 onValueChangeFinished = onScrubFinished,
                 valueRange = 0f..(pts.size - 1).toFloat(),
                 modifier = Modifier.height(26.dp),
-                colors = SliderDefaults.colors(thumbColor = Color(0xFFF97316), activeTrackColor = Color(0xFFF97316), inactiveTrackColor = Color(0xFFF97316).copy(alpha = 0.2f)),
+                colors =
+                    SliderDefaults
+                        .colors(
+                            thumbColor = Color(0xFFF97316),
+                            activeTrackColor = Color(0xFFF97316),
+                            inactiveTrackColor = Color(0xFFF97316).copy(alpha = 0.2f),
+                        ),
             )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(Formatters.timeOnly(cur.timestamp * 1000L), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp), color = cs.onSurfaceVariant)
-                Text(String.format(Locale.US, "%.1f km/h", speedKmh), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp), color = cs.onSurfaceVariant)
-                Text(String.format(Locale.US, "%.0f m", cur.altitudeM), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp), color = cs.onSurfaceVariant)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    Formatters.timeOnly(cur.timestamp * 1000L),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                    color = cs.onSurfaceVariant,
+                )
+                Text(
+                    String.format(Locale.US, "%.1f km/h", speedKmh),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                    color = cs.onSurfaceVariant,
+                )
+                Text(
+                    String.format(Locale.US, "%.0f m", cur.altitudeM),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                    color = cs.onSurfaceVariant,
+                )
                 Spacer(Modifier.weight(1f))
-                Text("${idx + 1}/${pts.size}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp), color = cs.onSurfaceVariant)
+                Text(
+                    "${idx + 1}/${pts.size}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                    color = cs.onSurfaceVariant,
+                )
             }
         }
     }
@@ -1265,28 +1581,46 @@ private fun SearchAndBreadcrumb(
     Column(Modifier.fillMaxWidth()) {
         if (mode == ExploreMode.REGIONS && stack.isNotEmpty()) {
             Row(
-                Modifier.fillMaxWidth()
+                Modifier
+                    .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp).padding(top = 8.dp),
+                    .padding(horizontal = 12.dp)
+                    .padding(top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Surface(onClick = onGlobal, shape = CircleShape, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f)) {
-                    Text("全球", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold), modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                    Text(
+                        "全球",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
                 }
                 stack.forEachIndexed { idx, reg ->
-                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(12.dp))
+                    Icon(
+                        Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier.size(12.dp),
+                    )
                     val isLast = idx == stack.lastIndex
                     Surface(
                         onClick = { onCrumb(idx, reg) },
                         shape = CircleShape,
-                        color = if (isLast) traceColors().sky.copy(alpha = 0.16f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f),
+                        color =
+                            if (isLast) {
+                                traceColors().sky.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                                    .copy(alpha = 0.07f)
+                            },
                     ) {
                         Text(
                             reg.displayName,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = if (isLast) traceColors().sky else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).widthIn(max = 108.dp),
                         )
                     }
@@ -1294,18 +1628,28 @@ private fun SearchAndBreadcrumb(
             }
         }
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 8.dp, bottom = 6.dp)
-                .clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.055f))
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 8.dp, bottom = 6.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.055f))
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Rounded.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+            Icon(
+                Icons.Rounded.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
             Spacer(Modifier.width(6.dp))
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (searchText.isEmpty()) {
                     Text(
                         if (mode == ExploreMode.REGIONS) "搜索国家、省份、城市…" else "搜索日期或轨迹名称…",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 BasicTextField(
@@ -1318,7 +1662,12 @@ private fun SearchAndBreadcrumb(
             }
             if (searchText.isNotEmpty()) {
                 IconButton(onClick = { onSearchChange("") }, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Rounded.Close, contentDescription = "清除搜索", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "清除搜索",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp),
+                    )
                 }
             }
         }
@@ -1337,7 +1686,8 @@ private fun TrackBrowserList(
         Box(modifier.fillMaxWidth().padding(top = 28.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
             Text(
                 if (hasAnyCloudTracks) "无匹配轨迹" else "暂无云端轨迹，可在「同步」页上传",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         return
@@ -1359,9 +1709,19 @@ private fun TrackBrowserList(
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(tr.title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                            Text(
+                                tr.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
                             if (!sameDayLabel(tr.title, tr.date)) {
-                                Text(tr.date, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    tr.date,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
                         Spacer(Modifier.height(4.dp))
@@ -1385,15 +1745,26 @@ private fun TrackBrowserList(
 }
 
 @Composable
-private fun TrackMeta(icon: ImageVector, text: String) {
+private fun TrackMeta(
+    icon: ImageVector,
+    text: String,
+) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
-        Text(text, style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        Text(
+            text,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
     }
 }
 
 /** True when a title is just the same calendar date as the date badge (e.g. 20261218 vs 2026-12-18). */
-private fun sameDayLabel(title: String, date: String): Boolean {
+private fun sameDayLabel(
+    title: String,
+    date: String,
+): Boolean {
     val titleDigits = title.filter { it.isDigit() }
     val dateDigits = date.filter { it.isDigit() }
     return titleDigits.length >= 8 && titleDigits == dateDigits
@@ -1411,7 +1782,8 @@ private fun RegionBrowserList(
         Box(modifier.fillMaxWidth().padding(top = 28.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
             Text(
                 if (allRegions.isEmpty()) "暂无足迹行政区划数据" else "该层级无子区域记录",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         return
@@ -1434,25 +1806,78 @@ private fun RegionBrowserList(
             ) {
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(reg.displayName, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Text(
+                            reg.displayName,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
                         Spacer(Modifier.width(6.dp))
-                        StatusPill(reg.levelLabel, MaterialTheme.colorScheme.onSurfaceVariant, container = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                        StatusPill(
+                            reg.levelLabel,
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                            container = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                        )
                         Spacer(Modifier.weight(1f))
-                        Text(String.format(Locale.US, "%.0f%%", (reg.heat.coerceIn(0.0, 1.0)) * 100), style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace), color = color)
+                        Text(
+                            String.format(Locale.US, "%.0f%%", (reg.heat.coerceIn(0.0, 1.0)) * 100),
+                            style =
+                                MaterialTheme.typography.labelMedium
+                                    .copy(fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+                            color = color,
+                        )
                         if (hasChildren) {
                             Spacer(Modifier.width(3.dp))
-                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(15.dp))
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.size(15.dp),
+                            )
                         }
                     }
                     Spacer(Modifier.height(7.dp))
-                    Box(Modifier.fillMaxWidth().height(5.dp).clip(CircleShape).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))) {
-                        Box(Modifier.fillMaxHeight().fillMaxWidth(reg.heat.coerceIn(0.0, 1.0).toFloat().coerceAtLeast(0.02f)).clip(CircleShape).background(color))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(
+                                    reg.heat
+                                        .coerceIn(0.0, 1.0)
+                                        .toFloat()
+                                        .coerceAtLeast(0.02f),
+                                ).clip(CircleShape)
+                                .background(color),
+                        )
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                        Text("探索 ${String.format(Locale.US, "%.2f", reg.exploredAreaKm2)} km²", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (reg.directChildCount > 0) Text("子区 ${reg.litDirectChildren}/${reg.directChildCount}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("${reg.trackCount} 条轨迹", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            "探索 ${String.format(Locale.US, "%.2f", reg.exploredAreaKm2)} km²",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (reg.directChildCount >
+                            0
+                        ) {
+                            Text(
+                                "子区 ${reg.litDirectChildren}/${reg.directChildCount}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            "${reg.trackCount} 条轨迹",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -1460,12 +1885,13 @@ private fun RegionBrowserList(
     }
 }
 
-private fun heatColor(heat: Double): Color = when {
-    heat >= 0.75 -> Color(0xFF10B981)
-    heat >= 0.45 -> Color(0xFF0EA5E9)
-    heat >= 0.20 -> Color(0xFFF59E0B)
-    else -> Color(0xFF6366F1)
-}
+private fun heatColor(heat: Double): Color =
+    when {
+        heat >= 0.75 -> Color(0xFF10B981)
+        heat >= 0.45 -> Color(0xFF0EA5E9)
+        heat >= 0.20 -> Color(0xFFF59E0B)
+        else -> Color(0xFF6366F1)
+    }
 
 @Composable
 private fun SpatialQueryBanner(
@@ -1490,9 +1916,19 @@ private fun SpatialQueryBanner(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Search, contentDescription = null, tint = extra.indigo, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("何时来过这里", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = extra.indigo, modifier = Modifier.weight(1f))
+                Text(
+                    "何时来过这里",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = extra.indigo,
+                    modifier = Modifier.weight(1f),
+                )
                 IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭空间查询", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "关闭空间查询",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp),
+                    )
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -1503,29 +1939,73 @@ private fun SpatialQueryBanner(
             )
             Spacer(Modifier.height(5.dp))
             when {
-                querying -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = extra.indigo)
-                    Spacer(Modifier.width(6.dp))
-                    Text("正在查询经过此处的历史轨迹…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                querying -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = extra.indigo)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "正在查询经过此处的历史轨迹…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                interrupted -> Text("查询在离开页面时中断，正在重试或可长按地图重新查询。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                error != null -> Text(error, style = MaterialTheme.typography.bodySmall, color = extra.rose)
-                matches.isEmpty() -> Text("附近暂无已入库的历史轨迹记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                interrupted -> {
+                    Text(
+                        "查询在离开页面时中断，正在重试或可长按地图重新查询。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                error != null -> {
+                    Text(error, style = MaterialTheme.typography.bodySmall, color = extra.rose)
+                }
+
+                matches.isEmpty() -> {
+                    Text("附近暂无已入库的历史轨迹记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
                 else -> {
-                    Text("找到 ${matches.size} 条经过轨迹：", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "找到 ${matches.size} 条经过轨迹：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     matches.take(4).forEach { m ->
                         val tr = tracks.firstOrNull { it.id == m.trackId }
                         Row(
-                            Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                .clip(RoundedCornerShape(8.dp)).clickable { if (tr != null) onSelectMatch(m) }
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { if (tr != null) onSelectMatch(m) }
                                 .padding(horizontal = 4.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(tr?.date ?: m.trackId, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurface)
+                            Text(
+                                tr?.date ?: m.trackId,
+                                style =
+                                    MaterialTheme.typography.labelSmall
+                                        .copy(fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
                             Spacer(Modifier.width(5.dp))
-                            Text(tr?.title ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Text(
+                                tr?.title ?: "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
                             Spacer(Modifier.width(4.dp))
-                            Text("${m.matchedPoints} 点", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = extra.sky)
+                            Text(
+                                "${m.matchedPoints} 点",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = extra.sky,
+                            )
                         }
                     }
                 }
@@ -1554,14 +2034,27 @@ private fun FogSettingsSheet(
         containerColor = cs.surface,
         tonalElevation = 0.dp,
         dragHandle = {
-            Box(Modifier.padding(top = 10.dp, bottom = 6.dp).size(width = 38.dp, height = 4.dp).clip(CircleShape).background(cs.outlineVariant))
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(cs.outlineVariant),
+            )
         },
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 26.dp).verticalScroll(rememberScrollState()),
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp)
+                .verticalScroll(rememberScrollState()),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(extra.sky.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(extra.sky.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, tint = extra.sky, modifier = Modifier.size(20.dp))
                 }
                 Spacer(Modifier.width(10.dp))
@@ -1580,7 +2073,8 @@ private fun FogSettingsSheet(
             Spacer(Modifier.height(6.dp))
             Text(
                 if (fogLod == FogLodPreference.HYBRID) "远看行政区划点亮，拉近自动切精细街道迷雾" else "全缩放级别仅显示 Z15/Z21 精细街道迷雾",
-                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
             )
             Spacer(Modifier.height(16.dp))
             SettingLabel("精细迷雾主题")
@@ -1591,7 +2085,11 @@ private fun FogSettingsSheet(
             )
             Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("迷雾 / 暗幕浓度", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), modifier = Modifier.weight(1f))
+                Text(
+                    "迷雾 / 暗幕浓度",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.weight(1f),
+                )
                 StatusPill("${(fogOpacity / 255f * 100).toInt()}%", extra.sky, container = extra.sky.copy(alpha = 0.12f))
             }
             Slider(
@@ -1606,14 +2104,19 @@ private fun FogSettingsSheet(
             SoftDivider()
             Spacer(Modifier.height(14.dp))
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(extra.sky.copy(alpha = 0.08f)).padding(10.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(extra.sky.copy(alpha = 0.08f))
+                    .padding(10.dp),
                 verticalAlignment = Alignment.Top,
             ) {
                 Icon(Icons.Rounded.Info, contentDescription = null, tint = extra.sky, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(7.dp))
                 Text(
                     "底图 © OpenFreeMap · 数据 © OpenMapTiles / OpenStreetMap contributors；卫星影像 © Esri。",
-                    style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
                 )
             }
         }
@@ -1622,5 +2125,9 @@ private fun FogSettingsSheet(
 
 @Composable
 private fun SettingLabel(text: String) {
-    Text(text, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), modifier = Modifier.padding(bottom = 7.dp))
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        modifier = Modifier.padding(bottom = 7.dp),
+    )
 }

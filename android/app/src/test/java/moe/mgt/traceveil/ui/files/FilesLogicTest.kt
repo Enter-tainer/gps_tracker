@@ -1,6 +1,5 @@
 package moe.mgt.traceveil.ui.files
 
-import java.util.UUID
 import moe.mgt.traceveil.core.cloud.CloudTrackMetadata
 import moe.mgt.traceveil.core.cloud.IngestAllResult
 import moe.mgt.traceveil.core.track.PreviewCoord
@@ -13,10 +12,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 /** Pure JVM tests for the Files screen logic (paths, formatting, projection, cloud keys). */
 class FilesLogicTest {
-
     // ---- downloadedAt normalisation ---------------------------------------------------------
 
     @Test
@@ -122,12 +121,13 @@ class FilesLogicTest {
 
     @Test
     fun pendingCount_countsOnlyRecordsWithoutUploadedTrackId() {
-        val tracks = listOf(
-            record(uploadedTrackId = "cloud-1"),
-            record(),
-            record(uploadedTrackId = "cloud-2"),
-            record(),
-        )
+        val tracks =
+            listOf(
+                record(uploadedTrackId = "cloud-1"),
+                record(),
+                record(uploadedTrackId = "cloud-2"),
+                record(),
+            )
         assertEquals(2, pendingLocalCount(tracks))
         assertEquals(0, pendingLocalCount(tracks.filter { it.isUploaded }))
         assertEquals(0, pendingLocalCount(emptyList()))
@@ -183,11 +183,12 @@ class FilesLogicTest {
 
     @Test
     fun projection_staysInsidePaddedCanvasAndOrientsNorthUp() {
-        val coords = listOf(
-            PreviewCoord(30.10, 120.10), // north-east
-            PreviewCoord(30.00, 120.00), // south-west
-            PreviewCoord(30.05, 120.20),
-        )
+        val coords =
+            listOf(
+                PreviewCoord(30.10, 120.10), // north-east
+                PreviewCoord(30.00, 120.00), // south-west
+                PreviewCoord(30.05, 120.20),
+            )
         val width = 300f
         val height = 122f
         val pad = 14f
@@ -256,15 +257,18 @@ class FilesLogicTest {
 
     // ---- fixtures --------------------------------------------------------------------------
 
-    private fun stats(pointCount: Int = 42, distanceMeters: Double = 1234.5, durationSeconds: Long = 3661) =
-        TrackStats(
-            pointCount = pointCount,
-            distanceMeters = distanceMeters,
-            durationSeconds = durationSeconds,
-            elevationGainMeters = 12.0,
-            startTimestamp = null,
-            endTimestamp = null,
-        )
+    private fun stats(
+        pointCount: Int = 42,
+        distanceMeters: Double = 1234.5,
+        durationSeconds: Long = 3661,
+    ) = TrackStats(
+        pointCount = pointCount,
+        distanceMeters = distanceMeters,
+        durationSeconds = durationSeconds,
+        elevationGainMeters = 12.0,
+        startTimestamp = null,
+        endTimestamp = null,
+    )
 
     private fun record(
         name: String = "TRACK_001.GPZ",
@@ -274,21 +278,26 @@ class FilesLogicTest {
         previewCoords: List<PreviewCoord> = emptyList(),
         stats: TrackStats = stats(),
         isCompressedSource: Boolean = false,
-    ): StoredTrackRecord = StoredTrackRecord(
-        id = UUID.randomUUID(),
-        sourceName = name,
-        rawFilename = "raw.gpz",
-        gpxFilename = "track.gpx",
-        downloadedAt = downloadedAt,
-        rawByteCount = rawByteCount,
-        isCompressedSource = isCompressedSource,
-        stats = stats,
-        previewCoords = previewCoords,
-        uploadedTrackId = uploadedTrackId,
-        uploadedAt = null,
-    )
+    ): StoredTrackRecord =
+        StoredTrackRecord(
+            id = UUID.randomUUID(),
+            sourceName = name,
+            rawFilename = "raw.gpz",
+            gpxFilename = "track.gpx",
+            downloadedAt = downloadedAt,
+            rawByteCount = rawByteCount,
+            isCompressedSource = isCompressedSource,
+            stats = stats,
+            previewCoords = previewCoords,
+            uploadedTrackId = uploadedTrackId,
+            uploadedAt = null,
+        )
 
-    private fun metadata(title: String, pointCount: Int, distanceM: Double) = CloudTrackMetadata(
+    private fun metadata(
+        title: String,
+        pointCount: Int,
+        distanceM: Double,
+    ) = CloudTrackMetadata(
         id = "cloud-$title",
         date = "2026-12-19",
         title = title,

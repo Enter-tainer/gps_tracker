@@ -29,13 +29,14 @@ class GnssSignalLogicTest {
 
     @Test
     fun cn0Sort_isDescendingWithPrnTieBreakAndNullLast() {
-        val sats = listOf(
-            sat(ConstellationId.GP, 12, cn0 = null),
-            sat(ConstellationId.GP, 8, cn0 = 41),
-            sat(ConstellationId.GB, 21, cn0 = 41),
-            sat(ConstellationId.GA, 3, cn0 = 46),
-            sat(ConstellationId.GL, 9, cn0 = 0),
-        )
+        val sats =
+            listOf(
+                sat(ConstellationId.GP, 12, cn0 = null),
+                sat(ConstellationId.GP, 8, cn0 = 41),
+                sat(ConstellationId.GB, 21, cn0 = 41),
+                sat(ConstellationId.GA, 3, cn0 = 46),
+                sat(ConstellationId.GL, 9, cn0 = 0),
+            )
 
         val ordered = filterAndSortSatellites(sats, null, GnssSatSort.CN0)
 
@@ -47,14 +48,15 @@ class GnssSignalLogicTest {
 
     @Test
     fun constellationSort_usesWireLexicographicOrderThenStrength() {
-        val sats = listOf(
-            sat(ConstellationId.SB, 120, cn0 = 50),
-            sat(ConstellationId.GP, 5, cn0 = 42),
-            sat(ConstellationId.GA, 7, cn0 = 39),
-            sat(ConstellationId.GB, 20, cn0 = 44),
-            sat(ConstellationId.GB, 19, cn0 = 47),
-            sat(ConstellationId.GL, 11, cn0 = 40),
-        )
+        val sats =
+            listOf(
+                sat(ConstellationId.SB, 120, cn0 = 50),
+                sat(ConstellationId.GP, 5, cn0 = 42),
+                sat(ConstellationId.GA, 7, cn0 = 39),
+                sat(ConstellationId.GB, 20, cn0 = 44),
+                sat(ConstellationId.GB, 19, cn0 = 47),
+                sat(ConstellationId.GL, 11, cn0 = 40),
+            )
 
         val ordered = filterAndSortSatellites(sats, null, GnssSatSort.CONSTELLATION)
 
@@ -67,12 +69,13 @@ class GnssSignalLogicTest {
 
     @Test
     fun elevationSort_putsUnknownLastAndBreaksTiesByCn0() {
-        val sats = listOf(
-            sat(ConstellationId.GP, 1, cn0 = 45, elevation = null),
-            sat(ConstellationId.GP, 2, cn0 = 30, elevation = 55.0),
-            sat(ConstellationId.GB, 3, cn0 = 44, elevation = 55.0),
-            sat(ConstellationId.GA, 4, cn0 = 47, elevation = 12.0),
-        )
+        val sats =
+            listOf(
+                sat(ConstellationId.GP, 1, cn0 = 45, elevation = null),
+                sat(ConstellationId.GP, 2, cn0 = 30, elevation = 55.0),
+                sat(ConstellationId.GB, 3, cn0 = 44, elevation = 55.0),
+                sat(ConstellationId.GA, 4, cn0 = 47, elevation = 12.0),
+            )
 
         val ordered = filterAndSortSatellites(sats, null, GnssSatSort.ELEVATION)
 
@@ -84,11 +87,12 @@ class GnssSignalLogicTest {
 
     @Test
     fun constellationFilter_isAppliedBeforeSorting() {
-        val sats = listOf(
-            sat(ConstellationId.GP, 5, cn0 = 42),
-            sat(ConstellationId.GB, 20, cn0 = 44),
-            sat(ConstellationId.GB, 21, cn0 = 47),
-        )
+        val sats =
+            listOf(
+                sat(ConstellationId.GP, 5, cn0 = 42),
+                sat(ConstellationId.GB, 20, cn0 = 44),
+                sat(ConstellationId.GB, 21, cn0 = 47),
+            )
 
         val ordered = filterAndSortSatellites(sats, ConstellationId.GB, GnssSatSort.CN0)
 

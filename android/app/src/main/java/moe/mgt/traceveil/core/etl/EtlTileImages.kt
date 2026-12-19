@@ -16,7 +16,12 @@ import java.io.ByteArrayOutputStream
  */
 object EtlTileImages {
     /** Builds a bitmap from premultiplied RGBA8 bytes (`rgba.size == width * height * 4`). */
-    fun rgbaToBitmap(rgba: ByteArray, width: Int, height: Int, premultiplied: Boolean = true): Bitmap {
+    fun rgbaToBitmap(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        premultiplied: Boolean = true,
+    ): Bitmap {
         val argb = EtlTileConverter.rgbaToArgb(rgba, width, height, premultiplied)
         return Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888)
     }
@@ -91,10 +96,20 @@ fun RegionRendererHandle.renderRegionTileBitmap(
     selectedRid: Long = 0L,
     outSize: Int = 512,
 ): Bitmap? {
-    val rgba = renderRegionTileRgbaOrNull(
-        mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-        shroudAlpha, selectedRid, outSize,
-    ) ?: return null
+    val rgba =
+        renderRegionTileRgbaOrNull(
+            mvtData,
+            layerId,
+            tileZ,
+            tileX,
+            tileY,
+            mvtZ,
+            mvtX,
+            mvtY,
+            shroudAlpha,
+            selectedRid,
+            outSize,
+        ) ?: return null
     val dim = outSize.coerceIn(EtlTileConverter.REGION_TILE_MIN_SIZE, EtlTileConverter.REGION_TILE_MAX_SIZE)
     return try {
         EtlTileImages.rgbaToBitmap(rgba, dim, dim, premultiplied = true)
@@ -120,10 +135,20 @@ fun RegionRendererHandle.renderRegionTilePng(
     selectedRid: Long = 0L,
     outSize: Int = 512,
 ): ByteArray? {
-    val bmp = renderRegionTileBitmap(
-        mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-        shroudAlpha, selectedRid, outSize,
-    ) ?: return null
+    val bmp =
+        renderRegionTileBitmap(
+            mvtData,
+            layerId,
+            tileZ,
+            tileX,
+            tileY,
+            mvtZ,
+            mvtX,
+            mvtY,
+            shroudAlpha,
+            selectedRid,
+            outSize,
+        ) ?: return null
     return try {
         with(EtlTileImages) { bmp.toPngBytes() }
     } catch (_: Throwable) {

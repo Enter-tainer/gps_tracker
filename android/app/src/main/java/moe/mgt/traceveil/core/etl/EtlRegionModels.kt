@@ -43,16 +43,20 @@ data class VisitedRegion(
         get() = nameZh.trim().ifEmpty { nameEn }
 
     val levelLabel: String
-        get() = when (level) {
-            0 -> "国家/地区"
-            1 -> "省/州"
-            2 -> "城市"
-            else -> "区/县"
-        }
+        get() =
+            when (level) {
+                0 -> "国家/地区"
+                1 -> "省/州"
+                2 -> "城市"
+                else -> "区/县"
+            }
 }
 
 /** `(rid, heat)` pair used to build a [moe.mgt.traceveil.core.native.RegionRendererHandle]. */
-data class RegionHeat(val rid: Long, val heat: Float)
+data class RegionHeat(
+    val rid: Long,
+    val heat: Float,
+)
 
 /**
  * Output of `tv_classify_track_regions_json`:
@@ -66,10 +70,11 @@ data class TrackRegionClassificationResult(
 ) {
     /** Typed view over [trackRegions] rows `[rid, cellCount, firstTs, lastTs]`. */
     val trackRegionRows: List<TrackRegionRow>
-        get() = trackRegions.map { row ->
-            require(row.size == 4) { "trackRegions row must have 4 columns, got ${row.size}" }
-            TrackRegionRow(rid = row[0], cellCount = row[1], firstTs = row[2], lastTs = row[3])
-        }
+        get() =
+            trackRegions.map { row ->
+                require(row.size == 4) { "trackRegions row must have 4 columns, got ${row.size}" }
+                TrackRegionRow(rid = row[0], cellCount = row[1], firstTs = row[2], lastTs = row[3])
+            }
 }
 
 /** One row of [TrackRegionClassificationResult.trackRegions]. */
@@ -111,16 +116,18 @@ data class RebuildVisitedRegionsResult(
  */
 @OptIn(ExperimentalSerializationApi::class)
 object EtlJson {
-    val lenient: Json = Json {
-        ignoreUnknownKeys = true
-        explicitNulls = true
-    }
+    val lenient: Json =
+        Json {
+            ignoreUnknownKeys = true
+            explicitNulls = true
+        }
 
-    val regionRequest: Json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        explicitNulls = true
-    }
+    val regionRequest: Json =
+        Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+            explicitNulls = true
+        }
 
     fun encodeVisitedRegions(regions: List<VisitedRegion>): String =
         regionRequest.encodeToString(ListSerializer(VisitedRegion.serializer()), regions)
@@ -138,18 +145,29 @@ object EtlJson {
             requireU32(rid, "rid")
             if (!first) sb.append(',')
             first = false
-            sb.append('[').append(key).append(',').append(rid).append(']')
+            sb
+                .append('[')
+                .append(key)
+                .append(',')
+                .append(rid)
+                .append(']')
         }
         sb.append(']')
         return sb.toString()
     }
 
-    fun requireU32(value: Long, name: String): Long {
+    fun requireU32(
+        value: Long,
+        name: String,
+    ): Long {
         require(value in 0L..0xFFFFFFFFL) { "$name 超出 u32 范围: $value" }
         return value
     }
 
-    fun requireU32(value: Int, name: String): Long {
+    fun requireU32(
+        value: Int,
+        name: String,
+    ): Long {
         val unsigned = value.toLong() and 0xFFFFFFFFL
         return unsigned
     }
@@ -162,47 +180,49 @@ object EtlJson {
 // ---------------------------------------------------------------------------------------------
 
 /** Converts the ETL (u32/Long) region record into the cloud layer DTO. */
-fun VisitedRegion.toCloudVisitedRegion(): CloudVisitedRegion = CloudVisitedRegion(
-    rid = rid.toInt(),
-    level = level,
-    parentRid = parentRid?.toInt(),
-    country = country,
-    nameZh = nameZh,
-    nameEn = nameEn,
-    directChildCount = directChildCount.toInt(),
-    leafChildCount = leafChildCount.toInt(),
-    litDirectChildren = litDirectChildren.toInt(),
-    litLeafChildren = litLeafChildren.toInt(),
-    areaKm2 = areaKm2,
-    exploredCells = exploredCells,
-    exploredAreaKm2 = exploredAreaKm2,
-    visitDays = visitDays.toInt(),
-    trackCount = trackCount.toInt(),
-    heat = heat,
-    firstTs = firstTs,
-    lastTs = lastTs,
-    bbox = bbox,
-)
+fun VisitedRegion.toCloudVisitedRegion(): CloudVisitedRegion =
+    CloudVisitedRegion(
+        rid = rid.toInt(),
+        level = level,
+        parentRid = parentRid?.toInt(),
+        country = country,
+        nameZh = nameZh,
+        nameEn = nameEn,
+        directChildCount = directChildCount.toInt(),
+        leafChildCount = leafChildCount.toInt(),
+        litDirectChildren = litDirectChildren.toInt(),
+        litLeafChildren = litLeafChildren.toInt(),
+        areaKm2 = areaKm2,
+        exploredCells = exploredCells,
+        exploredAreaKm2 = exploredAreaKm2,
+        visitDays = visitDays.toInt(),
+        trackCount = trackCount.toInt(),
+        heat = heat,
+        firstTs = firstTs,
+        lastTs = lastTs,
+        bbox = bbox,
+    )
 
 /** Converts a cloud layer region DTO into the ETL/native region model. */
-fun CloudVisitedRegion.toEtlVisitedRegion(): VisitedRegion = VisitedRegion(
-    rid = rid.toLong() and 0xFFFFFFFFL,
-    level = level,
-    parentRid = parentRid?.let { it.toLong() and 0xFFFFFFFFL },
-    country = country,
-    nameZh = nameZh,
-    nameEn = nameEn,
-    directChildCount = directChildCount.toLong() and 0xFFFFFFFFL,
-    leafChildCount = leafChildCount.toLong() and 0xFFFFFFFFL,
-    litDirectChildren = litDirectChildren.toLong() and 0xFFFFFFFFL,
-    litLeafChildren = litLeafChildren.toLong() and 0xFFFFFFFFL,
-    areaKm2 = areaKm2,
-    exploredCells = exploredCells,
-    exploredAreaKm2 = exploredAreaKm2,
-    visitDays = visitDays.toLong() and 0xFFFFFFFFL,
-    trackCount = trackCount.toLong() and 0xFFFFFFFFL,
-    heat = heat,
-    firstTs = firstTs,
-    lastTs = lastTs,
-    bbox = bbox,
-)
+fun CloudVisitedRegion.toEtlVisitedRegion(): VisitedRegion =
+    VisitedRegion(
+        rid = rid.toLong() and 0xFFFFFFFFL,
+        level = level,
+        parentRid = parentRid?.let { it.toLong() and 0xFFFFFFFFL },
+        country = country,
+        nameZh = nameZh,
+        nameEn = nameEn,
+        directChildCount = directChildCount.toLong() and 0xFFFFFFFFL,
+        leafChildCount = leafChildCount.toLong() and 0xFFFFFFFFL,
+        litDirectChildren = litDirectChildren.toLong() and 0xFFFFFFFFL,
+        litLeafChildren = litLeafChildren.toLong() and 0xFFFFFFFFL,
+        areaKm2 = areaKm2,
+        exploredCells = exploredCells,
+        exploredAreaKm2 = exploredAreaKm2,
+        visitDays = visitDays.toLong() and 0xFFFFFFFFL,
+        trackCount = trackCount.toLong() and 0xFFFFFFFFL,
+        heat = heat,
+        firstTs = firstTs,
+        lastTs = lastTs,
+        bbox = bbox,
+    )

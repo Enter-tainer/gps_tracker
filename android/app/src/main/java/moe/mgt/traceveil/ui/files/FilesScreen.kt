@@ -58,7 +58,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +77,7 @@ import moe.mgt.traceveil.ui.components.ScreenHeader
 import moe.mgt.traceveil.ui.components.TraceSegmentedControl
 import moe.mgt.traceveil.ui.components.TransferProgressBanner
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
+import java.io.File
 
 /** Bookkeeping for the directory listing coroutine (generation token + cancellable job). */
 private class DirectorySession {
@@ -151,27 +151,28 @@ fun FilesScreen(
         directoryLoadFailed = false
         errorMessage = null
         val generation = ++dirSession.generation
-        dirSession.job = uiScope.launch {
-            try {
-                val list = ble.listDirectory(path)
-                if (generation == dirSession.generation && ble.phase.value.isConnected) {
-                    currentPath = path
-                    entries = list
-                    directoryLoadFailed = false
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (generation == dirSession.generation) {
-                    errorMessage = e.message ?: e.toString()
-                    directoryLoadFailed = entries.isEmpty()
-                }
-            } finally {
-                if (generation == dirSession.generation) {
-                    isLoadingDir = false
+        dirSession.job =
+            uiScope.launch {
+                try {
+                    val list = ble.listDirectory(path)
+                    if (generation == dirSession.generation && ble.phase.value.isConnected) {
+                        currentPath = path
+                        entries = list
+                        directoryLoadFailed = false
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (generation == dirSession.generation) {
+                        errorMessage = e.message ?: e.toString()
+                        directoryLoadFailed = entries.isEmpty()
+                    }
+                } finally {
+                    if (generation == dirSession.generation) {
+                        isLoadingDir = false
+                    }
                 }
             }
-        }
     }
 
     // Auto-load the directory on first entering the screen while connected and whenever the
@@ -235,7 +236,12 @@ fun FilesScreen(
 
     // ---- Local tracks actions -------------------------------------------------------------------
     fun ingestRecord(rec: StoredTrackRecord) {
-        if (batchIngesting || cloudSync.state.value.ingestingRecordIds.isNotEmpty()) return
+        if (batchIngesting ||
+            cloudSync.state.value.ingestingRecordIds
+                .isNotEmpty()
+        ) {
+            return
+        }
         if (!cloudAuth.isSignedIn) {
             statusBanner = null
             haptics.performHapticFeedback(HapticFeedbackType.Reject)
@@ -247,10 +253,11 @@ fun FilesScreen(
         statusBanner = null
         opScope.launch {
             try {
-                val uploaded = cloudSync.ingestLocalTrack(
-                    record = StoredTrackCloudRecord(rec),
-                    trackStore = trackStore.asCloudTrackStore(),
-                )
+                val uploaded =
+                    cloudSync.ingestLocalTrack(
+                        record = StoredTrackCloudRecord(rec),
+                        trackStore = trackStore.asCloudTrackStore(),
+                    )
                 haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                 statusBanner = trackIngestedMessage(uploaded)
             } catch (e: CancellationException) {
@@ -263,7 +270,12 @@ fun FilesScreen(
     }
 
     fun ingestAllPending() {
-        if (batchIngesting || cloudSync.state.value.ingestingRecordIds.isNotEmpty()) return
+        if (batchIngesting ||
+            cloudSync.state.value.ingestingRecordIds
+                .isNotEmpty()
+        ) {
+            return
+        }
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         errorMessage = null
         statusBanner = null
@@ -297,21 +309,23 @@ fun FilesScreen(
         exportingGpxId = rec.id.toString()
         opScope.launch {
             try {
-                val canonicalGpx = trackStore.gpxFile(rec)
-                    ?: File(trackStore.directoryFor(rec), LocalTrackStore.GPX_FILENAME)
+                val canonicalGpx =
+                    trackStore.gpxFile(rec)
+                        ?: File(trackStore.directoryFor(rec), LocalTrackStore.GPX_FILENAME)
                 val existing = canonicalGpx.takeIf { it.isFile && it.length() > 0L }
-                val file = existing ?: run {
-                    val points = trackStore.loadFullPoints(rec)
-                    if (points.isEmpty()) throw IllegalStateException("该轨迹没有可导出的 GPX 数据")
-                    withContext(Dispatchers.IO) {
-                        canonicalGpx.parentFile?.mkdirs()
-                        canonicalGpx.writeText(
-                            TrackCodec.toGpxString(points, rec.displayTitle),
-                            Charsets.UTF_8,
-                        )
+                val file =
+                    existing ?: run {
+                        val points = trackStore.loadFullPoints(rec)
+                        if (points.isEmpty()) throw IllegalStateException("该轨迹没有可导出的 GPX 数据")
+                        withContext(Dispatchers.IO) {
+                            canonicalGpx.parentFile?.mkdirs()
+                            canonicalGpx.writeText(
+                                TrackCodec.toGpxString(points, rec.displayTitle),
+                                Charsets.UTF_8,
+                            )
+                        }
+                        canonicalGpx
                     }
-                    canonicalGpx
-                }
                 TrackShare.shareGpx(appContext, rec, file)
             } catch (e: CancellationException) {
                 throw e
@@ -365,16 +379,18 @@ fun FilesScreen(
                 options = listOf("设备 Flash", "本机离线 (${tracks.size})"),
                 selectedIndex = selectedTab,
                 onSelect = { selectedTab = it },
-                modifier = Modifier
-                    .padding(horizontal = 16.dp)
-                    .padding(top = 2.dp, bottom = 6.dp),
+                modifier =
+                    Modifier
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 2.dp, bottom = 6.dp),
             )
 
             // Banners keep the exact priority of iOS FilesView: download → ingest stage → success → error.
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
             ) {
                 AnimatedBannerSlot(downloadProgress) { progress ->
                     Box(Modifier.padding(bottom = 8.dp)) {
@@ -411,49 +427,55 @@ fun FilesScreen(
 
             Crossfade(
                 targetState = selectedTab,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                 animationSpec = tween(durationMillis = 220),
                 label = "filesSourceTab",
             ) { tab ->
                 when (tab) {
-                    FILES_TAB_LOCAL -> LocalTracksPane(
-                        tracks = tracks,
-                        isSignedIn = isSignedIn,
-                        ingestingRecordIds = cloudState.ingestingRecordIds,
-                        batchIngesting = batchIngesting,
-                        gpxExportingId = exportingGpxId,
-                        styleChoice = styleChoice,
-                        onBrowseDevice = { selectedTab = FILES_TAB_DEVICE },
-                        onPreviewInExplore = { rec ->
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onPreviewInExplore(rec)
-                        },
-                        onIngest = ::ingestRecord,
-                        onIngestAll = ::ingestAllPending,
-                        onExportGpx = ::exportGpx,
-                        onExportRaw = ::exportRaw,
-                        onDeleteRequest = { rec -> pendingLocalDeletion = rec },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    else -> DeviceFlashPane(
-                        isConnected = isConnected,
-                        currentPath = currentPath,
-                        entries = entries,
-                        isLoadingDir = isLoadingDir,
-                        directoryLoadFailed = directoryLoadFailed,
-                        isDownloadActive = downloadProgress != null || downloadingPath != null,
-                        downloadingPath = downloadingPath,
-                        deletingPath = deletingPath,
-                        onOpenDevicePicker = onOpenDevicePicker,
-                        onRefresh = ::refreshDirectory,
-                        onNavigateParent = { refreshDirectory(filesParentPath(currentPath)) },
-                        onOpenFolder = { entry -> refreshDirectory(entry.path) },
-                        onDownload = ::downloadEntry,
-                        onDeleteRequest = { entry -> pendingDeviceDeletion = entry },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    FILES_TAB_LOCAL -> {
+                        LocalTracksPane(
+                            tracks = tracks,
+                            isSignedIn = isSignedIn,
+                            ingestingRecordIds = cloudState.ingestingRecordIds,
+                            batchIngesting = batchIngesting,
+                            gpxExportingId = exportingGpxId,
+                            styleChoice = styleChoice,
+                            onBrowseDevice = { selectedTab = FILES_TAB_DEVICE },
+                            onPreviewInExplore = { rec ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onPreviewInExplore(rec)
+                            },
+                            onIngest = ::ingestRecord,
+                            onIngestAll = ::ingestAllPending,
+                            onExportGpx = ::exportGpx,
+                            onExportRaw = ::exportRaw,
+                            onDeleteRequest = { rec -> pendingLocalDeletion = rec },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    else -> {
+                        DeviceFlashPane(
+                            isConnected = isConnected,
+                            currentPath = currentPath,
+                            entries = entries,
+                            isLoadingDir = isLoadingDir,
+                            directoryLoadFailed = directoryLoadFailed,
+                            isDownloadActive = downloadProgress != null || downloadingPath != null,
+                            downloadingPath = downloadingPath,
+                            deletingPath = deletingPath,
+                            onOpenDevicePicker = onOpenDevicePicker,
+                            onRefresh = ::refreshDirectory,
+                            onNavigateParent = { refreshDirectory(filesParentPath(currentPath)) },
+                            onOpenFolder = { entry -> refreshDirectory(entry.path) },
+                            onDownload = ::downloadEntry,
+                            onDeleteRequest = { entry -> pendingDeviceDeletion = entry },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
         }
@@ -527,9 +549,10 @@ private fun CloudIngestStageBanner(
         border = BorderStroke(1.dp, extra.sky.copy(alpha = 0.22f)),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CircularProgressIndicator(
@@ -542,18 +565,24 @@ private fun CloudIngestStageBanner(
                 targetState = stage,
                 modifier = Modifier.weight(1f),
                 transitionSpec = {
-                    (fadeIn(tween(durationMillis = 200)) + slideInVertically(tween(durationMillis = 220)) { height -> height / 2 }) togetherWith
-                        (fadeOut(tween(durationMillis = 140)) + slideOutVertically(tween(durationMillis = 160)) { height -> -height / 2 })
+                    val enter =
+                        fadeIn(tween(durationMillis = 200)) +
+                            slideInVertically(tween(durationMillis = 220)) { height -> height / 2 }
+                    val exit =
+                        fadeOut(tween(durationMillis = 140)) +
+                            slideOutVertically(tween(durationMillis = 160)) { height -> -height / 2 }
+                    enter togetherWith exit
                 },
                 label = "cloudIngestStage",
             ) { text ->
                 Text(
                     text = text,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                        ),
                     color = extra.sky,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -578,10 +607,11 @@ private fun DeleteConfirmDialog(
         onDismissRequest = onDismiss,
         icon = {
             Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(extra.rose.copy(alpha = 0.13f)),
+                modifier =
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(extra.rose.copy(alpha = 0.13f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -614,10 +644,11 @@ private fun DeleteConfirmDialog(
             Button(
                 onClick = onConfirm,
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = cs.error,
-                    contentColor = cs.onError,
-                ),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = cs.error,
+                        contentColor = cs.onError,
+                    ),
             ) {
                 Text(confirmLabel, fontWeight = FontWeight.SemiBold)
             }

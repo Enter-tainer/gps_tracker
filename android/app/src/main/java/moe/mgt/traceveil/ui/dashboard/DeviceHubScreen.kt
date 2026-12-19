@@ -62,29 +62,35 @@ fun DeviceHubScreen(
                     selectedTab = index
                 }
             },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 6.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 6.dp),
         )
 
         Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
         ) {
             when (selectedTab) {
-                HUB_TAB_SIGNAL -> GnssSignalContent(
-                    ble = ble,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                HUB_TAB_SIGNAL -> {
+                    GnssSignalContent(
+                        ble = ble,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
-                else -> DashboardContent(
-                    container = container,
-                    onOpenDevicePicker = onOpenDevicePicker,
-                    onOpenLiveMap = onOpenLiveMap,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                else -> {
+                    DashboardContent(
+                        container = container,
+                        onOpenDevicePicker = onOpenDevicePicker,
+                        onOpenLiveMap = onOpenLiveMap,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
     }

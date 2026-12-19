@@ -13,7 +13,6 @@ import org.junit.Test
  * 350 ms after opening whenever the tracker was already connected.
  */
 class DevicePickerSheetTest {
-
     private fun tracker(
         id: String,
         name: String,
@@ -37,12 +36,13 @@ class DevicePickerSheetTest {
 
     @Test
     fun firstConnectedObservationAfterNonConnectedPhasesDismisses() {
-        val nonConnected = listOf(
-            ConnectionPhase.Disconnected,
-            ConnectionPhase.Scanning,
-            ConnectionPhase.Connecting("MGT V2-1234"),
-            ConnectionPhase.Handshaking("MGT V2-1234"),
-        )
+        val nonConnected =
+            listOf(
+                ConnectionPhase.Disconnected,
+                ConnectionPhase.Scanning,
+                ConnectionPhase.Connecting("MGT V2-1234"),
+                ConnectionPhase.Handshaking("MGT V2-1234"),
+            )
         nonConnected.forEach { previous ->
             assertTrue(
                 "expected dismiss for $previous -> Connected",
@@ -66,6 +66,7 @@ class DevicePickerSheetTest {
     fun openingWhileConnectedStaysOpenUntilUserDisconnectsAndReconnects() {
         val connected = ConnectionPhase.Connected("MGT V2-1234")
         var previous: ConnectionPhase? = null
+
         fun observe(phase: ConnectionPhase): Boolean {
             val dismiss = shouldDismissPickerOnConnect(previous, phase)
             previous = phase

@@ -10,7 +10,6 @@ import org.junit.Test
 
 /** Pure-JVM tests for the OLED display brightness protocol added in master commit 6704085. */
 class DisplayBrightnessTest {
-
     private fun helloPayload(caps: Int): ByteArray {
         val out = ByteArray(9)
         out[0] = BleConstants.PROTO_VERSION.toByte()
@@ -148,21 +147,23 @@ class DisplayBrightnessTest {
 
     @Test
     fun brightnessRpcFramesUseChannelZeroAndNewOpcodes() {
-        val getFrames = BleMuxCodec.encodeRpcFrames(
-            RpcOp.GET_BRIGHTNESS,
-            seq = 7,
-            payload = ByteArray(0),
-            maxPayload = BleConstants.MAX_GATT_PAYLOAD,
-        )
+        val getFrames =
+            BleMuxCodec.encodeRpcFrames(
+                RpcOp.GET_BRIGHTNESS,
+                seq = 7,
+                payload = ByteArray(0),
+                maxPayload = BleConstants.MAX_GATT_PAYLOAD,
+            )
         assertEquals(1, getFrames.size)
         assertArrayEquals(byteArrayOf(0x00, 0x0E, 0x07), getFrames.single())
 
-        val setFrames = BleMuxCodec.encodeRpcFrames(
-            RpcOp.SET_BRIGHTNESS,
-            seq = 8,
-            payload = BleMuxCodec.encodeDisplayBrightnessPayload(DisplayBrightnessMode.BRIGHT),
-            maxPayload = BleConstants.MAX_GATT_PAYLOAD,
-        )
+        val setFrames =
+            BleMuxCodec.encodeRpcFrames(
+                RpcOp.SET_BRIGHTNESS,
+                seq = 8,
+                payload = BleMuxCodec.encodeDisplayBrightnessPayload(DisplayBrightnessMode.BRIGHT),
+                maxPayload = BleConstants.MAX_GATT_PAYLOAD,
+            )
         assertEquals(1, setFrames.size)
         assertArrayEquals(byteArrayOf(0x00, 0x0F, 0x08, 0x03), setFrames.single())
         val decoded = BleMuxCodec.decodeFrame(setFrames.single())!!

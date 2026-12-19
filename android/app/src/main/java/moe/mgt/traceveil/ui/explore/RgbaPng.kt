@@ -9,7 +9,10 @@ import java.io.ByteArrayOutputStream
  * Un-premultiplication is required before handing pixels to Android's straight-alpha ARGB_8888 bitmap.
  */
 object RgbaPng {
-    fun encode(rgba: ByteArray, size: Int): ByteArray? {
+    fun encode(
+        rgba: ByteArray,
+        size: Int,
+    ): ByteArray? {
         if (size <= 0 || rgba.size < size * size * 4) return null
         val pixels = IntArray(size * size)
         var src = 0
@@ -19,12 +22,15 @@ object RgbaPng {
             val b = rgba[src + 2].toInt() and 0xFF
             val a = rgba[src + 3].toInt() and 0xFF
             src += 4
-            pixels[i] = if (a == 0) 0 else {
-                val ur = (r * 255 / a).coerceAtMost(255)
-                val ug = (g * 255 / a).coerceAtMost(255)
-                val ub = (b * 255 / a).coerceAtMost(255)
-                Color.argb(a, ur, ug, ub)
-            }
+            pixels[i] =
+                if (a == 0) {
+                    0
+                } else {
+                    val ur = (r * 255 / a).coerceAtMost(255)
+                    val ug = (g * 255 / a).coerceAtMost(255)
+                    val ub = (b * 255 / a).coerceAtMost(255)
+                    Color.argb(a, ur, ug, ub)
+                }
         }
         val bitmap = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
         val out = ByteArrayOutputStream(size * size / 2)

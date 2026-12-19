@@ -23,12 +23,25 @@ class EtlTileConverterTest {
 
     @Test
     fun unpremultiplyRgbaHandlesTransparentOpaqueAndSemiTransparentPixels() {
-        val rgba = byteArrayOf(
-            0, 0, 0, 0, // fully transparent
-            10, 20, 30, 255.toByte(), // opaque: unchanged
-            128.toByte(), 64, 0, 128.toByte(), // premultiplied half-red -> (255,128,0,128)
-            100, 50, 25, 200.toByte(), // -> (128,64,32,200)
-        )
+        val rgba =
+            byteArrayOf(
+                0,
+                0,
+                0,
+                0, // fully transparent
+                10,
+                20,
+                30,
+                255.toByte(), // opaque: unchanged
+                128.toByte(),
+                64,
+                0,
+                128.toByte(), // premultiplied half-red -> (255,128,0,128)
+                100,
+                50,
+                25,
+                200.toByte(), // -> (128,64,32,200)
+            )
         val out = EtlTileConverter.unpremultiplyRgba(rgba)
         assertEquals(rgba.size, out.size)
         assertEquals(listOf(0, 0, 0, 0), out.slice(0..3).map { it.toInt() and 0xFF })
@@ -43,12 +56,25 @@ class EtlTileConverterTest {
 
     @Test
     fun rgbaToArgbProducesAndroidColorInts() {
-        val rgba = byteArrayOf(
-            128.toByte(), 64, 0, 128.toByte(), // 0x80FF8000
-            0, 0, 0, 0, // 0x00000000
-            10, 20, 30, 255.toByte(), // opaque 0xFF0A141E
-            10, 20, 30, 128.toByte(), // straight mode in non-premultiplied test (or weird premult) - see below
-        )
+        val rgba =
+            byteArrayOf(
+                128.toByte(),
+                64,
+                0,
+                128.toByte(), // 0x80FF8000
+                0,
+                0,
+                0,
+                0, // 0x00000000
+                10,
+                20,
+                30,
+                255.toByte(), // opaque 0xFF0A141E
+                10,
+                20,
+                30,
+                128.toByte(), // straight mode in non-premultiplied test (or weird premult) - see below
+            )
         val premultiplied = EtlTileConverter.rgbaToArgb(rgba, 2, 2, premultiplied = true)
         assertEquals(4, premultiplied.size)
         assertEquals(0x80FF8000.toInt(), premultiplied[0])
@@ -83,10 +109,11 @@ class EtlTileConverterTest {
         val argb = EtlTileConverter.rgbaToArgb(premult, 8, 8, premultiplied = true)
         val rgba = EtlTileConverter.unpremultiplyRgba(premult)
         for (i in 0 until 64) {
-            val expected = ((rgba[i * 4 + 3].toInt() and 0xFF) shl 24) or
-                ((rgba[i * 4].toInt() and 0xFF) shl 16) or
-                ((rgba[i * 4 + 1].toInt() and 0xFF) shl 8) or
-                (rgba[i * 4 + 2].toInt() and 0xFF)
+            val expected =
+                ((rgba[i * 4 + 3].toInt() and 0xFF) shl 24) or
+                    ((rgba[i * 4].toInt() and 0xFF) shl 16) or
+                    ((rgba[i * 4 + 1].toInt() and 0xFF) shl 8) or
+                    (rgba[i * 4 + 2].toInt() and 0xFF)
             assertEquals(expected, argb[i])
             if ((premult[i * 4 + 3].toInt() and 0xFF) == 0) assertEquals(0, argb[i])
         }
@@ -102,41 +129,43 @@ class EtlTileConverterTest {
 }
 
 class EtlRegionModelsTest {
-    private val leafRegion = VisitedRegion(
-        rid = 200,
-        level = 3,
-        parentRid = 100,
-        country = "CN",
-        nameZh = "浦东新区",
-        nameEn = "Pudong",
-        directChildCount = 0,
-        leafChildCount = 0,
-        litDirectChildren = 0,
-        litLeafChildren = 0,
-        areaKm2 = 1210.4,
-        exploredCells = 12,
-        exploredAreaKm2 = 0.003,
-        visitDays = 1,
-        trackCount = 1,
-        heat = 0.55,
-        firstTs = 1_700_000_000,
-        lastTs = 1_700_000_100,
-        bbox = listOf(121.4, 31.0, 121.9, 31.4),
-    )
+    private val leafRegion =
+        VisitedRegion(
+            rid = 200,
+            level = 3,
+            parentRid = 100,
+            country = "CN",
+            nameZh = "浦东新区",
+            nameEn = "Pudong",
+            directChildCount = 0,
+            leafChildCount = 0,
+            litDirectChildren = 0,
+            litLeafChildren = 0,
+            areaKm2 = 1210.4,
+            exploredCells = 12,
+            exploredAreaKm2 = 0.003,
+            visitDays = 1,
+            trackCount = 1,
+            heat = 0.55,
+            firstTs = 1_700_000_000,
+            lastTs = 1_700_000_100,
+            bbox = listOf(121.4, 31.0, 121.9, 31.4),
+        )
 
-    private val topRegion = leafRegion.copy(
-        rid = 1,
-        level = 0,
-        parentRid = null,
-        country = "CN",
-        nameZh = "中国",
-        nameEn = "China",
-        directChildCount = 34,
-        leafChildCount = 2800,
-        areaKm2 = 9_600_000.0,
-        heat = 0.4,
-        bbox = listOf(73.0, 18.0, 135.0, 53.0),
-    )
+    private val topRegion =
+        leafRegion.copy(
+            rid = 1,
+            level = 0,
+            parentRid = null,
+            country = "CN",
+            nameZh = "中国",
+            nameEn = "China",
+            directChildCount = 34,
+            leafChildCount = 2800,
+            areaKm2 = 9_600_000.0,
+            heat = 0.4,
+            bbox = listOf(73.0, 18.0, 135.0, 53.0),
+        )
 
     @Test
     fun visitedRegionJsonUsesSwiftKeysAndExplicitNullParentRid() {
@@ -151,10 +180,11 @@ class EtlRegionModelsTest {
         assertTrue(json, json.contains("\"bbox\":[73.0,18.0,135.0,53.0]"))
 
         // Decodes with missing parentRid, explicit null, or a numeric value.
-        val decoded = EtlJson.lenient.decodeFromString(
-            VisitedRegion.serializer(),
-            """{"rid":5,"level":0,"country":"CN","nameZh":"","nameEn":"Earth","directChildCount":1,"leafChildCount":2,"litDirectChildren":0,"litLeafChildren":0,"areaKm2":1.0,"exploredCells":0,"exploredAreaKm2":0.0,"visitDays":0,"trackCount":0,"heat":0.2,"firstTs":0,"lastTs":0,"bbox":[0,0,1,1]}""",
-        )
+        val decoded =
+            EtlJson.lenient.decodeFromString(
+                VisitedRegion.serializer(),
+                """{"rid":5,"level":0,"country":"CN","nameZh":"","nameEn":"Earth","directChildCount":1,"leafChildCount":2,"litDirectChildren":0,"litLeafChildren":0,"areaKm2":1.0,"exploredCells":0,"exploredAreaKm2":0.0,"visitDays":0,"trackCount":0,"heat":0.2,"firstTs":0,"lastTs":0,"bbox":[0,0,1,1]}""",
+            )
         assertNull(decoded.parentRid)
         assertEquals("Earth", decoded.displayName)
         assertEquals("国家/地区", decoded.levelLabel)
@@ -167,13 +197,14 @@ class EtlRegionModelsTest {
 
     @Test
     fun classificationResultDecodesRustResponseShape() {
-        val json = """
+        val json =
+            """
             {"trackRegions":[[100,24,1700000000,1700000100],[200,24,1700000000,1700000100]],
              "visitedRegions":[
                {"rid":100,"level":2,"parentRid":null,"country":"CN","nameZh":"上海市","nameEn":"Shanghai","directChildCount":1,"leafChildCount":1,"litDirectChildren":1,"litLeafChildren":1,"areaKm2":100.0,"exploredCells":24,"exploredAreaKm2":0.006,"visitDays":1,"trackCount":1,"heat":0.6,"firstTs":1700000000,"lastTs":1700000100,"bbox":[121.0,30.5,122.0,31.5]},
                {"rid":200,"level":3,"parentRid":100,"country":"CN","nameZh":"浦东新区","nameEn":"Pudong","directChildCount":0,"leafChildCount":0,"litDirectChildren":0,"litLeafChildren":0,"areaKm2":1210.4,"exploredCells":24,"exploredAreaKm2":0.006,"visitDays":1,"trackCount":1,"heat":0.5,"firstTs":1700000000,"lastTs":1700000100,"bbox":[121.4,31.0,121.9,31.4]}
              ]}
-        """.trimIndent()
+            """.trimIndent()
         val result = EtlJson.lenient.decodeFromString(TrackRegionClassificationResult.serializer(), json)
         assertEquals(2, result.trackRegions.size)
         assertEquals(2, result.visitedRegions.size)
@@ -222,13 +253,16 @@ class EtlRegionModelsTest {
 
     @Test
     fun rebuildModelsSerializeWithRustFieldNames() {
-        val input = RebuildTrackInput(
-            trackId = "track-1",
-            date = "2025-05-03",
-            tiles = listOf(
-                moe.mgt.traceveil.core.native.RasterizedTileHeader(tileKey = 1_798_321_229L, pointCount = 10, firstTs = 100, lastTs = 200),
-            ),
-        )
+        val input =
+            RebuildTrackInput(
+                trackId = "track-1",
+                date = "2025-05-03",
+                tiles =
+                    listOf(
+                        moe.mgt.traceveil.core.native
+                            .RasterizedTileHeader(tileKey = 1_798_321_229L, pointCount = 10, firstTs = 100, lastTs = 200),
+                    ),
+            )
         val json = EtlJson.encodeTrackInputs(listOf(input))
         assertTrue(json.contains("\"trackId\":\"track-1\""))
         assertTrue(json.contains("\"date\":\"2025-05-03\""))

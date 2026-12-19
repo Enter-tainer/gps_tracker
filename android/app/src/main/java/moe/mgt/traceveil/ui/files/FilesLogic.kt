@@ -11,11 +11,9 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 
-/**
- * Pure logic behind [FilesScreen] (同步与轨迹), mirroring the behaviour of
- * `ios/Traceveil/Views/FilesView.swift` without depending on Android/Compose so it can be
- * covered by plain JVM unit tests.
- */
+// Pure logic behind FilesScreen (同步与轨迹), mirroring the behaviour of
+// `ios/Traceveil/Views/FilesView.swift` without depending on Android/Compose so it can be
+// covered by plain JVM unit tests.
 
 /** Index of the 「设备 Flash」 segment. */
 internal const val FILES_TAB_DEVICE = 0
@@ -34,20 +32,17 @@ internal const val FILES_NOT_SIGNED_IN_MESSAGE =
  */
 internal const val EPOCH_MILLIS_THRESHOLD = 100_000_000_000L
 
-internal fun normalizeDownloadedAtMillis(raw: Long): Long =
-    if (raw in 1L until EPOCH_MILLIS_THRESHOLD) raw * 1000L else raw
+internal fun normalizeDownloadedAtMillis(raw: Long): Long = if (raw in 1L until EPOCH_MILLIS_THRESHOLD) raw * 1000L else raw
 
 /** "下载于 12月19日 12:11 · 1.2 MB" metadata line of a local track card. */
 internal fun trackDownloadedLine(record: StoredTrackRecord): String =
     "下载于 ${Formatters.dateTime(normalizeDownloadedAtMillis(record.downloadedAt))} · ${Formatters.bytes(record.rawByteCount.toLong())}"
 
 /** Key used by [moe.mgt.traceveil.core.cloud.CloudSyncStore] for `ingestingRecordIds`. */
-internal fun trackCloudRecordId(record: StoredTrackRecord): String =
-    record.id.toString().uppercase(Locale.US)
+internal fun trackCloudRecordId(record: StoredTrackRecord): String = record.id.toString().uppercase(Locale.US)
 
 /** Number of local records that still need to be ingested into the cloud. */
-internal fun pendingLocalCount(tracks: List<StoredTrackRecord>): Int =
-    tracks.count { !it.isUploaded }
+internal fun pendingLocalCount(tracks: List<StoredTrackRecord>): Int = tracks.count { !it.isUploaded }
 
 /**
  * Parent directory of a device Flash path, mirroring iOS `parentPath(of:)`:
@@ -79,16 +74,22 @@ internal fun hasPreview(record: StoredTrackRecord): Boolean = record.previewCoor
  * Dashboard and Explore. Satellite snapshots use Esri World Imagery + OpenFreeMap labels; every
  * vector style uses OpenFreeMap / OpenMapTiles. Both variants credit OpenStreetMap contributors.
  */
-internal fun previewAttributionLines(style: MapStyleChoice): List<String> = when (style) {
-    MapStyleChoice.SATELLITE -> listOf(
-        "© Esri World Imagery · OpenFreeMap",
-        "© OpenStreetMap contributors",
-    )
-    else -> listOf(
-        "© OpenFreeMap · OpenMapTiles",
-        "© OpenStreetMap contributors",
-    )
-}
+internal fun previewAttributionLines(style: MapStyleChoice): List<String> =
+    when (style) {
+        MapStyleChoice.SATELLITE -> {
+            listOf(
+                "© Esri World Imagery · OpenFreeMap",
+                "© OpenStreetMap contributors",
+            )
+        }
+
+        else -> {
+            listOf(
+                "© OpenFreeMap · OpenMapTiles",
+                "© OpenStreetMap contributors",
+            )
+        }
+    }
 
 internal fun downloadFailureMessage(detail: String): String = "下载失败: $detail"
 
@@ -107,7 +108,10 @@ internal fun trackIngestedMessage(uploaded: CloudTrackMetadata): String =
     "已入库 ${uploaded.title}（${uploaded.pointCount} 点 · ${Formatters.distance(uploaded.distanceM)}）"
 
 /** Outcome text of `ingestAllPending`: either a green summary or a red partial-failure summary. */
-internal data class BatchIngestFeedback(val isError: Boolean, val message: String)
+internal data class BatchIngestFeedback(
+    val isError: Boolean,
+    val message: String,
+)
 
 internal fun batchIngestFeedback(result: IngestAllResult): BatchIngestFeedback =
     if (result.failed == 0) {
@@ -120,7 +124,10 @@ internal fun batchIngestFeedback(result: IngestAllResult): BatchIngestFeedback =
     }
 
 /** A projected point of the offline track silhouette, in pixels. */
-internal data class TrackPreviewPoint(val x: Float, val y: Float)
+internal data class TrackPreviewPoint(
+    val x: Float,
+    val y: Float,
+)
 
 /**
  * Equirectangular projection of preview coordinates into a canvas of [width] x [height],

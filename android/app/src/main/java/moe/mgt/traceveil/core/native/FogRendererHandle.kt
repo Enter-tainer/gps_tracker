@@ -2,9 +2,9 @@ package moe.mgt.traceveil.core.native
 
 import com.sun.jna.Pointer
 import moe.mgt.traceveil.core.cloud.CloudFogHandle
-import moe.mgt.traceveil.core.cloud.FogStats as CloudFogStats
 import moe.mgt.traceveil.core.etl.EtlJson
 import java.io.Closeable
+import moe.mgt.traceveil.core.cloud.FogStats as CloudFogStats
 
 /**
  * Stateful immutable handle wrapping a decoded Rust `FogPack` for fast `256x256` tile rendering.
@@ -22,12 +22,16 @@ import java.io.Closeable
  * [stats] uses the cloud layer DTO (`moe.mgt.traceveil.core.cloud.FogStats`) to satisfy
  * [CloudFogHandle]; it has the same fields as `moe.mgt.traceveil.core.native.FogStats`.
  */
-class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
+class FogRendererHandle(
+    fogPackData: ByteArray,
+) : CloudFogHandle,
+    Closeable {
     private val lock = Any()
-    private val handle: Pointer? = NativeFfi.library.tv_fog_handle_new(
-        fogPackData.takeIf { it.isNotEmpty() },
-        fogPackData.size,
-    )
+    private val handle: Pointer? =
+        NativeFfi.library.tv_fog_handle_new(
+            fogPackData.takeIf { it.isNotEmpty() },
+            fogPackData.size,
+        )
 
     @Volatile
     private var closed: Boolean = false
@@ -36,32 +40,36 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
     override val stats: CloudFogStats
 
     init {
-        stats = if (handle == null) {
-            defaultStats()
-        } else {
-            try {
-                val json = RustEtlBridge.consumeBytesResult(
-                    NativeFfi.library.tv_fog_handle_stats_json(handle),
-                ).toString(Charsets.UTF_8)
-                val parsed = try {
-                    EtlJson.lenient.decodeFromString(FogStats.serializer(), json)
-                } catch (_: Exception) {
-                    null
-                }
-                if (parsed != null) {
-                    CloudFogStats(
-                        version = parsed.version,
-                        tileCount = parsed.tileCount,
-                        totalCells = parsed.totalCells,
-                        exploredAreaKm2 = parsed.exploredAreaKm2,
-                    )
-                } else {
+        stats =
+            if (handle == null) {
+                defaultStats()
+            } else {
+                try {
+                    val json =
+                        RustEtlBridge
+                            .consumeBytesResult(
+                                NativeFfi.library.tv_fog_handle_stats_json(handle),
+                            ).toString(Charsets.UTF_8)
+                    val parsed =
+                        try {
+                            EtlJson.lenient.decodeFromString(FogStats.serializer(), json)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    if (parsed != null) {
+                        CloudFogStats(
+                            version = parsed.version,
+                            tileCount = parsed.tileCount,
+                            totalCells = parsed.totalCells,
+                            exploredAreaKm2 = parsed.exploredAreaKm2,
+                        )
+                    } else {
+                        defaultStats()
+                    }
+                } catch (_: Throwable) {
                     defaultStats()
                 }
-            } catch (_: Throwable) {
-                defaultStats()
             }
-        }
     }
 
     val isClosed: Boolean get() = closed
@@ -77,11 +85,12 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
         y: Int,
         style: Int,
         opacity: Int,
-    ): ByteArray? = try {
-        renderTileRgbaInternal(z, x, y, style, opacity)
-    } catch (_: Throwable) {
-        null
-    }
+    ): ByteArray? =
+        try {
+            renderTileRgbaInternal(z, x, y, style, opacity)
+        } catch (_: Throwable) {
+            null
+        }
 
     /**
      * Typed overload returning the premultiplied RGBA8 tile (`256*256*4` bytes) or throwing
@@ -102,11 +111,12 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
         y: Int,
         style: FogRenderStyle,
         opacity: Int,
-    ): ByteArray? = try {
-        renderTileRgbaInternal(z, x, y, style.wire, opacity)
-    } catch (_: Throwable) {
-        null
-    }
+    ): ByteArray? =
+        try {
+            renderTileRgbaInternal(z, x, y, style.wire, opacity)
+        } catch (_: Throwable) {
+            null
+        }
 
     private fun renderTileRgbaInternal(
         z: Int,
@@ -120,19 +130,21 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
         }
         synchronized(lock) {
             check(!closed) { "FogRendererHandle 已关闭" }
-            val h = handle ?: throw RustEtlException(
-                "Rust FFI 返回空指针",
-                RustEtlErrorKind.NULL_RESULT,
-            )
-            val ptr = NativeFfi.library.tv_fog_handle_render_tile(
-                h,
-                z,
-                x,
-                y,
-                0, // legacy shared-FFI coordinate flag slot; Android always renders raw WGS-84
-                styleWire,
-                opacity.coerceIn(0, 255),
-            )
+            val h =
+                handle ?: throw RustEtlException(
+                    "Rust FFI 返回空指针",
+                    RustEtlErrorKind.NULL_RESULT,
+                )
+            val ptr =
+                NativeFfi.library.tv_fog_handle_render_tile(
+                    h,
+                    z,
+                    x,
+                    y,
+                    0, // legacy shared-FFI coordinate flag slot; Android always renders raw WGS-84
+                    styleWire,
+                    opacity.coerceIn(0, 255),
+                )
             val rgba = RustEtlBridge.consumeBytesResult(ptr)
             if (rgba.size != RustEtlBridge.FOG_TILE_RGBA_BYTES) {
                 throw RustEtlException(

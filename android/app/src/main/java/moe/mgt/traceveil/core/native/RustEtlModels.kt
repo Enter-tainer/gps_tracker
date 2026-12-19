@@ -79,10 +79,14 @@ data class FogStats(
 )
 
 /** Fog render colour scheme; [wire] is passed to `tv_fog_handle_render_tile(style)`. */
-enum class FogRenderStyle(val wire: Int, val label: String) {
+enum class FogRenderStyle(
+    val wire: Int,
+    val label: String,
+) {
     DARK(0, "暗幕"),
     MIDNIGHT(1, "深海蓝"),
-    PAPER(2, "羊皮纸");
+    PAPER(2, "羊皮纸"),
+    ;
 
     val id: Int get() = wire
 

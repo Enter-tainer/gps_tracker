@@ -6,10 +6,14 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-class BleMuxException(message: String) : Exception(message)
+class BleMuxException(
+    message: String,
+) : Exception(message)
 
-class RpcException(val op: Int, val code: Int) :
-    Exception("RPC 0x${"%02X".format(op)} 失败: ${MuxErrorCode.describe(code)}")
+class RpcException(
+    val op: Int,
+    val code: Int,
+) : Exception("RPC 0x${"%02X".format(op)} 失败: ${MuxErrorCode.describe(code)}")
 
 /** Pure mux-v2 wire codec. Byte-for-byte compatible with ios/Traceveil/Core/BleMux.swift. */
 object BleMuxCodec {
@@ -41,7 +45,12 @@ object BleMuxCodec {
         )
     }
 
-    fun encodeRpcFrames(op: RpcOp, seq: Int, payload: ByteArray, maxPayload: Int): List<ByteArray> {
+    fun encodeRpcFrames(
+        op: RpcOp,
+        seq: Int,
+        payload: ByteArray,
+        maxPayload: Int,
+    ): List<ByteArray> {
         val chunkCap = max(1, min(maxPayload, BleConstants.MAX_GATT_PAYLOAD) - BleConstants.MUX_HEADER_LEN)
         if (payload.size <= chunkCap) return listOf(encodeFrame(MuxChannel.RPC, op = op.wire, seq = seq, payload = payload))
         val frames = ArrayList<ByteArray>()
@@ -56,15 +65,18 @@ object BleMuxCodec {
     }
 
     fun encodeTelemetryPayload(cfg: TelemetryConfig): ByteArray =
-        LeWriter(4).u8(cfg.sysinfoIntervalDs).u8(cfg.nmeaMask).u16(cfg.nmeaWakeS).toByteArray()
+        LeWriter(4)
+            .u8(cfg.sysinfoIntervalDs)
+            .u8(cfg.nmeaMask)
+            .u16(cfg.nmeaWakeS)
+            .toByteArray()
 
     fun parseTelemetryStatus(payload: ByteArray): TelemetryStatus {
         if (payload.size < 3) throw BleMuxException("SET_TELEMETRY length ${payload.size}")
         return TelemetryStatus(payload[0].toInt() and 0xFF, payload[1].toInt() and 0xFF, payload[2].toInt() != 0)
     }
 
-    fun encodeDisplayBrightnessPayload(mode: DisplayBrightnessMode): ByteArray =
-        byteArrayOf(mode.code.toByte())
+    fun encodeDisplayBrightnessPayload(mode: DisplayBrightnessMode): ByteArray = byteArrayOf(mode.code.toByte())
 
     /** GET_BRIGHTNESS response: exactly one mode byte 0..3; anything else is malformed. */
     fun parseDisplayBrightnessPayload(payload: ByteArray): DisplayBrightnessMode {
@@ -74,7 +86,10 @@ object BleMuxCodec {
     }
 
     /** SET_BRIGHTNESS response: the applied mode byte when valid, else the requested mode (iOS `?? mode`). */
-    fun parseDisplayBrightnessApplied(payload: ByteArray, requested: DisplayBrightnessMode): DisplayBrightnessMode {
+    fun parseDisplayBrightnessApplied(
+        payload: ByteArray,
+        requested: DisplayBrightnessMode,
+    ): DisplayBrightnessMode {
         val raw = payload.firstOrNull()?.toInt()?.and(0xFF) ?: return requested
         return DisplayBrightnessMode.fromCode(raw) ?: requested
     }
@@ -136,7 +151,10 @@ object BleMuxCodec {
         )
     }
 
-    fun parseDirEntries(payload: ByteArray, dirPath: String): List<DeviceFileEntry> {
+    fun parseDirEntries(
+        payload: ByteArray,
+        dirPath: String,
+    ): List<DeviceFileEntry> {
         val entries = ArrayList<DeviceFileEntry>()
         var offset = 0
         while (offset + 2 <= payload.size) {
@@ -152,14 +170,26 @@ object BleMuxCodec {
                 size = (payload.readU32LE(offset) and 0xFFFF_FFFFL).toInt()
                 offset += 4
             }
-            val prefix = if (dirPath == "/") "/" else if (dirPath.endsWith("/")) dirPath else "$dirPath/"
+            val prefix =
+                if (dirPath == "/") {
+                    "/"
+                } else if (dirPath.endsWith("/")) {
+                    dirPath
+                } else {
+                    "$dirPath/"
+                }
             val fullPath = (prefix + name).replace("//", "/")
             entries += DeviceFileEntry(name, isDir, size, fullPath)
         }
         return entries.sortedWith(compareBy<DeviceFileEntry> { if (it.isDirectory) 0 else 1 }.thenByDescending { it.name })
     }
 
-    fun encodeDownOpenPayload(path: String, preferCompressed: Boolean, startOffset: Long, initialCredit: Long): ByteArray =
+    fun encodeDownOpenPayload(
+        path: String,
+        preferCompressed: Boolean,
+        startOffset: Long,
+        initialCredit: Long,
+    ): ByteArray =
         LeWriter(9 + path.length)
             .u8(if (preferCompressed) 0x01 else 0x00)
             .u32(startOffset)
@@ -205,15 +235,21 @@ object BleMuxCodec {
             .toByteArray()
     }
 
-    data class UpStartResp(val initialCredit: Long, val maxChunkBytes: Int, val compressed: Boolean)
+    data class UpStartResp(
+        val initialCredit: Long,
+        val maxChunkBytes: Int,
+        val compressed: Boolean,
+    )
 
     fun parseUpStartResp(payload: ByteArray): UpStartResp {
         if (payload.size < 7) throw BleMuxException("UP_START resp length ${payload.size}")
         return UpStartResp(payload.readU32LE(0), payload.readU16LE(4), payload[6].toInt() != 0)
     }
 
-    fun encodeUpDataPayload(offset: Long, chunk: ByteArray): ByteArray =
-        LeWriter(4 + chunk.size).u32(offset).bytes(chunk).toByteArray()
+    fun encodeUpDataPayload(
+        offset: Long,
+        chunk: ByteArray,
+    ): ByteArray = LeWriter(4 + chunk.size).u32(offset).bytes(chunk).toByteArray()
 
     fun parseUpCreditPayload(payload: ByteArray): Pair<Long, Long>? {
         if (payload.size < 8) return null

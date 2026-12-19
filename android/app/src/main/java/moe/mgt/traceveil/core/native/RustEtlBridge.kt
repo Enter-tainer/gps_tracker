@@ -51,12 +51,16 @@ object RustEtlBridge {
     // Result buffer plumbing
     // ---------------------------------------------------------------------------------------------
 
-    private fun truncated(detail: String? = null): RustEtlException = RustEtlException(
-        "Rust FFI 返回数据截断" + if (detail != null) " ($detail)" else "",
-        RustEtlErrorKind.TRUNCATED_RESULT,
-    )
+    private fun truncated(detail: String? = null): RustEtlException =
+        RustEtlException(
+            "Rust FFI 返回数据截断" + if (detail != null) " ($detail)" else "",
+            RustEtlErrorKind.TRUNCATED_RESULT,
+        )
 
-    private fun rustError(msg: String, status: Long? = null): RustEtlException {
+    private fun rustError(
+        msg: String,
+        status: Long? = null,
+    ): RustEtlException {
         val text = msg.ifEmpty { status?.let { "status=$it" } ?: "unknown error" }
         return RustEtlException(
             "Rust ETL 错误: $text",
@@ -65,11 +69,12 @@ object RustEtlBridge {
         )
     }
 
-    private fun jsonFailed(error: Throwable): RustEtlException = RustEtlException(
-        "Rust ETL JSON 解析失败: ${error.message ?: error.javaClass.simpleName}",
-        RustEtlErrorKind.JSON_DECODE_FAILED,
-        cause = error,
-    )
+    private fun jsonFailed(error: Throwable): RustEtlException =
+        RustEtlException(
+            "Rust ETL JSON 解析失败: ${error.message ?: error.javaClass.simpleName}",
+            RustEtlErrorKind.JSON_DECODE_FAILED,
+            cause = error,
+        )
 
     private fun freeResult(ptr: Pointer) {
         NativeFfi.library.gpsl0_free_result(ptr)
@@ -79,7 +84,10 @@ object RustEtlBridge {
      * Copies the owned result buffer into a little-endian [ByteBuffer] and releases it with
      * `gpsl0_free_result` even when parsing fails. `[0..4)` holds `total_len`.
      */
-    private inline fun <T> withResult(ptr: Pointer?, block: (ByteBuffer) -> T): T {
+    private inline fun <T> withResult(
+        ptr: Pointer?,
+        block: (ByteBuffer) -> T,
+    ): T {
         if (ptr == null) {
             throw RustEtlException("Rust FFI 返回空指针", RustEtlErrorKind.NULL_RESULT)
         }
@@ -95,27 +103,31 @@ object RustEtlBridge {
         }
     }
 
-    private fun u32(buf: ByteBuffer, offset: Int): Long = buf.getInt(offset).toLong() and 0xFFFFFFFFL
+    private fun u32(
+        buf: ByteBuffer,
+        offset: Int,
+    ): Long = buf.getInt(offset).toLong() and 0xFFFFFFFFL
 
     /**
      * Decodes the generic `[total][status][payload_len][payload]` result (success or error) and
      * returns the payload bytes. Internal so the renderer handles can reuse it.
      */
-    internal fun consumeBytesResult(ptr: Pointer?): ByteArray = withResult(ptr) { buf ->
-        val total = u32(buf, 0)
-        if (total < 12L) throw truncated("total_len=$total")
-        val status = u32(buf, 4)
-        val payloadLen = u32(buf, 8)
-        if (12L + payloadLen > total) throw truncated("payload_len=$payloadLen total_len=$total")
-        val len = payloadLen.toInt()
-        val payload = ByteArray(len)
-        buf.position(12)
-        buf.get(payload)
-        if (status != 0L) {
-            throw rustError(String(payload, Charsets.UTF_8), status)
+    internal fun consumeBytesResult(ptr: Pointer?): ByteArray =
+        withResult(ptr) { buf ->
+            val total = u32(buf, 0)
+            if (total < 12L) throw truncated("total_len=$total")
+            val status = u32(buf, 4)
+            val payloadLen = u32(buf, 8)
+            if (12L + payloadLen > total) throw truncated("payload_len=$payloadLen total_len=$total")
+            val len = payloadLen.toInt()
+            val payload = ByteArray(len)
+            buf.position(12)
+            buf.get(payload)
+            if (status != 0L) {
+                throw rustError(String(payload, Charsets.UTF_8), status)
+            }
+            payload
         }
-        payload
-    }
 
     // ---------------------------------------------------------------------------------------------
     // SoA helper
@@ -217,8 +229,7 @@ object RustEtlBridge {
      * block index, then four i32 arrays `t/lat/lon/alt` of `out_points` entries each.
      */
     @JvmStatic
-    fun decodeGpsl0(data: ByteArray): Gpsl0DecodedTrack =
-        decodeGpsl0Result(data, inspectOnly = false)
+    fun decodeGpsl0(data: ByteArray): Gpsl0DecodedTrack = decodeGpsl0Result(data, inspectOnly = false)
 
     /** Convenience wrapper returning only the decoded points. */
     @JvmStatic
@@ -231,7 +242,10 @@ object RustEtlBridge {
     @JvmStatic
     fun inspectHeader(data: ByteArray): Gpsl0Meta = decodeGpsl0Result(data, inspectOnly = true).meta
 
-    private fun decodeGpsl0Result(data: ByteArray, inspectOnly: Boolean): Gpsl0DecodedTrack {
+    private fun decodeGpsl0Result(
+        data: ByteArray,
+        inspectOnly: Boolean,
+    ): Gpsl0DecodedTrack {
         val lib = NativeFfi.library
         val ptr = if (inspectOnly) lib.gpsl0_inspect_header(data, data.size) else lib.gpsl0_decode(data, data.size)
         return withResult(ptr) { buf ->
@@ -308,26 +322,27 @@ object RustEtlBridge {
                 }
             }
 
-            val meta = Gpsl0Meta(
-                version = version,
-                flagsMode = flagsMode,
-                tier0 = (flagsMode and 1L) != 0L,
-                hasAlt = (flagsMode and 2L) != 0L,
-                altDamped = (flagsMode and 4L) != 0L,
-                coordMode = ((flagsMode ushr 8) and 0xFFL).toInt(),
-                coordQuantum = coordQuantum,
-                altQuantum = altQuantum,
-                nPoints = nPoints,
-                blockPoints = blockPoints,
-                syncBlocks = syncBlocks,
-                nBlocks = nBlocks,
-                modelId = modelId,
-                headerCrc32 = headerCrc32,
-                indexCrc32 = indexCrc32,
-                byteLength = byteLength,
-                outPoints = outPointsRaw,
-                blockIndex = blocks,
-            )
+            val meta =
+                Gpsl0Meta(
+                    version = version,
+                    flagsMode = flagsMode,
+                    tier0 = (flagsMode and 1L) != 0L,
+                    hasAlt = (flagsMode and 2L) != 0L,
+                    altDamped = (flagsMode and 4L) != 0L,
+                    coordMode = ((flagsMode ushr 8) and 0xFFL).toInt(),
+                    coordQuantum = coordQuantum,
+                    altQuantum = altQuantum,
+                    nPoints = nPoints,
+                    blockPoints = blockPoints,
+                    syncBlocks = syncBlocks,
+                    nBlocks = nBlocks,
+                    modelId = modelId,
+                    headerCrc32 = headerCrc32,
+                    indexCrc32 = indexCrc32,
+                    byteLength = byteLength,
+                    outPoints = outPointsRaw,
+                    blockIndex = blocks,
+                )
             Gpsl0DecodedTrack(meta = meta, points = points)
         }
     }
@@ -342,9 +357,10 @@ object RustEtlBridge {
      */
     @JvmStatic
     fun computeSummary(points: List<GpsPoint>): RustTrackSummary {
-        val jsonBytes = withPointsSoA(points) { t, lat, lon, alt, n ->
-            consumeBytesResult(NativeFfi.library.tv_compute_summary_json(t, lat, lon, alt, n))
-        }
+        val jsonBytes =
+            withPointsSoA(points) { t, lat, lon, alt, n ->
+                consumeBytesResult(NativeFfi.library.tv_compute_summary_json(t, lat, lon, alt, n))
+            }
         val text = jsonBytes.toString(Charsets.UTF_8)
         return try {
             summaryJson.decodeFromString(RustTrackSummary.serializer(), text)
@@ -409,13 +425,14 @@ object RustEtlBridge {
     ): ByteArray {
         val basePtr = baseFog.takeIf { it.isNotEmpty() }
         val tilesPtr = trackTilesBin.takeIf { it.isNotEmpty() }
-        val ptr = NativeFfi.library.tv_merge_fog_pack(
-            basePtr,
-            baseFog.size,
-            tilesPtr,
-            trackTilesBin.size,
-            if (incrementVisitCount) 1 else 0,
-        )
+        val ptr =
+            NativeFfi.library.tv_merge_fog_pack(
+                basePtr,
+                baseFog.size,
+                tilesPtr,
+                trackTilesBin.size,
+                if (incrementVisitCount) 1 else 0,
+            )
         return consumeBytesResult(ptr)
     }
 
@@ -428,40 +445,55 @@ object RustEtlBridge {
      * (`tv_classify_mvt_tile`). Returns `(tileKey, rid)` pairs. Empty MVT or empty keys -> `[]`.
      */
     @JvmStatic
-    fun classifyMvtTile(mvtData: ByteArray, z15Keys: List<Long>): List<TileRegionPair> {
+    fun classifyMvtTile(
+        mvtData: ByteArray,
+        z15Keys: List<Long>,
+    ): List<TileRegionPair> {
         if (z15Keys.isEmpty()) return emptyList()
-        val bits = IntArray(z15Keys.size) { i ->
-            val key = z15Keys[i]
-            require(key in 0L..0xFFFFFFFFL) { "tileKey 超出 u32 范围: $key" }
-            key.toInt()
-        }
+        val bits =
+            IntArray(z15Keys.size) { i ->
+                val key = z15Keys[i]
+                require(key in 0L..0xFFFFFFFFL) { "tileKey 超出 u32 范围: $key" }
+                key.toInt()
+            }
         return classifyMvtTileBits(mvtData, bits)
     }
 
     /** Overload accepting unsigned 32-bit keys as raw [Int] bit patterns. */
     @JvmStatic
-    fun classifyMvtTile(mvtData: ByteArray, z15Keys: IntArray): List<TileRegionPair> {
+    fun classifyMvtTile(
+        mvtData: ByteArray,
+        z15Keys: IntArray,
+    ): List<TileRegionPair> {
         if (z15Keys.isEmpty()) return emptyList()
         return classifyMvtTileBits(mvtData, z15Keys)
     }
 
     /** Overload accepting unsigned 32-bit keys as [Long]s. */
     @JvmStatic
-    fun classifyMvtTile(mvtData: ByteArray, z15Keys: LongArray): List<TileRegionPair> {
+    fun classifyMvtTile(
+        mvtData: ByteArray,
+        z15Keys: LongArray,
+    ): List<TileRegionPair> {
         if (z15Keys.isEmpty()) return emptyList()
-        val bits = IntArray(z15Keys.size) { i ->
-            val key = z15Keys[i]
-            require(key in 0L..0xFFFFFFFFL) { "tileKey 超出 u32 范围: $key" }
-            key.toInt()
-        }
+        val bits =
+            IntArray(z15Keys.size) { i ->
+                val key = z15Keys[i]
+                require(key in 0L..0xFFFFFFFFL) { "tileKey 超出 u32 范围: $key" }
+                key.toInt()
+            }
         return classifyMvtTileBits(mvtData, bits)
     }
 
-    private fun classifyMvtTileBits(mvtData: ByteArray, keyBits: IntArray): List<TileRegionPair> {
+    private fun classifyMvtTileBits(
+        mvtData: ByteArray,
+        keyBits: IntArray,
+    ): List<TileRegionPair> {
         if (mvtData.isEmpty() || keyBits.isEmpty()) return emptyList()
-        val bin = consumeBytesResult(
-            NativeFfi.library.tv_classify_mvt_tile(mvtData, mvtData.size, keyBits, keyBits.size),
-        )
+        val bin =
+            consumeBytesResult(
+                NativeFfi.library.tv_classify_mvt_tile(mvtData, mvtData.size, keyBits, keyBits.size),
+            )
         if (bin.size < 4) return emptyList()
         val buf = ByteBuffer.wrap(bin).order(ByteOrder.LITTLE_ENDIAN)
         val countRaw = u32(buf, 0)
@@ -491,13 +523,14 @@ object RustEtlBridge {
         metaFileData: ByteArray,
         existingVisited: List<VisitedRegion>,
     ): TrackRegionClassificationResult {
-        val req = buildClassifyTrackRegionsRequest(
-            trackStartTime = trackStartTime,
-            trackEndTime = trackEndTime,
-            tileKeyToRid = tileKeyToRid,
-            metaFileData = metaFileData,
-            existingVisited = existingVisited,
-        )
+        val req =
+            buildClassifyTrackRegionsRequest(
+                trackStartTime = trackStartTime,
+                trackEndTime = trackEndTime,
+                tileKeyToRid = tileKeyToRid,
+                metaFileData = metaFileData,
+                existingVisited = existingVisited,
+            )
         val out = classifyTrackRegionsRaw(req, trackTilesBin)
         return try {
             EtlJson.lenient.decodeFromString(TrackRegionClassificationResult.serializer(), out.toString(Charsets.UTF_8))
@@ -532,13 +565,17 @@ object RustEtlBridge {
 
     /** Low-level `tv_classify_track_regions_json`: request bytes -> response JSON bytes. */
     @JvmStatic
-    fun classifyTrackRegionsRaw(reqJson: ByteArray, trackTilesBin: ByteArray): ByteArray {
-        val ptr = NativeFfi.library.tv_classify_track_regions_json(
-            reqJson.takeIf { it.isNotEmpty() },
-            reqJson.size,
-            trackTilesBin.takeIf { it.isNotEmpty() },
-            trackTilesBin.size,
-        )
+    fun classifyTrackRegionsRaw(
+        reqJson: ByteArray,
+        trackTilesBin: ByteArray,
+    ): ByteArray {
+        val ptr =
+            NativeFfi.library.tv_classify_track_regions_json(
+                reqJson.takeIf { it.isNotEmpty() },
+                reqJson.size,
+                trackTilesBin.takeIf { it.isNotEmpty() },
+                trackTilesBin.size,
+            )
         return consumeBytesResult(ptr)
     }
 
@@ -556,8 +593,9 @@ object RustEtlBridge {
         fogData: ByteArray,
     ): RebuildVisitedRegionsResult {
         val tracksJson = EtlJson.regionRequest.encodeToString(ListSerializer(RebuildTrackInput.serializer()), tracks)
-        val head = ("{\"tracks\":$tracksJson,\"tileKeyToRid\":" + EtlJson.encodeTileKeyToRid(tileKeyToRid) + ",\"metaFile\":")
-            .toByteArray(Charsets.UTF_8)
+        val head =
+            ("{\"tracks\":$tracksJson,\"tileKeyToRid\":" + EtlJson.encodeTileKeyToRid(tileKeyToRid) + ",\"metaFile\":")
+                .toByteArray(Charsets.UTF_8)
         val tail = "}".toByteArray(Charsets.UTF_8)
         val req = ByteArray(head.size + metaFileData.size + tail.size)
         System.arraycopy(head, 0, req, 0, head.size)
@@ -568,21 +606,23 @@ object RustEtlBridge {
         return try {
             val root = summaryJson.parseToJsonElement(out.toString(Charsets.UTF_8)).jsonObject
             val visitedEl = root["visitedRegions"]
-            val visited = if (visitedEl != null) {
-                summaryJson.decodeFromJsonElement(ListSerializer(VisitedRegion.serializer()), visitedEl)
-            } else {
-                emptyList()
-            }
-            val rows = root["trackRegions"]?.jsonArray?.map { rowEl ->
-                val row = rowEl.jsonArray
-                RebuildTrackRegionRow(
-                    rid = row[0].jsonPrimitive.long,
-                    trackId = row[1].jsonPrimitive.content,
-                    cellCount = row[2].jsonPrimitive.long,
-                    firstTs = row[3].jsonPrimitive.long,
-                    lastTs = row[4].jsonPrimitive.long,
-                )
-            } ?: emptyList()
+            val visited =
+                if (visitedEl != null) {
+                    summaryJson.decodeFromJsonElement(ListSerializer(VisitedRegion.serializer()), visitedEl)
+                } else {
+                    emptyList()
+                }
+            val rows =
+                root["trackRegions"]?.jsonArray?.map { rowEl ->
+                    val row = rowEl.jsonArray
+                    RebuildTrackRegionRow(
+                        rid = row[0].jsonPrimitive.long,
+                        trackId = row[1].jsonPrimitive.content,
+                        cellCount = row[2].jsonPrimitive.long,
+                        firstTs = row[3].jsonPrimitive.long,
+                        lastTs = row[4].jsonPrimitive.long,
+                    )
+                } ?: emptyList()
             RebuildVisitedRegionsResult(visitedRegions = visited, trackRegions = rows)
         } catch (e: Exception) {
             throw jsonFailed(e)
@@ -591,13 +631,17 @@ object RustEtlBridge {
 
     /** Low-level `tv_rebuild_visited_regions_json`: request bytes + FGP1 fog bytes -> response JSON. */
     @JvmStatic
-    fun rebuildVisitedRegionsRaw(reqJson: ByteArray, fogData: ByteArray): ByteArray {
-        val ptr = NativeFfi.library.tv_rebuild_visited_regions_json(
-            reqJson.takeIf { it.isNotEmpty() },
-            reqJson.size,
-            fogData.takeIf { it.isNotEmpty() },
-            fogData.size,
-        )
+    fun rebuildVisitedRegionsRaw(
+        reqJson: ByteArray,
+        fogData: ByteArray,
+    ): ByteArray {
+        val ptr =
+            NativeFfi.library.tv_rebuild_visited_regions_json(
+                reqJson.takeIf { it.isNotEmpty() },
+                reqJson.size,
+                fogData.takeIf { it.isNotEmpty() },
+                fogData.size,
+            )
         return consumeBytesResult(ptr)
     }
 
@@ -608,6 +652,9 @@ object RustEtlBridge {
     /** Z15 tile keys surrounding a WGS-84 coordinate; see [CoordTransform.z15TileKeysAround]. */
     @JvmStatic
     @JvmOverloads
-    fun z15TileKeysAround(lat: Double, lon: Double, radiusTiles: Int = 1): List<Long> =
-        CoordTransform.z15TileKeysAround(lat, lon, radiusTiles)
+    fun z15TileKeysAround(
+        lat: Double,
+        lon: Double,
+        radiusTiles: Int = 1,
+    ): List<Long> = CoordTransform.z15TileKeysAround(lat, lon, radiusTiles)
 }

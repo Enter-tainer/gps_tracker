@@ -125,7 +125,11 @@ class CoordTransformTest {
         // radius is clamped to 0..4: 99 -> 4 (9x9 = 81 keys), -3 -> 0 (1 key)
         assertEquals(81, CoordTransform.z15TileKeysAround(31.2304, 121.4737, 99).size)
         assertEquals(1, CoordTransform.z15TileKeysAround(31.2304, 121.4737, -3).size)
-        assertEquals(ring, moe.mgt.traceveil.core.native.RustEtlBridge.z15TileKeysAround(31.2304, 121.4737, 1))
+        assertEquals(
+            ring,
+            moe.mgt.traceveil.core.native.RustEtlBridge
+                .z15TileKeysAround(31.2304, 121.4737, 1),
+        )
 
         // X wraps around the antimeridian, Y does not wrap.
         val wrapped = CoordTransform.z15TileKeysAround(0.0, 179.999, 1)
@@ -156,26 +160,29 @@ class CoordTransformTest {
         assertEquals(0.004, single.latSpan, 0.0)
         assertEquals(0.004, single.lonSpan, 0.0)
 
-        val region = CoordTransform.boundingRegion(
-            listOf(LatLon(30.0, 120.0), LatLon(32.0, 122.0)),
-        )!!
+        val region =
+            CoordTransform.boundingRegion(
+                listOf(LatLon(30.0, 120.0), LatLon(32.0, 122.0)),
+            )!!
         assertEquals(31.0, region.centerLat, 0.0)
         assertEquals(121.0, region.centerLon, 0.0)
         assertEquals(2.7, region.latSpan, 1e-12)
         assertEquals(2.7, region.lonSpan, 1e-12)
 
-        val padded = CoordTransform.boundingRegion(
-            listOf(LatLon(30.0, 120.0), LatLon(31.0, 121.0)),
-            paddingFactor = 1.5,
-        )!!
+        val padded =
+            CoordTransform.boundingRegion(
+                listOf(LatLon(30.0, 120.0), LatLon(31.0, 121.0)),
+                paddingFactor = 1.5,
+            )!!
         assertEquals(1.5, padded.latSpan, 1e-12)
         assertEquals(1.5, padded.lonSpan, 1e-12)
 
         // Clamps at 140 / 300 degrees
-        val huge = CoordTransform.boundingRegion(
-            listOf(LatLon(-80.0, -170.0), LatLon(80.0, 170.0)),
-            paddingFactor = 2.0,
-        )!!
+        val huge =
+            CoordTransform.boundingRegion(
+                listOf(LatLon(-80.0, -170.0), LatLon(80.0, 170.0)),
+                paddingFactor = 2.0,
+            )!!
         assertEquals(140.0, huge.latSpan, 0.0)
         assertEquals(300.0, huge.lonSpan, 0.0)
     }

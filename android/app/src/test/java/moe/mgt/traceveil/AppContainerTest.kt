@@ -21,7 +21,6 @@ import org.junit.Test
  * (transport reset clears the 6 h attempt cooldown; cancellation is never logged as failure).
  */
 class AppContainerTest {
-
     @Test
     fun attemptCooldownIsSixHoursMeasuredFromAttemptStart() {
         var now = 1_800_000_000_000L
@@ -185,11 +184,12 @@ class AppContainerTest {
 
     @Test
     fun runCatchingCancellableRethrowsCancellationInsteadOfFailure() {
-        val err = assertThrows(CancellationException::class.java) {
-            runBlocking {
-                runCatchingCancellable<Int> { throw CancellationException("transport reset") }
+        val err =
+            assertThrows(CancellationException::class.java) {
+                runBlocking {
+                    runCatchingCancellable<Int> { throw CancellationException("transport reset") }
+                }
             }
-        }
         assertEquals("transport reset", err.message)
 
         // Ordinary exceptions still become a Result.failure (same as runCatching for non-cancel errors).
@@ -205,18 +205,20 @@ class AppContainerTest {
     fun runCatchingCancellablePropagatesSuspendingJobCancellation() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val deferred = scope.async {
-                runCatchingCancellable {
-                    delay(60_000)
-                    1
+            val deferred =
+                scope.async {
+                    runCatchingCancellable {
+                        delay(60_000)
+                        1
+                    }
                 }
-            }
             // Wait briefly so the block is genuinely suspended inside delay().
             Thread.sleep(50)
             deferred.cancel()
-            val thrown = assertThrows(CancellationException::class.java) {
-                runBlocking { deferred.await() }
-            }
+            val thrown =
+                assertThrows(CancellationException::class.java) {
+                    runBlocking { deferred.await() }
+                }
             assertTrue(thrown is CancellationException)
             assertTrue(deferred.isCancelled)
         } finally {

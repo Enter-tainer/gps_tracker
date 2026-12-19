@@ -30,10 +30,6 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.cos
-import kotlin.math.min
-import kotlin.math.roundToInt
-import kotlin.math.sin
 import moe.mgt.traceveil.core.ble.GpsStateKind
 import moe.mgt.traceveil.core.gnss.Cn0TrendSample
 import moe.mgt.traceveil.core.gnss.ConstellationId
@@ -42,32 +38,51 @@ import moe.mgt.traceveil.core.gnss.SatRecord
 import moe.mgt.traceveil.core.gnss.SectorSignal
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 import moe.mgt.traceveil.ui.theme.TraceExtraColors
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // MARK: - Semantic colours shared by the GNSS cards and canvases
 
-internal fun cn0Color(cn0: Int?, extra: TraceExtraColors, fallback: Color): Color = when {
-    cn0 == null || cn0 <= 0 -> fallback
-    cn0 >= 40 -> extra.emerald
-    cn0 >= 30 -> extra.amber
-    else -> extra.rose
-}
+internal fun cn0Color(
+    cn0: Int?,
+    extra: TraceExtraColors,
+    fallback: Color,
+): Color =
+    when {
+        cn0 == null || cn0 <= 0 -> fallback
+        cn0 >= 40 -> extra.emerald
+        cn0 >= 30 -> extra.amber
+        else -> extra.rose
+    }
 
-internal fun gpsStateColor(state: GpsStateKind?, extra: TraceExtraColors, fallback: Color): Color = when (state) {
-    GpsStateKind.TRACKING_FIXED -> extra.emerald
-    GpsStateKind.SEARCHING -> extra.sky
-    GpsStateKind.AGNSS_PROCESSING -> extra.indigo
-    GpsStateKind.ANALYZING_STILLNESS -> extra.amber
-    GpsStateKind.IDLE_OFF -> fallback
-    GpsStateKind.INITIALIZING -> extra.amber
-    null -> fallback
-}
+internal fun gpsStateColor(
+    state: GpsStateKind?,
+    extra: TraceExtraColors,
+    fallback: Color,
+): Color =
+    when (state) {
+        GpsStateKind.TRACKING_FIXED -> extra.emerald
+        GpsStateKind.SEARCHING -> extra.sky
+        GpsStateKind.AGNSS_PROCESSING -> extra.indigo
+        GpsStateKind.ANALYZING_STILLNESS -> extra.amber
+        GpsStateKind.IDLE_OFF -> fallback
+        GpsStateKind.INITIALIZING -> extra.amber
+        null -> fallback
+    }
 
-internal fun epeColor(epeMeters: Double?, extra: TraceExtraColors, fallback: Color): Color = when {
-    epeMeters == null -> fallback
-    epeMeters <= 5.0 -> extra.emerald
-    epeMeters <= 20.0 -> extra.amber
-    else -> extra.rose
-}
+internal fun epeColor(
+    epeMeters: Double?,
+    extra: TraceExtraColors,
+    fallback: Color,
+): Color =
+    when {
+        epeMeters == null -> fallback
+        epeMeters <= 5.0 -> extra.emerald
+        epeMeters <= 20.0 -> extra.amber
+        else -> extra.rose
+    }
 
 internal fun constellationColor(constellation: ConstellationId): Color = Color(constellation.colorHex)
 
@@ -93,33 +108,37 @@ internal fun SkyPlotCanvas(
         targetValue = if (showSectors) 1f else 0f,
         label = "sky_sector_radar",
     )
-    val plotted = remember(satellites) {
-        satellites
-            .filter { it.elevation != null && it.azimuth != null }
-            .sortedBy { sat ->
-                val tracked = (sat.cn0 ?: 0) > 0
-                when {
-                    tracked && sat.inUse -> 2
-                    tracked -> 1
-                    else -> 0
+    val plotted =
+        remember(satellites) {
+            satellites
+                .filter { it.elevation != null && it.azimuth != null }
+                .sortedBy { sat ->
+                    val tracked = (sat.cn0 ?: 0) > 0
+                    when {
+                        tracked && sat.inUse -> 2
+                        tracked -> 1
+                        else -> 0
+                    }
                 }
-            }
-    }
-    val cardinalStyle = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 12.sp,
-    )
-    val tickStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 9.sp,
-    )
-    val prnStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 8.5.sp,
-    )
+        }
+    val cardinalStyle =
+        TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp,
+        )
+    val tickStyle =
+        TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            fontSize = 9.sp,
+        )
+    val prnStyle =
+        TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 8.5.sp,
+        )
 
     Canvas(modifier = modifier) {
         val side = min(size.width, size.height)
@@ -143,22 +162,24 @@ internal fun SkyPlotCanvas(
                 if (avg <= 0.0) continue
                 val normRadius = radius * min(1.0, avg / 50.0).toFloat()
                 if (normRadius <= 0f) continue
-                val bounds = Rect(
-                    center.x - normRadius,
-                    center.y - normRadius,
-                    center.x + normRadius,
-                    center.y + normRadius,
-                )
-                val wedge = Path().apply {
-                    moveTo(center.x, center.y)
-                    arcTo(
-                        rect = bounds,
-                        startAngleDegrees = (sector.startDeg - 90.0).toFloat(),
-                        sweepAngleDegrees = (sector.endDeg - sector.startDeg).toFloat(),
-                        forceMoveTo = false,
+                val bounds =
+                    Rect(
+                        center.x - normRadius,
+                        center.y - normRadius,
+                        center.x + normRadius,
+                        center.y + normRadius,
                     )
-                    close()
-                }
+                val wedge =
+                    Path().apply {
+                        moveTo(center.x, center.y)
+                        arcTo(
+                            rect = bounds,
+                            startAngleDegrees = (sector.startDeg - 90.0).toFloat(),
+                            sweepAngleDegrees = (sector.endDeg - sector.startDeg).toFloat(),
+                            forceMoveTo = false,
+                        )
+                        close()
+                    }
                 val tint = cn0Color(avg.roundToInt(), extra, neutral)
                 drawPath(wedge, color = tint.copy(alpha = 0.15f * sectorAlpha))
             }
@@ -204,20 +225,22 @@ internal fun SkyPlotCanvas(
         drawLabelCentered(
             textMeasurer = textMeasurer,
             text = "30°",
-            center = Offset(
-                center.x + cos(diag).toFloat() * radius * (2f / 3f),
-                center.y + sin(diag).toFloat() * radius * (2f / 3f),
-            ),
+            center =
+                Offset(
+                    center.x + cos(diag).toFloat() * radius * (2f / 3f),
+                    center.y + sin(diag).toFloat() * radius * (2f / 3f),
+                ),
             style = tickStyle,
             color = neutral.copy(alpha = 0.68f),
         )
         drawLabelCentered(
             textMeasurer = textMeasurer,
             text = "60°",
-            center = Offset(
-                center.x + cos(diag).toFloat() * radius * (1f / 3f),
-                center.y + sin(diag).toFloat() * radius * (1f / 3f),
-            ),
+            center =
+                Offset(
+                    center.x + cos(diag).toFloat() * radius * (1f / 3f),
+                    center.y + sin(diag).toFloat() * radius * (1f / 3f),
+                ),
             style = tickStyle,
             color = neutral.copy(alpha = 0.68f),
         )
@@ -235,15 +258,20 @@ internal fun SkyPlotCanvas(
             val az = sat.azimuth ?: continue
             val distance = ((90.0 - el).coerceIn(0.0, 90.0) / 90.0).toFloat() * radius
             val azimuthRad = Math.toRadians(az - 90.0)
-            val point = Offset(
-                center.x + cos(azimuthRad).toFloat() * distance,
-                center.y + sin(azimuthRad).toFloat() * distance,
-            )
+            val point =
+                Offset(
+                    center.x + cos(azimuthRad).toFloat() * distance,
+                    center.y + sin(azimuthRad).toFloat() * distance,
+                )
             val cn0 = sat.cn0
             val tracked = (cn0 ?: 0) > 0
-            val dotRadius = (
-                if (tracked) 4.4f + min(3.2f, (cn0 ?: 0) / 16f)
-                else 4.6f
+            val dotRadius =
+                (
+                    if (tracked) {
+                        4.4f + min(3.2f, (cn0 ?: 0) / 16f)
+                    } else {
+                        4.6f
+                    }
                 ).dp.toPx()
             val constTint = constellationColor(sat.constellation)
             val strengthTint = cn0Color(cn0, extra, neutral)
@@ -259,34 +287,37 @@ internal fun SkyPlotCanvas(
                     color = strokeTint,
                     radius = circleRadius,
                     center = point,
-                    style = Stroke(
-                        width = (if (tracked) 1.3f else 1.2f).dp.toPx(),
-                        pathEffect = dash,
-                    ),
+                    style =
+                        Stroke(
+                            width = (if (tracked) 1.3f else 1.2f).dp.toPx(),
+                            pathEffect = dash,
+                        ),
                 )
                 val arm = dotRadius * 1.05f
                 val crossWidth = (if (tracked) 1.2f else 1.1f).dp.toPx()
                 drawLine(strokeTint, Offset(point.x - arm, point.y), Offset(point.x + arm, point.y), crossWidth, StrokeCap.Round, dash)
                 drawLine(strokeTint, Offset(point.x, point.y - arm), Offset(point.x, point.y + arm), crossWidth, StrokeCap.Round, dash)
             } else {
-                val shape = constellationShapePath(
-                    constellation = sat.constellation,
-                    center = point,
-                    radius = dotRadius,
-                    cornerRadius = 1.5.dp.toPx(),
-                )
+                val shape =
+                    constellationShapePath(
+                        constellation = sat.constellation,
+                        center = point,
+                        radius = dotRadius,
+                        cornerRadius = 1.5.dp.toPx(),
+                    )
                 if (tracked) {
                     drawPath(shape, color = strengthTint.copy(alpha = 0.92f))
                 }
                 drawPath(
                     path = shape,
                     color = strokeTint,
-                    style = Stroke(
-                        width = (if (tracked) 1.4f else 1.3f).dp.toPx(),
-                        cap = StrokeCap.Round,
-                        join = StrokeJoin.Round,
-                        pathEffect = dash,
-                    ),
+                    style =
+                        Stroke(
+                            width = (if (tracked) 1.4f else 1.3f).dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                            pathEffect = dash,
+                        ),
                 )
             }
 
@@ -339,12 +370,13 @@ internal fun ConstellationGlyph(
             drawLine(tint, Offset(center.x - arm, center.y), Offset(center.x + arm, center.y), solidStroke.toPx(), StrokeCap.Round)
             drawLine(tint, Offset(center.x, center.y - arm), Offset(center.x, center.y + arm), solidStroke.toPx(), StrokeCap.Round)
         } else {
-            val path = constellationShapePath(
-                constellation = constellation,
-                center = center,
-                radius = r,
-                cornerRadius = (size.value * 0.12f).dp.toPx(),
-            )
+            val path =
+                constellationShapePath(
+                    constellation = constellation,
+                    center = center,
+                    radius = r,
+                    cornerRadius = (size.value * 0.12f).dp.toPx(),
+                )
             drawPath(path, color = tint.copy(alpha = 0.22f))
             drawPath(
                 path = path,
@@ -363,9 +395,12 @@ private fun constellationShapePath(
 ): Path {
     val path = Path()
     when (constellation) {
-        ConstellationId.GP -> path.addOval(
-            Rect(center.x - radius, center.y - radius, center.x + radius, center.y + radius),
-        )
+        ConstellationId.GP -> {
+            path.addOval(
+                Rect(center.x - radius, center.y - radius, center.x + radius, center.y + radius),
+            )
+        }
+
         ConstellationId.GB -> {
             val d = radius * 1.22f
             path.moveTo(center.x, center.y - d)
@@ -374,6 +409,7 @@ private fun constellationShapePath(
             path.lineTo(center.x - d, center.y)
             path.close()
         }
+
         ConstellationId.GA -> {
             val half = radius * 1.7f / 2f
             path.addRoundRect(
@@ -383,6 +419,7 @@ private fun constellationShapePath(
                 ),
             )
         }
+
         ConstellationId.GL -> {
             val h = radius * 1.25f
             path.moveTo(center.x, center.y - h)
@@ -390,6 +427,7 @@ private fun constellationShapePath(
             path.lineTo(center.x - h * 0.95f, center.y + h * 0.78f)
             path.close()
         }
+
         ConstellationId.GQ -> {
             val hr = radius * 1.15f
             for (i in 0 until 6) {
@@ -400,7 +438,10 @@ private fun constellationShapePath(
             }
             path.close()
         }
-        ConstellationId.SB -> Unit // SBAS is drawn as a circle plus cross.
+
+        ConstellationId.SB -> {
+            Unit // SBAS is drawn as a circle plus cross.
+        }
     }
     return path
 }
@@ -412,10 +453,11 @@ private fun DrawScope.drawLabelCentered(
     style: TextStyle,
     color: Color,
 ) {
-    val layout = textMeasurer.measure(
-        text = AnnotatedString(text),
-        style = style.copy(color = color),
-    )
+    val layout =
+        textMeasurer.measure(
+            text = AnnotatedString(text),
+            style = style.copy(color = color),
+        )
     drawText(
         textLayoutResult = layout,
         topLeft = Offset(center.x - layout.size.width / 2f, center.y - layout.size.height / 2f),
@@ -436,11 +478,12 @@ internal fun DriftScatterCanvas(
     val extra = LocalTraceExtra.current
     val neutral = MaterialTheme.colorScheme.onSurfaceVariant
     val textMeasurer = rememberTextMeasurer()
-    val axisStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 9.sp,
-    )
+    val axisStyle =
+        TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 9.sp,
+        )
     Canvas(modifier = modifier) {
         val radius = size.minDimension * 0.43f
         val center = Offset(size.width / 2f, size.height / 2f)
@@ -488,10 +531,11 @@ internal fun DriftScatterCanvas(
                 color = extra.amber.copy(alpha = 0.82f),
                 radius = r95,
                 center = center,
-                style = Stroke(
-                    width = 1.2.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())),
-                ),
+                style =
+                    Stroke(
+                        width = 1.2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx())),
+                    ),
             )
             drawCircle(
                 color = extra.emerald.copy(alpha = 0.92f),
@@ -534,11 +578,12 @@ internal fun Cn0TrendChart(
     val neutral = cs.onSurfaceVariant
     val textMeasurer = rememberTextMeasurer()
     val data = remember(samples) { samples.takeLast(90) }
-    val yTickStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 9.sp,
-    )
+    val yTickStyle =
+        TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            fontSize = 9.sp,
+        )
 
     Canvas(modifier = modifier) {
         if (data.size < 2) return@Canvas
@@ -557,6 +602,7 @@ internal fun Cn0TrendChart(
             val clamped = value.coerceIn(0.0, 55.0)
             return top + (1.0 - clamped / 55.0).toFloat() * plotHeight
         }
+
         fun xAt(index: Int): Float = left + plotWidth * index / (data.size - 1f)
 
         // Horizontal dB reference lines and left-hand tick labels.
@@ -569,10 +615,11 @@ internal fun Cn0TrendChart(
                 strokeWidth = hair,
                 pathEffect = if (reference == 55) null else gridDash,
             )
-            val label = textMeasurer.measure(
-                AnnotatedString(reference.toString()),
-                style = yTickStyle.copy(color = neutral.copy(alpha = 0.78f)),
-            )
+            val label =
+                textMeasurer.measure(
+                    AnnotatedString(reference.toString()),
+                    style = yTickStyle.copy(color = neutral.copy(alpha = 0.78f)),
+                )
             drawText(
                 textLayoutResult = label,
                 topLeft = Offset(left - 6.dp.toPx() - label.size.width, y - label.size.height / 2f),
@@ -620,11 +667,12 @@ internal fun Cn0TrendChart(
         // Soft emerald area under the Top4 curve.
         drawPath(
             path = area,
-            brush = Brush.verticalGradient(
-                colors = listOf(extra.emerald.copy(alpha = 0.24f), Color.Transparent),
-                startY = top,
-                endY = baseY,
-            ),
+            brush =
+                Brush.verticalGradient(
+                    colors = listOf(extra.emerald.copy(alpha = 0.24f), Color.Transparent),
+                    startY = top,
+                    endY = baseY,
+                ),
         )
         drawPath(
             path = maxPath,

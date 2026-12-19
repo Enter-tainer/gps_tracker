@@ -54,12 +54,13 @@ class MapPreviewProjectionTest {
 
     @Test
     fun fitCameraKeepsRealTrackInsidePaddedViewport() {
-        val coords = listOf(
-            PreviewCoord(31.2304, 121.4737),
-            PreviewCoord(31.2320, 121.4755),
-            PreviewCoord(31.2285, 121.4770),
-            PreviewCoord(31.2310, 121.4800),
-        )
+        val coords =
+            listOf(
+                PreviewCoord(31.2304, 121.4737),
+                PreviewCoord(31.2320, 121.4755),
+                PreviewCoord(31.2285, 121.4770),
+                PreviewCoord(31.2310, 121.4800),
+            )
         val camera = requireNotNull(fitPreviewCamera(coords, widthPx = 984, heightPx = 366, density = 3f))
         val projection = MapPreviewProjection(camera, widthPx = 984, heightPx = 366, density = 3f)
         for (c in coords) {

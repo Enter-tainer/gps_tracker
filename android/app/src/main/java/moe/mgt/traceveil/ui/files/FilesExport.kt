@@ -45,7 +45,10 @@ internal object ExportNames {
      * - the result is truncated on Unicode code-point boundaries to [MAX_BASE_UTF8_BYTES].
      * Unicode letters, spaces and inner dots are preserved.
      */
-    fun safeBase(title: String, fallback: String = FALLBACK_BASE): String {
+    fun safeBase(
+        title: String,
+        fallback: String = FALLBACK_BASE,
+    ): String {
         val replaced = StringBuilder(title.length)
         for (ch in title) {
             replaced.append(
@@ -80,17 +83,22 @@ internal object ExportNames {
      * extension recorded in [rawFilename] (`raw.<ext>`) is used when it is a 1..16 char ASCII
      * alphanumeric extension other than `gpsl0`, falling back to `gpz`.
      */
-    fun rawExtension(isGpsl0: Boolean, rawFilename: String): String {
+    fun rawExtension(
+        isGpsl0: Boolean,
+        rawFilename: String,
+    ): String {
         if (isGpsl0) return "gpsl0"
         val dot = rawFilename.indexOf('.')
-        val candidate = if (dot >= 0 && dot < rawFilename.length - 1) {
-            rawFilename.substring(dot + 1).lowercase(Locale.ROOT)
-        } else {
-            ""
-        }
-        val valid = candidate.length in 1..MAX_EXT_LENGTH &&
-            candidate.all { it in 'a'..'z' || it in '0'..'9' } &&
-            candidate != "gpsl0"
+        val candidate =
+            if (dot >= 0 && dot < rawFilename.length - 1) {
+                rawFilename.substring(dot + 1).lowercase(Locale.ROOT)
+            } else {
+                ""
+            }
+        val valid =
+            candidate.length in 1..MAX_EXT_LENGTH &&
+                candidate.all { it in 'a'..'z' || it in '0'..'9' } &&
+                candidate != "gpsl0"
         return if (valid) candidate else "gpz"
     }
 
@@ -110,7 +118,10 @@ internal object ExportNames {
     fun rawName(record: StoredTrackRecord): String =
         rawName(record.displayTitle, record.downloadedAt, record.isCompressedSource, record.rawFilename)
 
-    private fun truncateUtf8(s: String, maxBytes: Int): String {
+    private fun truncateUtf8(
+        s: String,
+        maxBytes: Int,
+    ): String {
         if (s.toByteArray(Charsets.UTF_8).size <= maxBytes) return s
         val out = StringBuilder(s.length)
         var used = 0
@@ -173,12 +184,13 @@ internal object ExportStaging {
         isGpsl0: Boolean,
         rawFilename: String,
         nowMs: Long = System.currentTimeMillis(),
-    ): File = stageCopy(
-        stagingDir(cacheDir),
-        sourceRaw,
-        ExportNames.rawName(title, downloadedAtMillis, isGpsl0, rawFilename),
-        nowMs,
-    )
+    ): File =
+        stageCopy(
+            stagingDir(cacheDir),
+            sourceRaw,
+            ExportNames.rawName(title, downloadedAtMillis, isGpsl0, rawFilename),
+            nowMs,
+        )
 
     /**
      * Copies [sourceFile]'s bytes into [sharedDir] under [desiredName] (or a collision suffix),
@@ -272,9 +284,10 @@ internal object ExportStaging {
         val regularFiles = entries.filter { it.isFile && !isSymlink(it) }
         val excludePresent = exclude != null && regularFiles.any { sameFile(it, exclude) }
         val keepBudget = (maxFiles - if (excludePresent) 1 else 0).coerceAtLeast(0)
-        val others = regularFiles
-            .filter { exclude == null || !sameFile(it, exclude) }
-            .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+        val others =
+            regularFiles
+                .filter { exclude == null || !sameFile(it, exclude) }
+                .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
         var kept = 0
         var deleted = 0
         for (file in others) {
@@ -289,26 +302,38 @@ internal object ExportStaging {
         return deleted
     }
 
-    private fun sameFile(a: File, b: File): Boolean = try {
-        a.canonicalFile == b.canonicalFile
-    } catch (_: IOException) {
-        a.absoluteFile == b.absoluteFile
-    }
+    private fun sameFile(
+        a: File,
+        b: File,
+    ): Boolean =
+        try {
+            a.canonicalFile == b.canonicalFile
+        } catch (_: IOException) {
+            a.absoluteFile == b.absoluteFile
+        }
 
-    private fun isSymlink(file: File): Boolean = try {
-        Files.isSymbolicLink(file.toPath())
-    } catch (_: Exception) {
-        false
-    }
+    private fun isSymlink(file: File): Boolean =
+        try {
+            Files.isSymbolicLink(file.toPath())
+        } catch (_: Exception) {
+            false
+        }
 
-    private fun sameContent(file: File, bytes: ByteArray): Boolean = try {
-        file.length() == bytes.size.toLong() && file.readBytes().contentEquals(bytes)
-    } catch (_: IOException) {
-        false
-    }
+    private fun sameContent(
+        file: File,
+        bytes: ByteArray,
+    ): Boolean =
+        try {
+            file.length() == bytes.size.toLong() && file.readBytes().contentEquals(bytes)
+        } catch (_: IOException) {
+            false
+        }
 
     /** Atomic write: temp file in the target directory + fsync + rename over [target]. */
-    private fun writeAtomic(target: File, bytes: ByteArray) {
+    private fun writeAtomic(
+        target: File,
+        bytes: ByteArray,
+    ) {
         val parent = target.parentFile ?: throw IOException("目标文件没有父目录: ${target.path}")
         val tmp = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
         try {
@@ -407,15 +432,16 @@ internal object TrackShare {
         downloadedAtMillis: Long = file.lastModified(),
         nowMs: Long = System.currentTimeMillis(),
     ) {
-        val staged = ExportStaging.stageRaw(
-            cacheDir = context.cacheDir,
-            sourceRaw = file,
-            title = title,
-            downloadedAtMillis = downloadedAtMillis,
-            isGpsl0 = file.name.endsWith(".gpsl0", ignoreCase = true),
-            rawFilename = file.name,
-            nowMs = nowMs,
-        )
+        val staged =
+            ExportStaging.stageRaw(
+                cacheDir = context.cacheDir,
+                sourceRaw = file,
+                title = title,
+                downloadedAtMillis = downloadedAtMillis,
+                isGpsl0 = file.name.endsWith(".gpsl0", ignoreCase = true),
+                rawFilename = file.name,
+                nowMs = nowMs,
+            )
         share(
             context = context,
             file = staged,
@@ -435,16 +461,18 @@ internal object TrackShare {
         if (!file.isFile) throw IllegalStateException("文件不存在: ${file.name}")
         val authority = "${context.packageName}.fileprovider"
         val uri = FileProvider.getUriForFile(context, authority, file)
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            clipData = ClipData.newUri(context.contentResolver, file.name, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(send, chooserTitle).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+        val send =
+            Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                clipData = ClipData.newUri(context.contentResolver, file.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        val chooser =
+            Intent.createChooser(send, chooserTitle).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         if (context !is Activity) {
             chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }

@@ -134,7 +134,11 @@ object FindMyKeyCodec {
      * 打包为 68 字节设备载荷：`privateKey(28) || symmetricKey(32) || epoch(u64 LE)`。
      * 与 Swift 不同：Android 严格要求两把密钥长度分别为 28/32 字节，避免产生不足 68 字节的非法包。
      */
-    fun pack(privateKey: ByteArray, symmetricKey: ByteArray, epoch: Long): ByteArray {
+    fun pack(
+        privateKey: ByteArray,
+        symmetricKey: ByteArray,
+        epoch: Long,
+    ): ByteArray {
         require(privateKey.size == PRIVATE_KEY_SIZE) {
             "Find My 私钥必须为 $PRIVATE_KEY_SIZE 字节，实际 ${privateKey.size}"
         }
@@ -167,7 +171,10 @@ object FindMyKeyCodec {
         )
     }
 
-    private fun readU64LE(data: ByteArray, off: Int): Long {
+    private fun readU64LE(
+        data: ByteArray,
+        off: Int,
+    ): Long {
         var v = 0L
         for (i in 0 until 8) {
             v = v or ((data[off + i].toLong() and 0xFFL) shl (i * 8))
@@ -175,7 +182,11 @@ object FindMyKeyCodec {
         return v
     }
 
-    private fun writeU64LE(data: ByteArray, off: Int, v: Long) {
+    private fun writeU64LE(
+        data: ByteArray,
+        off: Int,
+        v: Long,
+    ) {
         for (i in 0 until 8) {
             data[off + i] = ((v ushr (i * 8)) and 0xFFL).toByte()
         }
@@ -236,11 +247,20 @@ object P224 {
         val infinity: Boolean,
     )
 
-    private fun fpAdd(a: BigInteger, b: BigInteger): BigInteger = a.add(b).mod(P)
+    private fun fpAdd(
+        a: BigInteger,
+        b: BigInteger,
+    ): BigInteger = a.add(b).mod(P)
 
-    private fun fpSub(a: BigInteger, b: BigInteger): BigInteger = a.subtract(b).mod(P)
+    private fun fpSub(
+        a: BigInteger,
+        b: BigInteger,
+    ): BigInteger = a.subtract(b).mod(P)
 
-    private fun fpMul(a: BigInteger, b: BigInteger): BigInteger = a.multiply(b).mod(P)
+    private fun fpMul(
+        a: BigInteger,
+        b: BigInteger,
+    ): BigInteger = a.multiply(b).mod(P)
 
     private fun fpSqr(a: BigInteger): BigInteger = a.multiply(a).mod(P)
 
@@ -272,7 +292,10 @@ object P224 {
         return JacPoint(x3, y3, z3, infinity = false)
     }
 
-    private fun pointAdd(p1: JacPoint, p2: JacPoint): JacPoint {
+    private fun pointAdd(
+        p1: JacPoint,
+        p2: JacPoint,
+    ): JacPoint {
         if (p1.infinity) return p2
         if (p2.infinity) return p1
 
@@ -301,7 +324,10 @@ object P224 {
         return JacPoint(x3, y3, z3, infinity = false)
     }
 
-    private fun scalarMul(base: JacPoint, scalar: BigInteger): JacPoint {
+    private fun scalarMul(
+        base: JacPoint,
+        scalar: BigInteger,
+    ): JacPoint {
         var r = infinity()
         var q = base
         for (i in 0 until 224) {
@@ -321,7 +347,10 @@ object P224 {
         return fpMul(pt.x, zInv2) to fpMul(pt.y, zInv3)
     }
 
-    private fun bigIntToFixedBytes(v: BigInteger, len: Int): ByteArray {
+    private fun bigIntToFixedBytes(
+        v: BigInteger,
+        len: Int,
+    ): ByteArray {
         val raw = v.toByteArray() // 大端，可能带一个 0x00 符号前导字节
         val out = ByteArray(len)
         if (raw.size <= len) {

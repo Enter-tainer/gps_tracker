@@ -32,8 +32,14 @@ object BleConstants {
     }
 }
 
-enum class MuxChannel(val wire: Int) {
-    RPC(0), BULK_DOWN(1), BULK_UP(2), TELEM(3);
+enum class MuxChannel(
+    val wire: Int,
+) {
+    RPC(0),
+    BULK_DOWN(1),
+    BULK_UP(2),
+    TELEM(3),
+    ;
 
     companion object {
         fun fromWire(v: Int): MuxChannel? = entries.firstOrNull { it.wire == v }
@@ -57,73 +63,124 @@ object DeviceCapabilities {
     const val TRACK_PROFILE = 1 shl 6
     const val DISPLAY_BRIGHTNESS = 1 shl 7
 
-    fun labels(caps: Int): List<String> = buildList {
-        add(if (caps and BOARD_V2 != 0) "Board v2" else "Board v1")
-        add(if (caps and LC76G_EPO != 0) "LC76G EPO" else "L76K CASIC")
-        if (caps and EPOC_V1 != 0) add("EPOC v1")
-        if (caps and FIND_MY != 0) add("Find My")
-        if (caps and NMEA_TAP != 0) add("NMEA Tap")
-        if (caps and GPSL0_DL != 0) add("GPSL0")
-        if (caps and TRACK_PROFILE != 0) add("Profile")
-        if (caps and DISPLAY_BRIGHTNESS != 0) add("OLED 调光")
-    }
+    fun labels(caps: Int): List<String> =
+        buildList {
+            add(if (caps and BOARD_V2 != 0) "Board v2" else "Board v1")
+            add(if (caps and LC76G_EPO != 0) "LC76G EPO" else "L76K CASIC")
+            if (caps and EPOC_V1 != 0) add("EPOC v1")
+            if (caps and FIND_MY != 0) add("Find My")
+            if (caps and NMEA_TAP != 0) add("NMEA Tap")
+            if (caps and GPSL0_DL != 0) add("GPSL0")
+            if (caps and TRACK_PROFILE != 0) add("Profile")
+            if (caps and DISPLAY_BRIGHTNESS != 0) add("OLED 调光")
+        }
 }
 
-enum class TrackProfile(val code: Int, val title: String, val shortTitle: String, val hint: String) {
+enum class TrackProfile(
+    val code: Int,
+    val title: String,
+    val shortTitle: String,
+    val hint: String,
+) {
     AUTO(
-        0, "驾车 / 高铁", "驾车·高铁",
+        0,
+        "驾车 / 高铁",
+        "驾车·高铁",
         "通用/高铁模式 · 支持最高 400 km/h，静止 60s 休眠",
     ),
     WALK(
-        1, "步行", "步行",
+        1,
+        "步行",
+        "步行",
         "步行/徒步模式 · 严格精度门限，适合慢速移动",
     ),
     FLIGHT(
-        2, "飞行", "飞行",
+        2,
+        "飞行",
+        "飞行",
         "航空高动态模式 · 支持 1200 km/h，放宽窗边精度且禁 ALP",
-    );
+    ),
+    ;
 
     companion object {
         fun fromCode(code: Int): TrackProfile? = entries.firstOrNull { it.code == code }
     }
 }
 
-enum class DisplayBrightnessMode(val code: Int, val title: String, val shortTitle: String, val hint: String) {
+enum class DisplayBrightnessMode(
+    val code: Int,
+    val title: String,
+    val shortTitle: String,
+    val hint: String,
+) {
     AUTO(
-        0, "自动调光", "自动",
+        0,
+        "自动调光",
+        "自动",
         "依日出日落自动切换夜间低亮/白天标准 · 息屏前 10 秒渐暗",
     ),
     DIM(
-        1, "低亮 (Dim)", "低",
+        1,
+        "低亮 (Dim)",
+        "低",
         "固定低亮（夜间不刺眼） · 息屏前 10 秒渐暗",
     ),
     NORMAL(
-        2, "标准 (Normal)", "中",
+        2,
+        "标准 (Normal)",
+        "中",
         "固定标准亮度（室内省电均衡） · 息屏前 10 秒渐暗",
     ),
     BRIGHT(
-        3, "高亮 (Bright)", "高",
+        3,
+        "高亮 (Bright)",
+        "高",
         "固定最高亮度（户外强光可视） · 息屏前 10 秒渐暗",
-    );
+    ),
+    ;
 
     companion object {
         fun fromCode(code: Int): DisplayBrightnessMode? = entries.firstOrNull { it.code == code }
     }
 }
 
-enum class RpcOp(val wire: Int) {
-    HELLO(0x01), SET_TELEMETRY(0x02), GET_SYS_INFO(0x03), LIST_DIR(0x04), DELETE_FILE(0x05),
-    GPS_WAKEUP(0x06), GPS_KEEP_ALIVE(0x07), GET_AGNSS_INFO(0x08), WRITE_FIND_MY_KEYS(0x09),
-    READ_FIND_MY_KEYS(0x0A), GET_FIND_MY_STATUS(0x0B), GET_PROFILE(0x0C), SET_PROFILE(0x0D),
-    GET_BRIGHTNESS(0x0E), SET_BRIGHTNESS(0x0F),
+enum class RpcOp(
+    val wire: Int,
+) {
+    HELLO(0x01),
+    SET_TELEMETRY(0x02),
+    GET_SYS_INFO(0x03),
+    LIST_DIR(0x04),
+    DELETE_FILE(0x05),
+    GPS_WAKEUP(0x06),
+    GPS_KEEP_ALIVE(0x07),
+    GET_AGNSS_INFO(0x08),
+    WRITE_FIND_MY_KEYS(0x09),
+    READ_FIND_MY_KEYS(0x0A),
+    GET_FIND_MY_STATUS(0x0B),
+    GET_PROFILE(0x0C),
+    SET_PROFILE(0x0D),
+    GET_BRIGHTNESS(0x0E),
+    SET_BRIGHTNESS(0x0F),
 }
 
-enum class BulkDownOp(val wire: Int) {
-    OPEN(0x01), CREDIT(0x02), DATA(0x03), ABORT(0x04)
+enum class BulkDownOp(
+    val wire: Int,
+) {
+    OPEN(0x01),
+    CREDIT(0x02),
+    DATA(0x03),
+    ABORT(0x04),
 }
 
-enum class BulkUpOp(val wire: Int) {
-    START(0x01), DATA(0x02), CREDIT(0x03), FINISH(0x04), ABORT(0x05)
+enum class BulkUpOp(
+    val wire: Int,
+) {
+    START(0x01),
+    DATA(0x02),
+    CREDIT(0x03),
+    FINISH(0x04),
+    ABORT(0x05),
 }
 
 object TelemOp {
@@ -132,18 +189,19 @@ object TelemOp {
 }
 
 object MuxErrorCode {
-    fun describe(raw: Int): String = when (raw) {
-        1 -> "INVALID_ARG"
-        2 -> "NOT_FOUND"
-        3 -> "BUSY"
-        4 -> "STORAGE"
-        5 -> "LOW_BATTERY"
-        6 -> "OFFSET_MISMATCH"
-        7 -> "ABORTED"
-        8 -> "UNSUPPORTED"
-        9 -> "INTERNAL"
-        else -> "ERR_$raw"
-    }
+    fun describe(raw: Int): String =
+        when (raw) {
+            1 -> "INVALID_ARG"
+            2 -> "NOT_FOUND"
+            3 -> "BUSY"
+            4 -> "STORAGE"
+            5 -> "LOW_BATTERY"
+            6 -> "OFFSET_MISMATCH"
+            7 -> "ABORTED"
+            8 -> "UNSUPPORTED"
+            9 -> "INTERNAL"
+            else -> "ERR_$raw"
+        }
 }
 
 data class DiscoveredTracker(
@@ -158,7 +216,10 @@ data class DiscoveredTracker(
 enum class BleLogLevel { INFO, OK, WARN, ERROR }
 
 data class BleLogEntry(
-    val id: String = java.util.UUID.randomUUID().toString(),
+    val id: String =
+        java.util.UUID
+            .randomUUID()
+            .toString(),
     val time: Long = System.currentTimeMillis(),
     val level: BleLogLevel = BleLogLevel.INFO,
     val message: String,
@@ -175,29 +236,57 @@ data class TransferProgress(
 
 sealed interface AgnssTransferPhase {
     val isActive: Boolean get() = this != Idle
+
     data object Idle : AgnssTransferPhase
-    data class Preparing(val note: String) : AgnssTransferPhase
-    data class UploadingBle(val bytesDone: Int, val bytesTotal: Int, val bytesPerSec: Double) : AgnssTransferPhase
-    data class WritingFlash(val sentRecords: Int, val totalRecords: Int) : AgnssTransferPhase
-    data class InjectingCasic(val sentRecords: Int, val totalRecords: Int) : AgnssTransferPhase
+
+    data class Preparing(
+        val note: String,
+    ) : AgnssTransferPhase
+
+    data class UploadingBle(
+        val bytesDone: Int,
+        val bytesTotal: Int,
+        val bytesPerSec: Double,
+    ) : AgnssTransferPhase
+
+    data class WritingFlash(
+        val sentRecords: Int,
+        val totalRecords: Int,
+    ) : AgnssTransferPhase
+
+    data class InjectingCasic(
+        val sentRecords: Int,
+        val totalRecords: Int,
+    ) : AgnssTransferPhase
 }
 
 sealed interface ConnectionPhase {
     data object Disconnected : ConnectionPhase
+
     data object Scanning : ConnectionPhase
-    data class Connecting(val name: String) : ConnectionPhase
-    data class Handshaking(val name: String) : ConnectionPhase
-    data class Connected(val name: String) : ConnectionPhase
+
+    data class Connecting(
+        val name: String,
+    ) : ConnectionPhase
+
+    data class Handshaking(
+        val name: String,
+    ) : ConnectionPhase
+
+    data class Connected(
+        val name: String,
+    ) : ConnectionPhase
 
     val isConnected: Boolean get() = this is Connected
     val displayText: String
-        get() = when (this) {
-            Disconnected -> "未连接"
-            Scanning -> "扫描设备中…"
-            is Connecting -> "正在连接 $name…"
-            is Handshaking -> "握手初始化 $name…"
-            is Connected -> name
-        }
+        get() =
+            when (this) {
+                Disconnected -> "未连接"
+                Scanning -> "扫描设备中…"
+                is Connecting -> "正在连接 $name…"
+                is Handshaking -> "握手初始化 $name…"
+                is Connected -> name
+            }
 }
 
 data class DecodedMuxFrame(
@@ -229,16 +318,30 @@ data class HelloInfo(
     val isDisplayBrightness get() = capabilities and DeviceCapabilities.DISPLAY_BRIGHTNESS != 0
 }
 
-data class TelemetryConfig(val sysinfoIntervalDs: Int, val nmeaMask: Int, val nmeaWakeS: Int)
-data class TelemetryStatus(val sysinfoIntervalDs: Int, val nmeaMask: Int, val wakeActive: Boolean)
+data class TelemetryConfig(
+    val sysinfoIntervalDs: Int,
+    val nmeaMask: Int,
+    val nmeaWakeS: Int,
+)
 
-enum class GpsStateKind(val code: Int, val label: String, val shortBadge: String) {
+data class TelemetryStatus(
+    val sysinfoIntervalDs: Int,
+    val nmeaMask: Int,
+    val wakeActive: Boolean,
+)
+
+enum class GpsStateKind(
+    val code: Int,
+    val label: String,
+    val shortBadge: String,
+) {
     INITIALIZING(0, "初始化", "INIT"),
     SEARCHING(1, "搜星中", "SRCH"),
     IDLE_OFF(2, "休眠待机", "SLEEP"),
     TRACKING_FIXED(3, "定位追踪", "FIX"),
     ANALYZING_STILLNESS(4, "静止检测", "STILL"),
-    AGNSS_PROCESSING(5, "星历注入", "AGNSS");
+    AGNSS_PROCESSING(5, "星历注入", "AGNSS"),
+    ;
 
     companion object {
         fun fromCode(code: Int): GpsStateKind = entries.firstOrNull { it.code == code } ?: INITIALIZING
@@ -249,8 +352,7 @@ enum class GpsStateKind(val code: Int, val label: String, val shortBadge: String
  * Satellite plots/NMEA are live telemetry only. Entering sleep (or boot initialization) must
  * invalidate retained GNSS data instead of leaving stale satellites on screen.
  */
-internal fun gpsStateClearsGnssData(state: GpsStateKind): Boolean =
-    state == GpsStateKind.IDLE_OFF || state == GpsStateKind.INITIALIZING
+internal fun gpsStateClearsGnssData(state: GpsStateKind): Boolean = state == GpsStateKind.IDLE_OFF || state == GpsStateKind.INITIALIZING
 
 data class SysInfo(
     val version: Int,
@@ -291,20 +393,31 @@ data class SysInfo(
             }
         }
 
-    private fun formatLocal(pattern: String, fallback: String): String {
+    private fun formatLocal(
+        pattern: String,
+        fallback: String,
+    ): String {
         val ms = utcMillis ?: return fallback
-        return SimpleDateFormat(pattern, Locale.US).apply {
-            timeZone = TimeZone.getDefault()
-        }.format(Date(ms))
+        return SimpleDateFormat(pattern, Locale.US)
+            .apply {
+                timeZone = TimeZone.getDefault()
+            }.format(Date(ms))
     }
 
     val formattedLocalTime: String get() = formatLocal("HH:mm:ss", "--:--:--")
     val formattedLocalDate: String get() = formatLocal("yyyy-MM-dd", "----/--/--")
 }
 
-enum class AgnssStateKind(val code: Int, val label: String) {
-    IDLE(0, "空闲"), UPLOADING(1, "上传中"), INJECTING(2, "写入模块中"),
-    VERIFIED_OK(3, "已验证生效"), FAILED(4, "注入失败");
+enum class AgnssStateKind(
+    val code: Int,
+    val label: String,
+) {
+    IDLE(0, "空闲"),
+    UPLOADING(1, "上传中"),
+    INJECTING(2, "写入模块中"),
+    VERIFIED_OK(3, "已验证生效"),
+    FAILED(4, "注入失败"),
+    ;
 
     companion object {
         fun fromCode(code: Int): AgnssStateKind = entries.firstOrNull { it.code == code } ?: IDLE
@@ -330,12 +443,27 @@ data class ConstellationValidity(
 
 sealed interface AgnssValidityStatus {
     data object Injecting : AgnssValidityStatus
+
     data object Failed : AgnssValidityStatus
+
     data object Empty : AgnssValidityStatus
+
     data object Expired : AgnssValidityStatus
-    data class PartialExpired(val maxRemaining: Double) : AgnssValidityStatus
-    data class ExpiringSoon(val minRemaining: Double, val maxRemaining: Double) : AgnssValidityStatus
-    data class Valid(val minRemaining: Double, val maxRemaining: Double) : AgnssValidityStatus
+
+    data class PartialExpired(
+        val maxRemaining: Double,
+    ) : AgnssValidityStatus
+
+    data class ExpiringSoon(
+        val minRemaining: Double,
+        val maxRemaining: Double,
+    ) : AgnssValidityStatus
+
+    data class Valid(
+        val minRemaining: Double,
+        val maxRemaining: Double,
+    ) : AgnssValidityStatus
+
     data object VerifiedNoTimestamp : AgnssValidityStatus
 }
 
@@ -361,25 +489,28 @@ data class AgnssInfo(
     val startEpochMs: Long? get() = if (startUtc > 0) startUtc * 1000 else null
     val expiresEpochMs: Long? get() = if (expiresUtc > 0) expiresUtc * 1000 else null
 
-    fun remainingSeconds(nowMs: Long = System.currentTimeMillis()): Double? =
-        expiresEpochMs?.let { (it - nowMs) / 1000.0 }
+    fun remainingSeconds(nowMs: Long = System.currentTimeMillis()): Double? = expiresEpochMs?.let { (it - nowMs) / 1000.0 }
 
     fun constellationValidities(nowMs: Long = System.currentTimeMillis()): List<ConstellationValidity> {
         val items = listOf("GPS" to verifiedGps, "BDS" to verifiedBds, "GAL" to verifiedGalileo, "GLO" to verifiedGlonass)
         return items.map { (label, sets) ->
             if (sets <= 0) return@map ConstellationValidity(label, label, 0, null, null)
-            val expUtc = when {
-                label == "GPS" && expiresUtc > 0 -> expiresUtc
-                sets == verifiedGps && expiresUtc > 0 -> expiresUtc
-                startUtc > 0 -> (startUtc + sets.toLong() * 21_600L) and 0xFFFF_FFFFL
-                else -> 0L
-            }
+            val expUtc =
+                when {
+                    label == "GPS" && expiresUtc > 0 -> expiresUtc
+                    sets == verifiedGps && expiresUtc > 0 -> expiresUtc
+                    startUtc > 0 -> (startUtc + sets.toLong() * 21_600L) and 0xFFFF_FFFFL
+                    else -> 0L
+                }
             val expMs = if (expUtc > 0) expUtc * 1000 else null
             ConstellationValidity(label, label, sets, expMs, expMs?.let { (it - nowMs) / 1000.0 })
         }
     }
 
-    fun validityStatus(nowMs: Long = System.currentTimeMillis(), soonThresholdSeconds: Double = 86_400.0): AgnssValidityStatus {
+    fun validityStatus(
+        nowMs: Long = System.currentTimeMillis(),
+        soonThresholdSeconds: Double = 86_400.0,
+    ): AgnssValidityStatus {
         if (state == AgnssStateKind.UPLOADING || state == AgnssStateKind.INJECTING) return AgnssValidityStatus.Injecting
         if (state == AgnssStateKind.FAILED && !hasVerifiedSets) return AgnssValidityStatus.Failed
         if (!hasVerifiedSets) return AgnssValidityStatus.Empty
@@ -395,51 +526,107 @@ data class AgnssInfo(
         }
     }
 
-    fun needsAutoRenew(nowMs: Long = System.currentTimeMillis(), thresholdSeconds: Double = 86_400.0): Boolean =
+    fun needsAutoRenew(
+        nowMs: Long = System.currentTimeMillis(),
+        thresholdSeconds: Double = 86_400.0,
+    ): Boolean =
         when (validityStatus(nowMs, thresholdSeconds)) {
             AgnssValidityStatus.Empty, AgnssValidityStatus.Expired, is AgnssValidityStatus.PartialExpired,
-            is AgnssValidityStatus.ExpiringSoon -> true
+            is AgnssValidityStatus.ExpiringSoon,
+            -> true
+
             else -> false
         }
 
     fun headlineSummary(nowMs: Long = System.currentTimeMillis()): String =
         when (val v = validityStatus(nowMs)) {
-            AgnssValidityStatus.Injecting ->
+            AgnssValidityStatus.Injecting -> {
                 if (totalRecords > 0) "正在写入模块 ($sentRecords/$totalRecords)" else "正在写入星历…"
-            AgnssValidityStatus.Failed -> "星历写入失败 (错误码 $lastError)"
-            AgnssValidityStatus.Empty -> "未注入星历"
-            AgnssValidityStatus.Expired -> "星历已全部过期"
-            is AgnssValidityStatus.PartialExpired -> "部分星座已过期 · 最长剩 ${formatRemainingDuration(v.maxRemaining)}"
-            is AgnssValidityStatus.ExpiringSoon ->
-                if (v.maxRemaining < 86400) "即将过期 · 剩余 ${formatRemainingDuration(v.maxRemaining)}"
-                else "部分星座即将过期 · 最短剩 ${formatRemainingDuration(v.minRemaining)}"
-            is AgnssValidityStatus.Valid ->
-                if (v.maxRemaining - v.minRemaining > 12 * 3600) "全星座有效 · 最长剩 ${formatRemainingDuration(v.maxRemaining)}"
-                else "全星座有效 · 剩余 ${formatRemainingDuration(v.maxRemaining)}"
-            AgnssValidityStatus.VerifiedNoTimestamp -> "星历已生效（旧版固件无到期时间）"
+            }
+
+            AgnssValidityStatus.Failed -> {
+                "星历写入失败 (错误码 $lastError)"
+            }
+
+            AgnssValidityStatus.Empty -> {
+                "未注入星历"
+            }
+
+            AgnssValidityStatus.Expired -> {
+                "星历已全部过期"
+            }
+
+            is AgnssValidityStatus.PartialExpired -> {
+                "部分星座已过期 · 最长剩 ${formatRemainingDuration(v.maxRemaining)}"
+            }
+
+            is AgnssValidityStatus.ExpiringSoon -> {
+                if (v.maxRemaining < 86400) {
+                    "即将过期 · 剩余 ${formatRemainingDuration(v.maxRemaining)}"
+                } else {
+                    "部分星座即将过期 · 最短剩 ${formatRemainingDuration(v.minRemaining)}"
+                }
+            }
+
+            is AgnssValidityStatus.Valid -> {
+                if (v.maxRemaining - v.minRemaining > 12 * 3600) {
+                    "全星座有效 · 最长剩 ${formatRemainingDuration(v.maxRemaining)}"
+                } else {
+                    "全星座有效 · 剩余 ${formatRemainingDuration(v.maxRemaining)}"
+                }
+            }
+
+            AgnssValidityStatus.VerifiedNoTimestamp -> {
+                "星历已生效（旧版固件无到期时间）"
+            }
         }
 
     fun sublineSummary(nowMs: Long = System.currentTimeMillis()): String? =
         when (val v = validityStatus(nowMs)) {
-            AgnssValidityStatus.Empty -> "推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒"
+            AgnssValidityStatus.Empty -> {
+                "推送 EPO 星历后，冷启动定位可从 30+ 秒缩短至数秒"
+            }
+
             is AgnssValidityStatus.Valid -> {
                 val exp = expiresEpochMs
                 if (exp != null) {
                     if (v.maxRemaining - v.minRemaining > 12 * 3600) {
-                        val shortest = constellationValidities(nowMs).filter { it.remainingSeconds != null }
-                            .minByOrNull { it.remainingSeconds ?: Double.POSITIVE_INFINITY }
+                        val shortest =
+                            constellationValidities(nowMs)
+                                .filter { it.remainingSeconds != null }
+                                .minByOrNull { it.remainingSeconds ?: Double.POSITIVE_INFINITY }
                         if (shortest != null) {
                             "最短(${shortest.label})剩 ${formatRemainingDuration(v.minRemaining)} · 最长至 ${formatExpiryDate(exp)}"
-                        } else null
-                    } else "有效期至 ${formatExpiryDate(exp)} · 芯片 Flash 已校验"
-                } else null
+                        } else {
+                            null
+                        }
+                    } else {
+                        "有效期至 ${formatExpiryDate(exp)} · 芯片 Flash 已校验"
+                    }
+                } else {
+                    null
+                }
             }
-            is AgnssValidityStatus.ExpiringSoon -> expiresEpochMs?.takeIf { v.maxRemaining > 0 }
-                ?.let { "GPS/GLO 最长有效至 ${formatExpiryDate(it)} · 建议及时续期" }
-            is AgnssValidityStatus.PartialExpired -> expiresEpochMs?.takeIf { v.maxRemaining > 0 }
-                ?.let { "GPS/GLO 最长有效至 ${formatExpiryDate(it)} · 建议及时续期" }
-            AgnssValidityStatus.Expired -> expiresEpochMs?.let { "已于 ${formatExpiryDate(it)} 到期 · 请重新推送" }
-            else -> expiresEpochMs?.let { "有效期至 ${formatExpiryDate(it)}" }
+
+            is AgnssValidityStatus.ExpiringSoon -> {
+                expiresEpochMs
+                    ?.takeIf { v.maxRemaining > 0 }
+                    ?.let { "GPS/GLO 最长有效至 ${formatExpiryDate(it)} · 建议及时续期" }
+            }
+
+            is AgnssValidityStatus.PartialExpired -> {
+                expiresEpochMs
+                    ?.takeIf { v.maxRemaining > 0 }
+                    ?.let { "GPS/GLO 最长有效至 ${formatExpiryDate(it)} · 建议及时续期" }
+            }
+
+            AgnssValidityStatus.Expired -> {
+                expiresEpochMs?.let { "已于 ${formatExpiryDate(it)} 到期 · 请重新推送" }
+            }
+
+            else -> {
+                expiresEpochMs?.let { "有效期至 ${formatExpiryDate(it)}" }
+            }
         }
 
     companion object {

@@ -9,9 +9,7 @@ import org.junit.Test
  * work on both ON_PAUSE and ON_STOP, doubling telemetry/EPO side effects on every transition.
  */
 class RootLifecycleTest {
-
-    private fun effects(events: List<Lifecycle.Event>) =
-        events.map(::rootLifecycleEffect).filter { it != RootLifecycleEffect.NONE }
+    private fun effects(events: List<Lifecycle.Event>) = events.map(::rootLifecycleEffect).filter { it != RootLifecycleEffect.NONE }
 
     @Test
     fun onlyResumeDrivesForegroundAndOnlyStopDrivesBackground() {
@@ -37,15 +35,16 @@ class RootLifecycleTest {
 
     @Test
     fun backgroundAndReturnEachRunOnce() {
-        val cycle = listOf(
-            Lifecycle.Event.ON_RESUME,
-            Lifecycle.Event.ON_PAUSE,
-            Lifecycle.Event.ON_STOP,
-            Lifecycle.Event.ON_START,
-            Lifecycle.Event.ON_RESUME,
-            Lifecycle.Event.ON_PAUSE,
-            Lifecycle.Event.ON_STOP,
-        )
+        val cycle =
+            listOf(
+                Lifecycle.Event.ON_RESUME,
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_RESUME,
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+            )
         assertEquals(
             listOf(
                 RootLifecycleEffect.FOREGROUND,

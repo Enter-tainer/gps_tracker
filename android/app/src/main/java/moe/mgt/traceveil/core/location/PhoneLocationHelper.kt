@@ -55,15 +55,16 @@ class PhoneLocationHelper(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val locationManager: LocationManager?
-        get() = try {
-            appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        } catch (_: Throwable) {
-            null
-        }
+        get() =
+            try {
+                appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            } catch (_: Throwable) {
+                null
+            }
 
     /** 是否已获得粗略或精确位置权限。 */
-    fun hasLocationPermission(): Boolean {
-        return try {
+    fun hasLocationPermission(): Boolean =
+        try {
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED ||
                 ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_COARSE_LOCATION) ==
@@ -71,7 +72,6 @@ class PhoneLocationHelper(
         } catch (_: Throwable) {
             false
         }
-    }
 
     /**
      * 手动请求一次位置（对应 iOS `requestOneShot`）。未授权时返回 null 并触发 [onPermissionRequired]。
@@ -121,18 +121,20 @@ class PhoneLocationHelper(
     @SuppressLint("MissingPermission")
     private fun freshCachedFix(): PhoneLocationFix? {
         val lm = locationManager ?: return null
-        val providers = try {
-            lm.getProviders(true) ?: emptyList()
-        } catch (_: Throwable) {
-            return null
-        }
+        val providers =
+            try {
+                lm.getProviders(true) ?: emptyList()
+            } catch (_: Throwable) {
+                return null
+            }
         var best: Location? = null
         for (provider in providers) {
-            val loc = try {
-                lm.getLastKnownLocation(provider)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
+            val loc =
+                try {
+                    lm.getLastKnownLocation(provider)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
             if (best == null || loc.elapsedRealtimeNanos > best.elapsedRealtimeNanos) {
                 best = loc
             }
@@ -159,26 +161,29 @@ class PhoneLocationHelper(
                     return@suspendCancellableCoroutine
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val enabled = try {
-                        lm.isLocationEnabled
-                    } catch (_: Throwable) {
-                        false
-                    }
+                    val enabled =
+                        try {
+                            lm.isLocationEnabled
+                        } catch (_: Throwable) {
+                            false
+                        }
                     if (!enabled) {
                         if (cont.isActive) cont.resume(null)
                         return@suspendCancellableCoroutine
                     }
                 }
-                val enabledProviders = try {
-                    lm.getProviders(true) ?: emptyList()
-                } catch (_: Throwable) {
-                    emptyList()
-                }
-                val providers = buildList {
-                    if (enabledProviders.contains(LocationManager.NETWORK_PROVIDER)) add(LocationManager.NETWORK_PROVIDER)
-                    if (enabledProviders.contains(LocationManager.GPS_PROVIDER)) add(LocationManager.GPS_PROVIDER)
-                    if (isEmpty() && enabledProviders.contains(LocationManager.PASSIVE_PROVIDER)) add(LocationManager.PASSIVE_PROVIDER)
-                }
+                val enabledProviders =
+                    try {
+                        lm.getProviders(true) ?: emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                val providers =
+                    buildList {
+                        if (enabledProviders.contains(LocationManager.NETWORK_PROVIDER)) add(LocationManager.NETWORK_PROVIDER)
+                        if (enabledProviders.contains(LocationManager.GPS_PROVIDER)) add(LocationManager.GPS_PROVIDER)
+                        if (isEmpty() && enabledProviders.contains(LocationManager.PASSIVE_PROVIDER)) add(LocationManager.PASSIVE_PROVIDER)
+                    }
                 if (providers.isEmpty()) {
                     if (cont.isActive) cont.resume(null)
                     return@suspendCancellableCoroutine
@@ -239,18 +244,23 @@ class PhoneLocationHelper(
                                 }
                             } else {
                                 @Suppress("DEPRECATION")
-                                val listener = object : LocationListener {
-                                    override fun onLocationChanged(location: Location) {
-                                        finish(location.toFix())
+                                val listener =
+                                    object : LocationListener {
+                                        override fun onLocationChanged(location: Location) {
+                                            finish(location.toFix())
+                                        }
+
+                                        override fun onProviderEnabled(provider: String) {}
+
+                                        override fun onProviderDisabled(provider: String) {}
+
+                                        @Deprecated("Deprecated in Java")
+                                        override fun onStatusChanged(
+                                            provider: String?,
+                                            status: Int,
+                                            extras: Bundle?,
+                                        ) {}
                                     }
-
-                                    override fun onProviderEnabled(provider: String) {}
-
-                                    override fun onProviderDisabled(provider: String) {}
-
-                                    @Deprecated("Deprecated in Java")
-                                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                                }
                                 cleanups.add {
                                     try {
                                         @Suppress("DEPRECATION")
@@ -282,13 +292,14 @@ class PhoneLocationHelper(
             }
         }
 
-    private fun Location.toFix(): PhoneLocationFix = PhoneLocationFix(
-        latitude = latitude,
-        longitude = longitude,
-        altitude = if (hasAltitude()) altitude else 0.0,
-        timeMs = time,
-        accuracyM = if (hasAccuracy()) accuracy else null,
-    )
+    private fun Location.toFix(): PhoneLocationFix =
+        PhoneLocationFix(
+            latitude = latitude,
+            longitude = longitude,
+            altitude = if (hasAltitude()) altitude else 0.0,
+            timeMs = time,
+            accuracyM = if (hasAccuracy()) accuracy else null,
+        )
 
     private companion object {
         const val CACHE_FRESH_MS = 300_000L

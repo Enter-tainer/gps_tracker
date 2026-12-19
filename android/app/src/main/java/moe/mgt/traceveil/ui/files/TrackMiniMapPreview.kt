@@ -67,7 +67,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.explore.MapStyleChoice
@@ -78,6 +77,7 @@ import moe.mgt.traceveil.ui.preview.MapPreviewSnapshotter
 import moe.mgt.traceveil.ui.preview.fitPreviewCamera
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 import moe.mgt.traceveil.ui.theme.TraceExtraColors
+import kotlin.math.roundToInt
 
 /** Default wait for MapLibre's headless snapshotter before showing the offline route sketch. */
 private const val TRACK_PREVIEW_SNAPSHOT_TIMEOUT_MS: Long = 9_000L
@@ -89,7 +89,9 @@ private sealed interface MiniMapThumbState {
         override val layerKey: String get() = "loading"
     }
 
-    data class Ready(val image: ImageBitmap) : MiniMapThumbState {
+    data class Ready(
+        val image: ImageBitmap,
+    ) : MiniMapThumbState {
         override val layerKey: String get() = "ready"
     }
 
@@ -133,21 +135,22 @@ internal fun TrackMiniMapPreview(
     val heightPx = viewSize.height
     // Request identity: style + fitted camera + physical viewport + density. The snapshotter's
     // own cache key mirrors these fields, so identical requests reuse its memory/disk cache.
-    val request = remember(coords, styleChoice, widthPx, heightPx, density) {
-        if (coords.size >= 2 && widthPx > 0 && heightPx > 0 && density > 0f) {
-            fitPreviewCamera(coords, widthPx, heightPx, density)?.let { camera ->
-                MapPreviewRequest(
-                    style = styleChoice,
-                    camera = camera,
-                    widthPx = widthPx,
-                    heightPx = heightPx,
-                    density = density,
-                )
+    val request =
+        remember(coords, styleChoice, widthPx, heightPx, density) {
+            if (coords.size >= 2 && widthPx > 0 && heightPx > 0 && density > 0f) {
+                fitPreviewCamera(coords, widthPx, heightPx, density)?.let { camera ->
+                    MapPreviewRequest(
+                        style = styleChoice,
+                        camera = camera,
+                        widthPx = widthPx,
+                        heightPx = heightPx,
+                        density = density,
+                    )
+                }
+            } else {
+                null
             }
-        } else {
-            null
         }
-    }
     val attributionLines = remember(styleChoice) { previewAttributionLines(styleChoice) }
 
     var thumbState by remember(cacheId, request) { mutableStateOf<MiniMapThumbState>(MiniMapThumbState.Loading) }
@@ -159,37 +162,40 @@ internal fun TrackMiniMapPreview(
             if (widthPx > 0 && heightPx > 0) thumbState = MiniMapThumbState.Unavailable
             return@LaunchedEffect
         }
-        val loaded = try {
-            MapPreviewSnapshotter.load(
-                context = context,
-                request = snapshotRequest,
-                timeoutMs = TRACK_PREVIEW_SNAPSHOT_TIMEOUT_MS,
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
+        val loaded =
+            try {
+                MapPreviewSnapshotter.load(
+                    context = context,
+                    request = snapshotRequest,
+                    timeoutMs = TRACK_PREVIEW_SNAPSHOT_TIMEOUT_MS,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
         thumbState = if (loaded != null) MiniMapThumbState.Ready(loaded) else MiniMapThumbState.Unavailable
     }
 
-    val fallbackPlate = if (dark) {
-        Brush.linearGradient(listOf(Color(0xFF0B1C22), Color(0xFF0F2A2E), Color(0xFF10272D)))
-    } else {
-        Brush.linearGradient(listOf(Color(0xFFE7F3F0), Color(0xFFE3F0F4), Color(0xFFEDF5EF)))
-    }
+    val fallbackPlate =
+        if (dark) {
+            Brush.linearGradient(listOf(Color(0xFF0B1C22), Color(0xFF0F2A2E), Color(0xFF10272D)))
+        } else {
+            Brush.linearGradient(listOf(Color(0xFFE7F3F0), Color(0xFFE3F0F4), Color(0xFFEDF5EF)))
+        }
     val borderColor = if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0B3B4A).copy(alpha = 0.08f)
     Box(
-        modifier = modifier
-            .onSizeChanged { viewSize = it }
-            .clip(shape)
-            .background(fallbackPlate)
-            .border(1.dp, borderColor, shape)
-            .clickable(
-                onClickLabel = "在探索地图回放",
-                role = Role.Button,
-                onClick = onClick,
-            ),
+        modifier =
+            modifier
+                .onSizeChanged { viewSize = it }
+                .clip(shape)
+                .background(fallbackPlate)
+                .border(1.dp, borderColor, shape)
+                .clickable(
+                    onClickLabel = "在探索地图回放",
+                    role = Role.Button,
+                    onClick = onClick,
+                ),
     ) {
         AnimatedContent(
             targetState = thumbState,
@@ -201,10 +207,13 @@ internal fun TrackMiniMapPreview(
             label = "miniMapThumbnail",
         ) { state ->
             when (state) {
-                MiniMapThumbState.Loading -> MiniMapLoadingLayer(
-                    dark = dark,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                MiniMapThumbState.Loading -> {
+                    MiniMapLoadingLayer(
+                        dark = dark,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
                 is MiniMapThumbState.Ready -> {
                     if (request != null) {
                         MiniMapSnapshotLayer(
@@ -218,20 +227,24 @@ internal fun TrackMiniMapPreview(
                         )
                     }
                 }
-                MiniMapThumbState.Unavailable -> MiniMapOfflineLayer(
-                    mapCoords = coords,
-                    dark = dark,
-                    extra = extra,
-                    modifier = Modifier.fillMaxSize(),
-                )
+
+                MiniMapThumbState.Unavailable -> {
+                    MiniMapOfflineLayer(
+                        mapCoords = coords,
+                        dark = dark,
+                        extra = extra,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
         MiniMapReplayPill(
             extra = extra,
             dark = dark,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(8.dp),
+            modifier =
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
         )
     }
 }
@@ -254,10 +267,11 @@ private fun MiniMapSnapshotLayer(
     val widthPx = request.widthPx
     val heightPx = request.heightPx
     val density = request.density
-    val pathPoints = remember(mapCoords, camera, widthPx, heightPx, density) {
-        val projection = MapPreviewProjection(camera, widthPx, heightPx, density)
-        mapCoords.map { coord -> projection.project(coord.lat, coord.lon) }
-    }
+    val pathPoints =
+        remember(mapCoords, camera, widthPx, heightPx, density) {
+            val projection = MapPreviewProjection(camera, widthPx, heightPx, density)
+            mapCoords.map { coord -> projection.project(coord.lat, coord.lon) }
+        }
     val reveal = remember(image, mapCoords, camera, widthPx, heightPx, density) { Animatable(0f) }
     LaunchedEffect(image, mapCoords, camera, widthPx, heightPx, density) {
         reveal.snapTo(0f)
@@ -268,11 +282,12 @@ private fun MiniMapSnapshotLayer(
     }
     Box(modifier = modifier) {
         Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .semantics {
-                    contentDescription = "轨迹地图缩略图，底图 ${attributionLines.joinToString("，")}"
-                },
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .semantics {
+                        contentDescription = "轨迹地图缩略图，底图 ${attributionLines.joinToString("，")}"
+                    },
         ) {
             // The snapshot bitmap may be rounded to whole dp by MapSnapshotter; stretch it to the
             // current canvas while projecting the overlay with the request's physical viewport.
@@ -295,9 +310,10 @@ private fun MiniMapSnapshotLayer(
         AttributionChip(
             lines = attributionLines,
             dark = dark,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 7.dp, bottom = 7.dp),
+            modifier =
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 7.dp, bottom = 7.dp),
         )
     }
 }
@@ -315,10 +331,11 @@ private fun DrawScope.drawMapRoute(
 ) {
     if (points.size < 2) return
     val reveal = progress.coerceIn(0f, 1f)
-    val fullPath = Path().apply {
-        moveTo(points.first().x, points.first().y)
-        for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
-    }
+    val fullPath =
+        Path().apply {
+            moveTo(points.first().x, points.first().y)
+            for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
+        }
     val measure = PathMeasure()
     measure.setPath(fullPath, false)
     val length = measure.length
@@ -395,10 +412,11 @@ private fun AttributionChip(
 ) {
     if (lines.isEmpty()) return
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(5.dp))
-            .background(if (dark) Color(0xCC07161C) else Color(0xDBFFFFFF))
-            .padding(horizontal = 5.dp, vertical = 2.dp),
+        modifier =
+            modifier
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (dark) Color(0xCC07161C) else Color(0xDBFFFFFF))
+                .padding(horizontal = 5.dp, vertical = 2.dp),
     ) {
         // Two short stacked credit lines (same text as Dashboard/Explore): OpenFreeMap map data
         // first, OpenStreetMap contributors second. Keeps the chip narrow at the bottom-left.
@@ -407,17 +425,19 @@ private fun AttributionChip(
                 val primary = index == 0
                 Text(
                     text = line,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = if (primary) 8.sp else 7.sp,
-                        lineHeight = if (primary) 10.sp else 8.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.1.sp,
-                    ),
-                    color = if (primary) {
-                        if (dark) Color.White.copy(alpha = 0.88f) else Color(0xFF1F3438)
-                    } else {
-                        if (dark) Color.White.copy(alpha = 0.66f) else Color(0xFF1F3438).copy(alpha = 0.72f)
-                    },
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontSize = if (primary) 8.sp else 7.sp,
+                            lineHeight = if (primary) 10.sp else 8.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.1.sp,
+                        ),
+                    color =
+                        if (primary) {
+                            if (dark) Color.White.copy(alpha = 0.88f) else Color(0xFF1F3438)
+                        } else {
+                            if (dark) Color.White.copy(alpha = 0.66f) else Color(0xFF1F3438).copy(alpha = 0.72f)
+                        },
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -440,24 +460,27 @@ private fun MiniMapLoadingLayer(
     val sweep by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
+        animationSpec =
+            infiniteRepeatable(
+                animation = tween(durationMillis = 1250, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
         label = "miniMapSweep",
     )
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .semantics { contentDescription = "地图缩略图加载中" },
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = "地图缩略图加载中" },
         ) {
             drawRect(
-                brush = if (dark) {
-                    Brush.linearGradient(listOf(Color(0xFF0B1D23), Color(0xFF0F2A2E), Color(0xFF10232A)))
-                } else {
-                    Brush.linearGradient(listOf(Color(0xFFE7F2EC), Color(0xFFE3EFF4), Color(0xFFEEF5EF)))
-                },
+                brush =
+                    if (dark) {
+                        Brush.linearGradient(listOf(Color(0xFF0B1D23), Color(0xFF0F2A2E), Color(0xFF10232A)))
+                    } else {
+                        Brush.linearGradient(listOf(Color(0xFFE7F2EC), Color(0xFFE3EFF4), Color(0xFFEEF5EF)))
+                    },
                 size = size,
             )
             val block = if (dark) Color.White.copy(alpha = 0.055f) else Color(0xFF17434A).copy(alpha = 0.07f)
@@ -493,25 +516,28 @@ private fun MiniMapLoadingLayer(
             val band = size.width * 0.36f
             val startX = -band * 1.4f + (size.width + band * 2.4f) * sweep
             drawRect(
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color.White.copy(alpha = if (dark) 0.10f else 0.45f),
-                        Color.Transparent,
+                brush =
+                    Brush.linearGradient(
+                        colors =
+                            listOf(
+                                Color.Transparent,
+                                Color.White.copy(alpha = if (dark) 0.10f else 0.45f),
+                                Color.Transparent,
+                            ),
+                        start = Offset(startX, 0f),
+                        end = Offset(startX + band, size.height),
                     ),
-                    start = Offset(startX, 0f),
-                    end = Offset(startX + band, size.height),
-                ),
                 size = size,
             )
         }
         Surface(
             shape = CircleShape,
             color = if (dark) Color(0xFF0A1D23).copy(alpha = 0.86f) else Color.White.copy(alpha = 0.88f),
-            border = BorderStroke(
-                1.dp,
-                if (dark) Color.White.copy(alpha = 0.12f) else extra.sky.copy(alpha = 0.16f),
-            ),
+            border =
+                BorderStroke(
+                    1.dp,
+                    if (dark) Color.White.copy(alpha = 0.12f) else extra.sky.copy(alpha = 0.16f),
+                ),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -526,11 +552,12 @@ private fun MiniMapLoadingLayer(
                 Spacer(Modifier.width(5.dp))
                 Text(
                     text = "正在加载地图…",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
                     color = if (dark) extra.sky else Color(0xFF075E78),
                     maxLines = 1,
                     softWrap = false,
@@ -576,31 +603,34 @@ private fun MiniMapOfflineLayer(
     }
     Box(modifier = modifier) {
         Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .semantics { contentDescription = "离线轨迹示意缩略图" },
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = "离线轨迹示意缩略图" },
         ) {
             drawMiniBackdrop(dark, extra)
-        if (mapCoords.size >= 2 && size.width > 0f && size.height > 0f) {
-            drawMiniTrack(mapCoords, reveal.value, dark, extra)
+            if (mapCoords.size >= 2 && size.width > 0f && size.height > 0f) {
+                drawMiniTrack(mapCoords, reveal.value, dark, extra)
             }
         }
         Box(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 7.dp, bottom = 7.dp)
-                .clip(RoundedCornerShape(5.dp))
-                .background(if (dark) Color(0xCC081A22) else Color(0xD9FFFFFF))
-                .padding(horizontal = 5.dp, vertical = 2.dp),
+            modifier =
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 7.dp, bottom = 7.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (dark) Color(0xCC081A22) else Color(0xD9FFFFFF))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
         ) {
             Text(
                 text = "离线示意 · 无地图底图",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 8.sp,
-                    lineHeight = 10.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.1.sp,
-                ),
+                style =
+                    MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 8.sp,
+                        lineHeight = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.1.sp,
+                    ),
                 color = if (dark) Color.White.copy(alpha = 0.80f) else Color(0xFF284347),
                 maxLines = 1,
                 softWrap = false,
@@ -623,10 +653,11 @@ private fun MiniMapReplayPill(
         modifier = modifier,
         shape = CircleShape,
         color = if (dark) Color(0xFF081A22).copy(alpha = 0.80f) else Color.White.copy(alpha = 0.88f),
-        border = BorderStroke(
-            1.dp,
-            if (dark) Color.White.copy(alpha = 0.14f) else extra.sky.copy(alpha = 0.18f),
-        ),
+        border =
+            BorderStroke(
+                1.dp,
+                if (dark) Color.White.copy(alpha = 0.14f) else extra.sky.copy(alpha = 0.18f),
+            ),
         shadowElevation = if (dark) 0.dp else 2.dp,
     ) {
         Row(
@@ -642,12 +673,13 @@ private fun MiniMapReplayPill(
             Spacer(Modifier.width(4.dp))
             Text(
                 text = "在探索地图回放",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 10.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.1.sp,
-                ),
+                style =
+                    MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.1.sp,
+                    ),
                 color = extra.sky,
                 maxLines = 1,
                 softWrap = false,
@@ -660,22 +692,27 @@ private fun MiniMapReplayPill(
 // Offline fallback drawing (real preview coordinates on a stylised plate)
 // ---------------------------------------------------------------------------------------------
 
-private fun DrawScope.drawMiniBackdrop(dark: Boolean, extra: TraceExtraColors) {
+private fun DrawScope.drawMiniBackdrop(
+    dark: Boolean,
+    extra: TraceExtraColors,
+) {
     // Soft coloured light leaks for depth (sky from the top-left, emerald from the bottom-right).
     drawRect(
-        brush = Brush.radialGradient(
-            colors = listOf(extra.sky.copy(alpha = if (dark) 0.17f else 0.13f), Color.Transparent),
-            center = Offset(size.width * 0.14f, size.height * 0.02f),
-            radius = size.width * 0.74f,
-        ),
+        brush =
+            Brush.radialGradient(
+                colors = listOf(extra.sky.copy(alpha = if (dark) 0.17f else 0.13f), Color.Transparent),
+                center = Offset(size.width * 0.14f, size.height * 0.02f),
+                radius = size.width * 0.74f,
+            ),
         size = size,
     )
     drawRect(
-        brush = Brush.radialGradient(
-            colors = listOf(extra.emerald.copy(alpha = if (dark) 0.14f else 0.12f), Color.Transparent),
-            center = Offset(size.width * 0.92f, size.height * 1.08f),
-            radius = size.width * 0.62f,
-        ),
+        brush =
+            Brush.radialGradient(
+                colors = listOf(extra.emerald.copy(alpha = if (dark) 0.14f else 0.12f), Color.Transparent),
+                center = Offset(size.width * 0.92f, size.height * 1.08f),
+                radius = size.width * 0.62f,
+            ),
         size = size,
     )
     // Very faint grid; this is only the offline sketch, never a fake basemap.
@@ -705,10 +742,11 @@ private fun DrawScope.drawMiniTrack(
     if (projected.size < 2) return
 
     val reveal = progress.coerceIn(0f, 1f)
-    val fullPath = Path().apply {
-        moveTo(projected.first().x, projected.first().y)
-        for (i in 1 until projected.size) lineTo(projected[i].x, projected[i].y)
-    }
+    val fullPath =
+        Path().apply {
+            moveTo(projected.first().x, projected.first().y)
+            for (i in 1 until projected.size) lineTo(projected[i].x, projected[i].y)
+        }
     val measure = PathMeasure()
     measure.setPath(fullPath, false)
     val length = measure.length
@@ -729,11 +767,12 @@ private fun DrawScope.drawMiniTrack(
     }
     val gradientStart = Offset(minX, minY)
     val gradientEnd = Offset(maxOf(maxX, minX + 1f), maxOf(maxY, minY + 1f))
-    val routeBrush = Brush.linearGradient(
-        colors = listOf(extra.sky, lerp(extra.sky, extra.emerald, 0.5f), extra.emerald),
-        start = gradientStart,
-        end = gradientEnd,
-    )
+    val routeBrush =
+        Brush.linearGradient(
+            colors = listOf(extra.sky, lerp(extra.sky, extra.emerald, 0.5f), extra.emerald),
+            start = gradientStart,
+            end = gradientEnd,
+        )
 
     if (length > 0f && reveal > 0f) {
         if (dark) {

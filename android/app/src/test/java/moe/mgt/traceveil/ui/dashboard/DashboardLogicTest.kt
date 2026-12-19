@@ -1,7 +1,5 @@
 package moe.mgt.traceveil.ui.dashboard
 
-import java.time.Instant
-import kotlin.math.abs
 import moe.mgt.traceveil.core.ble.AgnssInfo
 import moe.mgt.traceveil.core.ble.AgnssStateKind
 import moe.mgt.traceveil.core.ble.ConnectionPhase
@@ -19,14 +17,15 @@ import moe.mgt.traceveil.ui.preview.livePreviewCamera
 import moe.mgt.traceveil.ui.preview.updatedLivePreviewCamera
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
+import kotlin.math.abs
 
 class DashboardLogicTest {
-
     private fun sysInfo(
         latitude: Double = 31.230416,
         longitude: Double = 121.473701,
@@ -97,12 +96,15 @@ class DashboardLogicTest {
         expiresUtc = expiresUtc,
     )
 
-    private fun bundle(records: Int = 100, generatedAt: String = "2026-12-19T03:05:44Z", fetchedAt: Long = 1_766_000_000_000L) =
-        CachedEpoBundle(
-            data = ByteArray(72 * records),
-            manifest = EpoManifest(generatedAt = generatedAt, records = records, bytes = 72 * records),
-            fetchedAt = fetchedAt,
-        )
+    private fun bundle(
+        records: Int = 100,
+        generatedAt: String = "2026-12-19T03:05:44Z",
+        fetchedAt: Long = 1_766_000_000_000L,
+    ) = CachedEpoBundle(
+        data = ByteArray(72 * records),
+        manifest = EpoManifest(generatedAt = generatedAt, records = records, bytes = 72 * records),
+        fetchedAt = fetchedAt,
+    )
 
     // ------------------------------------------------------------------ hero
 
@@ -346,7 +348,6 @@ class DashboardLogicTest {
         assertTrue(epoCacheTimestampLine(bundle(generatedAt = "")).startsWith("缓存时间: "))
     }
 
-
     // ---------------------------------------------------- LiveMiniMapPreview (real data only)
 
     @Test
@@ -408,11 +409,12 @@ class DashboardLogicTest {
 
     @Test
     fun trailSamplingKeepsRealPointsSegmentsOrderAndEndpoints() {
-        val segments = listOf(
-            List(50) { index -> PreviewCoord(31.0 + index * 0.0001, 121.0) },
-            listOf(PreviewCoord(31.01, 121.01)),
-            List(80) { index -> PreviewCoord(31.2, 121.2 + index * 0.0001) },
-        )
+        val segments =
+            listOf(
+                List(50) { index -> PreviewCoord(31.0 + index * 0.0001, 121.0) },
+                listOf(PreviewCoord(31.01, 121.01)),
+                List(80) { index -> PreviewCoord(31.2, 121.2 + index * 0.0001) },
+            )
         val sampled = sampleTrailSegments(segments, maxPoints = 20)
         assertEquals(3, sampled.size)
         assertTrue(sampled.sumOf { it.size } <= 20)
@@ -454,23 +456,25 @@ class DashboardLogicTest {
         val fix = PreviewCoord(31.0, 121.0)
         val north = PreviewCoord(31.0005, 121.0)
         val east = PreviewCoord(31.0, 121.0005)
-        val path = requireNotNull(
-            buildLiveMapPath(currentFix = fix, trailSegments = listOf(listOf(fix, north, east))),
-        )
+        val path =
+            requireNotNull(
+                buildLiveMapPath(currentFix = fix, trailSegments = listOf(listOf(fix, north, east))),
+            )
         assertEquals(fix, path.marker)
         assertEquals(1, path.trail.size)
         assertEquals(3, path.trail.single().size)
 
         val camera = requireNotNull(livePreviewCamera(fix.lat, fix.lon, 15.6))
         val projection = MapPreviewProjection(camera, 800, 480, 2.5f)
-        val geometry = buildLiveMapGeometry(
-            path = path,
-            epeMeters = 2.0,
-            camera = camera,
-            widthPx = 800,
-            heightPx = 480,
-            density = 2.5f,
-        )
+        val geometry =
+            buildLiveMapGeometry(
+                path = path,
+                epeMeters = 2.0,
+                camera = camera,
+                widthPx = 800,
+                heightPx = 480,
+                density = 2.5f,
+            )
         val marker = requireNotNull(geometry.marker)
         val expectedMarker = projection.project(fix.lat, fix.lon)
         assertEquals(expectedMarker.x, marker.x, 0.001f)
@@ -557,8 +561,15 @@ class DashboardLogicTest {
         assertTrue("900 m radius ($largeRing px) must not be clamped to a card fraction", largeRing > 480f)
 
         for (bad in listOf(
-            null, Double.NaN, Double.POSITIVE_INFINITY, 0.0, -4.0,
-            1.0, 0.999, 1000.0, 1_000_000_000.0,
+            null,
+            Double.NaN,
+            Double.POSITIVE_INFINITY,
+            0.0,
+            -4.0,
+            1.0,
+            0.999,
+            1000.0,
+            1_000_000_000.0,
         )) {
             val geometry = buildLiveMapGeometry(path, bad, camera, 800, 480, 3.0f)
             assertNull(geometry.epeRadiusPx)
@@ -594,15 +605,16 @@ class DashboardLogicTest {
 
         // A real move inside the central 24% safe-area bounds keeps the cached basemap camera.
         val nearbyFix = PreviewCoord(31.0004, 121.0004)
-        val stayed = updatedLivePreviewCamera(
-            current = camera,
-            latitude = nearbyFix.lat,
-            longitude = nearbyFix.lon,
-            zoom = 15.6,
-            widthPx = width,
-            heightPx = height,
-            density = density,
-        )
+        val stayed =
+            updatedLivePreviewCamera(
+                current = camera,
+                latitude = nearbyFix.lat,
+                longitude = nearbyFix.lon,
+                zoom = 15.6,
+                widthPx = width,
+                heightPx = height,
+                density = density,
+            )
         assertEquals(camera, stayed)
         val nearbyPath = requireNotNull(buildLiveMapPath(nearbyFix, emptyList()))
         val nearbyGeometry = buildLiveMapGeometry(nearbyPath, 2.0, stayed, width, height, density)
@@ -622,14 +634,16 @@ class DashboardLogicTest {
         // A move beyond 24% of the viewport recentres the camera on the new fix; the overlay
         // still projects the same real fix through that new camera.
         val farFix = PreviewCoord(31.01, 121.01)
-        val recentered = requireNotNull(
-            updatedLivePreviewCamera(stayed, farFix.lat, farFix.lon, 15.6, width, height, density),
-        )
+        val recentered =
+            requireNotNull(
+                updatedLivePreviewCamera(stayed, farFix.lat, farFix.lon, 15.6, width, height, density),
+            )
         assertNotEquals(camera, recentered)
         assertEquals(livePreviewCamera(farFix.lat, farFix.lon, 15.6), recentered)
         val movedGeometry = buildLiveMapGeometry(nearbyPath, 2.0, recentered, width, height, density)
-        val expectedMoved = MapPreviewProjection(recentered, width, height, density)
-            .project(nearbyFix.lat, nearbyFix.lon)
+        val expectedMoved =
+            MapPreviewProjection(recentered, width, height, density)
+                .project(nearbyFix.lat, nearbyFix.lon)
         val movedMarker = requireNotNull(movedGeometry.marker)
         assertEquals(expectedMoved.x, movedMarker.x, 0.001f)
         assertEquals(expectedMoved.y, movedMarker.y, 0.001f)

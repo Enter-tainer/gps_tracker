@@ -34,10 +34,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.Battery4Bar
+import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BrightnessAuto
@@ -103,7 +103,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -123,6 +122,7 @@ import moe.mgt.traceveil.ui.components.SoftDivider
 import moe.mgt.traceveil.ui.components.TransferProgressBanner
 import moe.mgt.traceveil.ui.explore.MapStyleChoice
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
+import kotlin.math.min
 
 /**
  * Overview page of the 「设备」 tab. Mirrors ios/Traceveil/Views/DashboardView.swift:
@@ -172,7 +172,10 @@ fun DashboardContent(
         if (!phase.isConnected) busyAction = null
     }
 
-    fun runControl(label: String, work: suspend () -> String) {
+    fun runControl(
+        label: String,
+        work: suspend () -> String,
+    ) {
         if (busyAction != null) return
         haptics.hapticLight()
         busyAction = label
@@ -340,7 +343,10 @@ fun DashboardContent(
 }
 
 /** Shared with the Keep-Alive chips / stepper: run the RPC and enforce the device-responsive guard. */
-private suspend fun applyKeepAliveMinutes(ble: BleManager, minutes: Int): String {
+private suspend fun applyKeepAliveMinutes(
+    ble: BleManager,
+    minutes: Int,
+): String {
     val info = ble.setGpsKeepAlive(minutes)
     if (minutes == 0) return "已关闭 Keep-Alive"
     keepAliveGuardMessage(minutes, info)?.let { throw IllegalStateException(it) }
@@ -372,21 +378,22 @@ private fun DisconnectedHeroCard(
         shadowElevation = 0.dp,
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(
-                    Brush.linearGradient(
-                        colors = listOf(
-                            extra.sky.copy(alpha = if (extra.isDark) 0.16f else 0.11f),
-                            cs.surfaceContainerLow,
-                            cs.surfaceContainerLow,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(
+                        Brush.linearGradient(
+                            colors =
+                                listOf(
+                                    extra.sky.copy(alpha = if (extra.isDark) 0.16f else 0.11f),
+                                    cs.surfaceContainerLow,
+                                    cs.surfaceContainerLow,
+                                ),
+                            start = Offset.Zero,
+                            end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
                         ),
-                        start = Offset.Zero,
-                        end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
-                    ),
-                )
-                .padding(horizontal = 20.dp, vertical = 22.dp),
+                    ).padding(horizontal = 20.dp, vertical = 22.dp),
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -485,19 +492,21 @@ private fun RadarPulseIcon() {
     val pulse1 by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
+        animationSpec =
+            infiniteRepeatable(
+                animation = tween(durationMillis = 2400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
         label = "pulse1",
     )
     val pulse2 by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing, delayMillis = 1200),
-            repeatMode = RepeatMode.Restart,
-        ),
+        animationSpec =
+            infiniteRepeatable(
+                animation = tween(durationMillis = 2400, easing = LinearEasing, delayMillis = 1200),
+                repeatMode = RepeatMode.Restart,
+            ),
         label = "pulse2",
     )
 
@@ -568,22 +577,24 @@ private fun ConnectedHeroCard(
         shadowElevation = 0.dp,
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(
-                    Brush.linearGradient(
-                        colors = listOf(extra.heroGradientStart, extra.heroGradientMid, extra.heroGradientEnd),
-                        start = Offset.Zero,
-                        end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(extra.heroGradientStart, extra.heroGradientMid, extra.heroGradientEnd),
+                            start = Offset.Zero,
+                            end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+                        ),
                     ),
-                ),
         ) {
             HeroDecorations(Modifier.matchParentSize())
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(18.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Row(verticalAlignment = Alignment.Top) {
@@ -660,10 +671,11 @@ private fun ConnectedHeroCard(
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = Formatters.countdown(keepAliveS),
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFeatureSettings = "tnum",
-                                ),
+                                style =
+                                    MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
                                 color = HeroPalette.Amber,
                                 maxLines = 1,
                             )
@@ -683,13 +695,14 @@ private fun ConnectedHeroCard(
                         ) {
                             Text(
                                 text = speed,
-                                style = MaterialTheme.typography.displaySmall.copy(
-                                    fontSize = 52.sp,
-                                    lineHeight = 54.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = (-1.8).sp,
-                                    fontFeatureSettings = "tnum",
-                                ),
+                                style =
+                                    MaterialTheme.typography.displaySmall.copy(
+                                        fontSize = 52.sp,
+                                        lineHeight = 54.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = (-1.8).sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
                                 color = onHero,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -706,13 +719,14 @@ private fun ConnectedHeroCard(
                     } else {
                         Text(
                             text = heroClockText(info),
-                            style = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = 42.sp,
-                                lineHeight = 46.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-1.2).sp,
-                                fontFeatureSettings = "tnum",
-                            ),
+                            style =
+                                MaterialTheme.typography.displaySmall.copy(
+                                    fontSize = 42.sp,
+                                    lineHeight = 46.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-1.2).sp,
+                                    fontFeatureSettings = "tnum",
+                                ),
                             color = onHero,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -728,10 +742,11 @@ private fun ConnectedHeroCard(
                         if (courseText != null) {
                             Text(
                                 text = courseText,
-                                style = MaterialTheme.typography.titleSmall.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFeatureSettings = "tnum",
-                                ),
+                                style =
+                                    MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
                                 color = onHero,
                                 maxLines = 1,
                             )
@@ -753,10 +768,11 @@ private fun ConnectedHeroCard(
                         if (lastSysInfoAt != null) {
                             Text(
                                 text = "实时 · ${Formatters.timeOnly(lastSysInfoAt)}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.sp,
-                                    fontFeatureSettings = "tnum",
-                                ),
+                                style =
+                                    MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
                                 color = muted.copy(alpha = 0.72f),
                                 maxLines = 1,
                             )
@@ -775,11 +791,12 @@ private fun HeroPill(
     content: @Composable RowScope.() -> Unit,
 ) {
     Row(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(container)
-            .border(1.dp, border, CircleShape)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+        modifier =
+            Modifier
+                .clip(CircleShape)
+                .background(container)
+                .border(1.dp, border, CircleShape)
+                .padding(horizontal = 9.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
     )
@@ -792,20 +809,22 @@ private fun HeroDecorations(modifier: Modifier = Modifier) {
         val w = size.width
         val h = size.height
         drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(HeroPalette.Sky.copy(alpha = 0.26f), Color.Transparent),
-                center = Offset(w * 0.92f, h * 0.04f),
-                radius = w * 0.55f,
-            ),
+            brush =
+                Brush.radialGradient(
+                    colors = listOf(HeroPalette.Sky.copy(alpha = 0.26f), Color.Transparent),
+                    center = Offset(w * 0.92f, h * 0.04f),
+                    radius = w * 0.55f,
+                ),
             radius = w * 0.55f,
             center = Offset(w * 0.92f, h * 0.04f),
         )
         drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(HeroPalette.Emerald.copy(alpha = 0.18f), Color.Transparent),
-                center = Offset(w * 0.04f, h * 1.04f),
-                radius = w * 0.50f,
-            ),
+            brush =
+                Brush.radialGradient(
+                    colors = listOf(HeroPalette.Emerald.copy(alpha = 0.18f), Color.Transparent),
+                    center = Offset(w * 0.04f, h * 1.04f),
+                    radius = w * 0.50f,
+                ),
             radius = w * 0.50f,
             center = Offset(w * 0.04f, h * 1.04f),
         )
@@ -843,16 +862,18 @@ private fun TelemetryGrid(
 ) {
     val extra = LocalTraceExtra.current
     val percent = info?.batteryPercent ?: 0
-    val batteryColor = when (batteryTier(percent)) {
-        BatteryTier.LOW -> extra.rose
-        BatteryTier.MEDIUM -> extra.amber
-        BatteryTier.NORMAL -> extra.emerald
-    }
-    val batteryIcon = when (batteryIconKind(percent)) {
-        BatteryIconKind.LOW -> Icons.Rounded.BatteryAlert
-        BatteryIconKind.MEDIUM -> Icons.Rounded.Battery4Bar
-        BatteryIconKind.FULL -> Icons.Rounded.BatteryFull
-    }
+    val batteryColor =
+        when (batteryTier(percent)) {
+            BatteryTier.LOW -> extra.rose
+            BatteryTier.MEDIUM -> extra.amber
+            BatteryTier.NORMAL -> extra.emerald
+        }
+    val batteryIcon =
+        when (batteryIconKind(percent)) {
+            BatteryIconKind.LOW -> Icons.Rounded.BatteryAlert
+            BatteryIconKind.MEDIUM -> Icons.Rounded.Battery4Bar
+            BatteryIconKind.FULL -> Icons.Rounded.BatteryFull
+        }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -972,9 +993,10 @@ private fun CoordinatesCard(
                 trailSegments = trailSegments,
                 styleChoice = mapStyle,
                 onClick = onOpenLiveMap,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(172.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(172.dp),
             )
             Spacer(Modifier.height(12.dp))
             Row(
@@ -990,11 +1012,12 @@ private fun CoordinatesCard(
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = latitudeText(info.latitude),
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 15.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.bodyLarge.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 15.sp,
+                            ),
                         color = cs.onSurface,
                         maxLines = 1,
                     )
@@ -1008,11 +1031,12 @@ private fun CoordinatesCard(
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = longitudeText(info.longitude),
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 15.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.bodyLarge.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 15.sp,
+                            ),
                         color = cs.onSurface,
                         maxLines = 1,
                     )
@@ -1024,10 +1048,11 @@ private fun CoordinatesCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(cs.onSurface.copy(alpha = 0.05f)),
+                    modifier =
+                        Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(cs.onSurface.copy(alpha = 0.05f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -1104,44 +1129,49 @@ private fun QuickControlsCard(
                 Spacer(Modifier.width(8.dp))
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                     when {
-                        busyAction != null -> Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(13.dp),
-                                color = cs.onSurfaceVariant,
-                                strokeWidth = 1.8.dp,
-                            )
-                            Text(
-                                text = busyAction,
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                color = cs.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        busyAction != null -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    color = cs.onSurfaceVariant,
+                                    strokeWidth = 1.8.dp,
+                                )
+                                Text(
+                                    text = busyAction,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
 
-                        actionFeedback != null -> Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (actionFeedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = if (actionFeedbackIsError) extra.rose else extra.emerald,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = actionFeedback,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = if (actionFeedbackIsError) extra.rose else extra.emerald,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        actionFeedback != null -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (actionFeedbackIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (actionFeedbackIsError) extra.rose else extra.emerald,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = actionFeedback,
+                                    style =
+                                        MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                    color = if (actionFeedbackIsError) extra.rose else extra.emerald,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -1212,12 +1242,13 @@ private fun ProfileSection(
 ) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
-    val headerIcon = when (trackProfile) {
-        TrackProfile.WALK -> Icons.Rounded.DirectionsWalk
-        TrackProfile.AUTO -> Icons.Rounded.DirectionsCar
-        TrackProfile.FLIGHT -> Icons.Rounded.Flight
-        null -> Icons.Rounded.Tune
-    }
+    val headerIcon =
+        when (trackProfile) {
+            TrackProfile.WALK -> Icons.Rounded.DirectionsWalk
+            TrackProfile.AUTO -> Icons.Rounded.DirectionsCar
+            TrackProfile.FLIGHT -> Icons.Rounded.Flight
+            null -> Icons.Rounded.Tune
+        }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -1254,29 +1285,33 @@ private fun ProfileSection(
             PROFILE_BUTTON_ORDER.forEach { profile ->
                 val selected = trackProfile == profile
                 val shape = RoundedCornerShape(13.dp)
-                val bg = when {
-                    selected -> extra.indigo
-                    busy -> cs.onSurface.copy(alpha = 0.04f)
-                    else -> cs.onSurface.copy(alpha = 0.07f)
-                }
-                val fg = when {
-                    selected -> contentOnIndigo()
-                    busy -> cs.onSurfaceVariant.copy(alpha = 0.5f)
-                    else -> cs.onSurface
-                }
-                val icon: ImageVector = when (profile) {
-                    TrackProfile.WALK -> Icons.Rounded.DirectionsWalk
-                    TrackProfile.AUTO -> Icons.Rounded.DirectionsCar
-                    TrackProfile.FLIGHT -> Icons.Rounded.Flight
-                }
+                val bg =
+                    when {
+                        selected -> extra.indigo
+                        busy -> cs.onSurface.copy(alpha = 0.04f)
+                        else -> cs.onSurface.copy(alpha = 0.07f)
+                    }
+                val fg =
+                    when {
+                        selected -> contentOnIndigo()
+                        busy -> cs.onSurfaceVariant.copy(alpha = 0.5f)
+                        else -> cs.onSurface
+                    }
+                val icon: ImageVector =
+                    when (profile) {
+                        TrackProfile.WALK -> Icons.Rounded.DirectionsWalk
+                        TrackProfile.AUTO -> Icons.Rounded.DirectionsCar
+                        TrackProfile.FLIGHT -> Icons.Rounded.Flight
+                    }
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .clip(shape)
-                        .background(bg)
-                        .clickable(enabled = !busy, role = Role.Button) { onSelectProfile(profile) }
-                        .padding(horizontal = 4.dp),
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(shape)
+                            .background(bg)
+                            .clickable(enabled = !busy, role = Role.Button) { onSelectProfile(profile) }
+                            .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1284,10 +1319,11 @@ private fun ProfileSection(
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = profile.shortTitle,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                            ),
                         color = fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1314,13 +1350,14 @@ private fun BrightnessSection(
 ) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
-    val headerIcon = when (displayBrightness) {
-        DisplayBrightnessMode.AUTO -> Icons.Rounded.BrightnessAuto
-        DisplayBrightnessMode.DIM -> Icons.Rounded.NightsStay
-        DisplayBrightnessMode.NORMAL -> Icons.Rounded.BrightnessMedium
-        DisplayBrightnessMode.BRIGHT -> Icons.Rounded.BrightnessHigh
-        null -> Icons.Rounded.BrightnessAuto
-    }
+    val headerIcon =
+        when (displayBrightness) {
+            DisplayBrightnessMode.AUTO -> Icons.Rounded.BrightnessAuto
+            DisplayBrightnessMode.DIM -> Icons.Rounded.NightsStay
+            DisplayBrightnessMode.NORMAL -> Icons.Rounded.BrightnessMedium
+            DisplayBrightnessMode.BRIGHT -> Icons.Rounded.BrightnessHigh
+            null -> Icons.Rounded.BrightnessAuto
+        }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -1349,10 +1386,11 @@ private fun BrightnessSection(
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = extra.amber,
                     maxLines = 1,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(extra.amber.copy(alpha = 0.15f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier =
+                        Modifier
+                            .clip(CircleShape)
+                            .background(extra.amber.copy(alpha = 0.15f))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
         }
@@ -1364,31 +1402,35 @@ private fun BrightnessSection(
             BRIGHTNESS_BUTTON_ORDER.forEach { mode ->
                 val selected = displayBrightness == mode
                 val shape = RoundedCornerShape(13.dp)
-                val bg = when {
-                    selected -> extra.amber
-                    busy -> cs.onSurface.copy(alpha = 0.04f)
-                    else -> cs.onSurface.copy(alpha = 0.07f)
-                }
-                val fg = when {
-                    selected -> contentOnAmber()
-                    busy -> cs.onSurfaceVariant.copy(alpha = 0.5f)
-                    else -> cs.onSurface
-                }
-                val icon: ImageVector = when (mode) {
-                    DisplayBrightnessMode.AUTO -> Icons.Rounded.BrightnessAuto
-                    DisplayBrightnessMode.DIM -> Icons.Rounded.NightsStay
-                    DisplayBrightnessMode.NORMAL -> Icons.Rounded.BrightnessMedium
-                    DisplayBrightnessMode.BRIGHT -> Icons.Rounded.BrightnessHigh
-                }
+                val bg =
+                    when {
+                        selected -> extra.amber
+                        busy -> cs.onSurface.copy(alpha = 0.04f)
+                        else -> cs.onSurface.copy(alpha = 0.07f)
+                    }
+                val fg =
+                    when {
+                        selected -> contentOnAmber()
+                        busy -> cs.onSurfaceVariant.copy(alpha = 0.5f)
+                        else -> cs.onSurface
+                    }
+                val icon: ImageVector =
+                    when (mode) {
+                        DisplayBrightnessMode.AUTO -> Icons.Rounded.BrightnessAuto
+                        DisplayBrightnessMode.DIM -> Icons.Rounded.NightsStay
+                        DisplayBrightnessMode.NORMAL -> Icons.Rounded.BrightnessMedium
+                        DisplayBrightnessMode.BRIGHT -> Icons.Rounded.BrightnessHigh
+                    }
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .clip(shape)
-                        .background(bg)
-                        .clickable(enabled = !busy, role = Role.Button) { onSelectBrightness(mode) }
-                        .semantics { contentDescription = "屏幕亮度：${mode.title}" }
-                        .padding(horizontal = 4.dp),
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(shape)
+                            .background(bg)
+                            .clickable(enabled = !busy, role = Role.Button) { onSelectBrightness(mode) }
+                            .semantics { contentDescription = "屏幕亮度：${mode.title}" }
+                            .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1396,10 +1438,11 @@ private fun BrightnessSection(
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = mode.shortTitle,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                            ),
                         color = fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1454,16 +1497,18 @@ private fun KeepAliveSection(
             if (active) {
                 Text(
                     text = "剩余 ${Formatters.countdown(remainingS)}",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontFeatureSettings = "tnum",
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                        ),
                     color = extra.amber,
                     maxLines = 1,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(extra.amber.copy(alpha = 0.15f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier =
+                        Modifier
+                            .clip(CircleShape)
+                            .background(extra.amber.copy(alpha = 0.15f))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             } else {
                 Text(
@@ -1516,11 +1561,12 @@ private fun KeepAliveSection(
         }
 
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(cs.onSurface.copy(alpha = 0.04f))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(cs.onSurface.copy(alpha = 0.04f))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -1533,10 +1579,11 @@ private fun KeepAliveSection(
                 )
                 Text(
                     text = "$customMinutes 分钟 · 步进 15",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.sp,
-                        fontFeatureSettings = "tnum",
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1551,10 +1598,11 @@ private fun KeepAliveSection(
             )
             Text(
                 text = customMinutes.toString(),
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontFeatureSettings = "tnum",
-                ),
+                style =
+                    MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum",
+                    ),
                 color = cs.onSurface,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
@@ -1591,12 +1639,13 @@ private fun StepperButton(
 ) {
     val cs = MaterialTheme.colorScheme
     Box(
-        modifier = Modifier
-            .size(30.dp)
-            .clip(CircleShape)
-            .background(cs.onSurface.copy(alpha = if (enabled) 0.08f else 0.03f))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { this.contentDescription = contentDescription },
+        modifier =
+            Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(cs.onSurface.copy(alpha = if (enabled) 0.08f else 0.03f))
+                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+                .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -1613,20 +1662,25 @@ private fun StepperButton(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun CapabilitiesFooter(hello: HelloInfo, modifier: Modifier = Modifier) {
+private fun CapabilitiesFooter(
+    hello: HelloInfo,
+    modifier: Modifier = Modifier,
+) {
     val cs = MaterialTheme.colorScheme
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
             text = "Mux v${hello.protoVersion} · MTU ${hello.attMtu}",
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontFeatureSettings = "tnum",
-            ),
+            style =
+                MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                ),
             color = cs.onSurfaceVariant,
         )
         Text(

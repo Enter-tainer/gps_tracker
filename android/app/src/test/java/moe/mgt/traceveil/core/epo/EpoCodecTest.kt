@@ -1,8 +1,5 @@
 package moe.mgt.traceveil.core.epo
 
-import java.io.ByteArrayOutputStream
-import java.security.MessageDigest
-import java.util.Random
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,13 +8,15 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import java.util.Random
 
 /**
  * EpoCodec 单测：CRC32 / SVID 映射 / 72B 校验 / selectProfile / raw LZ4 / EPOC v1 编码与自检解码。
  * golden 向量（[EpoGoldenVectors]）由 TS 参考实现 `frontend/src/modules/agnss/EpoCodec.ts` 生成。
  */
 class EpoCodecTest {
-
     // ------------------------------------------------------------- helpers
 
     private fun hex(s: String): ByteArray {
@@ -51,7 +50,11 @@ class EpoCodecTest {
         throw AssertionError()
     }
 
-    private fun makeRecord(svid: Int, hour: Int, body: ByteArray): ByteArray {
+    private fun makeRecord(
+        svid: Int,
+        hour: Int,
+        body: ByteArray,
+    ): ByteArray {
         require(body.size == 64)
         val rec = ByteArray(72)
         val w0 = ((svid and 0xFF) shl 24) or (hour and 0x00FFFFFF)
@@ -63,8 +66,7 @@ class EpoCodecTest {
         return rec
     }
 
-    private fun patternBody(seed: Int): ByteArray =
-        ByteArray(64) { i -> ((i * 23 + seed * 37 + 5) and 0xFF).toByte() }
+    private fun patternBody(seed: Int): ByteArray = ByteArray(64) { i -> ((i * 23 + seed * 37 + 5) and 0xFF).toByte() }
 
     private fun concat(vararg arrays: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(arrays.sumOf { it.size })
@@ -72,16 +74,21 @@ class EpoCodecTest {
         return out.toByteArray()
     }
 
-    private fun manifest(vararg sources: EpoManifestSource): EpoManifest = EpoManifest(
-        generatedAt = "2026-12-18T18:00:18.852Z",
-        bytes = 0,
-        records = 0,
-        files = 0,
-        validUntil = null,
-        sources = sources.toList(),
-    )
+    private fun manifest(vararg sources: EpoManifestSource): EpoManifest =
+        EpoManifest(
+            generatedAt = "2026-12-18T18:00:18.852Z",
+            bytes = 0,
+            records = 0,
+            files = 0,
+            validUntil = null,
+            sources = sources.toList(),
+        )
 
-    private fun source(name: String, offset: Int, bytes: Int) = EpoManifestSource(
+    private fun source(
+        name: String,
+        offset: Int,
+        bytes: Int,
+    ) = EpoManifestSource(
         name = name,
         url = null,
         etag = null,
@@ -94,6 +101,7 @@ class EpoCodecTest {
     /** 编码器输出顺序：按星座 sysId 0..3 稳定分组，组内保持输入顺序。 */
     private fun reorderByConstellation(raw: ByteArray): ByteArray {
         val records = (0 until raw.size / 72).map { raw.copyOfRange(it * 72, it * 72 + 72) }
+
         fun sysOf(r: ByteArray): Int {
             val svid = r[3].toInt() and 0xFF
             return when {
@@ -272,15 +280,16 @@ class EpoCodecTest {
     @Test
     fun fourteenDayCountsDistinctHoursPerConstellation() {
         // 同一星座同一 hour 两颗星只算 1 个 set；不同 hour 累加
-        val raw = concat(
-            makeRecord(1, 100, patternBody(1)),
-            makeRecord(2, 100, patternBody(2)),
-            makeRecord(1, 106, patternBody(3)),
-            makeRecord(65, 100, patternBody(4)),
-            makeRecord(66, 100, patternBody(5)),
-            makeRecord(101, 500, patternBody(6)),
-            makeRecord(190, 7, patternBody(7)),
-        )
+        val raw =
+            concat(
+                makeRecord(1, 100, patternBody(1)),
+                makeRecord(2, 100, patternBody(2)),
+                makeRecord(1, 106, patternBody(3)),
+                makeRecord(65, 100, patternBody(4)),
+                makeRecord(66, 100, patternBody(5)),
+                makeRecord(101, 500, patternBody(6)),
+                makeRecord(190, 7, patternBody(7)),
+            )
         val sel = EpoCodec.selectProfile(raw, manifest(), EpoProfile.FOURTEEN_DAY)
         assertEquals(7, sel.recordCount)
         assertEquals(mapOf("G" to 2, "R" to 1, "E" to 1, "C" to 1), sel.setsBySystem)
@@ -290,7 +299,12 @@ class EpoCodecTest {
     fun threeDayFallbackLimitsEachConstellationToTwelveDistinctHours() {
         val records = ArrayList<ByteArray>()
         val labels = ArrayList<String>()
-        fun add(label: String, svid: Int, hour: Int) {
+
+        fun add(
+            label: String,
+            svid: Int,
+            hour: Int,
+        ) {
             records.add(makeRecord(svid, hour, patternBody(records.size + 1)))
             labels.add(label)
         }
@@ -318,10 +332,11 @@ class EpoCodecTest {
 
         val raw = concat(*records.toTypedArray())
         // 缺少 EPO_BDS_3.DAT → 未同时存在三源 → 回退全量 hourLimit=12
-        val partialManifest = manifest(
-            source("EPO_GR_3_1.DAT", 0, 72),
-            source("EPO_GAL_7.DAT", 0, 72),
-        )
+        val partialManifest =
+            manifest(
+                source("EPO_GR_3_1.DAT", 0, 72),
+                source("EPO_GAL_7.DAT", 0, 72),
+            )
         val sel = EpoCodec.selectProfile(raw, partialManifest, EpoProfile.THREE_DAY)
 
         val expected = ArrayList<ByteArray>()
@@ -381,19 +396,21 @@ class EpoCodecTest {
         val grOffset = 72
         val galOffset = grOffset + grRecords.size * 72
         val bdsOffset = galOffset + galRecords.size * 72
-        val raw = concat(
-            fillerBefore,
-            *grRecords.toTypedArray(),
-            *galRecords.toTypedArray(),
-            *bdsRecords.toTypedArray(),
-            fillerAfter,
-        )
-        val m = manifest(
-            source("EPO_GR_3_2.DAT", 0, 72),
-            source("EPO_GAL_7.DAT", galOffset, galRecords.size * 72),
-            source("EPO_BDS_3.DAT", bdsOffset, bdsRecords.size * 72),
-            source("EPO_GR_3_1.DAT", grOffset, grRecords.size * 72),
-        )
+        val raw =
+            concat(
+                fillerBefore,
+                *grRecords.toTypedArray(),
+                *galRecords.toTypedArray(),
+                *bdsRecords.toTypedArray(),
+                fillerAfter,
+            )
+        val m =
+            manifest(
+                source("EPO_GR_3_2.DAT", 0, 72),
+                source("EPO_GAL_7.DAT", galOffset, galRecords.size * 72),
+                source("EPO_BDS_3.DAT", bdsOffset, bdsRecords.size * 72),
+                source("EPO_GR_3_1.DAT", grOffset, grRecords.size * 72),
+            )
         val sel = EpoCodec.selectProfile(raw, m, EpoProfile.THREE_DAY)
 
         // GR: 全部 14；GAL: 12 个不同 E hour（E400..E411 的 14 条记录）+ 2 条 G；BDS: 全部 13
@@ -420,11 +437,12 @@ class EpoCodecTest {
         val e2 = makeRecord(102, 406, patternBody(5))
         val c1 = makeRecord(190, 500, patternBody(6))
         val raw = concat(badFiller, g1, g2, e1, e2, c1)
-        val m = manifest(
-            source("EPO_GR_3_1.DAT", 72, 144),
-            source("EPO_GAL_7.DAT", 216, 144),
-            source("EPO_BDS_3.DAT", 360, 72),
-        )
+        val m =
+            manifest(
+                source("EPO_GR_3_1.DAT", 72, 144),
+                source("EPO_GAL_7.DAT", 216, 144),
+                source("EPO_BDS_3.DAT", 360, 72),
+            )
         val sel = EpoCodec.selectProfile(raw, m, EpoProfile.THREE_DAY)
         assertEquals(5, sel.recordCount)
         assertArrayEquals(concat(g1, g2, e1, e2, c1), sel.payload)
@@ -445,11 +463,12 @@ class EpoCodecTest {
         val raw = concat(g1, g2, g3)
         // GR 区间 bytes=154（不是 72 倍数）→ 只完整覆盖前 2 条；第 3 条残片被忽略
         // GAL 区间越界 → 空；BDS 区间 bytes=0 → 空
-        val m = manifest(
-            source("EPO_GR_3_1.DAT", 0, 154),
-            source("EPO_GAL_7.DAT", 100_000, 72),
-            source("EPO_BDS_3.DAT", 0, 0),
-        )
+        val m =
+            manifest(
+                source("EPO_GR_3_1.DAT", 0, 154),
+                source("EPO_GAL_7.DAT", 100_000, 72),
+                source("EPO_BDS_3.DAT", 0, 0),
+            )
         val sel = EpoCodec.selectProfile(raw, m, EpoProfile.THREE_DAY)
         assertEquals(2, sel.recordCount)
         assertArrayEquals(concat(g1, g2), sel.payload)
@@ -458,11 +477,12 @@ class EpoCodecTest {
 
     @Test
     fun selectProfileValidatesSentinelsThenFailsWhenEmpty() {
-        val sentinels = concat(
-            makeRecord(0, 1, patternBody(1)),
-            makeRecord(254, 2, patternBody(2)),
-            makeRecord(255, 3, patternBody(3)),
-        )
+        val sentinels =
+            concat(
+                makeRecord(0, 1, patternBody(1)),
+                makeRecord(254, 2, patternBody(2)),
+                makeRecord(255, 3, patternBody(3)),
+            )
         for (profile in EpoProfile.entries) {
             val e = expectEpoError { EpoCodec.selectProfile(sentinels, manifest(), profile) }
             assertTrue(e is EpoError.EmptySelection)
@@ -485,15 +505,16 @@ class EpoCodecTest {
 
     @Test
     fun lz4CompressMatchesTsReferenceGoldenVectors() {
-        val cases = listOf(
-            Triple("empty", EpoGoldenVectors.LZ4_EMPTY_IN, EpoGoldenVectors.LZ4_EMPTY_OUT),
-            Triple("one", EpoGoldenVectors.LZ4_ONE_IN, EpoGoldenVectors.LZ4_ONE_OUT),
-            Triple("twelve", EpoGoldenVectors.LZ4_TWELVE_IN, EpoGoldenVectors.LZ4_TWELVE_OUT),
-            Triple("a16", EpoGoldenVectors.LZ4_A16_IN, EpoGoldenVectors.LZ4_A16_OUT),
-            Triple("noise700", EpoGoldenVectors.LZ4_NOISE700_IN, EpoGoldenVectors.LZ4_NOISE700_OUT),
-            Triple("pattern4096", EpoGoldenVectors.LZ4_PATTERN4096_IN, EpoGoldenVectors.LZ4_PATTERN4096_OUT),
-            Triple("mixed1000", EpoGoldenVectors.LZ4_MIXED1000_IN, EpoGoldenVectors.LZ4_MIXED1000_OUT),
-        )
+        val cases =
+            listOf(
+                Triple("empty", EpoGoldenVectors.LZ4_EMPTY_IN, EpoGoldenVectors.LZ4_EMPTY_OUT),
+                Triple("one", EpoGoldenVectors.LZ4_ONE_IN, EpoGoldenVectors.LZ4_ONE_OUT),
+                Triple("twelve", EpoGoldenVectors.LZ4_TWELVE_IN, EpoGoldenVectors.LZ4_TWELVE_OUT),
+                Triple("a16", EpoGoldenVectors.LZ4_A16_IN, EpoGoldenVectors.LZ4_A16_OUT),
+                Triple("noise700", EpoGoldenVectors.LZ4_NOISE700_IN, EpoGoldenVectors.LZ4_NOISE700_OUT),
+                Triple("pattern4096", EpoGoldenVectors.LZ4_PATTERN4096_IN, EpoGoldenVectors.LZ4_PATTERN4096_OUT),
+                Triple("mixed1000", EpoGoldenVectors.LZ4_MIXED1000_IN, EpoGoldenVectors.LZ4_MIXED1000_OUT),
+            )
         for ((name, inHex, outHex) in cases) {
             val input = hex(inHex)
             val actual = EpoCodec.lz4CompressBlock(input)
@@ -537,8 +558,11 @@ class EpoCodecTest {
 
     // ------------------------------------------- deterministic generators
 
-    private class Lcg(seed: Int) {
+    private class Lcg(
+        seed: Int,
+    ) {
         private var s: Int = seed
+
         fun next(): Int {
             s = s * 1664525 + 1013904223
             return s
@@ -546,14 +570,18 @@ class EpoCodecTest {
     }
 
     /** 与 TS golden 生成脚本 `mixedBundle` 完全一致的确定性数据。 */
-    private fun mixedBundle(hours: Int, seed: Int = 0x51f15e): ByteArray {
+    private fun mixedBundle(
+        hours: Int,
+        seed: Int = 0x51f15e,
+    ): ByteArray {
         val rand = Lcg(seed)
-        val svidsBySystem = listOf(
-            (1..32).toList(),
-            (65..88).toList(),
-            (101..136).toList(),
-            (190..253).toList(),
-        )
+        val svidsBySystem =
+            listOf(
+                (1..32).toList(),
+                (65..88).toList(),
+                (101..136).toList(),
+                (190..253).toList(),
+            )
         val counts = listOf(14 to 0, 8 to 1, 12 to 2, 10 to 3)
         val out = ArrayList<ByteArray>()
         for (h in 0 until hours) {
@@ -564,12 +592,20 @@ class EpoCodecTest {
                     val body = ByteArray(64)
                     for (j in 0 until 64) {
                         val base = (svid * 37 + j * 11 + system * 5 + (h shr 1) * 3) and 0xFF
-                        body[j] = when {
-                            j % 16 < 10 -> base.toByte()
-                            j % 16 < 13 ->
-                                (((svid + system * 17 + (j and 3)) and 0xFF) xor ((h * 7) and 0x3F)).toByte()
-                            else -> (rand.next() and 0xFF).toByte()
-                        }
+                        body[j] =
+                            when {
+                                j % 16 < 10 -> {
+                                    base.toByte()
+                                }
+
+                                j % 16 < 13 -> {
+                                    (((svid + system * 17 + (j and 3)) and 0xFF) xor ((h * 7) and 0x3F)).toByte()
+                                }
+
+                                else -> {
+                                    (rand.next() and 0xFF).toByte()
+                                }
+                            }
                     }
                     out.add(makeRecord(svid, hour, body))
                 }
@@ -583,23 +619,28 @@ class EpoCodecTest {
         val out = ArrayList<ByteArray>()
         for (i in 0 until 70) {
             val svid = 1 + (i % 32)
-            val body = ByteArray(64) { j ->
-                (if (j < 48) (svid * 7 + j) and 0xFF else rand.next() and 0xFF).toByte()
-            }
+            val body =
+                ByteArray(64) { j ->
+                    (if (j < 48) (svid * 7 + j) and 0xFF else rand.next() and 0xFF).toByte()
+                }
             out.add(makeRecord(svid, 500000, body))
         }
         for (h in 1..3) {
             for (svid in listOf(65, 66, 70)) {
-                val body = ByteArray(64) { j ->
-                    (if (j < 40) (svid + (j and 7)) and 0xFF else (h * 13 + svid + j) and 0xFF).toByte()
-                }
+                val body =
+                    ByteArray(64) { j ->
+                        (if (j < 40) (svid + (j and 7)) and 0xFF else (h * 13 + svid + j) and 0xFF).toByte()
+                    }
                 out.add(makeRecord(svid, 500000 + h * 6, body))
             }
         }
         return concat(*out.toTypedArray())
     }
 
-    private fun noiseBundle(n: Int, seed: Int): ByteArray {
+    private fun noiseBundle(
+        n: Int,
+        seed: Int,
+    ): ByteArray {
         val rand = Lcg(seed)
         val out = ArrayList<ByteArray>()
         for (i in 0 until n) {
@@ -621,38 +662,54 @@ class EpoCodecTest {
 
     @Test
     fun epocLargeBundlesMatchTsReferenceGolden() {
-        val cases = listOf(
-            GoldenCase(
-                "mixed_hours3", mixedBundle(3), 64, 4146,
-                rawSha = "a2e716dd31500f389baf2dca8fad3e183a9d104c1730fd1351086d6d8743220c",
-                outSha = "b689fbd0962612f378245a5ea23f391f3201aeedefedf18b7c89eb0f44986b46",
-                decodedSha = "6271cc8bae04ac3b63dc37124783c7a7fe17712f1dff8c1276845b823d4a9217",
-            ),
-            GoldenCase(
-                "mixed_hours24", mixedBundle(24), 64, 20201,
-                rawSha = "43e3d451347bde2a6ca1ee26ad3575189c0980ec25c668c180ff3eb92655cbfd",
-                outSha = "01691651710c54474c32dba88fb1c3b80391e69ab62449057e589635aa5051d8",
-                decodedSha = "10c35a4f7b60c4be4c3df1b1e47a6bb075e64eb4fdbad47dc795408c8c9b1d99",
-            ),
-            GoldenCase(
-                "mixed_hours24_max7", mixedBundle(24), 7, 31856,
-                rawSha = "43e3d451347bde2a6ca1ee26ad3575189c0980ec25c668c180ff3eb92655cbfd",
-                outSha = "e1a3521a3cfb0eb79ed3f54e9f792ef1e96cd459881d3fb5f8091341e1290b3c",
-                decodedSha = "10c35a4f7b60c4be4c3df1b1e47a6bb075e64eb4fdbad47dc795408c8c9b1d99",
-            ),
-            GoldenCase(
-                "oversize", oversizeBundle(), 64, 1584,
-                rawSha = "5a579d46d5263285976c627b4032ece372d3405d5edcbc393b8893cb8d4fa744",
-                outSha = "93c336a071a8191797562cf4ce875de17ed0192165a688e9e911b7b4f66acde2",
-                decodedSha = "5a579d46d5263285976c627b4032ece372d3405d5edcbc393b8893cb8d4fa744",
-            ),
-            GoldenCase(
-                "noise40", noiseBundle(40, 0x777), 64, 935,
-                rawSha = "9747347102634f57ec7f3bab4ff44190938344c341fd3f6f5796aa7ef4dce185",
-                outSha = "f9a97b74f21c6ddf4a3d2c1bd8b23494ae112b74083191f1b8bc455c3c3f8bcf",
-                decodedSha = "9747347102634f57ec7f3bab4ff44190938344c341fd3f6f5796aa7ef4dce185",
-            ),
-        )
+        val cases =
+            listOf(
+                GoldenCase(
+                    "mixed_hours3",
+                    mixedBundle(3),
+                    64,
+                    4146,
+                    rawSha = "a2e716dd31500f389baf2dca8fad3e183a9d104c1730fd1351086d6d8743220c",
+                    outSha = "b689fbd0962612f378245a5ea23f391f3201aeedefedf18b7c89eb0f44986b46",
+                    decodedSha = "6271cc8bae04ac3b63dc37124783c7a7fe17712f1dff8c1276845b823d4a9217",
+                ),
+                GoldenCase(
+                    "mixed_hours24",
+                    mixedBundle(24),
+                    64,
+                    20201,
+                    rawSha = "43e3d451347bde2a6ca1ee26ad3575189c0980ec25c668c180ff3eb92655cbfd",
+                    outSha = "01691651710c54474c32dba88fb1c3b80391e69ab62449057e589635aa5051d8",
+                    decodedSha = "10c35a4f7b60c4be4c3df1b1e47a6bb075e64eb4fdbad47dc795408c8c9b1d99",
+                ),
+                GoldenCase(
+                    "mixed_hours24_max7",
+                    mixedBundle(24),
+                    7,
+                    31856,
+                    rawSha = "43e3d451347bde2a6ca1ee26ad3575189c0980ec25c668c180ff3eb92655cbfd",
+                    outSha = "e1a3521a3cfb0eb79ed3f54e9f792ef1e96cd459881d3fb5f8091341e1290b3c",
+                    decodedSha = "10c35a4f7b60c4be4c3df1b1e47a6bb075e64eb4fdbad47dc795408c8c9b1d99",
+                ),
+                GoldenCase(
+                    "oversize",
+                    oversizeBundle(),
+                    64,
+                    1584,
+                    rawSha = "5a579d46d5263285976c627b4032ece372d3405d5edcbc393b8893cb8d4fa744",
+                    outSha = "93c336a071a8191797562cf4ce875de17ed0192165a688e9e911b7b4f66acde2",
+                    decodedSha = "5a579d46d5263285976c627b4032ece372d3405d5edcbc393b8893cb8d4fa744",
+                ),
+                GoldenCase(
+                    "noise40",
+                    noiseBundle(40, 0x777),
+                    64,
+                    935,
+                    rawSha = "9747347102634f57ec7f3bab4ff44190938344c341fd3f6f5796aa7ef4dce185",
+                    outSha = "f9a97b74f21c6ddf4a3d2c1bd8b23494ae112b74083191f1b8bc455c3c3f8bcf",
+                    decodedSha = "9747347102634f57ec7f3bab4ff44190938344c341fd3f6f5796aa7ef4dce185",
+                ),
+            )
         for (c in cases) {
             assertEquals("${c.name} raw sha (generator parity)", c.rawSha, sha256Hex(c.raw))
             val wire = EpoCodec.compressToEpocV1(c.raw, c.maxBlockRecords)
@@ -700,10 +757,11 @@ class EpoCodecTest {
     @Test
     fun epocSingleGroupWireLayoutIsExact() {
         val rnd = Random(7)
-        val records = (1..3).map { svid ->
-            val body = ByteArray(64).also { rnd.nextBytes(it) }
-            makeRecord(svid, 1000, body)
-        }
+        val records =
+            (1..3).map { svid ->
+                val body = ByteArray(64).also { rnd.nextBytes(it) }
+                makeRecord(svid, 1000, body)
+            }
         val raw = concat(*records.toTypedArray())
         val wire = EpoCodec.compressToEpocV1(raw)
 
@@ -763,6 +821,7 @@ class EpoCodecTest {
     @Test
     fun epocXorPredictionAcrossGroupsForSameSvid() {
         val rnd = Random(11)
+
         fun randBody() = ByteArray(64).also { rnd.nextBytes(it) }
         val bodyA = randBody()
         val bodyB = randBody()
@@ -830,10 +889,11 @@ class EpoCodecTest {
     fun epocPredictorPersistsAcrossBlocksWithinSameConstellation() {
         // 70 条同 hour 同星座 → 分 64 + 6 两块；第二块重复 SVID 必须沿用第一块最后的 body
         val rand = Random(21)
-        val records = (0 until 70).map { i ->
-            val body = ByteArray(64).also { rand.nextBytes(it) }
-            makeRecord(1 + (i % 32), 777000, body)
-        }
+        val records =
+            (0 until 70).map { i ->
+                val body = ByteArray(64).also { rand.nextBytes(it) }
+                makeRecord(1 + (i % 32), 777000, body)
+            }
         val raw = concat(*records.toTypedArray())
         // 使用重复 body 提高跨块 XOR 的覆盖：把第 2 条起的 body 与 32 位之前的 body 建立关系
         for (i in 32 until 70) {
@@ -860,7 +920,10 @@ class EpoCodecTest {
         return concat(rec1, rec2)
     }
 
-    private fun expectDecodeError(expected: EpocDecodeError, wire: ByteArray) {
+    private fun expectDecodeError(
+        expected: EpocDecodeError,
+        wire: ByteArray,
+    ) {
         try {
             EpoCodec.decompressEpocV1(wire)
         } catch (e: EpocDecodeException) {
@@ -910,7 +973,10 @@ class EpoCodecTest {
         )
         expectDecodeError(EpocDecodeError.INCOMPLETE_STREAM, wire.copyOf(wire.size - 1))
         expectDecodeError(EpocDecodeError.INCOMPLETE_STREAM, wire.copyOf(18 + plainLen - 10))
-        expectDecodeError(EpocDecodeError.CRC_MISMATCH, wire.copyOf().also { it[wire.size - 1] = (it[wire.size - 1].toInt() xor 1).toByte() })
+        expectDecodeError(
+            EpocDecodeError.CRC_MISMATCH,
+            wire.copyOf().also { it[wire.size - 1] = (it[wire.size - 1].toInt() xor 1).toByte() },
+        )
         expectDecodeError(EpocDecodeError.TRAILING_DATA, concat(wire, byteArrayOf(0)))
 
         // 块体（plain block 从 offset 18 开始）
@@ -940,7 +1006,11 @@ class EpoCodecTest {
         val recordA = makeRecord(1, 100, bodyA)
         val recordB = makeRecord(1, 106, bodyB)
 
-        fun plainSingle(hour: Int, svid: Int, delta: ByteArray): ByteArray {
+        fun plainSingle(
+            hour: Int,
+            svid: Int,
+            delta: ByteArray,
+        ): ByteArray {
             require(delta.size == 64)
             val p = ByteArray(1 + 5 + 1 + 64)
             p[0] = 1
@@ -951,19 +1021,29 @@ class EpoCodecTest {
             return p
         }
 
-        fun craft(blocks: List<Pair<Int, Pair<Int, ByteArray>>>, decoded: ByteArray): ByteArray {
+        fun craft(
+            blocks: List<Pair<Int, Pair<Int, ByteArray>>>,
+            decoded: ByteArray,
+        ): ByteArray {
             val buf = ByteArrayOutputStream()
             // 12B 流头：EPC1 | ver=1 | flags=0 | max_block_records=64 u16 LE | expected_raw_bytes u32 LE
             buf.write(EpoCodec.EPOC_MAGIC)
-            buf.write(1); buf.write(0); buf.write(64); buf.write(0)
-            buf.write(decoded.size and 0xFF); buf.write((decoded.size ushr 8) and 0xFF)
-            buf.write((decoded.size ushr 16) and 0xFF); buf.write((decoded.size ushr 24) and 0xFF)
+            buf.write(1)
+            buf.write(0)
+            buf.write(64)
+            buf.write(0)
+            buf.write(decoded.size and 0xFF)
+            buf.write((decoded.size ushr 8) and 0xFF)
+            buf.write((decoded.size ushr 16) and 0xFF)
+            buf.write((decoded.size ushr 24) and 0xFF)
             for ((sid, rest) in blocks) {
                 val (flags, plain) = rest
                 buf.write(sid)
                 buf.write(flags)
-                buf.write(plain.size and 0xFF); buf.write((plain.size ushr 8) and 0xFF)
-                buf.write(plain.size and 0xFF); buf.write((plain.size ushr 8) and 0xFF)
+                buf.write(plain.size and 0xFF)
+                buf.write((plain.size ushr 8) and 0xFF)
+                buf.write(plain.size and 0xFF)
+                buf.write((plain.size ushr 8) and 0xFF)
                 buf.write(plain)
             }
             val crc = EpoCodec.crc32(decoded)
@@ -975,26 +1055,29 @@ class EpoCodecTest {
         }
 
         // 第二块带 RESET_PREV(0x02)：delta 直接是 bodyB（不与 bodyA 异或）
-        val withReset = craft(
-            listOf(0 to (0 to plainSingle(100, 1, bodyA)), 0 to (0x02 to plainSingle(106, 1, bodyB))),
-            concat(recordA, recordB),
-        )
+        val withReset =
+            craft(
+                listOf(0 to (0 to plainSingle(100, 1, bodyA)), 0 to (0x02 to plainSingle(106, 1, bodyB))),
+                concat(recordA, recordB),
+            )
         assertArrayEquals(concat(recordA, recordB), EpoCodec.decompressEpocV1(withReset))
 
         // 不带 RESET_PREV：第二块 delta = bodyB XOR bodyA → 仍还原 recordB
         val xorDelta = ByteArray(64) { (bodyB[it].toInt() xor bodyA[it].toInt()).toByte() }
-        val noReset = craft(
-            listOf(0 to (0 to plainSingle(100, 1, bodyA)), 0 to (0 to plainSingle(106, 1, xorDelta))),
-            concat(recordA, recordB),
-        )
+        val noReset =
+            craft(
+                listOf(0 to (0 to plainSingle(100, 1, bodyA)), 0 to (0 to plainSingle(106, 1, xorDelta))),
+                concat(recordA, recordB),
+            )
         assertArrayEquals(concat(recordA, recordB), EpoCodec.decompressEpocV1(noReset))
 
         // 切换星座（sid 0→1）自动重置预测器：GLO svid 65(slot 0) 的 delta 直接是 bodyB
         val recordC = makeRecord(65, 200, bodyB)
-        val switchSid = craft(
-            listOf(0 to (0 to plainSingle(100, 1, bodyA)), 1 to (0 to plainSingle(200, 65, bodyB))),
-            concat(recordA, recordC),
-        )
+        val switchSid =
+            craft(
+                listOf(0 to (0 to plainSingle(100, 1, bodyA)), 1 to (0 to plainSingle(200, 65, bodyB))),
+                concat(recordA, recordC),
+            )
         assertArrayEquals(concat(recordA, recordC), EpoCodec.decompressEpocV1(switchSid))
     }
 

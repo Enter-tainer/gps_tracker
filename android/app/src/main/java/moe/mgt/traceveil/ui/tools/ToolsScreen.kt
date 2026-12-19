@@ -81,13 +81,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +112,10 @@ import moe.mgt.traceveil.ui.components.SectionTitle
 import moe.mgt.traceveil.ui.components.StatusPill
 import moe.mgt.traceveil.ui.components.TonalActionButton
 import moe.mgt.traceveil.ui.components.traceColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 internal const val FIND_MY_PUBLIC_KEY_PREVIEW_CHARS = 24
 internal const val FIND_MY_SHARE_SUBJECT = "Traceveil Find My Keys"
@@ -127,21 +127,28 @@ internal const val TOOLS_LOG_LIMIT = 30
  * The manager keeps the latest 250 entries; the UI mirrors iOS
  * `ble.logs.suffix(30).reversed()` and shows at most the latest 30, newest at the top.
  */
-internal fun recentLogs(logs: List<BleLogEntry>, limit: Int = TOOLS_LOG_LIMIT): List<BleLogEntry> {
+internal fun recentLogs(
+    logs: List<BleLogEntry>,
+    limit: Int = TOOLS_LOG_LIMIT,
+): List<BleLogEntry> {
     if (limit <= 0 || logs.isEmpty()) return emptyList()
     return logs.takeLast(limit).asReversed()
 }
 
 /** Textual severity prefix so the log level is not conveyed by colour alone. */
-internal fun logLevelPrefix(level: BleLogLevel): String = when (level) {
-    BleLogLevel.INFO -> "[信息]"
-    BleLogLevel.OK -> "[OK]"
-    BleLogLevel.WARN -> "[警告]"
-    BleLogLevel.ERROR -> "[错误]"
-}
+internal fun logLevelPrefix(level: BleLogLevel): String =
+    when (level) {
+        BleLogLevel.INFO -> "[信息]"
+        BleLogLevel.OK -> "[OK]"
+        BleLogLevel.WARN -> "[警告]"
+        BleLogLevel.ERROR -> "[错误]"
+    }
 
 /** 24-hour local log timestamp, including milliseconds, matching the monospaced console row. */
-internal fun formatLogTime(epochMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String =
+internal fun formatLogTime(
+    epochMs: Long,
+    timeZone: TimeZone = TimeZone.getDefault(),
+): String =
     SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
         .apply { this.timeZone = timeZone }
         .format(Date(epochMs))
@@ -151,7 +158,10 @@ internal fun formatPublicKeyPreview(publicKey: ByteArray): String =
     "公钥: ${FindMyKeyBundle.hex(publicKey).take(FIND_MY_PUBLIC_KEY_PREVIEW_CHARS)}…"
 
 /** Human-readable epoch for the Find My key panel. */
-internal fun formatFindMyEpoch(epochDateMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String =
+internal fun formatFindMyEpoch(
+    epochDateMs: Long,
+    timeZone: TimeZone = TimeZone.getDefault(),
+): String =
     SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.CHINA)
         .apply { this.timeZone = timeZone }
         .format(Date(epochDateMs))
@@ -162,31 +172,42 @@ internal fun credentialDisplayName(creds: CloudCredentials): String =
         ?: if (creds.localDev) "本地开发模式" else "Cloudflare Access 已授权"
 
 /** The three cloud summary labels shown inside the credentials panel. */
-internal fun cloudStatsLabels(stats: CloudBootstrapStats, visitedRegionCount: Int): List<String> = listOf(
-    "${stats.trackCount} 条轨迹",
-    String.format(Locale.US, "%.1f km² 迷雾", stats.exploredAreaKm2),
-    "$visitedRegionCount 区域",
-)
+internal fun cloudStatsLabels(
+    stats: CloudBootstrapStats,
+    visitedRegionCount: Int,
+): List<String> =
+    listOf(
+        "${stats.trackCount} 条轨迹",
+        String.format(Locale.US, "%.1f km² 迷雾", stats.exploredAreaKm2),
+        "$visitedRegionCount 区域",
+    )
 
 internal fun canSubmitServerUrl(input: String): Boolean = input.trim().isNotEmpty()
 
 /** Auth errors take precedence over sync errors, matching iOS `cloudAuth.authError ?? cloudSync.syncError`. */
-internal fun cloudErrorText(authError: String?, syncError: String?): String? =
-    authError?.takeIf { it.isNotBlank() } ?: syncError?.takeIf { it.isNotBlank() }
+internal fun cloudErrorText(
+    authError: String?,
+    syncError: String?,
+): String? = authError?.takeIf { it.isNotBlank() } ?: syncError?.takeIf { it.isNotBlank() }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext?.findActivity()
-    else -> null
-}
-
-private fun shareFindMyBackup(context: Context, json: String) {
-    val send = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TITLE, "findmy_keys.json")
-        putExtra(Intent.EXTRA_SUBJECT, FIND_MY_SHARE_SUBJECT)
-        putExtra(Intent.EXTRA_TEXT, json)
+private tailrec fun Context.findActivity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext?.findActivity()
+        else -> null
     }
+
+private fun shareFindMyBackup(
+    context: Context,
+    json: String,
+) {
+    val send =
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "findmy_keys.json")
+            putExtra(Intent.EXTRA_SUBJECT, FIND_MY_SHARE_SUBJECT)
+            putExtra(Intent.EXTRA_TEXT, json)
+        }
     val chooser = Intent.createChooser(send, "分享 Find My 密钥备份")
     val activity = context.findActivity()
     if (activity != null) {
@@ -318,13 +339,14 @@ fun ToolsContent(
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     ble.writeFindMyKeys(bundle.packed)
-                    val refreshed = try {
-                        ble.getFindMyStatus()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
+                    val refreshed =
+                        try {
+                            ble.getFindMyStatus()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
                     if (refreshed != null) state.findMyEnabled = refreshed
                     state.findMyMessage = "密钥写入成功！"
                     haptics.performHapticFeedback(HapticFeedbackType.Confirm)
@@ -423,10 +445,11 @@ fun ToolsContent(
     }
 
     LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .imePadding(),
+        modifier =
+            modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .imePadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -589,38 +612,42 @@ private fun CloudSyncCard(
                     enabled = !authLoading,
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                    ),
+                    textStyle =
+                        MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        ),
                     placeholder = {
                         Text(
                             "https://your-traceveil.example.com",
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp,
-                            ),
+                            style =
+                                MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.sp,
+                                ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     },
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.None,
-                        autoCorrectEnabled = false,
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Go,
-                    ),
+                    keyboardOptions =
+                        KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Go,
+                        ),
                     keyboardActions = KeyboardActions(onGo = { onSubmitLogin() }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = extra.sky,
-                        unfocusedBorderColor = cs.outlineVariant.copy(alpha = 0.6f),
-                        disabledBorderColor = cs.outlineVariant.copy(alpha = 0.38f),
-                        focusedContainerColor = cs.primary.copy(alpha = 0.04f),
-                        unfocusedContainerColor = cs.primary.copy(alpha = 0.04f),
-                        disabledContainerColor = cs.primary.copy(alpha = 0.025f),
-                        cursorColor = extra.sky,
-                    ),
+                    colors =
+                        OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = extra.sky,
+                            unfocusedBorderColor = cs.outlineVariant.copy(alpha = 0.6f),
+                            disabledBorderColor = cs.outlineVariant.copy(alpha = 0.38f),
+                            focusedContainerColor = cs.primary.copy(alpha = 0.04f),
+                            unfocusedContainerColor = cs.primary.copy(alpha = 0.04f),
+                            disabledContainerColor = cs.primary.copy(alpha = 0.025f),
+                            cursorColor = extra.sky,
+                        ),
                 )
                 Text(
                     "通过 Cloudflare Access Managed OAuth 登录（与 CLI 相同机制，Token 安全存于系统钥匙串）",
@@ -692,10 +719,11 @@ private fun CredentialPanel(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(extra.emerald.copy(alpha = 0.14f)),
+                    modifier =
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(extra.emerald.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -715,11 +743,12 @@ private fun CredentialPanel(
                     )
                     Text(
                         text = creds.url,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                            ),
                         color = cs.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -753,16 +782,21 @@ private fun CredentialPanel(
 }
 
 @Composable
-private fun StatBadge(icon: ImageVector, text: String, tint: Color) {
+private fun StatBadge(
+    icon: ImageVector,
+    text: String,
+    tint: Color,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(4.dp))
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
-            ),
+            style =
+                MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                ),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
@@ -795,17 +829,25 @@ private fun FindMyCard(
             tint = extra.sky,
             trailing = {
                 when (enabled) {
-                    true -> StatusPill(
-                        text = "已启用",
-                        color = extra.emerald,
-                        container = extra.emerald.copy(alpha = 0.15f),
-                    )
-                    false -> StatusPill(
-                        text = "未配置",
-                        color = cs.onSurfaceVariant,
-                        container = cs.onSurfaceVariant.copy(alpha = 0.13f),
-                    )
-                    null -> Unit
+                    true -> {
+                        StatusPill(
+                            text = "已启用",
+                            color = extra.emerald,
+                            container = extra.emerald.copy(alpha = 0.15f),
+                        )
+                    }
+
+                    false -> {
+                        StatusPill(
+                            text = "未配置",
+                            color = cs.onSurfaceVariant,
+                            container = cs.onSurfaceVariant.copy(alpha = 0.13f),
+                        )
+                    }
+
+                    null -> {
+                        Unit
+                    }
                 }
             },
         )
@@ -821,11 +863,12 @@ private fun FindMyCard(
                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
                     Text(
                         text = formatPublicKeyPreview(bundle.publicKey),
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            ),
                         color = cs.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -926,12 +969,13 @@ private fun CompactToolButton(
             enabled = enabled,
             modifier = modifier.height(44.dp),
             shape = RoundedCornerShape(15.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = extra.sky,
-                contentColor = cs.onSecondary,
-                disabledContainerColor = extra.sky.copy(alpha = 0.25f),
-                disabledContentColor = cs.onSecondary.copy(alpha = 0.55f),
-            ),
+            colors =
+                ButtonDefaults.buttonColors(
+                    containerColor = extra.sky,
+                    contentColor = cs.onSecondary,
+                    disabledContainerColor = extra.sky.copy(alpha = 0.25f),
+                    disabledContentColor = cs.onSecondary.copy(alpha = 0.55f),
+                ),
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
         ) {
             content()
@@ -943,10 +987,11 @@ private fun CompactToolButton(
             modifier = modifier.height(44.dp),
             shape = RoundedCornerShape(15.dp),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-            border = BorderStroke(
-                1.dp,
-                cs.outlineVariant.copy(alpha = if (enabled) 0.9f else 0.35f),
-            ),
+            border =
+                BorderStroke(
+                    1.dp,
+                    cs.outlineVariant.copy(alpha = if (enabled) 0.9f else 0.35f),
+                ),
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
         ) {
             content()
@@ -1021,12 +1066,13 @@ private fun ConsoleLogsCard(
 private fun ConsoleLogRow(item: BleLogEntry) {
     val extra = traceColors()
     val cs = MaterialTheme.colorScheme
-    val messageColor = when (item.level) {
-        BleLogLevel.INFO -> cs.onSurface
-        BleLogLevel.OK -> extra.emerald
-        BleLogLevel.WARN -> extra.amber
-        BleLogLevel.ERROR -> extra.rose
-    }
+    val messageColor =
+        when (item.level) {
+            BleLogLevel.INFO -> cs.onSurface
+            BleLogLevel.OK -> extra.emerald
+            BleLogLevel.WARN -> extra.amber
+            BleLogLevel.ERROR -> extra.rose
+        }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1034,23 +1080,25 @@ private fun ConsoleLogRow(item: BleLogEntry) {
     ) {
         Text(
             text = formatLogTime(item.time),
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                lineHeight = 15.sp,
-                fontWeight = FontWeight.Normal,
-            ),
+            style =
+                MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    lineHeight = 15.sp,
+                    fontWeight = FontWeight.Normal,
+                ),
             color = cs.onSurfaceVariant.copy(alpha = 0.65f),
             maxLines = 1,
         )
         Text(
             text = "${logLevelPrefix(item.level)} ${item.message}",
             modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-            ),
+            style =
+                MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                ),
             color = messageColor,
         )
     }

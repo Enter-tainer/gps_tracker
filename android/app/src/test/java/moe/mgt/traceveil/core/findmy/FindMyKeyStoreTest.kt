@@ -1,8 +1,5 @@
 package moe.mgt.traceveil.core.findmy
 
-import java.math.BigInteger
-import java.security.MessageDigest
-import java.security.SecureRandom
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -15,13 +12,15 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.math.BigInteger
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * FindMyKeyStore（FindMyKeyBundle / FindMyKeyCodec / P224）单测。
  * P-224 期望公钥向量由 OpenSSL（Node `crypto.createECDH('secp224r1')`）独立生成，作为与 Swift 纯实现的对拍基准。
  */
 class FindMyKeyStoreTest {
-
     private fun hex(s: String): ByteArray {
         if (s.isEmpty()) return ByteArray(0)
         return ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
@@ -46,21 +45,22 @@ class FindMyKeyStoreTest {
     private val pubOneHex = "04$gxHex$gyHex"
 
     // 由 OpenSSL secp224r1 生成（d → 04||X||Y，57 字节未压缩）
-    private val knownVectors: List<Pair<String, String>> = listOf(
-        dOneHex to pubOneHex,
-        "00000000000000000000000000000000000000000000000000000002" to
-            "04706a46dc76dcb76798e60e6d89474788d16dc18032d268fd1a704fa61c2b76a7bc25e7702a704fa986892849fca629487acf3709d2e4e8bb",
-        "00000000000000000000000000000000000000000000000000000003" to
-            "04df1b1d66a551d0d31eff822558b9d2cc75c2180279fe0d08fd896d04a3f7f03cadd0be444c0aa56830130ddf77d317344e1af3591981a925",
-        "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3c" to
-            "04b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d2142c89c774a08dc04b3dd201932bc8a5ea5f8b89bbb2a7e667aff81cd",
-        "0123456789abcdef0123456789abcdef0123456789abcdef01234567" to
-            "042c223f1ecf2fd9b2aeda31e4f4df7a7ea1b1885d94e9ddacbf0908b6f3d7981a62a9bde1494981d3d7424f06bf7b05d84729c9405c3870e2",
-        "deadbeefcafebabe00112233445566778899aabbccddeeff00112233" to
-            "043b1b124aa9f629878dafeaece0e6c1cf3dcf2e2b11c6f1e4af60d3078ff8773f12e96817a2f431fc91f3242de1b7951ec7f4b71e18a4ce7b",
-        "188e7206c11f7fc250a003dbd9bf77ab4f456800d58b3b358da29471" to
-            "04a3ca8170d6f7e14c38887c350e7c523a72a50628e62d7d35beaf0e923eea4ae93d79f97304c5556e4b623d4f773e0fd5968e8c4c06f3417a",
-    )
+    private val knownVectors: List<Pair<String, String>> =
+        listOf(
+            dOneHex to pubOneHex,
+            "00000000000000000000000000000000000000000000000000000002" to
+                "04706a46dc76dcb76798e60e6d89474788d16dc18032d268fd1a704fa61c2b76a7bc25e7702a704fa986892849fca629487acf3709d2e4e8bb",
+            "00000000000000000000000000000000000000000000000000000003" to
+                "04df1b1d66a551d0d31eff822558b9d2cc75c2180279fe0d08fd896d04a3f7f03cadd0be444c0aa56830130ddf77d317344e1af3591981a925",
+            "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3c" to
+                "04b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d2142c89c774a08dc04b3dd201932bc8a5ea5f8b89bbb2a7e667aff81cd",
+            "0123456789abcdef0123456789abcdef0123456789abcdef01234567" to
+                "042c223f1ecf2fd9b2aeda31e4f4df7a7ea1b1885d94e9ddacbf0908b6f3d7981a62a9bde1494981d3d7424f06bf7b05d84729c9405c3870e2",
+            "deadbeefcafebabe00112233445566778899aabbccddeeff00112233" to
+                "043b1b124aa9f629878dafeaece0e6c1cf3dcf2e2b11c6f1e4af60d3078ff8773f12e96817a2f431fc91f3242de1b7951ec7f4b71e18a4ce7b",
+            "188e7206c11f7fc250a003dbd9bf77ab4f456800d58b3b358da29471" to
+                "04a3ca8170d6f7e14c38887c350e7c523a72a50628e62d7d35beaf0e923eea4ae93d79f97304c5556e4b623d4f773e0fd5968e8c4c06f3417a",
+        )
 
     // --------------------------------------------------------------- P224
 
@@ -71,14 +71,22 @@ class FindMyKeyStoreTest {
         assertEquals(gxHex, P224.GX.toString(16).padStart(56, '0'))
         assertEquals(gyHex, P224.GY.toString(16).padStart(56, '0'))
         // p = 2^224 - 2^96 + 1
-        assertEquals(BigInteger.ONE.shiftLeft(224).subtract(BigInteger.ONE.shiftLeft(96)).add(BigInteger.ONE), P224.P)
+        assertEquals(
+            BigInteger.ONE
+                .shiftLeft(224)
+                .subtract(BigInteger.ONE.shiftLeft(96))
+                .add(BigInteger.ONE),
+            P224.P,
+        )
         // 生成元在曲线上：y^2 = x^3 - 3x + b (mod p)
         val b = BigInteger("b4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4", 16)
         val lhs = P224.GY.modPow(BigInteger.TWO, P224.P)
-        val rhs = P224.GX.modPow(BigInteger.valueOf(3), P224.P)
-            .subtract(P224.GX.multiply(BigInteger.valueOf(3)))
-            .add(b)
-            .mod(P224.P)
+        val rhs =
+            P224.GX
+                .modPow(BigInteger.valueOf(3), P224.P)
+                .subtract(P224.GX.multiply(BigInteger.valueOf(3)))
+                .add(b)
+                .mod(P224.P)
         assertEquals(lhs, rhs)
     }
 
@@ -109,15 +117,16 @@ class FindMyKeyStoreTest {
     fun p224RejectsInvalidPrivateKeys() {
         val nHex = "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d"
         val nPlusOneHex = "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3e"
-        val invalid = listOf(
-            ByteArray(28), // 0
-            hex(nHex), // n
-            hex(nPlusOneHex), // n+1
-            ByteArray(28) { 0xFF.toByte() },
-            hex(dOneHex).copyOf(27), // 27 字节
-            hex(dOneHex) + byteArrayOf(0), // 29 字节
-            ByteArray(0),
-        )
+        val invalid =
+            listOf(
+                ByteArray(28), // 0
+                hex(nHex), // n
+                hex(nPlusOneHex), // n+1
+                ByteArray(28) { 0xFF.toByte() },
+                hex(dOneHex).copyOf(27), // 27 字节
+                hex(dOneHex) + byteArrayOf(0), // 29 字节
+                ByteArray(0),
+            )
         for (key in invalid) {
             assertFalse("isValidPrivateKey should reject ${key.toHex()}", P224.isValidPrivateKey(key))
             assertNull("publicKey should reject ${key.toHex()}", P224.publicKeyForPrivateKey(key))
@@ -146,10 +155,12 @@ class FindMyKeyStoreTest {
             val y = BigInteger(1, pub.copyOfRange(29, 57))
             assertTrue(x < P224.P && y < P224.P)
             val lhs = y.modPow(BigInteger.TWO, P224.P)
-            val rhs = x.modPow(BigInteger.valueOf(3), P224.P)
-                .subtract(x.multiply(BigInteger.valueOf(3)))
-                .add(b)
-                .mod(P224.P)
+            val rhs =
+                x
+                    .modPow(BigInteger.valueOf(3), P224.P)
+                    .subtract(x.multiply(BigInteger.valueOf(3)))
+                    .add(b)
+                    .mod(P224.P)
             assertEquals("point not on curve for key ${k.toHex()}", lhs, rhs)
 
             // d 与 n-d 公钥关于 x 轴对称：同 x，y' = p - y
@@ -228,13 +239,14 @@ class FindMyKeyStoreTest {
     fun generateUsesRejectionSamplingForPrivateKeyAndSecureRandomForAllFields() {
         val script = ArrayDeque<ByteArray>()
         var calls = 0
-        val random = object : SecureRandom() {
-            override fun nextBytes(bytes: ByteArray) {
-                val src = script.removeFirst()
-                calls += 1
-                System.arraycopy(src, 0, bytes, 0, minOf(bytes.size, src.size))
+        val random =
+            object : SecureRandom() {
+                override fun nextBytes(bytes: ByteArray) {
+                    val src = script.removeFirst()
+                    calls += 1
+                    System.arraycopy(src, 0, bytes, 0, minOf(bytes.size, src.size))
+                }
             }
-        }
         val validPriv = hex(dOneHex)
         val sk = ByteArray(32) { (0xA0 + it).toByte() }
         // 第 1 次私钥为全 0（非法，拒绝重采）；第 2 次 d=1（合法）；第 3 次为 SK0
@@ -252,13 +264,14 @@ class FindMyKeyStoreTest {
         // 连续出现非法私钥（全 0、n）都会重采直到合法
         val script2 = ArrayDeque<ByteArray>()
         var calls2 = 0
-        val random2 = object : SecureRandom() {
-            override fun nextBytes(bytes: ByteArray) {
-                val src = script2.removeFirst()
-                calls2 += 1
-                System.arraycopy(src, 0, bytes, 0, minOf(bytes.size, src.size))
+        val random2 =
+            object : SecureRandom() {
+                override fun nextBytes(bytes: ByteArray) {
+                    val src = script2.removeFirst()
+                    calls2 += 1
+                    System.arraycopy(src, 0, bytes, 0, minOf(bytes.size, src.size))
+                }
             }
-        }
         script2.add(ByteArray(28)) // 0
         script2.add(ByteArray(28) { 0xFF.toByte() }) // >= n
         script2.add(validPriv) // d=1
@@ -366,15 +379,16 @@ class FindMyKeyStoreTest {
         val epoch = 1_765_999_800L
         val b = FindMyKeyBundle(priv, pub, sk, epoch, FindMyKeyCodec.pack(priv, sk, epoch))
 
-        val expected = buildString {
-            append("{\n")
-            append("  \"epoch\" : 1765999800,\n")
-            append("  \"epoch_iso\" : \"2025-12-17T19:30:00Z\",\n")
-            append("  \"private_key\" : \"00000000000000000000000000000000000000000000000000000001\",\n")
-            append("  \"public_key\" : \"$pubOneHex\",\n")
-            append("  \"symmetric_key\" : \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"\n")
-            append("}")
-        }
+        val expected =
+            buildString {
+                append("{\n")
+                append("  \"epoch\" : 1765999800,\n")
+                append("  \"epoch_iso\" : \"2025-12-17T19:30:00Z\",\n")
+                append("  \"private_key\" : \"00000000000000000000000000000000000000000000000000000001\",\n")
+                append("  \"public_key\" : \"$pubOneHex\",\n")
+                append("  \"symmetric_key\" : \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"\n")
+                append("}")
+            }
         assertEquals(expected, b.exportJson())
         assertFalse(b.exportJson().endsWith("\n"))
 
@@ -424,13 +438,14 @@ class FindMyKeyStoreTest {
         assertEquals(bundle.publicKey.toHex(), obj["public_key"]!!.jsonPrimitive.content)
         assertEquals(bundle.symmetricKey.toHex(), obj["symmetric_key"]!!.jsonPrimitive.content)
         // 16 进制往返：private_key 解回原私钥可重算公钥
-        val restored = FindMyKeyCodec.unpack(
-            FindMyKeyCodec.pack(
-                hex(obj["private_key"]!!.jsonPrimitive.content),
-                hex(obj["symmetric_key"]!!.jsonPrimitive.content),
-                obj["epoch"]!!.jsonPrimitive.content.toLong(),
-            ),
-        )
+        val restored =
+            FindMyKeyCodec.unpack(
+                FindMyKeyCodec.pack(
+                    hex(obj["private_key"]!!.jsonPrimitive.content),
+                    hex(obj["symmetric_key"]!!.jsonPrimitive.content),
+                    obj["epoch"]!!.jsonPrimitive.content.toLong(),
+                ),
+            )
         assertEquals(bundle, restored)
     }
 
@@ -439,30 +454,33 @@ class FindMyKeyStoreTest {
     @Test
     fun bundleEqualityAndSecurityToString() {
         val a = FindMyKeyCodec.generate(nowEpochSec = 1_800_000_000L)
-        val b = FindMyKeyBundle(
-            a.privateKey.copyOf(),
-            a.publicKey.copyOf(),
-            a.symmetricKey.copyOf(),
-            a.epoch,
-            a.packed.copyOf(),
-        )
+        val b =
+            FindMyKeyBundle(
+                a.privateKey.copyOf(),
+                a.publicKey.copyOf(),
+                a.symmetricKey.copyOf(),
+                a.epoch,
+                a.packed.copyOf(),
+            )
         assertEquals(a, b)
         assertEquals(a.hashCode(), b.hashCode())
-        val c = FindMyKeyBundle(
-            a.privateKey.copyOf(),
-            a.publicKey.copyOf(),
-            a.symmetricKey.copyOf(),
-            a.epoch + 900,
-            a.packed.copyOf(),
-        )
+        val c =
+            FindMyKeyBundle(
+                a.privateKey.copyOf(),
+                a.publicKey.copyOf(),
+                a.symmetricKey.copyOf(),
+                a.epoch + 900,
+                a.packed.copyOf(),
+            )
         assertNotEquals(a, c)
-        val d = FindMyKeyBundle(
-            a.privateKey.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() },
-            a.publicKey.copyOf(),
-            a.symmetricKey.copyOf(),
-            a.epoch,
-            a.packed.copyOf(),
-        )
+        val d =
+            FindMyKeyBundle(
+                a.privateKey.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() },
+                a.publicKey.copyOf(),
+                a.symmetricKey.copyOf(),
+                a.epoch,
+                a.packed.copyOf(),
+            )
         assertNotEquals(a, d)
         assertFalse(a.equals(null))
         assertFalse(a.equals("FindMyKeyBundle"))
