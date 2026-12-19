@@ -244,7 +244,7 @@ mod v2_imu {
                 // Switch LIS2DW12 to 50 Hz LP2 (14-bit, hardware INT1 Wake-up + Free-fall) with
                 // locked static gravity offset (`USR_OFF_ON_WU`), then drop TWIM0 completely +
                 // Errata 89 power-cycle so TWIM0 draws 0 uA while MCU sleeps on WFI.
-                {
+                let (mut sleep_baseline, used_offset) = {
                     let twi = twim::Twim::new(
                         twi_p.reborrow(),
                         Irqs,
@@ -266,7 +266,7 @@ mod v2_imu {
                         }
                         Timer::after_millis(3).await;
                     }
-                    let baseline = if n_ok > 0 {
+                    let sleep_baseline = if n_ok > 0 {
                         let inv = 1.0 / (n_ok as f32);
                         Some(lis2dw12::AccelSample {
                             x_g: sum[0] * inv,
@@ -276,7 +276,7 @@ mod v2_imu {
                     } else {
                         None
                     };
-                    let used_offset = match dev.configure_sleep_interrupts_with_baseline(baseline).await {
+                    let used_offset = match dev.configure_sleep_interrupts_with_baseline(sleep_baseline).await {
                         Ok(flag) => flag,
                         Err(e) => {
                             defmt::warn!("LIS2DW12 sleep cfg error: {:?}", defmt::Debug2Format(&e));
@@ -294,10 +294,14 @@ mod v2_imu {
                             int1.is_high()
                         );
                     }
-                }
+                    (sleep_baseline, used_offset)
+                };
                 board::power_cycle_twim0();
                 board::set_pin_hi_z(&mut sda_p);
                 board::set_pin_hi_z(&mut scl_p);
+
+                const SLEEP_CONFIRM_MAX_SAMPLES: usize = 40; // 40 * 50 ms = 2.0 s
+                const SLEEP_REJECT_COOLDOWN_MS: u64 = 1000;
 
                 while should_sleep() {
                     IMU_MODE_CHANGE.reset();
@@ -312,7 +316,13 @@ mod v2_imu {
                     .await
                     {
                         Either3::First(_) => {
-                            let src_res = {
+                            enum WakeOutcome {
+                                Confirmed(Option<MotionFilter>),
+                                Rejected,
+                                Aborted,
+                            }
+
+                            let outcome = {
                                 let twi = twim::Twim::new(
                                     twi_p.reborrow(),
                                     Irqs,
@@ -322,27 +332,180 @@ mod v2_imu {
                                     &mut tx_buf,
                                 );
                                 let mut dev = Lis2dw12::new(twi, addr);
-                                dev.read_interrupt_sources().await
+                                match dev.read_interrupt_sources().await {
+                                    Ok(src) => {
+                                        if src.freefall {
+                                            defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
+                                            ble::request_fast_advertising();
+                                        }
+                                        if src.wakeup {
+                                            if !used_offset {
+                                                // HPF fallback (FDS=1) strips DC gravity from OUT_X/Y/Z,
+                                                // so confirm immediately rather than feeding filtered samples
+                                                // to MotionFilter.
+                                                WakeOutcome::Confirmed(None)
+                                            } else {
+                                                let mut confirm_filter = match sleep_baseline {
+                                                    Some(b) => {
+                                                        MotionFilter::new_stationary_with_baseline(
+                                                            b.x_g, b.y_g, b.z_g,
+                                                        )
+                                                    }
+                                                    None => {
+                                                        MotionFilter::new_stationary_with_baseline(
+                                                            0.0, 0.0, 1.0,
+                                                        )
+                                                    }
+                                                };
+                                                let mut confirmed = false;
+                                                let mut aborted = false;
+                                                let mut tail = [lis2dw12::AccelSample {
+                                                    x_g: 0.0,
+                                                    y_g: 0.0,
+                                                    z_g: 0.0,
+                                                }; 4];
+                                                let mut n_samples: usize = 0;
+                                                let mut next_at = Instant::now();
+
+                                                for _ in 0..SLEEP_CONFIRM_MAX_SAMPLES {
+                                                    if !should_sleep() {
+                                                        aborted = true;
+                                                        break;
+                                                    }
+                                                    if let Ok(s) = dev.read_accel_g().await {
+                                                        tail[n_samples % 4] = s;
+                                                        n_samples += 1;
+                                                        match confirm_filter
+                                                            .update(s.x_g, s.y_g, s.z_g)
+                                                        {
+                                                            MotionEvent::StartedMoving => {
+                                                                confirmed = true;
+                                                                break;
+                                                            }
+                                                            MotionEvent::FreefallDetected => {
+                                                                ble::request_fast_advertising();
+                                                            }
+                                                            MotionEvent::None
+                                                            | MotionEvent::StoppedMoving => {}
+                                                        }
+                                                    }
+                                                    next_at += Duration::from_millis(50);
+                                                    IMU_MODE_CHANGE.reset();
+                                                    if !should_sleep() {
+                                                        aborted = true;
+                                                        break;
+                                                    }
+                                                    let _ = select(
+                                                        IMU_MODE_CHANGE.wait(),
+                                                        Timer::at(next_at),
+                                                    )
+                                                    .await;
+                                                }
+
+                                                if aborted {
+                                                    WakeOutcome::Aborted
+                                                } else if confirmed {
+                                                    WakeOutcome::Confirmed(Some(confirm_filter))
+                                                } else {
+                                                    // Transient shock rejected; refresh coarse offset
+                                                    // if the device settled at a slightly shifted angle.
+                                                    if n_samples >= 4 && confirm_filter.is_quiet() {
+                                                        let new_b = lis2dw12::AccelSample {
+                                                            x_g: (tail[0].x_g
+                                                                + tail[1].x_g
+                                                                + tail[2].x_g
+                                                                + tail[3].x_g)
+                                                                * 0.25,
+                                                            y_g: (tail[0].y_g
+                                                                + tail[1].y_g
+                                                                + tail[2].y_g
+                                                                + tail[3].y_g)
+                                                                * 0.25,
+                                                            z_g: (tail[0].z_g
+                                                                + tail[1].z_g
+                                                                + tail[2].z_g
+                                                                + tail[3].z_g)
+                                                                * 0.25,
+                                                        };
+                                                        let mag2 = new_b.x_g * new_b.x_g
+                                                            + new_b.y_g * new_b.y_g
+                                                            + new_b.z_g * new_b.z_g;
+                                                        let offset_changed = match sleep_baseline {
+                                                            Some(old) => {
+                                                                Lis2dw12::<twim::Twim<'_>>::g_to_coarse_offset(new_b.x_g)
+                                                                    != Lis2dw12::<twim::Twim<'_>>::g_to_coarse_offset(old.x_g)
+                                                                    || Lis2dw12::<twim::Twim<'_>>::g_to_coarse_offset(new_b.y_g)
+                                                                        != Lis2dw12::<twim::Twim<'_>>::g_to_coarse_offset(old.y_g)
+                                                                    || Lis2dw12::<twim::Twim<'_>>::g_to_coarse_offset(new_b.z_g)
+                                                                        != Lis2dw12::<twim::Twim<'_>>::g_to_coarse_offset(old.z_g)
+                                                            }
+                                                            None => true,
+                                                        };
+                                                        if mag2 > 0.25
+                                                            && mag2 < 2.25
+                                                            && offset_changed
+                                                        {
+                                                            if let Ok(true) = dev
+                                                                .configure_sleep_interrupts_with_baseline(
+                                                                    Some(new_b),
+                                                                )
+                                                                .await
+                                                            {
+                                                                sleep_baseline = Some(new_b);
+                                                                Timer::after_millis(100).await;
+                                                                let _ = dev.arm_sleep_int1().await;
+                                                                defmt::debug!("LIS2DW12 sleep baseline refreshed after rejected wakeup");
+                                                            }
+                                                        }
+                                                    }
+                                                    let _ = dev.read_interrupt_sources().await;
+                                                    WakeOutcome::Rejected
+                                                }
+                                            }
+                                        } else {
+                                            WakeOutcome::Aborted
+                                        }
+                                    }
+                                    Err(_) => WakeOutcome::Aborted,
+                                }
                             };
                             board::power_cycle_twim0();
                             board::set_pin_hi_z(&mut sda_p);
                             board::set_pin_hi_z(&mut scl_p);
 
-                            if let Ok(src) = src_res {
-                                if src.freefall {
-                                    defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
-                                    ble::request_fast_advertising();
-                                }
-                                if src.wakeup {
-                                    defmt::info!("LIS2DW12 wakeup IRQ -> motion active");
-                                    filter.force_moving(true);
+                            match outcome {
+                                WakeOutcome::Confirmed(confirmed_filter) => {
+                                    defmt::info!("LIS2DW12 wakeup confirmed -> motion active");
+                                    if let Some(cf) = confirmed_filter {
+                                        filter = cf;
+                                    } else {
+                                        filter.force_moving(true);
+                                    }
                                     gnss::set_motion(true);
-                                    let mut info = SYSTEM_INFO.lock().await;
-                                    info.is_stationary = false;
+                                    {
+                                        let mut info = SYSTEM_INFO.lock().await;
+                                        info.is_stationary = false;
+                                    }
+                                    Timer::after_millis(250).await;
+                                }
+                                WakeOutcome::Rejected => {
+                                    defmt::debug!("LIS2DW12 wakeup rejected (transient shock)");
+                                    IMU_MODE_CHANGE.reset();
+                                    if should_sleep() {
+                                        let _ = select(
+                                            IMU_MODE_CHANGE.wait(),
+                                            Timer::after_millis(SLEEP_REJECT_COOLDOWN_MS),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                WakeOutcome::Aborted => {
+                                    // Cooldown prevents tight busy-loop under continuous vibration or freefall.
+                                    if should_sleep() {
+                                        Timer::after_millis(250).await;
+                                    }
                                 }
                             }
-                            // Cooldown prevents tight busy-loop under continuous vibration or low-batt lock.
-                            Timer::after_millis(250).await;
                         }
                         Either3::Second(()) | Either3::Third(()) => {}
                     }

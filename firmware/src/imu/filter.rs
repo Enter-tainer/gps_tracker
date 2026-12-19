@@ -51,6 +51,30 @@ impl MotionFilter {
         }
     }
 
+    /// Construct a stationary filter seeded with a resting gravity baseline
+    /// so a wake-up shock sample does not skew the gravity low-pass estimate.
+    #[allow(dead_code)]
+    pub const fn new_stationary_with_baseline(bx: f32, by: f32, bz: f32) -> Self {
+        Self {
+            lp: [bx, by, bz],
+            initialized: true,
+            e_ema: 0.0,
+            planar_ema: 0.0,
+            still_cnt: 0,
+            move_cnt: 0,
+            planar_move_cnt: 0,
+            moving: false,
+            freefall_cnt: 0,
+            freefall_cooldown: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn is_quiet(&self) -> bool {
+        self.e_ema < Self::STILL_ENTER_THRESHOLD_G
+            && self.planar_ema < Self::PLANAR_MOVE_THRESHOLD_G
+    }
+
     #[allow(dead_code)]
     pub const fn is_moving(&self) -> bool {
         self.moving
