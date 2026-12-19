@@ -24,6 +24,12 @@ pub struct MotionFilter {
     freefall_cooldown: u8,
 }
 
+impl Default for MotionFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MotionFilter {
     pub const STILL_COUNT_THRESHOLD: u16 = 120; // ~6 s at 50 ms
     pub const MOVE_COUNT_THRESHOLD: u16 = 8;

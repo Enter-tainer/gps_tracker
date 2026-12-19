@@ -15,14 +15,14 @@
 use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
 
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
 use embassy_nrf::buffered_uarte::{self, BufferedUarte};
 use embassy_nrf::gpio::{Pin as GpioPin, Port};
 use embassy_nrf::interrupt::typelevel::Binding;
 use embassy_nrf::interrupt::{self, InterruptExt};
 use embassy_nrf::ppi::{ConfigurableChannel, Group};
 use embassy_nrf::timer::Instance as TimerInstance;
-use embassy_nrf::{peripherals, uarte, Peri};
+use embassy_nrf::{Peri, peripherals, uarte};
 use embassy_time::Timer;
 use nrf_pac::gpio::vals::{Dir, Drive, Input as GpioInput, Pull as GpioPull, Sense};
 use nrf_pac::shared::vals::Connect;
@@ -44,11 +44,7 @@ pub type InterruptHandler = buffered_uarte::InterruptHandler<peripherals::UARTE0
 
 #[inline]
 fn gpio_regs(port_is_1: bool) -> nrf_pac::gpio::Gpio {
-    if port_is_1 {
-        nrf_pac::P1
-    } else {
-        nrf_pac::P0
-    }
+    if port_is_1 { nrf_pac::P1 } else { nrf_pac::P0 }
 }
 
 #[inline]
@@ -109,17 +105,7 @@ impl<'d> GnssUart<'d> {
         let tx_buf: &'static mut [u8] = unsafe { &mut *TX_DMA_BUF.0.get() };
 
         let inner = BufferedUarte::new(
-            uarte,
-            timer1,
-            ppi_ch8,
-            ppi_ch9,
-            ppi_group1,
-            rx,
-            tx,
-            irq,
-            cfg,
-            rx_buf,
-            tx_buf,
+            uarte, timer1, ppi_ch8, ppi_ch9, ppi_group1, rx, tx, irq, cfg, rx_buf, tx_buf,
         );
 
         Self {

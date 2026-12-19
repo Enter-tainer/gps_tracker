@@ -249,7 +249,11 @@ mod tests {
         let sk0 = [0x22u8; 32];
         for counter in 0..4u32 {
             let (payload, addr, pub_x) = derive_advertisement(&priv_key, &sk0, counter, 95);
-            assert_eq!(addr[5] & 0xC0, 0xC0, "static random address MSBs must be 0b11");
+            assert_eq!(
+                addr[5] & 0xC0,
+                0xC0,
+                "static random address MSBs must be 0b11"
+            );
             assert_eq!(payload[0..6], [0x1e, 0xff, 0x4c, 0x00, 0x12, 0x19]);
             assert_eq!(payload[6], 0x00);
             assert_eq!(battery_to_status(95), 0x00);
@@ -257,7 +261,10 @@ mod tests {
             assert_eq!(battery_to_status(20), 0x80);
             assert_eq!(battery_to_status(5), 0xC0);
             let reconstructed = reconstruct_public_key_x(&addr, &payload);
-            assert_eq!(reconstructed, pub_x, "counter {counter} key reconstruction mismatch");
+            assert_eq!(
+                reconstructed, pub_x,
+                "counter {counter} key reconstruction mismatch"
+            );
         }
     }
 
@@ -285,8 +292,14 @@ mod tests {
         {
             let (_, addr, pub_x) = derive_advertisement(&priv_key, &sk0, counter as u32, 95);
             let actual_hex: String = pub_x.iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!(actual_hex, expected_hex, "pub_x mismatch at counter {counter}");
-            assert_eq!(&addr, expected_addr, "ble_addr mismatch at counter {counter}");
+            assert_eq!(
+                actual_hex, expected_hex,
+                "pub_x mismatch at counter {counter}"
+            );
+            assert_eq!(
+                &addr, expected_addr,
+                "ble_addr mismatch at counter {counter}"
+            );
             let h = hashed_adv_key(&pub_x);
             assert_eq!(h.len(), 32);
         }
@@ -294,9 +307,8 @@ mod tests {
 
     #[test]
     fn diversify_scalar_matches_python_mod_q_minus_1_plus_1() {
-        let to_hex = |s: Scalar| -> String {
-            s.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
-        };
+        let to_hex =
+            |s: Scalar| -> String { s.to_bytes().iter().map(|b| format!("{b:02x}")).collect() };
 
         // 0 -> 1
         assert_eq!(

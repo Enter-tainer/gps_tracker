@@ -27,8 +27,7 @@ pub const TAP_MASK_PQTMEPE: u8 = 0x10;
 pub const TAP_MASK_ALL: u8 =
     TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_GSA | TAP_MASK_PQTMEPE;
 /// What the GNSS dashboard uses by default: sky view + fix/accuracy + speed/drift + EPE.
-pub const TAP_MASK_DEFAULT: u8 =
-    TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_PQTMEPE;
+pub const TAP_MASK_DEFAULT: u8 = TAP_MASK_GSV | TAP_MASK_GGA | TAP_MASK_RMC | TAP_MASK_PQTMEPE;
 /// Hard ceiling on one active wake window, so a forgotten wake cannot hold the receiver on.
 pub const TAP_MAX_SECONDS: u16 = 600;
 /// Default active wake window when the user clicks "Wake & Measure".
@@ -81,6 +80,12 @@ pub struct NmeaTap {
     lens: [u8; TAP_QUEUE_DEPTH],
     head: usize,
     len: usize,
+}
+
+impl Default for NmeaTap {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NmeaTap {

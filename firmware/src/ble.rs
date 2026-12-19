@@ -5,28 +5,28 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use bt_hci::cmd::le::LeSetExtAdvEnable;
 use bt_hci::param::{AddrKind, BdAddr};
 use embassy_executor::task;
-use embassy_futures::select::{select, select3, select4, Either, Either4};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_futures::select::{Either, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{with_timeout, Duration, Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
 use crate::ble_mux::{
-    self, decode_frame, effective_max_gatt_payload, encode_down_data_frame, encode_err_frame,
-    encode_frame, parse_down_credit, parse_down_open, BulkDownState, FrameHeader, RpcReassembler,
-    ReassembleOutcome, CH_BULK_DOWN, CH_BULK_UP, CH_RPC, CH_TELEM, DOWN_ABORT, DOWN_CREDIT,
+    self, BulkDownState, CH_BULK_DOWN, CH_BULK_UP, CH_RPC, CH_TELEM, DOWN_ABORT, DOWN_CREDIT,
     DOWN_DATA, DOWN_FLAG_PREFER_COMPRESSED, DOWN_FRAME_OVERHEAD, DOWN_MAX_CHUNK_DATA, DOWN_OPEN,
     ERR_BUSY, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_FIN, FLAG_MORE,
-    FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN, TELEM_NMEA, TELEM_SYS_INFO,
+    FLAG_RESP, FrameHeader, MAX_GATT_PAYLOAD, MUX_HDR_LEN, ReassembleOutcome, RpcReassembler,
+    TELEM_NMEA, TELEM_SYS_INFO, decode_frame, effective_max_gatt_payload, encode_down_data_frame,
+    encode_err_frame, encode_frame, parse_down_credit, parse_down_open,
 };
-use crate::board::{BoardRevision, BOARD_CAPS};
-use crate::protocol::{snapshot_sys_info, ProtocolState, RpcEffect};
+use crate::board::{BOARD_CAPS, BoardRevision};
+use crate::protocol::{ProtocolState, RpcEffect, snapshot_sys_info};
 use crate::system_info::SYSTEM_INFO_SERIALIZED_LEN;
 
 // trouble-host `Server::new_default` enforces a hard 22-byte GAP Device Name limit.
@@ -432,10 +432,11 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                             if let Ok(reply) = write_ev.accept() {
                                 reply.send().await;
                             }
-                            if handle == rx_handle && !payload.is_empty() {
-                                if RX_CHANNEL.try_send(payload).is_err() {
-                                    defmt::warn!("BLE RX_CHANNEL full; dropping incoming frame");
-                                }
+                            if handle == rx_handle
+                                && !payload.is_empty()
+                                && RX_CHANNEL.try_send(payload).is_err()
+                            {
+                                defmt::warn!("BLE RX_CHANNEL full; dropping incoming frame");
                             }
                         }
                         other => {
@@ -515,24 +516,18 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                 let sysinfo_opt = LATEST_SYSINFO.lock(|cell| cell.borrow_mut().take());
                 if let Some(snap) = sysinfo_opt {
                     let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
-                    send_telem_fragmented(
-                        &gatt_conn,
-                        server,
-                        TELEM_SYS_INFO,
-                        &snap,
-                        max_payload,
-                    )
-                    .await;
+                    send_telem_fragmented(&gatt_conn, server, TELEM_SYS_INFO, &snap, max_payload)
+                        .await;
                     continue;
                 }
 
                 // P4: NMEA sentences (paused while bulk download/upload is active).
-                if !is_any_bulk_active() {
-                    if let Some(len) = crate::nmea_tap_link::pop_into(&mut nmea_buf) {
-                        let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
-                        send_nmea_chunked(&gatt_conn, server, &nmea_buf[..len], max_payload).await;
-                        continue;
-                    }
+                if !is_any_bulk_active()
+                    && let Some(len) = crate::nmea_tap_link::pop_into(&mut nmea_buf)
+                {
+                    let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
+                    send_nmea_chunked(&gatt_conn, server, &nmea_buf[..len], max_payload).await;
+                    continue;
                 }
 
                 // Nothing immediately ready: park on all TX sources.
@@ -579,7 +574,11 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             // Let initial HELLO / GET_SYS_INFO / LIST_DIR handshake finish at the host's
             // default zero-latency interval unless a bulk transfer already started.
             if !is_any_bulk_active() {
-                let _ = select(Timer::after(INITIAL_HANDSHAKE_GRACE), CONN_PROFILE_WAKE.wait()).await;
+                let _ = select(
+                    Timer::after(INITIAL_HANDSHAKE_GRACE),
+                    CONN_PROFILE_WAKE.wait(),
+                )
+                .await;
             }
 
             let mut prev_target: Option<ConnProfile> = None;
@@ -589,7 +588,11 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                     ConnProfile::Fast
                 } else {
                     if prev_target == Some(ConnProfile::Fast) {
-                        let _ = select(Timer::after(FAST_PROFILE_COOLDOWN), CONN_PROFILE_WAKE.wait()).await;
+                        let _ = select(
+                            Timer::after(FAST_PROFILE_COOLDOWN),
+                            CONN_PROFILE_WAKE.wait(),
+                        )
+                        .await;
                         if is_any_bulk_active() {
                             continue;
                         }
@@ -765,7 +768,9 @@ async fn dispatch_rx_frame(raw: &[u8], att_mtu: u16, max_payload: usize) {
         CH_BULK_UP => {
             let mut proto = PROTOCOL.lock().await;
             proto
-                .handle_bulk_up(hdr, payload, max_payload, async |frame| push_ctrl(frame).await)
+                .handle_bulk_up(hdr, payload, max_payload, async |frame| {
+                    push_ctrl(frame).await
+                })
                 .await;
             set_bulk_up_active(proto.is_upload_active());
         }
@@ -945,7 +950,10 @@ async fn run_bulk_down_step(gatt_conn: &GattConnection<'_, '_, DefaultPacketPool
         }
 
         let remaining_file = (state.total_size - state.offset) as usize;
-        let want = cmp::min(cmp::min(state.credit as usize, remaining_file), page_buf.len());
+        let want = cmp::min(
+            cmp::min(state.credit as usize, remaining_file),
+            page_buf.len(),
+        );
         let mut filled = 0usize;
         let mut read_err = false;
         let mut eof = false;
@@ -1004,8 +1012,7 @@ async fn run_bulk_down_step(gatt_conn: &GattConnection<'_, '_, DefaultPacketPool
         let max_payload = effective_max_gatt_payload(gatt_conn.raw().att_mtu());
         let chunk_cap = max_payload
             .saturating_sub(DOWN_FRAME_OVERHEAD)
-            .min(DOWN_MAX_CHUNK_DATA)
-            .max(1);
+            .clamp(1, DOWN_MAX_CHUNK_DATA);
         let is_final_batch = eof || (state.offset + filled as u32 >= state.total_size);
 
         let mut pos = 0usize;
@@ -1062,8 +1069,7 @@ async fn send_telem_fragmented(
 ) {
     let chunk_cap = max_payload
         .saturating_sub(MUX_HDR_LEN)
-        .min(ble_mux::MAX_MUX_PAYLOAD)
-        .max(1);
+        .clamp(1, ble_mux::MAX_MUX_PAYLOAD);
     let mut raw = [0u8; MAX_GATT_PAYLOAD];
     let mut offset = 0usize;
     while offset < data.len() {
@@ -1075,13 +1081,12 @@ async fn send_telem_fragmented(
             &mut raw,
         ) {
             let mut vec: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-            if vec.extend_from_slice(&raw[..n]).is_ok() {
-                if notify_with_backpressure(gatt_conn, server, &vec)
+            if vec.extend_from_slice(&raw[..n]).is_ok()
+                && notify_with_backpressure(gatt_conn, server, &vec)
                     .await
                     .is_err()
-                {
-                    break;
-                }
+            {
+                break;
             }
         }
         offset = end;
@@ -1096,8 +1101,7 @@ async fn send_nmea_chunked(
 ) {
     let chunk_cap = max_payload
         .saturating_sub(MUX_HDR_LEN)
-        .min(ble_mux::MAX_MUX_PAYLOAD)
-        .max(1);
+        .clamp(1, ble_mux::MAX_MUX_PAYLOAD);
     let mut raw = [0u8; MAX_GATT_PAYLOAD];
     let mut offset = 0usize;
     while offset < line.len() {
@@ -1108,13 +1112,12 @@ async fn send_nmea_chunked(
             &mut raw,
         ) {
             let mut vec: Vec<u8, MAX_GATT_PAYLOAD> = Vec::new();
-            if vec.extend_from_slice(&raw[..n]).is_ok() {
-                if notify_with_backpressure(gatt_conn, server, &vec)
+            if vec.extend_from_slice(&raw[..n]).is_ok()
+                && notify_with_backpressure(gatt_conn, server, &vec)
                     .await
                     .is_err()
-                {
-                    break;
-                }
+            {
+                break;
             }
         }
         offset = end;

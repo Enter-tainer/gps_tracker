@@ -1,6 +1,15 @@
+// Raw pointers cross the C ABI in every export: the callers are C code, for
+// which Rust's `unsafe` marker means nothing, and each entry point checks its
+// pointer/length pairs before dereferencing. Marking the exports `unsafe` would
+// not protect a Rust caller (this crate exposes no safe Rust API) and would
+// only force unsafe blocks around internal calls.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use core::ffi::c_void;
+use gpsl0_core::{
+    decode, encode, inspect_header, DecodedTrack, EncodeOptions, Gpsl0Meta, QuantumSpec,
+};
 use std::collections::HashMap;
-use gpsl0_core::{decode, encode, inspect_header, DecodedTrack, EncodeOptions, Gpsl0Meta, QuantumSpec};
 use traceveil_etl::fog::{decode_fog_pack, render_fog_tile_rgba, FogPack};
 use traceveil_etl::mvt::render_region_mvt_tile_rgba;
 
@@ -11,7 +20,8 @@ pub extern "C" fn gpsl0_free_result(ptr: *mut u8) {
     }
     unsafe {
         let len_bytes = core::slice::from_raw_parts(ptr, 4);
-        let total = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        let total =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
         if total >= 4 {
             drop(Vec::from_raw_parts(ptr, total, total));
         }
@@ -402,7 +412,9 @@ pub extern "C" fn tv_rebuild_visited_regions_json(
 #[no_mangle]
 pub extern "C" fn tv_fog_handle_new(fog_ptr: *const u8, fog_len: u32) -> *mut c_void {
     let pack = match unsafe { slice_u8(fog_ptr, fog_len as usize) } {
-        Ok(bytes) if !bytes.is_empty() => decode_fog_pack(bytes).unwrap_or_else(|_| FogPack::empty()),
+        Ok(bytes) if !bytes.is_empty() => {
+            decode_fog_pack(bytes).unwrap_or_else(|_| FogPack::empty())
+        }
         _ => FogPack::empty(),
     };
     Box::into_raw(Box::new(pack)) as *mut c_void

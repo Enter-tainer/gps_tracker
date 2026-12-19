@@ -1,12 +1,17 @@
 #![no_std]
 #![no_main]
+// The firmware is one crate built for several boards and feature sets (v1/v2,
+// L76K/LC76G-PA, BLE on/off, simulator). A module compiled for one combination
+// is legitimately unused in another, so dead-code analysis on a single build
+// only reports that matrix, not real leftovers.
+#![allow(dead_code)]
 
 mod battery;
 #[cfg(feature = "ble")]
 mod ble;
+mod ble_mux;
 #[cfg(feature = "ble")]
 mod ble_tx;
-mod ble_mux;
 /// Simulator build: the BLE stack is not linked (`ble` feature off). The only
 /// surface the rest of the firmware uses when BLE is absent is the advertising
 /// hint from button/GNSS state changes, which is a no-op without a radio.
@@ -50,22 +55,22 @@ use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 #[cfg(feature = "ble")]
 use embassy_nrf::rng::Rng;
 #[cfg(feature = "board-v1")]
-use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
-#[cfg(feature = "board-v1")]
 use embassy_nrf::spim;
-use embassy_nrf::{bind_interrupts, peripherals, twim};
 #[cfg(feature = "board-v1")]
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
+use embassy_nrf::{bind_interrupts, peripherals, twim};
 #[cfg(feature = "board-v1")]
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 #[cfg(feature = "board-v1")]
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 #[cfg(feature = "board-v1")]
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+#[cfg(feature = "board-v1")]
 use embassy_sync::signal::Signal;
 #[cfg(feature = "board-v1")]
 use embassy_time::Timer;
 #[cfg(feature = "ble")]
-use nrf_mpsl::{raw as mpsl_raw, MultiprotocolServiceLayer};
+use nrf_mpsl::{MultiprotocolServiceLayer, raw as mpsl_raw};
 #[cfg(feature = "ble")]
 use nrf_sdc as sdc;
 use static_cell::StaticCell;
@@ -73,7 +78,7 @@ use static_cell::StaticCell;
 use trouble_host::prelude::{Address, HostResources};
 use {defmt_rtt as _, panic_probe as _};
 
-use crate::board::{LfclkMode, BOARD_CAPS};
+use crate::board::{BOARD_CAPS, LfclkMode};
 use crate::gnss::GNSS_CAPS;
 
 /// Relocate VTOR to our vector table at 0x0002_7000 before RAM init so
@@ -237,6 +242,12 @@ unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
 #[cfg(not(feature = "sim"))]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
+/// Watchdog interrupt entry.
+///
+/// # Safety
+/// Installed by the Cortex-M vector table as an exception handler: it must keep
+/// the naked-function shape and the `extern "C"` ABI, and is never called
+/// directly from Rust.
 pub unsafe extern "C" fn WDT() {
     core::arch::naked_asm!(
         "tst lr, #4",
@@ -303,9 +314,8 @@ fn start_watchdog(spawner: &Spawner, wdt: embassy_nrf::Peri<'static, peripherals
         wdt_cfg.timeout_ticks = 32_768 * 30;
         wdt_cfg.action_during_sleep = embassy_nrf::wdt::SleepConfig::Run;
         wdt_cfg.action_during_debug_halt = embassy_nrf::wdt::HaltConfig::Pause;
-        let (mut wdt_drv, [wdt_handle]) = unwrap!(embassy_nrf::wdt::Watchdog::try_new::<_, 1>(
-            wdt, wdt_cfg
-        ));
+        let (mut wdt_drv, [wdt_handle]) =
+            unwrap!(embassy_nrf::wdt::Watchdog::try_new::<_, 1>(wdt, wdt_cfg));
         wdt_drv.enable_interrupt();
         nrf_pac::WDT.events_timeout().write_value(0);
         interrupt::WDT.set_priority(Priority::P0);
@@ -377,10 +387,7 @@ async fn usb_power_monitor_task(
 /// there is no HFCLK request to make because there is no radio.
 #[cfg(all(feature = "board-v1", not(feature = "ble")))]
 #[embassy_executor::task]
-async fn usb_power_monitor_task(
-    vbus: &'static SoftwareVbusDetect,
-    usb_only: bool,
-) -> ! {
+async fn usb_power_monitor_task(vbus: &'static SoftwareVbusDetect, usb_only: bool) -> ! {
     let (mut prev_detected, mut prev_ready) = read_usb_power_status();
     USB_CONNECTED.store(prev_detected, Ordering::Release);
     vbus.detected(prev_detected);
@@ -625,7 +632,7 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
 
     if usb_only {
         #[cfg(feature = "ble")]
-        drop((board.sdc, board.rng));
+        let _ = (board.sdc, board.rng);
         #[cfg(feature = "i2c-spi")]
         {
             let mut sd_spi_config = spim::Config::default();
@@ -645,17 +652,17 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         }
         #[cfg(not(feature = "i2c-spi"))]
         {
-            drop(board.usbd);
-            drop((
+            let _ = board.usbd;
+            let _ = (
                 board.sd_spi,
                 board.spi_sck,
                 board.spi_miso,
                 board.spi_mosi,
                 board.spi_cs,
-            ));
+            );
         }
 
-        drop((
+        let _ = (
             board.gps_en,
             board.uarte0,
             board.timer1,
@@ -671,11 +678,11 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             board.i2c_scl,
             board.serial2_rx,
             board.serial2_tx,
-        ));
+        );
         let button = Input::new(board.button, Pull::Up);
         spawner.spawn(unwrap!(button::usb_only_button_task(button)));
     } else {
-        drop(board.usbd);
+        let _ = board.usbd;
         disable_usbd_after_bootloader();
         #[cfg(feature = "i2c-spi")]
         {
@@ -768,9 +775,9 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
             spawner.spawn(unwrap!(storage::compaction_task()));
         }
         #[cfg(not(feature = "i2c-spi"))]
-        drop((board.twispi0, board.i2c_sda, board.i2c_scl));
+        let _ = (board.twispi0, board.i2c_sda, board.i2c_scl);
 
-        drop((board.serial2_rx, board.serial2_tx));
+        let _ = (board.serial2_rx, board.serial2_tx);
     }
 
     core::future::pending::<()>().await

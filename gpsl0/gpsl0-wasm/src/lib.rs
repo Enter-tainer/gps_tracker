@@ -1,3 +1,10 @@
+// Raw pointers cross the wasm ABI in every export: the callers are JavaScript,
+// for which Rust's `unsafe` marker means nothing, and each entry point checks
+// its pointer/length pairs before dereferencing. Marking the exports `unsafe`
+// would not protect a Rust caller (this crate exposes no safe Rust API) and
+// would only force unsafe blocks around internal calls.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use core::ptr::NonNull;
 use gpsl0_core::{
     decode, decode_window, encode, inspect_header, AltMode, CoordMode, DecodedTrack, EncodeOptions,
@@ -32,7 +39,8 @@ pub extern "C" fn gpsl0_free_result(ptr: *mut u8) {
     }
     unsafe {
         let len_bytes = core::slice::from_raw_parts(ptr, 4);
-        let total = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        let total =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
         if total >= 4 {
             drop(Vec::from_raw_parts(ptr, total, total));
         }

@@ -32,7 +32,8 @@ cd frontend && npm install && npm run dev
 cd tools && uv sync && uv run gt --help
 ```
 
-CI 会做两件事：固件 `cargo build --release` + 应用 UF2 打包，和 `tools/ble_sim` 的 host 侧双广播测试，PR 必须绿。
+CI 会检查：固件 `cargo build --release` + 应用 UF2 打包，`tools/ble_sim` / `tools/firmware_sim` 的 host 侧测试，
+以及全部 Rust crate 的 `cargo fmt --check` 和 `cargo clippy -D warnings`（见 `.github/workflows/rust-lint.yml`），PR 必须绿。
 
 ## 代码约定
 
@@ -41,7 +42,8 @@ CI 会做两件事：固件 `cargo build --release` + 应用 UF2 打包，和 `t
   - BLE 相关改动跑一下 `cargo test --manifest-path tools/ble_sim/Cargo.toml`（host 侧双广播模拟器）。
   - 引脚只从 `board::Board` 取，不要在驱动里硬编码 `P0_xx`，这样换板子只改一个文件。
   - 改协议要同步改前端 `bleService.ts` 和 `docs/uart_file_proto.md`。
-  - `cargo fmt` + `cargo clippy` 请先跑一遍。
+  - 提交前在改动的 crate 目录里跑一遍 `cargo fmt --all` 和 `cargo clippy -- -D warnings`
+    （host 侧 crate 用 `cargo clippy --all-targets`；裸机 crate 不要加 `--all-targets`，`#[test]` 目标在 `no_std` target 上编译不了）。
 - **前端**：TypeScript 严格模式，组件放 `src/components/`，服务放 `src/services/`。
   `gpsDecoder.ts` 必须与固件 `storage.rs` 的 GPZ 实现保持逐字节一致。
 - **提交信息**：沿用现有风格（Conventional Commits 简写）：

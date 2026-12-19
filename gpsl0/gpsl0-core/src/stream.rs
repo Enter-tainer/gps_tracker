@@ -180,7 +180,9 @@ impl QuantumScanner {
         if !self.has_first || self.n_points < 3 {
             return false;
         }
-        let dur = (self.last_t as i64).saturating_sub(self.first_t as i64).max(0);
+        let dur = (self.last_t as i64)
+            .saturating_sub(self.first_t as i64)
+            .max(0);
         self.n_points <= 4096 || dur >= (self.n_points as i64).saturating_mul(3)
     }
 }
@@ -465,10 +467,16 @@ fn predict_coord_stream(
 ) -> i64 {
     match mode {
         CoordMode::D1 => st.x_prev as i64,
-        CoordMode::Tn => predict_coord_v1(st.x_prev2, st.x_prev, dt_prev, dt_cur, CoordMode::Tn as u8),
-        CoordMode::Naive => {
-            predict_coord_v1(st.x_prev2, st.x_prev, dt_prev, dt_cur, CoordMode::Naive as u8)
+        CoordMode::Tn => {
+            predict_coord_v1(st.x_prev2, st.x_prev, dt_prev, dt_cur, CoordMode::Tn as u8)
         }
+        CoordMode::Naive => predict_coord_v1(
+            st.x_prev2,
+            st.x_prev,
+            dt_prev,
+            dt_cur,
+            CoordMode::Naive as u8,
+        ),
         CoordMode::TnClamped => {
             if cq <= 10 {
                 let v1 = st.x_prev.wrapping_sub(st.x_prev2) as i64;
@@ -776,10 +784,14 @@ impl StreamCoreV3 {
         sink: &mut S,
     ) -> Result<Option<Gpsl0BlockEntry>, StreamError<S::Error>> {
         let Some(opts) = self.opts else {
-            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+            return Err(StreamError::InvalidInput(
+                "encoder must be reset before use",
+            ));
         };
         if !self.configured {
-            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+            return Err(StreamError::InvalidInput(
+                "encoder must be reset before use",
+            ));
         }
         let lat_q = quantize_coord_scalar(lat, opts.coord_quantum, opts.coord_exact)
             .map_err(StreamError::InvalidInput)?;
@@ -800,14 +812,19 @@ impl StreamCoreV3 {
         sink: &mut S,
     ) -> Result<Option<Gpsl0BlockEntry>, StreamError<S::Error>> {
         let Some(opts) = self.opts else {
-            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+            return Err(StreamError::InvalidInput(
+                "encoder must be reset before use",
+            ));
         };
         if !self.configured {
-            return Err(StreamError::InvalidInput("encoder must be reset before use"));
+            return Err(StreamError::InvalidInput(
+                "encoder must be reset before use",
+            ));
         }
         self.push_point_quantized_inner(cells, opts, t, lat_q, lon_q, alt_q, sink)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_point_quantized_inner<S: ByteSink>(
         &mut self,
         cells: &mut [u16],
@@ -822,7 +839,7 @@ impl StreamCoreV3 {
 
         if self.block_pos == 0 {
             let sync = self.block_idx == 0
-                || (opts.sync_blocks > 0 && self.block_idx % opts.sync_blocks == 0);
+                || (opts.sync_blocks > 0 && self.block_idx.is_multiple_of(opts.sync_blocks));
             self.in_sync_block = sync;
             if sync && self.block_idx > 0 {
                 cells[..layout.total_slots].fill(PACKED_INIT_V3);
@@ -868,9 +885,21 @@ impl StreamCoreV3 {
                     dt_prev2: dt0,
                     dt_prev3: dt0,
                     dt_base: dt0,
-                    lat: AxisState::from_pair(self.seed0_lat, self.seed0_lat.wrapping_add(vlat0), dt0),
-                    lon: AxisState::from_pair(self.seed0_lon, self.seed0_lon.wrapping_add(vlon0), dt0),
-                    alt: AxisState::from_pair(self.seed0_alt, self.seed0_alt.wrapping_add(valt0), dt0),
+                    lat: AxisState::from_pair(
+                        self.seed0_lat,
+                        self.seed0_lat.wrapping_add(vlat0),
+                        dt0,
+                    ),
+                    lon: AxisState::from_pair(
+                        self.seed0_lon,
+                        self.seed0_lon.wrapping_add(vlon0),
+                        dt0,
+                    ),
+                    alt: AxisState::from_pair(
+                        self.seed0_alt,
+                        self.seed0_alt.wrapping_add(valt0),
+                        dt0,
+                    ),
                     e_dt_prev: 0,
                     zero_run: 0,
                 };
@@ -1134,13 +1163,19 @@ fn encode_point_step<S: ByteSink>(
                 + agree_bit(state.lat.e_prev, state.lat.v_prev))
                 * 2
                 + accel_growing(state.lat.v_prev, state.lat.v_prev2);
-            (layout.zero_lat_base + z, layout.mag_lat_base + m * MAG_SLOTS)
+            (
+                layout.zero_lat_base + z,
+                layout.mag_lat_base + m * MAG_SLOTS,
+            )
         } else {
             let z = ((mag4(state.lat.e_prev) * 2 + usize::from(state.lon.e_prev != 0)) * 2 + dchg)
                 * 2
                 + stationary;
             let m = mag6(state.lat.e_prev) * 2 + dchg;
-            (layout.zero_lat_base + z, layout.mag_lat_base + m * MAG_SLOTS)
+            (
+                layout.zero_lat_base + z,
+                layout.mag_lat_base + m * MAG_SLOTS,
+            )
         };
         encode_residual_stream(
             rc,
@@ -1168,11 +1203,17 @@ fn encode_point_step<S: ByteSink>(
             let z = (((mag4(state.lon.e_prev) * 4 + e_lat_m4) * 2 + dchg) * 5 + vel_b) * 3
                 + accel_bucket3(state.lon.v_prev, state.lon.v_prev2);
             let m = ((mag6(state.lon.e_prev) * 4 + e_lat_m4) * 2 + dchg) * 5 + vel_b;
-            (layout.zero_lon_base + z, layout.mag_lon_base + m * MAG_SLOTS)
+            (
+                layout.zero_lon_base + z,
+                layout.mag_lon_base + m * MAG_SLOTS,
+            )
         } else {
             let z = (mag4(state.lon.e_prev) * 4 + mag4(e_lat)) * 2 + dchg;
             let m = (mag6(state.lon.e_prev) * 2 + dchg) * 2 + usize::from(e_lat != 0);
-            (layout.zero_lon_base + z, layout.mag_lon_base + m * MAG_SLOTS)
+            (
+                layout.zero_lon_base + z,
+                layout.mag_lon_base + m * MAG_SLOTS,
+            )
         };
         encode_residual_stream(
             rc,
@@ -1277,10 +1318,11 @@ pub fn encode_v3_streaming_to_vec(
 
     let active_slots = layout_for(opts.coord_quantum).total_slots;
     let mut cells = vec![PACKED_INIT_V3; active_slots];
-    core.reset(*opts, Some(&mut cells)).map_err(|err| match err {
-        StreamError::InvalidInput(msg) => Gpsl0Error::InvalidInput(msg.into()),
-        StreamError::Sink(inf) => match inf {},
-    })?;
+    core.reset(*opts, Some(&mut cells))
+        .map_err(|err| match err {
+            StreamError::InvalidInput(msg) => Gpsl0Error::InvalidInput(msg.into()),
+            StreamError::Sink(inf) => match inf {},
+        })?;
 
     let n_blocks_est = n.div_ceil(opts.block_points as usize);
     let mut entries: Vec<Gpsl0BlockEntry> = Vec::with_capacity(n_blocks_est);

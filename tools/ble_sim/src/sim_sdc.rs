@@ -124,11 +124,13 @@ impl Default for SimSdcConfig {
 }
 
 /// Handle used by tests to inspect controller state and inject over-the-air events / ATT PDUs.
+type AttOutRx = Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<(u16, Vec<u8>)>>>;
+
 #[derive(Clone)]
 pub struct SimSdcHandle {
     state: Arc<Mutex<SimSdcState>>,
     to_host_tx: mpsc::UnboundedSender<Vec<u8>>,
-    att_out_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<(u16, Vec<u8>)>>>,
+    att_out_rx: AttOutRx,
     acl_tx_stalled: Arc<AtomicBool>,
 }
 
@@ -413,10 +415,8 @@ impl SimHciTransport {
                     return;
                 }
                 let props = u16::from_le_bytes([params[1], params[2]]);
-                let interval_min_units =
-                    u32::from_le_bytes([params[3], params[4], params[5], 0]);
-                let interval_max_units =
-                    u32::from_le_bytes([params[6], params[7], params[8], 0]);
+                let interval_min_units = u32::from_le_bytes([params[3], params[4], params[5], 0]);
+                let interval_max_units = u32::from_le_bytes([params[6], params[7], params[8], 0]);
 
                 let entry = st.adv_sets.entry(handle).or_insert_with(|| AdvSetSnapshot {
                     handle,
@@ -641,10 +641,7 @@ impl embedded_io::ErrorType for SimHciTransport {
 }
 
 impl Transport for SimHciTransport {
-    async fn read<'a, P: PacketToHost<'a>>(
-        &self,
-        rx: &'a mut [u8],
-    ) -> Result<P, Self::Error> {
+    async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
         let mut guard = self.to_host_rx.lock().await;
         let pkt = guard
             .recv()
@@ -706,19 +703,17 @@ impl SimSdcHandle {
     }
 
     /// Simulate a Central device connecting to `adv_handle` (disables ONLY `adv_handle`).
-    pub fn simulate_central_connect(
-        &self,
-        adv_handle: u8,
-        conn_handle: u16,
-        peer_addr: [u8; 6],
-    ) {
+    pub fn simulate_central_connect(&self, adv_handle: u8, conn_handle: u16, peer_addr: [u8; 6]) {
         {
             let mut st = self.state.lock().expect("sim state lock");
             let entry = st
                 .adv_sets
                 .get_mut(&adv_handle)
                 .expect("adv_handle must exist");
-            assert!(entry.enabled, "adv_handle {adv_handle} is not currently enabled");
+            assert!(
+                entry.enabled,
+                "adv_handle {adv_handle} is not currently enabled"
+            );
             entry.enabled = false;
             st.active_connections.insert(conn_handle, adv_handle);
         }
@@ -774,7 +769,10 @@ impl SimSdcHandle {
     /// Wait for the next outgoing ATT PDU transmitted by `trouble-host`.
     pub async fn wait_tx_att_pdu(&self, timeout: Duration) -> Option<(u16, Vec<u8>)> {
         let mut rx = self.att_out_rx.lock().await;
-        tokio::time::timeout(timeout, rx.recv()).await.ok().flatten()
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Control whether paced ACL TX draining is temporarily stalled (e.g. RF ARQ pause).

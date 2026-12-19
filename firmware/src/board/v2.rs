@@ -1,4 +1,4 @@
-use embassy_nrf::{peripherals, Peri};
+use embassy_nrf::{Peri, peripherals};
 
 /// Pins and peripheral for `3.3V_SW` GNSS (`UARTE0` + Timer/PPI for `BufferedUarte`).
 pub struct SwGpsPeripherals {
@@ -115,27 +115,12 @@ impl Board {
             rng: p.RNG,
             #[cfg(feature = "ble")]
             mpsl: nrf_mpsl::Peripherals::new(
-                p.RTC0,
-                p.TIMER0,
-                p.TEMP,
-                p.PPI_CH19,
-                p.PPI_CH30,
-                p.PPI_CH31,
+                p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31,
             ),
             #[cfg(feature = "ble")]
             sdc: nrf_sdc::Peripherals::new(
-                p.PPI_CH17,
-                p.PPI_CH18,
-                p.PPI_CH20,
-                p.PPI_CH21,
-                p.PPI_CH22,
-                p.PPI_CH23,
-                p.PPI_CH24,
-                p.PPI_CH25,
-                p.PPI_CH26,
-                p.PPI_CH27,
-                p.PPI_CH28,
-                p.PPI_CH29,
+                p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+                p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
             ),
         }
     }

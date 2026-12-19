@@ -37,4 +37,3 @@ fn parses_the_replayed_sentences() {
     let (_strong, max_snr) = gsv.count_strong(22, 5000);
     assert!(max_snr > 0, "GSV tracker saw satellites");
 }
-

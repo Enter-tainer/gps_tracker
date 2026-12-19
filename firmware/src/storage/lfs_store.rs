@@ -11,23 +11,26 @@ use core::pin::Pin;
 
 use littlefs_rust_core::lfs_type::{lfs_open_flags, lfs_type, lfs_whence_flags};
 use littlefs_rust_core::{
-    lfs_dir_close, lfs_dir_open, lfs_dir_read, lfs_file_close, lfs_file_opencfg, lfs_file_read,
-    lfs_file_seek, lfs_file_size, lfs_file_write, lfs_format, lfs_fs_size, lfs_mkdir, lfs_mount,
-    lfs_remove, lfs_rename, lfs_stat, Lfs, LfsConfig, LfsDir, LfsFile, LfsFileConfig, LfsInfo,
-    LFS_ERR_CORRUPT, LFS_ERR_EXIST, LFS_ERR_IO, LFS_ERR_NOENT, LFS_ERR_NOSPC,
+    LFS_ERR_CORRUPT, LFS_ERR_EXIST, LFS_ERR_IO, LFS_ERR_NOENT, LFS_ERR_NOSPC, Lfs, LfsConfig,
+    LfsDir, LfsFile, LfsFileConfig, LfsInfo, lfs_dir_close, lfs_dir_open, lfs_dir_read,
+    lfs_file_close, lfs_file_opencfg, lfs_file_read, lfs_file_seek, lfs_file_size, lfs_file_write,
+    lfs_format, lfs_fs_size, lfs_mkdir, lfs_mount, lfs_remove, lfs_rename, lfs_stat,
 };
 
 const LFS_ERR_OK: i32 = 0;
 
 use super::gpz::{format_year_dir_cpath, format_ym_dir_cpath};
 use super::nor_w25q128::{
-    program_bytes, NorError, NorFlashBus, FLASH_PAGE_SIZE, FLASH_SECTOR_SIZE, FLASH_TOTAL_BYTES,
-    W25Q128_JEDEC_ID,
+    FLASH_PAGE_SIZE, FLASH_SECTOR_SIZE, FLASH_TOTAL_BYTES, NorError, NorFlashBus, W25Q128_JEDEC_ID,
+    program_bytes,
 };
 
 pub const LFS_BLOCK_COUNT: u32 = FLASH_TOTAL_BYTES / FLASH_SECTOR_SIZE; // 4096 x 4 KiB = 16 MiB
 pub const LFS_CACHE_SIZE: usize = FLASH_PAGE_SIZE; // 256 B
 pub const LFS_LOOKAHEAD_SIZE: usize = 64; // 512 blocks per scan pass
+
+/// One visible directory entry: `(is_dir, name, name_len, size)`.
+pub type DirEntryInfo = (bool, [u8; 64], usize, u32);
 
 struct BusCtx<'a> {
     bus: &'a mut dyn NorFlashBus,
@@ -534,7 +537,11 @@ impl LfsWorkspace {
         })
     }
 
-    pub fn file_size(self: Pin<&mut Self>, bus: &mut dyn NorFlashBus, path_cstr: &[u8]) -> Option<u32> {
+    pub fn file_size(
+        self: Pin<&mut Self>,
+        bus: &mut dyn NorFlashBus,
+        path_cstr: &[u8],
+    ) -> Option<u32> {
         ensure_cstr(path_cstr).ok()?;
         let res = self.with_bus(bus, |ptr| unsafe {
             let e = open_file_a(ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
@@ -570,7 +577,11 @@ impl LfsWorkspace {
             return false;
         }
         self.with_bus(bus, |ptr| unsafe {
-            let e = lfs_stat(&raw mut (*ptr).lfs, path_cstr.as_ptr(), &raw mut (*ptr).info);
+            let e = lfs_stat(
+                &raw mut (*ptr).lfs,
+                path_cstr.as_ptr(),
+                &raw mut (*ptr).info,
+            );
             if e == LFS_ERR_OK {
                 Ok(())
             } else {
@@ -587,7 +598,11 @@ impl LfsWorkspace {
     ) -> Result<bool, NorError> {
         ensure_cstr(path_cstr)?;
         self.with_bus(bus, |ptr| unsafe {
-            let e = lfs_stat(&raw mut (*ptr).lfs, path_cstr.as_ptr(), &raw mut (*ptr).info);
+            let e = lfs_stat(
+                &raw mut (*ptr).lfs,
+                path_cstr.as_ptr(),
+                &raw mut (*ptr).info,
+            );
             if e == LFS_ERR_OK {
                 Ok(((*ptr).info.type_ as u32) == lfs_type::LFS_TYPE_DIR)
             } else {
@@ -636,7 +651,7 @@ impl LfsWorkspace {
         bus: &mut dyn NorFlashBus,
         dir_cstr: &[u8],
         target_idx: usize,
-    ) -> Result<Option<(bool, [u8; 64], usize, u32)>, NorError> {
+    ) -> Result<Option<DirEntryInfo>, NorError> {
         ensure_cstr(dir_cstr)?;
         self.with_bus(bus, |ptr| unsafe {
             let e = lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, dir_cstr.as_ptr());
@@ -647,7 +662,11 @@ impl LfsWorkspace {
             let mut found = None;
             let mut read_err = 0i32;
             loop {
-                let r = lfs_dir_read(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, &raw mut (*ptr).info);
+                let r = lfs_dir_read(
+                    &raw mut (*ptr).lfs,
+                    &raw mut (*ptr).dir,
+                    &raw mut (*ptr).info,
+                );
                 if r < 0 {
                     read_err = r;
                     break;
@@ -700,14 +719,14 @@ impl LfsWorkspace {
         let mut best: Option<(u16, u8, u8)> = None;
 
         for &y in &years[..n_years] {
-            if y > today_ymd.0 || after_ymd.map_or(false, |a| y < a.0) {
+            if y > today_ymd.0 || after_ymd.is_some_and(|a| y < a.0) {
                 continue;
             }
             let mut months = [0u8; 16];
             let n_months = self.as_mut().collect_month_dirs(bus, y, &mut months);
             for &m in &months[..n_months] {
                 if (y, m) > (today_ymd.0, today_ymd.1)
-                    || after_ymd.map_or(false, |a| (y, m) < (a.0, a.1))
+                    || after_ymd.is_some_and(|a| (y, m) < (a.0, a.1))
                 {
                     continue;
                 }
@@ -737,11 +756,10 @@ impl LfsWorkspace {
                             let ymd = (fy, fm, fd);
                             if ymd < today_ymd
                                 && Some(ymd) != skip_open
-                                && after_ymd.map_or(true, |a| ymd > a)
+                                && after_ymd.is_none_or(|a| ymd > a)
+                                && best.is_none_or(|cur| ymd < cur)
                             {
-                                if best.map_or(true, |cur| ymd < cur) {
-                                    best = Some(ymd);
-                                }
+                                best = Some(ymd);
                             }
                         }
                     }
@@ -761,12 +779,20 @@ impl LfsWorkspace {
     ) -> usize {
         let mut count = 0usize;
         let _ = self.with_bus(bus, |ptr| unsafe {
-            if lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, b"/\0".as_ptr()) != LFS_ERR_OK
+            if lfs_dir_open(
+                &raw mut (*ptr).lfs,
+                &raw mut (*ptr).dir,
+                c"/".as_ptr().cast(),
+            ) != LFS_ERR_OK
             {
                 return Ok(());
             }
             loop {
-                let r = lfs_dir_read(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, &raw mut (*ptr).info);
+                let r = lfs_dir_read(
+                    &raw mut (*ptr).lfs,
+                    &raw mut (*ptr).dir,
+                    &raw mut (*ptr).info,
+                );
                 if r <= 0 || count >= out.len() {
                     break;
                 }
@@ -774,11 +800,11 @@ impl LfsWorkspace {
                     continue;
                 }
                 let name = info_name_slice(&(*ptr).info);
-                if name.len() == 4 {
-                    if let Some(y) = parse_u16_digits(name) {
-                        out[count] = y;
-                        count += 1;
-                    }
+                if name.len() == 4
+                    && let Some(y) = parse_u16_digits(name)
+                {
+                    out[count] = y;
+                    count += 1;
                 }
             }
             let _ = lfs_dir_close(&raw mut (*ptr).lfs, &raw mut (*ptr).dir);
@@ -802,7 +828,11 @@ impl LfsWorkspace {
                 return Ok(());
             }
             loop {
-                let r = lfs_dir_read(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, &raw mut (*ptr).info);
+                let r = lfs_dir_read(
+                    &raw mut (*ptr).lfs,
+                    &raw mut (*ptr).dir,
+                    &raw mut (*ptr).info,
+                );
                 if r <= 0 || count >= out.len() {
                     break;
                 }
@@ -810,13 +840,12 @@ impl LfsWorkspace {
                     continue;
                 }
                 let name = info_name_slice(&(*ptr).info);
-                if name.len() == 2 {
-                    if let Some(m) = parse_u16_digits(name) {
-                        if (1..=12).contains(&m) {
-                            out[count] = m as u8;
-                            count += 1;
-                        }
-                    }
+                if name.len() == 2
+                    && let Some(m) = parse_u16_digits(name)
+                    && (1..=12).contains(&m)
+                {
+                    out[count] = m as u8;
+                    count += 1;
                 }
             }
             let _ = lfs_dir_close(&raw mut (*ptr).lfs, &raw mut (*ptr).dir);

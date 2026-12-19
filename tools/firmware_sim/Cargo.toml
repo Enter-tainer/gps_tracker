@@ -1,7 +1,9 @@
 [package]
 name = "firmware-sim"
 version = "0.1.0"
-edition = "2021"
+# 2024: this crate compiles the firmware's edition-2024 sources, so it must
+# accept the same syntax (e.g. let chains).
+edition = "2024"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false }
@@ -17,6 +19,9 @@ pollster = "0.4"
 [features]
 default = ["host-test"]
 host-test = []
+# Declared because the shared firmware sources test `feature = "sim"` even
+# though the host simulator never enables it (it is the emulator build knob).
+sim = []
 board-v1 = []
 board-v2 = []
 gps-lc76g-pa = []

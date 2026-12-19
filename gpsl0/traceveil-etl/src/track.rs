@@ -534,18 +534,13 @@ pub fn compute_track_summary(points: &[GpsPoint]) -> ComputedTrackSummary {
     }
 
     let mut epsilon = 0.00015f64;
-    let mut simplified: Vec<Vec<[f64; 2]>> = segments
-        .iter()
-        .map(|s| rdp_simplify(s, epsilon))
-        .collect();
+    let mut simplified: Vec<Vec<[f64; 2]>> =
+        segments.iter().map(|s| rdp_simplify(s, epsilon)).collect();
     let mut total_verts: usize = simplified.iter().map(|s| s.len()).sum();
     let mut guard = 0u32;
     while total_verts > 260 && guard < 12 {
         epsilon *= 1.65;
-        simplified = segments
-            .iter()
-            .map(|s| rdp_simplify(s, epsilon))
-            .collect();
+        simplified = segments.iter().map(|s| rdp_simplify(s, epsilon)).collect();
         total_verts = simplified.iter().map(|s| s.len()).sum();
         guard += 1;
     }

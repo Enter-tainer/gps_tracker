@@ -44,7 +44,7 @@ mod diag {
 
 use defmt::{info, warn};
 use embassy_executor::Spawner;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{Either, select};
 use embassy_nrf::gpio::{Flex, Level, Output, OutputDrive};
 use embassy_nrf::{bind_interrupts, peripherals};
 use embassy_time::{Duration, Instant, Timer};
@@ -98,7 +98,11 @@ fn parse_pair001(line: &[u8]) -> Option<(u16, u8)> {
 }
 
 /// Read one complete `$...\n` line, or `None` on timeout / line overflow.
-async fn read_line(uart: &mut safe_uarte::GnssUart<'_>, out: &mut [u8], timeout_ms: u64) -> Option<usize> {
+async fn read_line(
+    uart: &mut safe_uarte::GnssUart<'_>,
+    out: &mut [u8],
+    timeout_ms: u64,
+) -> Option<usize> {
     let mut chunk = [0u8; 64];
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let mut n = 0usize;
@@ -167,7 +171,10 @@ async fn probe(
                     report.first = Some((res, elapsed));
                 }
                 report.last = Some((res, elapsed));
-                info!("{} ack#{}: code={} at {} ms", label, report.count, res, elapsed);
+                info!(
+                    "{} ack#{}: code={} at {} ms",
+                    label, report.count, res, elapsed
+                );
             }
         }
     }

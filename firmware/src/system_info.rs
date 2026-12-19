@@ -5,20 +5,15 @@ use embassy_sync::mutex::Mutex;
 use crate::gnss::nmea_stream::GnssDisplaySnapshot;
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum GpsState {
+    #[default]
     S0Initializing = 0,
     S1GpsSearchingFix = 1,
     S2IdleGpsOff = 2,
     S3TrackingFixed = 3,
     S4AnalyzingStillness = 4,
     S5AgnssProcessing = 5,
-}
-
-impl Default for GpsState {
-    fn default() -> Self {
-        Self::S0Initializing
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,8 +71,7 @@ impl SystemInfo {
     }
 }
 
-pub static SYSTEM_INFO: Mutex<CriticalSectionRawMutex, SystemInfo> =
-    Mutex::new(SystemInfo::new());
+pub static SYSTEM_INFO: Mutex<CriticalSectionRawMutex, SystemInfo> = Mutex::new(SystemInfo::new());
 
 /// Extra display-only GNSS diagnostics (kept separate from the 63-byte BLE `SystemInfo` wire format).
 #[derive(Clone, Copy, Debug)]
