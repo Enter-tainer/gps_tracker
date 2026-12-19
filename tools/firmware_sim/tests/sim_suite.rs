@@ -1117,6 +1117,68 @@ fn test_motion_filter_hysteresis_and_planar_wake_non_oscillation() {
     assert!(planar_woke);
 }
 
+#[test]
+fn test_sleep_wakeup_confirm_rejects_desk_tap_and_accepts_motion() {
+    const CONFIRM_WINDOW: usize = 40; // 2.0 s @ 20 Hz, matches v2_imu SLEEP_CONFIRM_MAX_SAMPLES
+
+    // Single desk tap: sharp spike decaying within ~150 ms must be rejected and end quiet.
+    let mut tap_filter = MotionFilter::new_stationary_with_baseline(0.0, 0.0, 1.0);
+    assert!(!tap_filter.is_moving());
+    let tap_samples = [
+        (0.15, -0.10, 1.35),
+        (-0.12, 0.08, 0.78),
+        (0.05, -0.04, 1.10),
+    ];
+    for i in 0..CONFIRM_WINDOW {
+        let (x, y, z) = tap_samples.get(i).copied().unwrap_or((0.0, 0.0, 1.0));
+        assert_eq!(
+            tap_filter.update(x, y, z),
+            MotionEvent::None,
+            "desk tap falsely woke at sample {i}"
+        );
+    }
+    assert!(!tap_filter.is_moving());
+    assert!(tap_filter.is_quiet());
+
+    // Sustained >0.080g motion must confirm within the 2.0 s window.
+    let mut move_filter = MotionFilter::new_stationary_with_baseline(0.0, 0.0, 1.0);
+    let mut move_woke = false;
+    for i in 0..CONFIRM_WINDOW {
+        let dz = if i % 2 == 0 { 0.10 } else { -0.10 };
+        if move_filter.update(0.0, 0.0, 1.0 + dz) == MotionEvent::StartedMoving {
+            move_woke = true;
+            break;
+        }
+    }
+    assert!(move_woke);
+    assert!(move_filter.is_moving());
+
+    // Smooth car pull-away (~0.075g constant planar step) must also confirm within the 2.0 s window.
+    let mut planar_step_filter = MotionFilter::new_stationary_with_baseline(0.0, 0.0, 1.0);
+    let mut planar_step_woke = false;
+    for _ in 0..CONFIRM_WINDOW {
+        if planar_step_filter.update(0.075, 0.0, 1.0) == MotionEvent::StartedMoving {
+            planar_step_woke = true;
+            break;
+        }
+    }
+    assert!(planar_step_woke);
+    assert!(planar_step_filter.is_moving());
+
+    // Gentle alternating planar vibration (~0.045g) must also confirm within the 2.0 s window.
+    let mut planar_filter = MotionFilter::new_stationary_with_baseline(0.0, 0.0, 1.0);
+    let mut planar_woke = false;
+    for i in 0..CONFIRM_WINDOW {
+        let dx = if i % 2 == 0 { 0.045 } else { -0.045 };
+        if planar_filter.update(dx, 0.0, 1.0) == MotionEvent::StartedMoving {
+            planar_woke = true;
+            break;
+        }
+    }
+    assert!(planar_woke);
+    assert!(planar_filter.is_moving());
+}
+
 // =========================================================================
 // 6. Chrono Dates, GPZ Stream Decoder, LittleFS (>150 files), GPSL0 Compactor
 // =========================================================================
