@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 name = "gpsl0_ffi"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
 gpsl0-core = { path = "../gpsl0-core" }
