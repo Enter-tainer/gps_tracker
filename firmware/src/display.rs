@@ -122,8 +122,8 @@ const USB_ICON: [u8; 128] = [
 
 use crate::battery::estimate_battery_level;
 use crate::display_brightness::{
-    compute_effective_brightness, AutoBrightnessContext, BrightnessMode, EffectiveBrightness,
-    SKY_VISIBLE_MIN_MAX_SNR, SKY_VISIBLE_MIN_TRACKED,
+    compute_effective_brightness, compute_solar_panel, AutoBrightnessContext, BrightnessMode,
+    EffectiveBrightness, SolarPhase, SKY_VISIBLE_MIN_MAX_SNR, SKY_VISIBLE_MIN_TRACKED,
 };
 use crate::gnss as gps;
 use crate::system_info::{
@@ -134,7 +134,7 @@ use crate::timezone::TzCache;
 const DISPLAY_UPDATE_INTERVAL_MS: u64 = 500;
 const DISPLAY_TIMEOUT_MS: u64 = 30_000;
 const SCREEN_WIDTH: i32 = 128;
-const PAGE_COUNT: usize = 5;
+const PAGE_COUNT: usize = 6;
 
 #[cfg(feature = "ble")]
 fn ble_is_connected() -> bool {
@@ -161,6 +161,7 @@ enum DisplayPage {
     Main,
     Gnss,
     Location,
+    Sun,
     FindMy,
     Diag,
 }
@@ -171,8 +172,9 @@ impl DisplayPage {
             DisplayPage::Main => 0,
             DisplayPage::Gnss => 1,
             DisplayPage::Location => 2,
-            DisplayPage::FindMy => 3,
-            DisplayPage::Diag => 4,
+            DisplayPage::Sun => 3,
+            DisplayPage::FindMy => 4,
+            DisplayPage::Diag => 5,
         }
     }
 }
@@ -777,7 +779,8 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
             let next_page = match *current_page {
                 DisplayPage::Main => Some(DisplayPage::Gnss),
                 DisplayPage::Gnss => Some(DisplayPage::Location),
-                DisplayPage::Location => Some(DisplayPage::FindMy),
+                DisplayPage::Location => Some(DisplayPage::Sun),
+                DisplayPage::Sun => Some(DisplayPage::FindMy),
                 DisplayPage::FindMy => Some(DisplayPage::Diag),
                 DisplayPage::Diag => None,
             };
@@ -986,6 +989,9 @@ async fn render_current_page<DI: WriteOnlyDataCommand>(
         DisplayPage::Location => {
             render_location_page(display, text_style, text_settings, info, &telem)
         }
+        DisplayPage::Sun => {
+            render_sun_page(display, text_style, text_settings, info, &telem, tz_cache)
+        }
         DisplayPage::FindMy => {
             let findmy_time = resolve_findmy_display_time(info, findmy_time_anchor);
             render_findmy_page(
@@ -1149,7 +1155,7 @@ fn draw_page_dots<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, page: Dis
     let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
     let active = page.index();
     for i in 0..PAGE_COUNT {
-        let x = 102 + (i as i32) * 5;
+        let x = 97 + (i as i32) * 5;
         if i == active {
             let _ = Rectangle::new(Point::new(x, 58), Size::new(3, 3))
                 .into_styled(on_fill)
@@ -1646,6 +1652,196 @@ fn render_location_page<DI: WriteOnlyDataCommand>(
     }
 
     draw_page_dots(display, DisplayPage::Location);
+    flush_display(display);
+}
+
+fn fmt_opt_hm(min: Option<u16>, out: &mut String<8>) {
+    out.clear();
+    if let Some(m) = min {
+        let _ = write!(out, "{:02}:{:02}", (m / 60) % 24, m % 60);
+    } else {
+        let _ = out.push_str("--:--");
+    }
+}
+
+fn draw_degree_mark<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, x: i32, y: i32) {
+    draw_px(display, x + 1, y);
+    draw_px(display, x, y + 1);
+    draw_px(display, x + 2, y + 1);
+    draw_px(display, x + 1, y + 2);
+}
+
+fn draw_photo_row<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    y: i32,
+    tag: &str,
+    range: Option<(u16, u16)>,
+    highlighted: bool,
+) {
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+    if highlighted {
+        let _ = Rectangle::new(Point::new(1, y), Size::new(20, 9))
+            .into_styled(on_fill)
+            .draw(display);
+        let _ = Text::with_text_style(tag, Point::new(2, y), inv_text, text_settings)
+            .draw(display);
+    } else {
+        let _ = Text::with_text_style(tag, Point::new(2, y), *text_style, text_settings)
+            .draw(display);
+    }
+
+    let mut s_buf = String::<8>::new();
+    let mut e_buf = String::<8>::new();
+    fmt_opt_hm(range.map(|r| r.0), &mut s_buf);
+    fmt_opt_hm(range.map(|r| r.1), &mut e_buf);
+
+    let mut span = String::<16>::new();
+    let _ = write!(span, "{}-{}", s_buf, e_buf);
+    let _ = Text::with_text_style(&span, Point::new(24, y), *text_style, text_settings)
+        .draw(display);
+}
+
+fn render_sun_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+    tz_cache: &mut TzCache,
+) {
+    let _ = display.clear(BinaryColor::Off);
+    draw_top_bar(display, text_style, text_settings, info, telem);
+
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+
+    // Reuse live GNSS time/coords or cached monotonic anchor so Sun page works during GPS sleep.
+    let now_ms = Instant::now().as_millis();
+    let utc = if info.date_time_valid {
+        Some((info.year, info.month, info.day, info.hour, info.minute))
+    } else if let Some((anchor_ts, anchor_ms)) = telem.last_utc_anchor {
+        let est_ts = anchor_ts.saturating_add(now_ms.saturating_sub(anchor_ms) / 1000);
+        chrono::DateTime::from_timestamp(est_ts as i64, 0).map(|dt| {
+            (
+                dt.year() as u16,
+                dt.month() as u8,
+                dt.day() as u8,
+                dt.hour() as u8,
+                dt.minute() as u8,
+            )
+        })
+    } else {
+        None
+    };
+
+    let coords = if info.location_valid {
+        Some((info.latitude, info.longitude))
+    } else {
+        telem.last_coords
+    };
+
+    let panel = if let (Some((uy, um, ud, uh, umin)), Some((lat, lon))) = (utc, coords) {
+        let tz = tz_cache.get_offset(lat as f32, lon as f32, uy, um, ud, uh, umin, 0);
+        compute_solar_panel(uy, um, ud, uh, umin, tz.total_minutes, lat, lon)
+    } else {
+        None
+    };
+
+    let Some(sp) = panel else {
+        let _ = Text::with_text_style("SUN", Point::new(2, 15), *text_style, text_settings)
+            .draw(display);
+        let _ = Text::with_text_style(
+            "Waiting GPS time",
+            Point::new(2, 30),
+            *text_style,
+            text_settings,
+        )
+        .draw(display);
+        let _ = Text::with_text_style(
+            "& location...",
+            Point::new(2, 41),
+            *text_style,
+            text_settings,
+        )
+        .draw(display);
+        draw_page_dots(display, DisplayPage::Sun);
+        flush_display(display);
+        return;
+    };
+
+    // Row 1 (y=14): Window tag + Live solar elevation + Phase pill
+    let mut hdr = String::<16>::new();
+    let _ = write!(hdr, "SUN {}", sp.window.tag());
+    let _ = Text::with_text_style(&hdr, Point::new(2, 14), *text_style, text_settings)
+        .draw(display);
+
+    let mut elev_str = String::<10>::new();
+    let _ = write!(elev_str, "{:+.1}", sp.elevation_deg);
+    let elev_x = 48;
+    let _ = Text::with_text_style(&elev_str, Point::new(elev_x, 14), *text_style, text_settings)
+        .draw(display);
+    let deg_x = elev_x + text_width(text_style, &elev_str) + 1;
+    draw_degree_mark(display, deg_x, 15);
+
+    let badge = sp.phase.badge();
+    let bw = (badge.len() as i32) * 6 + 4;
+    let bx = SCREEN_WIDTH - bw - 1;
+    let highlight_phase = matches!(sp.phase, SolarPhase::GoldenHour | SolarPhase::BlueHour);
+    if highlight_phase {
+        let _ = Rectangle::new(Point::new(bx, 13), Size::new(bw as u32, 10))
+            .into_styled(on_fill)
+            .draw(display);
+        let _ = Text::with_text_style(badge, Point::new(bx + 2, 14), inv_text, text_settings)
+            .draw(display);
+    } else {
+        let _ = Rectangle::new(Point::new(bx, 13), Size::new(bw as u32, 10))
+            .into_styled(on_stroke)
+            .draw(display);
+        let _ = Text::with_text_style(badge, Point::new(bx + 2, 14), *text_style, text_settings)
+            .draw(display);
+    }
+
+    // Row 2 (y=23): Twilight group line 1 — Sunrise/Sunset (-0.83 deg) + Civil (-6 deg)
+    let mut t1 = String::<8>::new();
+    let mut t2 = String::<8>::new();
+    fmt_opt_hm(sp.sun_event_min, &mut t1);
+    fmt_opt_hm(sp.civil_min, &mut t2);
+    let mut row2 = String::<24>::new();
+    let sun_lbl = if sp.window.is_morning() { "RISE" } else { "SET " };
+    let _ = write!(row2, "{} {}  CIV {}", sun_lbl, t1, t2);
+    let _ = Text::with_text_style(&row2, Point::new(1, 23), *text_style, text_settings)
+        .draw(display);
+
+    // Row 3 (y=32): Twilight group line 2 — Nautical (-12 deg) + Astronomical (-18 deg)
+    fmt_opt_hm(sp.nautical_min, &mut t1);
+    fmt_opt_hm(sp.astro_min, &mut t2);
+    let mut row3 = String::<24>::new();
+    let _ = write!(row3, "NAU  {}  AST {}", t1, t2);
+    let _ = Text::with_text_style(&row3, Point::new(1, 32), *text_style, text_settings)
+        .draw(display);
+
+    // Divider separating Twilight (top) from Photography Hours (bottom)
+    let _ = Line::new(Point::new(0, 41), Point::new(SCREEN_WIDTH - 1, 41))
+        .into_styled(on_stroke)
+        .draw(display);
+
+    // Rows 4-5 (y=43, y=52): Photography Blue Hour (-6..-4) & Golden Hour (-4..+6)
+    // Ordered chronologically for the active half-day (AM: Blue -> Gold; PM: Gold -> Blue).
+    let in_blue = sp.phase == SolarPhase::BlueHour;
+    let in_gold = sp.phase == SolarPhase::GoldenHour;
+    if sp.window.is_morning() {
+        draw_photo_row(display, text_style, text_settings, 43, "BLU", sp.blue_hour, in_blue);
+        draw_photo_row(display, text_style, text_settings, 52, "GLD", sp.golden_hour, in_gold);
+    } else {
+        draw_photo_row(display, text_style, text_settings, 43, "GLD", sp.golden_hour, in_gold);
+        draw_photo_row(display, text_style, text_settings, 52, "BLU", sp.blue_hour, in_blue);
+    }
+
+    draw_page_dots(display, DisplayPage::Sun);
     flush_display(display);
 }
 

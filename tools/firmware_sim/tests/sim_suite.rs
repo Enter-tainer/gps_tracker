@@ -3438,3 +3438,108 @@ fn test_display_brightness_solar_elevation_and_auto_policy() {
         );
     }
 }
+
+#[test]
+fn test_solar_panel_twilight_blue_and_golden_hour() {
+    use firmware_sim::display_brightness::{
+        compute_solar_panel, next_calendar_day, prev_calendar_day, SolarPhase, SolarWindowKind,
+    };
+
+    // Calendar rollover sanity
+    assert_eq!(next_calendar_day(2024, 2, 28), (2024, 2, 29));
+    assert_eq!(next_calendar_day(2026, 2, 28), (2026, 3, 1));
+    assert_eq!(next_calendar_day(2026, 12, 31), (2027, 1, 1));
+    assert_eq!(prev_calendar_day(2026, 1, 1), (2025, 12, 31));
+    assert_eq!(prev_calendar_day(2024, 3, 1), (2024, 2, 29));
+
+    let hm = |h: u16, m: u16| h * 60 + m;
+    let assert_near = |got: Option<u16>, expected_h: u16, expected_m: u16, tol_min: i32, label: &str| {
+        let v = got.unwrap_or_else(|| panic!("{label}: expected Some, got None"));
+        let diff = (v as i32 - hm(expected_h, expected_m) as i32).abs();
+        assert!(
+            diff <= tol_min,
+            "{label}: got {:02}:{:02}, expected {:02}:{:02} (±{}m)",
+            v / 60,
+            v % 60,
+            expected_h,
+            expected_m,
+            tol_min
+        );
+    };
+
+    // 1. Beijing (39.90°N, 116.40°E, UTC+8) — Summer solstice 2026-06-21 at 09:00 local (01:00 UTC)
+    // Exact solar noon ~12:16 CST; sunrise ~04:45, civil ~04:11, nautical ~03:32, astro ~02:43
+    let bj_am = compute_solar_panel(2026, 6, 21, 1, 0, 480, 39.90, 116.40).unwrap();
+    assert_eq!(bj_am.window, SolarWindowKind::TodayMorning);
+    assert_eq!(bj_am.phase, SolarPhase::Day);
+    assert_near(bj_am.sun_event_min, 4, 45, 4, "BJ summer sunrise");
+    assert_near(bj_am.civil_min, 4, 11, 4, "BJ summer civil dawn");
+    assert_near(bj_am.nautical_min, 3, 32, 4, "BJ summer nautical dawn");
+    assert_near(bj_am.astro_min, 2, 43, 4, "BJ summer astro dawn");
+    let (b_start, b_end) = bj_am.blue_hour.expect("BJ summer morning blue hour");
+    let (g_start, g_end) = bj_am.golden_hour.expect("BJ summer morning golden hour");
+    assert_eq!(b_start, bj_am.civil_min.unwrap());
+    assert_eq!(b_end, g_start);
+    assert!(b_start < b_end && g_start < g_end);
+    assert_near(Some(g_end), 5, 24, 4, "BJ summer golden end");
+
+    // Round-trip self-consistency: evaluating solar_elevation_deg at each returned morning crossing
+    // must match the target elevation within ±0.4° (one rounded minute of sun motion).
+    for (local_min, expected_elev) in [
+        (bj_am.sun_event_min.unwrap(), -0.833f32),
+        (bj_am.civil_min.unwrap(), -6.0f32),
+        (bj_am.nautical_min.unwrap(), -12.0f32),
+        (bj_am.astro_min.unwrap(), -18.0f32),
+        (b_end, -4.0f32),
+        (g_end, 6.0f32),
+    ] {
+        let utc_min = (local_min as i32) - 480;
+        let (uy, um, ud, um_day) = if utc_min < 0 {
+            let (y, m, d) = prev_calendar_day(2026, 6, 21);
+            (y, m, d, (utc_min + 1440) as u16)
+        } else {
+            (2026, 6, 21, utc_min as u16)
+        };
+        let got_elev = firmware_sim::display_brightness::solar_elevation_deg(
+            uy,
+            um,
+            ud,
+            (um_day / 60) as u8,
+            (um_day % 60) as u8,
+            39.90,
+            116.40,
+        );
+        assert!(
+            (got_elev - expected_elev).abs() <= 0.4,
+            "crossing at {:02}:{:02} gave elev {got_elev:.2}°, expected {expected_elev:.2}°",
+            local_min / 60,
+            local_min % 60
+        );
+    }
+
+    // 2. Beijing — Winter solstice 2026-12-21 at 15:00 local (07:00 UTC) -> TodayEvening
+    // Sunset ~16:53, golden ~16:14..17:13, blue ~17:13..17:24, civil dusk ~17:24, astro dusk ~18:31
+    let bj_pm = compute_solar_panel(2026, 12, 21, 7, 0, 480, 39.90, 116.40).unwrap();
+    assert_eq!(bj_pm.window, SolarWindowKind::TodayEvening);
+    assert_near(bj_pm.sun_event_min, 16, 53, 5, "BJ winter sunset");
+    assert_near(bj_pm.civil_min, 17, 24, 5, "BJ winter civil dusk");
+    assert_near(bj_pm.astro_min, 18, 31, 6, "BJ winter astro dusk");
+    let (eg_start, eg_end) = bj_pm.golden_hour.expect("BJ winter evening golden hour");
+    let (eb_start, eb_end) = bj_pm.blue_hour.expect("BJ winter evening blue hour");
+    assert_eq!(eg_end, eb_start);
+    assert_eq!(eb_end, bj_pm.civil_min.unwrap());
+    assert!(eg_start < eg_end && eb_start < eb_end);
+
+    // 3. Beijing — Winter solstice at 21:00 local (13:00 UTC), well past astro dusk (18:31)
+    // Should automatically roll forward to TomorrowMorning (AM+)!
+    let bj_late = compute_solar_panel(2026, 12, 21, 13, 0, 480, 39.90, 116.40).unwrap();
+    assert_eq!(bj_late.window, SolarWindowKind::TomorrowMorning);
+    assert_eq!(bj_late.phase, SolarPhase::Night);
+    assert_near(bj_late.sun_event_min, 7, 33, 5, "BJ winter tomorrow sunrise");
+
+    // 4. High-latitude polar summer (Tromsø 69.65°N, 18.96°E, UTC+2) on 2026-06-21: midnight sun -> no crossings
+    let polar = compute_solar_panel(2026, 6, 21, 10, 0, 120, 69.65, 18.96).unwrap();
+    assert!(polar.sun_event_min.is_none());
+    assert!(polar.civil_min.is_none());
+    assert!(polar.blue_hour.is_none());
+}
