@@ -718,7 +718,7 @@ class BleManager(context: Context) {
                 appContext,
                 bluetoothStateReceiver,
                 IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-                ContextCompat.RECEIVER_NOT_EXPORTED,
+                ContextCompat.RECEIVER_EXPORTED,
             )
             bluetoothReceiverRegistered = true
         } catch (_: Exception) {

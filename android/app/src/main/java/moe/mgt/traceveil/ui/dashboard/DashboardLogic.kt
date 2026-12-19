@@ -19,10 +19,15 @@ import moe.mgt.traceveil.core.ble.DisplayBrightnessMode
 import moe.mgt.traceveil.core.ble.GpsStateKind
 import moe.mgt.traceveil.core.ble.SysInfo
 import moe.mgt.traceveil.core.ble.TrackProfile
+import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.epo.CachedEpoBundle
 import moe.mgt.traceveil.core.epo.EpoCacheManager
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.components.Formatters
+import moe.mgt.traceveil.ui.files.MiniMapViewport
+import moe.mgt.traceveil.ui.files.miniMapDisplayCoords
+import moe.mgt.traceveil.ui.files.miniMapRegionForDisplay
+import moe.mgt.traceveil.ui.files.miniMapViewport
 
 /**
  * Pure view-model rules for the Device tab (DashboardView.swift + DeviceHubView.swift).
@@ -285,100 +290,212 @@ internal fun epoCacheTimestampLine(bundle: CachedEpoBundle): String {
 internal fun epeLabel(meters: Double): String = String.format(Locale.US, "EPE ±%.1f m", meters)
 
 // ---------------------------------------------------------------------------
-// LiveMiniMapPreview geometry
+// LiveMiniMapPreview geometry (real data only: live fix + sampled real trail)
 // ---------------------------------------------------------------------------
 
-internal data class MapPoint(val x: Float, val y: Float)
+/** Maximum real trail points passed to the dashboard live minimap fit/draw. */
+internal const val MAX_LIVE_MAP_TRAIL_POINTS: Int = 160
 
-internal data class TrailPreview(
-    val segments: List<List<MapPoint>>,
-    val marker: MapPoint,
-    val epeRadiusPx: Float,
-    val epeLabel: String?,
-    val synthetic: Boolean,
+/** Returns [coord] when it is a finite WGS-84 coordinate, otherwise null. */
+internal fun sanitizeLiveMapCoord(coord: PreviewCoord): PreviewCoord? =
+    if (
+        coord.lat.isFinite() && coord.lon.isFinite() &&
+        abs(coord.lat) <= 90.0 && abs(coord.lon) <= 180.0
+    ) {
+        coord
+    } else {
+        null
+    }
+
+private fun pickEvenly(points: List<PreviewCoord>, count: Int): List<PreviewCoord> {
+    if (count >= points.size) return points
+    if (count <= 1) return listOf(points.first())
+    val last = points.size - 1
+    val denominator = count - 1
+    return List(count) { index ->
+        val source = ((index.toLong() * last + denominator / 2) / denominator).toInt().coerceIn(0, last)
+        points[source]
+    }
+}
+
+/**
+ * Samples REAL trail segments to at most [maxPoints] points, preserving segment boundaries,
+ * order, and both endpoints of every multi-point segment that fits the budget. No points are
+ * ever synthesized or interpolated: every returned point is one of the supplied real points.
+ */
+internal fun sampleTrailSegments(
+    segments: List<List<PreviewCoord>>,
+    maxPoints: Int = MAX_LIVE_MAP_TRAIL_POINTS,
+): List<List<PreviewCoord>> {
+    val cleaned = segments.mapNotNull { segment ->
+        segment.mapNotNull(::sanitizeLiveMapCoord).takeIf { it.isNotEmpty() }
+    }
+    if (cleaned.isEmpty() || maxPoints <= 0) return emptyList()
+    val total = cleaned.sumOf { it.size }
+    if (total <= maxPoints) return cleaned
+
+    // Multi-point segments keep both endpoints; single-point segments keep their one point.
+    val minimums = cleaned.map { minOf(it.size, 2) }
+    val minimumTotal = minimums.sum()
+    if (minimumTotal >= maxPoints) {
+        val kept = ArrayList<List<PreviewCoord>>(cleaned.size)
+        var budget = maxPoints
+        for ((index, segment) in cleaned.withIndex()) {
+            val needed = minimums[index]
+            if (needed <= budget) {
+                kept += pickEvenly(segment, needed)
+                budget -= needed
+            }
+        }
+        return kept
+    }
+
+    val spare = IntArray(cleaned.size) { cleaned[it].size - minimums[it] }
+    val totalSpare = spare.sum()
+    val extraBudget = maxPoints - minimumTotal
+    val targets = IntArray(cleaned.size) { index ->
+        minimums[index] + ((extraBudget.toLong() * spare[index]) / totalSpare).toInt()
+    }
+    var assigned = targets.sum()
+    var cursor = 0
+    while (assigned < maxPoints) {
+        val index = cursor % cleaned.size
+        if (targets[index] - minimums[index] < spare[index]) {
+            targets[index]++
+            assigned++
+        }
+        cursor++
+        if (cursor > cleaned.size * (maxPoints + 1)) break
+    }
+    return cleaned.mapIndexed { index, segment -> pickEvenly(segment, targets[index]) }
+}
+
+/**
+ * Real-only minimap model for the dashboard live card.
+ *
+ * [fitCoords] are the real live fix plus the sampled real trail points used to fit the tiles
+ * (never synthetic anchors). It always contains at least two entries when non-null because the
+ * tile loader requires >= 2; a single real fix is repeated rather than inventing a second point.
+ * [trail] only contains real trail segments with at least two points (nothing when no real trail
+ * has been recorded yet). [marker] is the valid live fix, or null when the fix is absent/invalid.
+ */
+internal data class LiveMapPath(
+    val fitCoords: List<PreviewCoord>,
+    val trail: List<List<PreviewCoord>>,
+    val marker: PreviewCoord?,
+)
+
+internal fun buildLiveMapPath(
+    currentFix: PreviewCoord?,
+    trailSegments: List<List<PreviewCoord>>,
+    maxTrailPoints: Int = MAX_LIVE_MAP_TRAIL_POINTS,
+): LiveMapPath? {
+    val fix = currentFix?.let(::sanitizeLiveMapCoord)
+    val sampled = sampleTrailSegments(trailSegments, maxTrailPoints.coerceAtLeast(2))
+    val trail = sampled.filter { it.size >= 2 }
+    val fit = buildList {
+        if (fix != null) add(fix)
+        sampled.forEach { addAll(it) }
+    }
+    if (fit.isEmpty()) return null
+    val fitCoords = if (fit.size == 1) listOf(fit[0], fit[0]) else fit
+    return LiveMapPath(fitCoords = fitCoords, trail = trail, marker = fix)
+}
+
+/** A projected thumbnail pixel (origin at the top-left of the map card). */
+internal data class LiveMapPxPoint(val x: Float, val y: Float)
+
+/** Display-adjusted, projected real geometry for drawing over the loaded OSM thumbnail. */
+internal data class LiveMapGeometry(
+    val trail: List<List<LiveMapPxPoint>>,
+    val marker: LiveMapPxPoint?,
+    val epeRadiusPx: Float?,
+    val viewport: MiniMapViewport?,
+    val displayMarker: PreviewCoord?,
+    val displayFit: List<PreviewCoord>,
 )
 
 /**
- * Projects live trail segments into a centred mini-map preview. Real points are mapped through a
- * local tangent plane around the current fix; with no trail yet a deterministic stylised path is
- * returned so the preview still looks alive.
+ * Converts an EPE radius in real metres to thumbnail pixels through the SAME Web-Mercator
+ * viewport that projects the tiles: project a point [epeMeters] north of the fix and measure
+ * its distance from the projected fix. Clamped to a small visually readable minimum and a
+ * fraction of the shorter card side so a huge reported accuracy never covers the whole map.
  */
-internal fun buildTrailPreview(
-    currentLat: Double,
-    currentLon: Double,
-    segments: List<List<PreviewCoord>>,
-    widthPx: Float,
-    heightPx: Float,
+internal fun liveMapEpeRadiusPx(
+    viewport: MiniMapViewport,
+    displayLat: Double,
+    displayLon: Double,
     epeMeters: Double?,
-): TrailPreview {
-    val w = max(widthPx, 1f)
-    val h = max(heightPx, 1f)
-    val shortSide = min(w, h)
-    val validEpe = epeMeters?.takeIf { it.isFinite() && it > 0.0 }
+    minPx: Float = 8f,
+    maxFraction: Float = 0.35f,
+): Float? {
+    if (epeMeters == null || !epeMeters.isFinite() || epeMeters <= 0.0) return null
+    if (!displayLat.isFinite() || !displayLon.isFinite()) return null
+    val center = viewport.project(displayLat, displayLon)
+    val north = viewport.project(displayLat + epeMeters / 111_320.0, displayLon)
+    val radius = hypot((north.x - center.x).toDouble(), (north.y - center.y).toDouble()).toFloat()
+    if (!radius.isFinite()) return null
+    val shortSide = min(viewport.width, viewport.height).toFloat()
+    if (shortSide <= 0f) return null
+    val upper = (shortSide * maxFraction.coerceIn(0.05f, 0.5f)).coerceAtLeast(1f)
+    val lower = minPx.coerceAtLeast(0f).coerceAtMost(upper)
+    return radius.coerceIn(lower, upper)
+}
 
-    val trail = segments
-        .map { seg ->
-            seg.mapNotNull { pt ->
-                if (!pt.lat.isFinite() || !pt.lon.isFinite() || abs(pt.lat) > 90.0 || abs(pt.lon) > 180.0) null else pt
-            }
-        }
-        .filter { it.size >= 2 }
-
-    if (trail.sumOf { it.size } >= 2) {
-        val cosLat = max(0.01, cos(Math.toRadians(currentLat)))
-        fun east(lon: Double): Double = (lon - currentLon) * 111_320.0 * cosLat
-        fun north(lat: Double): Double = (lat - currentLat) * 111_320.0
-
-        var maxRadius = 0.0
-        trail.forEach { seg ->
-            seg.forEach { p ->
-                maxRadius = max(maxRadius, hypot(east(p.lon), north(p.lat)))
-            }
-        }
-        val usable = shortSide * 0.40
-        val pxPerMeter = usable / max(maxRadius, 25.0)
-        val marker = MapPoint(w / 2f, h / 2f)
-        val mapped = trail.map { seg ->
-            seg.map { p ->
-                MapPoint(
-                    marker.x + (east(p.lon) * pxPerMeter).toFloat(),
-                    marker.y - (north(p.lat) * pxPerMeter).toFloat(),
-                )
-            }
-        }
-        val ring = ((validEpe ?: 4.0) * pxPerMeter).toFloat()
-            .coerceIn(shortSide * 0.055f, shortSide * 0.28f)
-        return TrailPreview(
-            segments = mapped,
-            marker = marker,
-            epeRadiusPx = ring,
-            epeLabel = validEpe?.let(::epeLabel),
-            synthetic = false,
-        )
+/**
+ * Projects the real fix/trail of [path] with [gcjMode] on the same viewport that
+ * [moe.mgt.traceveil.ui.files.MiniMapTileLoader.loadThumbnail] uses for the given size.
+ */
+internal fun buildLiveMapGeometry(
+    path: LiveMapPath,
+    gcjMode: GcjCorrectionMode,
+    epeMeters: Double?,
+    widthPx: Int,
+    heightPx: Int,
+    minEpePx: Float = 8f,
+    maxEpeFraction: Float = 0.35f,
+): LiveMapGeometry {
+    val displayFit = miniMapDisplayCoords(path.fitCoords, gcjMode)
+    val region = miniMapRegionForDisplay(displayFit)
+    val viewport = if (widthPx > 0 && heightPx > 0 && region != null) {
+        miniMapViewport(region, widthPx, heightPx)
+    } else {
+        null
     }
-
-    // Deterministic abstract trail that winds in from the lower-left toward the fix marker.
-    val markerX = max(w * 0.56f, shortSide * 0.99f + 2f).coerceAtMost(w - 4f)
-    val marker = MapPoint(markerX, h * 0.50f)
-    val u = shortSide
-    val offsets = listOf(
-        -0.98f to 0.44f,
-        -0.82f to 0.36f,
-        -0.66f to 0.30f,
-        -0.54f to 0.14f,
-        -0.40f to 0.06f,
-        -0.32f to -0.10f,
-        -0.18f to -0.18f,
-        -0.08f to -0.08f,
-    )
-    val points = offsets.map { (dx, dy) -> MapPoint(marker.x + dx * u, marker.y + dy * u) } + marker
-    val ring = ((validEpe ?: 4.0) * (u / 150.0)).toFloat()
-        .coerceIn(shortSide * 0.06f, shortSide * 0.26f)
-    return TrailPreview(
-        segments = listOf(points),
-        marker = marker,
-        epeRadiusPx = ring,
-        epeLabel = validEpe?.let(::epeLabel),
-        synthetic = true,
+    val displayMarker = path.marker?.let { miniMapDisplayCoords(listOf(it), gcjMode).first() }
+    val trail = if (viewport == null) {
+        emptyList()
+    } else {
+        path.trail.map { segment ->
+            miniMapDisplayCoords(segment, gcjMode).map { coord ->
+                val projected = viewport.project(coord.lat, coord.lon)
+                LiveMapPxPoint(projected.x, projected.y)
+            }
+        }
+    }
+    val markerPx = if (viewport != null && displayMarker != null) {
+        viewport.project(displayMarker.lat, displayMarker.lon).let { LiveMapPxPoint(it.x, it.y) }
+    } else {
+        null
+    }
+    val epeRadiusPx = if (viewport != null && displayMarker != null) {
+        liveMapEpeRadiusPx(
+            viewport = viewport,
+            displayLat = displayMarker.lat,
+            displayLon = displayMarker.lon,
+            epeMeters = epeMeters,
+            minPx = minEpePx,
+            maxFraction = maxEpeFraction,
+        )
+    } else {
+        null
+    }
+    return LiveMapGeometry(
+        trail = trail,
+        marker = markerPx,
+        epeRadiusPx = epeRadiusPx,
+        viewport = viewport,
+        displayMarker = displayMarker,
+        displayFit = displayFit,
     )
 }

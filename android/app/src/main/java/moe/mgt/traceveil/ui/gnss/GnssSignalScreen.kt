@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,10 +33,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -87,11 +89,16 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -656,132 +663,117 @@ private fun SummaryStrip(
                 )
             }
         } else {
-            // Shared MetricTile has a 32dp icon well; at 360dp three across would
-            // truncate titles, so keep two full tiles per row and pair 2D error
-            // with a compact C/N0 colour key.
-            Column(
+            // iOS shows exactly these three metrics across; at 360dp use a denser
+            // tile variant so all three fit without adding an extra colour-key card.
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    MetricTile(
-                        icon = Icons.Rounded.AutoAwesome,
-                        iconColor = top4Tint,
-                        title = "Top4 均值",
-                        value = top4Value,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                        detail = top4Detail,
-                    )
-                    MetricTile(
-                        icon = Icons.Rounded.SatelliteAlt,
-                        iconColor = extra.sky,
-                        title = "追踪/可见",
-                        value = trackedValue,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                        detail = trackedDetail,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    MetricTile(
-                        icon = Icons.Rounded.GpsFixed,
-                        iconColor = epeTint,
-                        title = "2D 误差",
-                        value = epeValue,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                        detail = epeDetail,
-                    )
-                    Cn0ScaleTile(modifier = Modifier.weight(1f).fillMaxHeight())
-                }
+                GnssCompactMetricTile(
+                    icon = Icons.Rounded.AutoAwesome,
+                    iconColor = top4Tint,
+                    title = "Top4 均值",
+                    value = top4Value,
+                    detail = top4Detail,
+                    modifier = Modifier.weight(1f),
+                )
+                GnssCompactMetricTile(
+                    icon = Icons.Rounded.SatelliteAlt,
+                    iconColor = extra.sky,
+                    title = "追踪/可见",
+                    value = trackedValue,
+                    detail = trackedDetail,
+                    modifier = Modifier.weight(1f),
+                )
+                GnssCompactMetricTile(
+                    icon = Icons.Rounded.GpsFixed,
+                    iconColor = epeTint,
+                    title = "2D 误差",
+                    value = epeValue,
+                    detail = epeDetail,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun Cn0ScaleTile(modifier: Modifier = Modifier) {
-    val extra = LocalTraceExtra.current
+private fun GnssCompactMetricTile(
+    icon: ImageVector,
+    iconColor: Color,
+    title: String,
+    value: String,
+    detail: String?,
+    modifier: Modifier = Modifier,
+) {
     val cs = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(18.dp)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(22.dp),
+        shape = shape,
         color = cs.surfaceContainerLow,
         border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.42f)),
     ) {
-        Column(Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.padding(horizontal = 9.dp, vertical = 9.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(extra.sky.copy(alpha = 0.14f)),
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(iconColor.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SignalCellularAlt,
+                        imageVector = icon,
                         contentDescription = null,
-                        tint = extra.sky,
-                        modifier = Modifier.size(18.dp),
+                        tint = iconColor,
+                        modifier = Modifier.size(13.dp),
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "C/N0 色阶",
-                    style = MaterialTheme.typography.labelMedium,
+                    text = title,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                ScaleKey("≥40", extra.emerald, Modifier.weight(1f))
-                ScaleKey("30-39", extra.amber, Modifier.weight(1f))
-                ScaleKey("<30", extra.rose, Modifier.weight(1f))
-            }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "实时信号强度 dB-Hz",
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    lineHeight = 20.sp,
                 ),
-                color = cs.onSurfaceVariant,
+                color = cs.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (detail != null) {
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp,
+                        lineHeight = 13.sp,
+                    ),
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-    }
-}
-
-@Composable
-private fun ScaleKey(text: String, color: Color, modifier: Modifier = Modifier) {
-    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(color),
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-            ),
-            color = color,
-            maxLines = 1,
-        )
     }
 }
 
@@ -908,7 +900,8 @@ private fun SkyPlotCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+                .horizontalScroll(rememberScrollState())
+                .selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -961,7 +954,12 @@ private fun SectorToggleChip(
     )
     Surface(
         onClick = { onCheckedChange(!checked) },
-        modifier = Modifier.height(34.dp),
+        modifier = Modifier
+            .height(34.dp)
+            .semantics {
+                role = Role.Switch
+                stateDescription = if (checked) "已开启" else "已关闭"
+            },
         shape = CircleShape,
         color = background,
         contentColor = foreground,
@@ -1068,7 +1066,12 @@ private fun ConstellationChip(
     )
     Surface(
         onClick = onClick,
-        modifier = Modifier.height(34.dp),
+        modifier = Modifier
+            .height(34.dp)
+            .semantics {
+                this.selected = selected
+                role = Role.RadioButton
+            },
         shape = CircleShape,
         color = background,
         contentColor = cs.onSurface,
@@ -1554,7 +1557,7 @@ private fun SatelliteRow(sat: SatRecord) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp)
+            .heightIn(min = 28.dp)
             .clearAndSetSemantics {
                 contentDescription = buildString {
                     append(satellitePrnLabel(sat))
@@ -1568,7 +1571,10 @@ private fun SatelliteRow(sat: SatRecord) {
         color = rowColor,
     ) {
         Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 28.dp)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ConstellationGlyph(constellation = sat.constellation, size = 12.dp)
@@ -1583,7 +1589,7 @@ private fun SatelliteRow(sat: SatRecord) {
                 ),
                 color = cs.onSurface,
                 maxLines = 1,
-                modifier = Modifier.width(48.dp),
+                modifier = Modifier.widthIn(min = 48.dp),
             )
             val signalLabel = sat.signalLabel
             if (signalLabel != null) {
@@ -1593,8 +1599,8 @@ private fun SatelliteRow(sat: SatRecord) {
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 8.5.sp,
-                        lineHeight = 10.sp,
+                        fontSize = 9.sp,
+                        lineHeight = 11.sp,
                     ),
                     color = neutral,
                     maxLines = 1,
@@ -1634,7 +1640,7 @@ private fun SatelliteRow(sat: SatRecord) {
                 color = strengthTint,
                 maxLines = 1,
                 textAlign = TextAlign.End,
-                modifier = Modifier.width(24.dp),
+                modifier = Modifier.widthIn(min = 24.dp),
             )
             Spacer(Modifier.width(4.dp))
             Text(
@@ -1647,13 +1653,13 @@ private fun SatelliteRow(sat: SatRecord) {
                 color = neutral,
                 maxLines = 1,
                 textAlign = TextAlign.End,
-                modifier = Modifier.width(28.dp),
+                modifier = Modifier.widthIn(min = 28.dp),
             )
             Spacer(Modifier.width(3.dp))
             Icon(
                 imageVector = if (sat.inUse) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                 contentDescription = null,
-                tint = if (sat.inUse) extra.emerald else neutral.copy(alpha = 0.45f),
+                tint = if (sat.inUse) extra.emerald else neutral.copy(alpha = 0.78f),
                 modifier = Modifier.size(14.dp),
             )
         }
@@ -1734,6 +1740,7 @@ private fun RawNmeaCard(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val lines = remember(sky.rawNmeaLines) { sky.rawNmeaLines.takeLast(120) }
     val scrollState = rememberScrollState()
+    val horizontalScrollState = rememberScrollState()
 
     LaunchedEffect(expanded, lines.size) {
         if (expanded && lines.isNotEmpty()) {
@@ -1890,27 +1897,31 @@ private fun RawNmeaCard(
                                     .height(1.dp)
                                     .background(TerminalRule),
                             )
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 196.dp)
-                                    .verticalScroll(scrollState)
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                lines.forEachIndexed { index, line ->
-                                    Text(
-                                        text = line,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 10.5.sp,
-                                            lineHeight = 16.sp,
-                                        ),
-                                        color = if (index == lines.lastIndex) TerminalFresh else TerminalLine,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                            // Raw sentences are kept on one line and can be read in full by
+                            // scrolling horizontally (and selecting/copying via long-press).
+                            SelectionContainer {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 196.dp)
+                                        .verticalScroll(scrollState)
+                                        .horizontalScroll(horizontalScrollState)
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    lines.forEachIndexed { index, line ->
+                                        Text(
+                                            text = line,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                lineHeight = 16.sp,
+                                            ),
+                                            color = if (index == lines.lastIndex) TerminalFresh else TerminalLine,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -8,6 +8,7 @@ import moe.mgt.traceveil.core.ble.ConnectionPhase
 import moe.mgt.traceveil.core.ble.GpsStateKind
 import moe.mgt.traceveil.core.ble.SysInfo
 import moe.mgt.traceveil.core.ble.TrackProfile
+import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.epo.CachedEpoBundle
 import moe.mgt.traceveil.core.epo.EpoCacheManager
 import moe.mgt.traceveil.core.epo.EpoManifest
@@ -340,80 +341,201 @@ class DashboardLogicTest {
         assertTrue(epoCacheTimestampLine(bundle(generatedAt = "")).startsWith("缓存时间: "))
     }
 
-    // ---------------------------------------------------- LiveMiniMapPreview
+
+    // ---------------------------------------------------- LiveMiniMapPreview (real data only)
 
     @Test
-    fun trailPreviewSynthesisesAbstractTrailWithoutPoints() {
-        val w = 900f
-        val h = 520f
-        val preview = buildTrailPreview(31.230416, 121.473701, emptyList(), w, h, 3.5)
-        assertTrue(preview.synthetic)
-        assertEquals(1, preview.segments.size)
-        val points = preview.segments.single()
-        assertTrue(points.size >= 3)
-        points.forEach { p ->
-            assertTrue("x=${p.x} out of bounds", p.x >= -0.5f && p.x <= w + 0.5f)
-            assertTrue("y=${p.y} out of bounds", p.y >= -0.5f && p.y <= h + 0.5f)
-        }
-        assertEquals(preview.marker, points.last())
-        assertEquals("EPE ±3.5 m", preview.epeLabel)
-        assertTrue(preview.epeRadiusPx > 0f)
-        assertTrue(preview.epeRadiusPx <= minOf(w, h) * 0.26f + 0.01f)
+    fun validSingleFixBuildsRealMapInputWithoutSyntheticTrail() {
+        assertNull(buildLiveMapPath(currentFix = null, trailSegments = emptyList()))
 
-        val noEpe = buildTrailPreview(31.23, 121.47, emptyList(), w, h, null)
-        assertNull(noEpe.epeLabel)
-        assertTrue(noEpe.epeRadiusPx > 0f)
+        val fix = PreviewCoord(31.230416, 121.473701)
+        val path = requireNotNull(buildLiveMapPath(currentFix = fix, trailSegments = emptyList()))
+        assertTrue(path.trail.isEmpty())
+        assertEquals(fix, path.marker)
+        // The tile loader needs >= 2 coordinates: the single real fix is repeated, never a
+        // made-up second location, and its minimum-span region still centers the marker.
+        assertEquals(listOf(fix, fix), path.fitCoords)
+
+        val geometry = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 3.5, 900, 520)
+        assertTrue(geometry.trail.isEmpty())
+        assertNotNull(geometry.marker)
+        assertNotNull(geometry.epeRadiusPx)
+        assertNotNull(geometry.viewport)
     }
 
     @Test
-    fun trailPreviewProjectsRealTrailAroundCurrentFix() {
-        val w = 800f
-        val h = 480f
-        val northOfFix = PreviewCoord(31.0005, 121.0)
-        val current = PreviewCoord(31.0, 121.0)
-        val preview = buildTrailPreview(
-            currentLat = 31.0,
-            currentLon = 121.0,
-            segments = listOf(listOf(current, northOfFix)),
-            widthPx = w,
-            heightPx = h,
+    fun invalidCoordinatesAreDroppedAndNeverSynthesised() {
+        val nan = PreviewCoord(Double.NaN, 121.0)
+        val latOut = PreviewCoord(91.0, 121.0)
+        val lonOut = PreviewCoord(31.0, 181.0)
+        val infinite = PreviewCoord(31.0, Double.POSITIVE_INFINITY)
+        assertNull(sanitizeLiveMapCoord(nan))
+        assertNull(sanitizeLiveMapCoord(latOut))
+        assertNull(sanitizeLiveMapCoord(lonOut))
+        assertNull(sanitizeLiveMapCoord(infinite))
+        assertNull(buildLiveMapPath(nan, emptyList()))
+        assertNull(buildLiveMapPath(null, listOf(listOf(nan, latOut, lonOut, infinite))))
+
+        val valid = PreviewCoord(31.0, 121.0)
+        val onePointTrail = requireNotNull(buildLiveMapPath(nan, listOf(listOf(nan, latOut, valid, lonOut))))
+        assertNull(onePointTrail.marker)
+        // A single surviving real point is not a drawable trail line; it only fits the tiles.
+        assertTrue(onePointTrail.trail.isEmpty())
+        assertEquals(listOf(valid, valid), onePointTrail.fitCoords)
+
+        // Without a valid live fix there is no marker and no EPE ring, but a real two-point
+        // trail is still projected.
+        val realTrail = listOf(listOf(valid, PreviewCoord(31.001, 121.001)))
+        val trailOnly = requireNotNull(buildLiveMapPath(nan, realTrail))
+        assertNull(trailOnly.marker)
+        val geometry = buildLiveMapGeometry(trailOnly, GcjCorrectionMode.OFF, 5.0, 400, 200)
+        assertNull(geometry.marker)
+        assertNull(geometry.epeRadiusPx)
+        assertEquals(1, geometry.trail.size)
+        assertEquals(2, geometry.trail.single().size)
+    }
+
+    @Test
+    fun trailSamplingKeepsRealPointsSegmentsOrderAndEndpoints() {
+        val segments = listOf(
+            List(50) { index -> PreviewCoord(31.0 + index * 0.0001, 121.0) },
+            listOf(PreviewCoord(31.01, 121.01)),
+            List(80) { index -> PreviewCoord(31.2, 121.2 + index * 0.0001) },
+        )
+        val sampled = sampleTrailSegments(segments, maxPoints = 20)
+        assertEquals(3, sampled.size)
+        assertTrue(sampled.sumOf { it.size } <= 20)
+        assertEquals(1, sampled[1].size)
+        for (segmentIndex in listOf(0, 2)) {
+            val original = segments[segmentIndex]
+            val selected = sampled[segmentIndex]
+            assertTrue(selected.size >= 2)
+            assertEquals(original.first(), selected.first())
+            assertEquals(original.last(), selected.last())
+            val indices = selected.map { original.indexOf(it) }
+            assertTrue(indices.all { it >= 0 })
+            assertTrue(indices.zipWithNext().all { (a, b) -> a < b })
+        }
+        // Every returned point is an exact supplied coordinate: no interpolation or invention.
+        val originals = segments.flatten().toSet()
+        val sampledPoints = sampled.flatten()
+        assertEquals(20, sampledPoints.size)
+        assertTrue(sampledPoints.all { it in originals })
+        assertTrue(sampledPoints.none { it.lat.isNaN() || it.lon.isNaN() })
+
+        // Below budget the real segments pass through untouched.
+        val small = listOf(segments[0].take(5), segments[1])
+        assertEquals(small, sampleTrailSegments(small, maxPoints = 160))
+        assertTrue(sampleTrailSegments(emptyList(), 160).isEmpty())
+        assertTrue(sampleTrailSegments(segments, maxPoints = 0).isEmpty())
+
+        // A tight budget smaller than 2 x segment count never invents points to fill it.
+        val tight = sampleTrailSegments(segments, maxPoints = 3)
+        assertEquals(2, tight.size)
+        assertEquals(2, tight[0].size)
+        assertEquals(1, tight[1].size)
+        assertEquals(segments[0].first(), tight[0].first())
+        assertEquals(segments[0].last(), tight[0].last())
+    }
+
+    @Test
+    fun realTrailAndFixProjectOntoTheSameViewportAsTiles() {
+        val fix = PreviewCoord(31.0, 121.0)
+        val north = PreviewCoord(31.0005, 121.0)
+        val east = PreviewCoord(31.0, 121.0005)
+        val path = requireNotNull(
+            buildLiveMapPath(currentFix = fix, trailSegments = listOf(listOf(fix, north, east))),
+        )
+        assertEquals(fix, path.marker)
+        assertEquals(1, path.trail.size)
+        assertEquals(3, path.trail.single().size)
+
+        val geometry = buildLiveMapGeometry(
+            path = path,
+            gcjMode = GcjCorrectionMode.OFF,
             epeMeters = 2.0,
+            widthPx = 800,
+            heightPx = 480,
+            minEpePx = 0.0001f,
         )
-        assertFalse(preview.synthetic)
-        assertEquals(MapPoint(w / 2f, h / 2f), preview.marker)
-        val mapped = preview.segments.single()
-        assertEquals(2, mapped.size)
-        // current fix sits at the marker; the northern point is drawn above it.
-        assertEquals(preview.marker.x, mapped[0].x, 0.01f)
-        assertEquals(preview.marker.y, mapped[0].y, 0.01f)
-        assertTrue(mapped[1].y < preview.marker.y)
-        assertEquals(preview.marker.x, mapped[1].x, 0.05f)
-        mapped.forEach { p ->
-            assertTrue(abs(p.x) <= w && abs(p.y) <= h)
+        val viewport = requireNotNull(geometry.viewport)
+        val marker = requireNotNull(geometry.marker)
+        val expectedMarker = viewport.project(fix.lat, fix.lon)
+        assertEquals(expectedMarker.x, marker.x, 0.001f)
+        assertEquals(expectedMarker.y, marker.y, 0.001f)
+
+        val mapped = geometry.trail.single()
+        mapped.forEachIndexed { index, point ->
+            val source = path.trail.single()[index]
+            val expected = viewport.project(source.lat, source.lon)
+            assertEquals(expected.x, point.x, 0.001f)
+            assertEquals(expected.y, point.y, 0.001f)
+            assertTrue("x=${point.x} out of canvas", point.x >= -0.5f && point.x <= 800.5f)
+            assertTrue("y=${point.y} out of canvas", point.y >= -0.5f && point.y <= 480.5f)
         }
-        assertEquals("EPE ±2.0 m", preview.epeLabel)
+        // North is above the fix, east is to its right on the same map viewport.
+        assertTrue(abs(mapped[1].x - marker.x) < 0.001f && mapped[1].y < marker.y)
+        assertTrue(mapped[2].x > marker.x && abs(mapped[2].y - marker.y) < 0.001f)
+
+        // EPE pixel radius equals the projected real-metre offset when not clamped.
+        val ring = requireNotNull(geometry.epeRadiusPx)
+        val northOfFix = viewport.project(fix.lat + 2.0 / 111_320.0, fix.lon)
+        val expectedRing = abs(northOfFix.y - marker.y)
+        assertEquals(expectedRing, ring, 0.002f)
+        assertTrue(ring > 0f && ring <= minOf(800, 480) * 0.35f)
     }
 
     @Test
-    fun trailPreviewHandlesDegenerateInput() {
-        // Single-point segments and invalid coordinates are ignored.
-        val preview = buildTrailPreview(
-            currentLat = 31.0,
-            currentLon = 121.0,
-            segments = listOf(
-                listOf(PreviewCoord(31.0, 121.0)),
-                listOf(PreviewCoord(Double.NaN, 121.0), PreviewCoord(31.1, 121.1)),
-            ),
-            widthPx = 300f,
-            heightPx = 172f,
-            epeMeters = Double.NaN,
-        )
-        assertTrue(preview.synthetic)
-        assertNull(preview.epeLabel)
+    fun gcjModeDisplayTransformAppliesToFitTrailAndMarker() {
+        val fix = PreviewCoord(31.230416, 121.473701)
+        val trailPoint = PreviewCoord(31.2320, 121.4750)
+        val path = requireNotNull(buildLiveMapPath(fix, listOf(listOf(trailPoint, fix))))
+        val off = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 3.0, 640, 320, minEpePx = 0.01f)
+        val on = buildLiveMapGeometry(path, GcjCorrectionMode.ON, 3.0, 640, 320, minEpePx = 0.01f)
+        assertEquals(fix, off.displayMarker)
+        assertTrue(off.displayFit.contains(fix))
 
-        // Extreme tiny canvas still yields finite, positive geometry.
-        val tiny = buildTrailPreview(0.0, 0.0, emptyList(), 1f, 1f, 5.0)
-        assertTrue(tiny.epeRadiusPx.isFinite() && tiny.epeRadiusPx > 0f)
-        assertNotNull(tiny.segments.firstOrNull())
+        val shifted = requireNotNull(on.displayMarker)
+        assertTrue(abs(shifted.lat - fix.lat) > 1e-4 || abs(shifted.lon - fix.lon) > 1e-4)
+        assertTrue(on.displayFit.none { it == fix })
+        assertTrue(abs(on.displayFit.first().lat - shifted.lat) < 1e-12)
+        for (geometry in listOf(off, on)) {
+            val marker = requireNotNull(geometry.marker)
+            assertTrue(marker.x in 0f..640f && marker.y in 0f..320f)
+            assertTrue(geometry.trail.size == 1 && geometry.trail.single().size == 2)
+            assertTrue(geometry.trail.single().all { it.x in 0f..640f && it.y in 0f..320f })
+            assertNotNull(geometry.epeRadiusPx)
+        }
+
+        // Outside China AUTO is unchanged; forced ON still shifts like the local track previews.
+        val outside = PreviewCoord(48.8566, 2.3522)
+        val outPath = requireNotNull(buildLiveMapPath(outside, emptyList()))
+        val autoGeometry = buildLiveMapGeometry(outPath, GcjCorrectionMode.AUTO, null, 320, 160)
+        assertEquals(outside, autoGeometry.displayMarker)
+        assertNull(autoGeometry.epeRadiusPx)
+        val forcedGeometry = buildLiveMapGeometry(outPath, GcjCorrectionMode.ON, null, 320, 160)
+        assertTrue(requireNotNull(forcedGeometry.displayMarker) != outside)
+    }
+
+    @Test
+    fun epeRingUsesProjectedMetresAndIsClampedSensibly() {
+        val fix = PreviewCoord(31.0, 121.0)
+        val path = requireNotNull(buildLiveMapPath(fix, emptyList()))
+
+        // Tiny EPE floors at the readable minimum; huge EPE is capped to the shorter side fraction.
+        val tiny = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 0.001, 800, 480, minEpePx = 8f)
+        assertEquals(8f, requireNotNull(tiny.epeRadiusPx), 0.001f)
+        val huge = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 1_000_000_000.0, 800, 480)
+        assertEquals(480f * 0.35f, requireNotNull(huge.epeRadiusPx), 0.01f)
+
+        for (bad in listOf(null, Double.NaN, Double.POSITIVE_INFINITY, 0.0, -4.0)) {
+            assertNull(buildLiveMapGeometry(path, GcjCorrectionMode.OFF, bad, 800, 480).epeRadiusPx)
+        }
+        // Degenerate canvas sizes yield no viewport/overlay geometry instead of crashing.
+        val zero = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 5.0, 0, 0)
+        assertNull(zero.viewport)
+        assertTrue(zero.trail.isEmpty())
+        assertNull(zero.marker)
+        assertNull(zero.epeRadiusPx)
     }
 }

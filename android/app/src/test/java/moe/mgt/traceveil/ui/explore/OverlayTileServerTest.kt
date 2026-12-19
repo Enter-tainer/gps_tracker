@@ -2,8 +2,11 @@ package moe.mgt.traceveil.ui.explore
 
 import java.net.HttpURLConnection
 import java.net.URL
+import moe.mgt.traceveil.core.GcjCorrectionMode
+import moe.mgt.traceveil.core.cloud.CloudRegionHandle
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -107,5 +110,68 @@ class OverlayTileServerTest {
             cached.disconnect()
             assertEquals(2, calls.get())
         }
+    }
+
+    @Test
+    fun regionRasterEmptyMvtIsNotCachedAndRetriesUntilNonEmpty() {
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        OverlayTileServer { _, _, _ ->
+            if (calls.incrementAndGet() == 1) ByteArray(0) else byteArrayOf(0x1a, 0x02, 0x0a, 0x00)
+        }.use { server ->
+            server.rgbaEncoder = { rgba, _ -> rgba }
+            assertTrue(
+                server.updateSnapshot(
+                    MapDataSnapshot(
+                        strategy = MapOverlayStrategy.REGIONS_ONLY,
+                        regionHandle = rasterRegionHandle(),
+                        gcjMode = GcjCorrectionMode.ON,
+                    ),
+                ),
+            )
+
+            // Empty MVT (e.g. wrapped fetch failure) renders a shroud-only placeholder but must
+            // not be cached as a successful region tile.
+            val first = get(server.port, "/overlay/5/26/13.png")
+            assertEquals(200, first.responseCode)
+            val firstBytes = first.inputStream.readBytes()
+            first.disconnect()
+            assertEquals(1, calls.get())
+
+            val retried = get(server.port, "/overlay/5/26/13.png")
+            assertEquals(200, retried.responseCode)
+            val retriedBytes = retried.inputStream.readBytes()
+            retried.disconnect()
+            assertEquals("empty region MVT raster must be fetched again", 2, calls.get())
+            assertFalse("retry with MVT should render a different tile", firstBytes.contentEquals(retriedBytes))
+
+            // Once the region MVT was non-empty, the rendered PNG is cached normally.
+            val cached = get(server.port, "/overlay/5/26/13.png")
+            assertEquals(200, cached.responseCode)
+            assertArrayEquals(retriedBytes, cached.inputStream.readBytes())
+            cached.disconnect()
+            assertEquals(2, calls.get())
+        }
+    }
+
+    private fun rasterRegionHandle(): CloudRegionHandle = object : CloudRegionHandle {
+        override fun renderRegionTileRgba(
+            mvtData: ByteArray,
+            layerId: Int,
+            tileZ: Int,
+            tileX: Int,
+            tileY: Int,
+            mvtZ: Int,
+            mvtX: Int,
+            mvtY: Int,
+            useGcj02: Boolean,
+            shroudAlpha: Int,
+            selectedRid: Int,
+            outSize: Int,
+        ): ByteArray {
+            val fill = if (mvtData.isNotEmpty()) 0xE0.toByte() else 0x30
+            return ByteArray(outSize * outSize * 4) { fill }
+        }
+
+        override fun close() = Unit
     }
 }

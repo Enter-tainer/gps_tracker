@@ -132,6 +132,14 @@ internal fun recentLogs(logs: List<BleLogEntry>, limit: Int = TOOLS_LOG_LIMIT): 
     return logs.takeLast(limit).asReversed()
 }
 
+/** Textual severity prefix so the log level is not conveyed by colour alone. */
+internal fun logLevelPrefix(level: BleLogLevel): String = when (level) {
+    BleLogLevel.INFO -> "[信息]"
+    BleLogLevel.OK -> "[OK]"
+    BleLogLevel.WARN -> "[警告]"
+    BleLogLevel.ERROR -> "[错误]"
+}
+
 /** 24-hour local log timestamp, including milliseconds, matching the monospaced console row. */
 internal fun formatLogTime(epochMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String =
     SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
@@ -1036,7 +1044,7 @@ private fun ConsoleLogRow(item: BleLogEntry) {
             maxLines = 1,
         )
         Text(
-            text = item.message,
+            text = "${logLevelPrefix(item.level)} ${item.message}",
             modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodySmall.copy(
                 fontFamily = FontFamily.Monospace,

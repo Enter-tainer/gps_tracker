@@ -26,6 +26,8 @@ import kotlin.math.roundToInt
 class OverlayTileServer(
     private val mvtFetcher: suspend (z: Int, x: Int, y: Int) -> ByteArray,
 ) : AutoCloseable {
+    /** PNG encoder seam; tests substitute a pure encoder because android.graphics is stubbed on JVM. */
+    internal var rgbaEncoder: (ByteArray, Int) -> ByteArray? = RgbaPng::encode
     private val running = AtomicBoolean(true)
     private val serverSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1")).apply { reuseAddress = true }
     val port: Int get() = serverSocket.localPort
@@ -149,6 +151,12 @@ class OverlayTileServer(
         val gen = generation
         val key = "${gen}_${z}_${x}_$y"
         cache[key]?.let { return it }
+        // Region-rendered fallback tiles are only cacheable once the MVT bytes are known to be
+        // non-empty. An empty result here can mean a failed/timed-out fetch (the fetcher wrapper
+        // folds failures to an empty array), in which case renderRegionTileRgba produces only a
+        // uniform shroud; caching that PNG would hide all region shapes until the generation
+        // changes. Fog-only tiles and non-empty region tiles keep their normal cache behavior.
+        var cacheable = true
 
         val rgba: ByteArray = try {
             if (snap.strategy.shouldRenderRegion(z)) {
@@ -160,6 +168,7 @@ class OverlayTileServer(
                 val mvtY = y shr shift
                 val fetched: ByteArray? = runBlocking { withTimeoutOrNull(3_800L) { runCatching { mvtFetcher(mvtZ, mvtX, mvtY) }.getOrNull() } }
                 val mvt: ByteArray = fetched ?: ByteArray(0)
+                if (mvt.isEmpty()) cacheable = false
                 val shroudFactor = if (snap.strategy == MapOverlayStrategy.REGIONS_ONLY) 0.68 else 0.86
                 val shroudAlpha = (snap.fogOpacity * shroudFactor).roundToInt().coerceIn(50, 235)
                 handle.renderRegionTileRgba(
@@ -184,8 +193,8 @@ class OverlayTileServer(
             null
         } ?: return null
 
-        val png = RgbaPng.encode(rgba, 256) ?: return null
-        if (generation == gen) cache[key] = png
+        val png = rgbaEncoder(rgba, 256) ?: return null
+        if (cacheable && generation == gen) cache[key] = png
         return png
     }
 

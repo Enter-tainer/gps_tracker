@@ -133,9 +133,9 @@ fun FilesScreen(
     var entries by remember { mutableStateOf<List<DeviceFileEntry>>(emptyList()) }
     var isLoadingDir by remember { mutableStateOf(false) }
     var directoryLoadFailed by remember { mutableStateOf(false) }
-    // Simple feedback strings survive tab switches via the root SaveableStateHolder.
-    var statusBanner by rememberSaveable { mutableStateOf<String?>(null) }
-    var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    // One-shot feedback stays transient: it must not reappear after process recreation/tab restore.
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
     var downloadingPath by remember { mutableStateOf<String?>(null) }
     var deletingPath by remember { mutableStateOf<String?>(null) }
     var exportingGpxId by remember { mutableStateOf<String?>(null) }

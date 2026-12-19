@@ -73,6 +73,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -638,18 +639,23 @@ private fun DeviceRow(
                         style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        modifier = Modifier.weight(1f, fill = false),
+                        softWrap = false,
+                        overflow = TextOverflow.MiddleEllipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     if (hardwareTag != null) StatusPill(hardwareTag, extra.sky, container = extra.sky.copy(alpha = 0.12f))
                 }
                 Spacer(Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (tracker.isMgtTracker) DotPill("MGT Tracker", extra.emerald, container = extra.emerald.copy(alpha = 0.11f))
+                    if (tracker.isMgtTracker) DotPill("MGT", extra.emerald, container = extra.emerald.copy(alpha = 0.11f))
                     Text(
                         if (tracker.hasRealName) tracker.id else "未广播名称",
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
                         color = cs.onSurfaceVariant.copy(alpha = 0.8f),
                         maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.MiddleEllipsis,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }

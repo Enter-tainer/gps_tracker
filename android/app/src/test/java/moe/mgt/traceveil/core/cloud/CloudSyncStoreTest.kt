@@ -1397,4 +1397,185 @@ class CloudSyncStoreTest {
         assertTrue(store.ingestingRecordIds.isEmpty())
         assertNull(store.activeIngestStage)
     }
+
+    // -----------------------------------------------------------------------
+    // clearOfflineCache epoch guards
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun clearOfflineCache_duringRefresh_discardsLateBootstrap() = runBlocking {
+        val bootstrapStarted = CompletableDeferred<Unit>()
+        val releaseBootstrap = CompletableDeferred<Unit>()
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/bootstrap" -> {
+                    bootstrapStarted.complete(Unit)
+                    releaseBootstrap.await()
+                    response(req, 200, bootstrapJson())
+                }
+                "/api/fog" -> error("stale refresh must not fetch fog after a cache clear")
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val cacheDir = newCacheDir()
+        val store = newStore(engine, FakeEtl(), cacheDir)
+        val refreshJob = async(Dispatchers.Default) { store.refreshFromCloud(null) }
+        withTimeout(5_000L) { bootstrapStarted.await() }
+
+        store.clearOfflineCache()
+        releaseBootstrap.complete(Unit)
+        refreshJob.await()
+
+        assertNull("late bootstrap must not resurrect stats", store.stats)
+        assertTrue(store.tracks.isEmpty())
+        assertTrue(store.visitedRegions.isEmpty())
+        assertTrue(store.fogBytes.isEmpty())
+        assertNull(store.lastSyncedAtMillis)
+        assertNull(store.syncError)
+        assertFalse(store.isRefreshing)
+        assertFalse(File(cacheDir, "bootstrap.json").exists())
+        assertFalse(File(cacheDir, "global-fog.bin").exists())
+        assertFalse(File(cacheDir, "mvt").exists())
+        assertEquals(0, engine.countMethodPath("GET", "/api/fog"))
+    }
+
+    @Test
+    fun clearOfflineCache_duringRefreshFailure_doesNotSetSyncError() = runBlocking {
+        val bootstrapStarted = CompletableDeferred<Unit>()
+        val releaseBootstrap = CompletableDeferred<Unit>()
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/bootstrap" -> {
+                    bootstrapStarted.complete(Unit)
+                    releaseBootstrap.await()
+                    response(req, 500, """{"error":"stale failure"}""")
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val store = newStore(engine, FakeEtl(), newCacheDir())
+        val refreshJob = async(Dispatchers.Default) { store.refreshFromCloud(null) }
+        withTimeout(5_000L) { bootstrapStarted.await() }
+
+        store.clearOfflineCache()
+        releaseBootstrap.complete(Unit)
+        refreshJob.await()
+
+        assertNull("stale error must not overwrite cleared syncError", store.syncError)
+        assertNull(store.stats)
+        assertFalse(store.isRefreshing)
+    }
+
+    @Test
+    fun clearOfflineCache_duringIngestUpload_discardsLateCommit() = runBlocking {
+        val uploadStarted = CompletableDeferred<Unit>()
+        val releaseUpload = CompletableDeferred<Unit>()
+        val engine = FakeEngine { req, _ ->
+            when {
+                req.method == "GET" && req.url.encodedPath == "/api/fog" ->
+                    response(req, 200, fgp1(tileCount = 1, totalCells = 5), "application/octet-stream")
+                req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
+                    uploadStarted.complete(Unit)
+                    releaseUpload.await()
+                    response(
+                        req, 200,
+                        """{"ok":true,"track":${trackJson(id = "server-stale", date = "2026-05-03", title = "Stale", source = "Ride.gpz")}}""",
+                    )
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val etl = FakeEtl().apply { tiles = ByteArray(4) }
+        val cacheDir = newCacheDir()
+        val store = newStore(engine, etl, cacheDir)
+        val record = TestRecord("rec-stale", "Ride.gpz")
+        val trackStore = FakeTrackStore(listOf(record)) { ByteArray(0) }
+        val ingestJob = async(Dispatchers.Default) {
+            runCatching { store.ingestLocalTrack(record, trackStore) }
+        }
+        withTimeout(5_000L) { uploadStarted.await() }
+
+        store.clearOfflineCache()
+        releaseUpload.complete(Unit)
+        val outcome = ingestJob.await()
+
+        assertTrue("stale ingest must be discarded, got $outcome", outcome.isFailure)
+        assertTrue(store.tracks.isEmpty())
+        assertNull(store.stats)
+        assertTrue(store.visitedRegions.isEmpty())
+        assertTrue(store.fogBytes.isEmpty())
+        assertNull(store.lastSyncedAtMillis)
+        assertNull(store.activeIngestStage)
+        assertTrue(store.ingestingRecordIds.isEmpty())
+        assertTrue("local uploaded marker must not be set after clear", trackStore.markUploadedCalls.isEmpty())
+        assertFalse(File(cacheDir, "tracks/server-stale.gpsl0").exists())
+        assertFalse(File(cacheDir, "bootstrap.json").exists())
+        assertFalse(File(cacheDir, "global-fog.bin").exists())
+        assertFalse(File(cacheDir, "mvt").exists())
+    }
+
+    @Test
+    fun clearOfflineCache_duringMvtFetch_discardsLateTileWrite() = runBlocking {
+        val tileStarted = CompletableDeferred<Unit>()
+        val releaseTile = CompletableDeferred<Unit>()
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/regions/tiles/version" -> response(req, 200, """{"version":"v-stale"}""")
+                "/api/regions/tiles/10/857/418.mvt" -> {
+                    tileStarted.complete(Unit)
+                    releaseTile.await()
+                    response(req, 200, "STALE-TILE", "application/octet-stream")
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val cacheDir = newCacheDir()
+        val store = newStore(engine, FakeEtl(), cacheDir)
+        val fetchJob = async(Dispatchers.Default) { store.fetchRegionMvtTile(10, 857, 418) }
+        withTimeout(5_000L) { tileStarted.await() }
+
+        store.clearOfflineCache()
+        releaseTile.complete(Unit)
+        val result = fetchJob.await()
+
+        assertTrue("stale MVT result must be discarded", result.isEmpty())
+        assertNull(store.cachedRegionMvtTileSync(10, 857, 418))
+        assertFalse(File(cacheDir, "mvt").exists())
+        assertFalse(File(cacheDir, "mvt/version.txt").exists())
+        assertFalse(File(cacheDir, "mvt/server.txt").exists())
+    }
+
+    @Test
+    fun mvtDiskFallbackScanIsDisabledOnceVersionIsKnown() = runBlocking {
+        val versionCalls = AtomicInteger(0)
+        val staleKeyTileCalls = AtomicInteger(0)
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/regions/tiles/version" -> {
+                    versionCalls.incrementAndGet()
+                    response(req, 200, """{"version":"v2"}""")
+                }
+                "/api/regions/tiles/10/1/1.mvt" ->
+                    response(req, 204, ByteArray(0), "application/octet-stream")
+                "/api/regions/tiles/10/857/418.mvt" -> {
+                    staleKeyTileCalls.incrementAndGet()
+                    response(req, 200, "FRESH-V2", "application/octet-stream")
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val cacheDir = newCacheDir()
+        File(cacheDir, "mvt").mkdirs()
+        File(cacheDir, "mvt/v1_10_857_418.mvt").writeBytes("STALE-V1".toByteArray())
+        val store = newStore(engine, FakeEtl(), cacheDir)
+
+        // Establish the known version using a tile that has no conflicting old version file.
+        assertArrayEquals(ByteArray(0), store.fetchRegionMvtTile(10, 1, 1))
+        assertEquals(1, versionCalls.get())
+        // The stale v1 file must not satisfy a v2 cache lookup.
+        assertArrayEquals("FRESH-V2".toByteArray(), store.fetchRegionMvtTile(10, 857, 418))
+        assertEquals(1, staleKeyTileCalls.get())
+        assertEquals(1, versionCalls.get())
+        assertArrayEquals("FRESH-V2".toByteArray(), File(cacheDir, "mvt/v2_10_857_418.mvt").readBytes())
+    }
 }

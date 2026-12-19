@@ -114,6 +114,14 @@ class ToolsScreenTest {
         assertNull(cloudErrorText("", " "))
     }
 
+    @Test
+    fun logLevelPrefixIsNotColourOnly() {
+        assertEquals("[信息]", logLevelPrefix(BleLogLevel.INFO))
+        assertEquals("[OK]", logLevelPrefix(BleLogLevel.OK))
+        assertEquals("[警告]", logLevelPrefix(BleLogLevel.WARN))
+        assertEquals("[错误]", logLevelPrefix(BleLogLevel.ERROR))
+    }
+
     private fun credentials(email: String?, localDev: Boolean = false): CloudCredentials =
         CloudCredentials(
             url = "https://trace.example.com",

@@ -58,6 +58,7 @@ class AppContainer(context: Context) {
     val epoPreparingNote: StateFlow<String?> = _epoPreparingNote
 
     private val autoRenewAttempts = AutoRenewAttemptTracker()
+    private val autoRenewRuns = AutoRenewRunGuard()
     private var autoRenewJob: Job? = null
     private var epoRefreshJob: Job? = null
 
@@ -73,6 +74,8 @@ class AppContainer(context: Context) {
      * or poll must stop immediately and never write while disconnected.
      */
     private fun handleTransportReset() {
+        // Invalidate first: the cancelled job's catch/finally must not write stale state after reset.
+        autoRenewRuns.invalidate()
         autoRenewJob?.cancel()
         autoRenewJob = null
         autoRenewAttempts.reset()
@@ -100,9 +103,19 @@ class AppContainer(context: Context) {
     }
 
     private fun scheduleAgnssCheckAndAutoRenew() {
+        // Start a new generation before cancelling the old job: if the old job's finally runs
+        // synchronously during cancel(), it is already stale and must leave the new run's state alone.
+        val run = autoRenewRuns.beginRun()
         autoRenewJob?.cancel()
+        // The superseded run no longer owns the shared state; clear its running indicators here.
+        // The new run republishes them only when it enters renewal, after which its guarded
+        // finally/catch clears them; an early return before that leaves them cleared.
+        _epoAutoRenewing.value = false
+        ble.setAgnssAutoRenewing(false)
+        _epoPreparingNote.value = null
         autoRenewJob = scope.launch {
             val info = runCatchingCancellable { ble.getAgnssInfo() }.getOrNull() ?: return@launch
+            if (!autoRenewRuns.isCurrent(run)) return@launch
             if (!ble.autoRenewAgnss.value) return@launch
             if (!autoRenewAttempts.canAttempt()) return@launch
             if (info.protocolId != 1 || !info.needsAutoRenew()) return@launch
@@ -113,11 +126,13 @@ class AppContainer(context: Context) {
             }
             val battery = ble.sysInfo.value?.batteryPercent
             if (battery != null && battery < 20) {
+                if (!autoRenewRuns.isCurrent(run)) return@launch
                 ble.log("星历需续期，但设备电量较低 (${battery}%)，已跳过自动推送", BleLogLevel.WARN)
                 ble.setAgnssStatusNote("电量低于 20%，已暂停自动续期星历")
                 return@launch
             }
 
+            if (!autoRenewRuns.isCurrent(run)) return@launch
             autoRenewAttempts.markAttempt()
             _epoAutoRenewing.value = true
             ble.setAgnssAutoRenewing(true)
@@ -165,6 +180,8 @@ class AppContainer(context: Context) {
                     refLon = loc?.longitude,
                     refAltM = loc?.altitude,
                 )
+                currentCoroutineContext().ensureActive()
+                if (!autoRenewRuns.isCurrent(run)) return@launch
                 ble.doUploadEpo(prepared)
                 ble.setAgnssStatusNote("星历已推送，等待 LC76G 写入并校验…")
                 val settled = ble.pollAgnssUntilSettled(60_000L)
@@ -185,13 +202,19 @@ class AppContainer(context: Context) {
                 // A synchronously thrown disconnect error after concurrent cancellation must also
                 // propagate as cancellation instead of being logged as a renewal failure.
                 currentCoroutineContext().ensureActive()
+                // A superseded/stale run must not publish a failure into the new run's UI state.
+                if (!autoRenewRuns.isCurrent(run)) throw CancellationException("自动续期已被新的任务取代")
                 ble.clearAgnssTransferPhase()
                 ble.setAgnssStatusNote("自动续期失败: ${e.message}")
                 ble.log("A-GNSS 自动续期失败: ${e.message}", BleLogLevel.WARN)
             } finally {
-                _epoAutoRenewing.value = false
-                ble.setAgnssAutoRenewing(false)
-                _epoPreparingNote.value = null
+                // Only the run that still owns the state may clear it; an old cancelled run's
+                // finally must never clobber a newly scheduled run after a quick reconnect.
+                if (autoRenewRuns.isCurrent(run)) {
+                    _epoAutoRenewing.value = false
+                    ble.setAgnssAutoRenewing(false)
+                    _epoPreparingNote.value = null
+                }
             }
         }
     }
@@ -239,6 +262,25 @@ class AppContainer(context: Context) {
         epoRefreshJob?.cancel()
         ble.close()
     }
+}
+
+/**
+ * Generation guard for auto-renew runs. Each scheduled run owns a monotonically increasing token;
+ * only the token matching the current generation may publish or clear the shared auto-renew
+ * UI/running state. Transport reset invalidates the generation so a cancelled job becomes stale.
+ */
+internal class AutoRenewRunGuard {
+    private var generation: Long = 0L
+
+    /** Begin a new run, superseding all earlier tokens. */
+    fun beginRun(): Long = ++generation
+
+    /** Invalidate the current run without starting a new one (transport reset/shutdown). */
+    fun invalidate() {
+        generation++
+    }
+
+    fun isCurrent(run: Long): Boolean = run == generation
 }
 
 /**

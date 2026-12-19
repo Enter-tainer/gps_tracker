@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -104,6 +105,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -115,6 +118,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -329,6 +334,11 @@ fun ExploreScreen(
     }
     var isQueryingSpatial by remember { mutableStateOf(false) }
     var spatialQueryError by rememberSaveable { mutableStateOf<String?>(null) }
+    // False while a query is in flight (or was interrupted by leaving Explore). Persisted so a
+    // restored pin never masquerades as a confirmed empty result.
+    var spatialQueryCompleted by rememberSaveable { mutableStateOf(false) }
+    var spatialQueryGeneration by remember { mutableIntStateOf(0) }
+    var spatialQueryJob by remember { mutableStateOf<Job?>(null) }
 
     var cameraRequest by rememberSaveable(stateSaver = MapCameraRequestSaver) {
         mutableStateOf<MapCameraRequest?>(null)
@@ -435,20 +445,55 @@ fun ExploreScreen(
         if (minLat <= maxLat && minLon <= maxLon) fitWgsBounds(minLat, maxLat, minLon, maxLon, 110)
     }
 
+    fun cancelSpatialQuery() {
+        spatialQueryGeneration++
+        spatialQueryJob?.cancel()
+        spatialQueryJob = null
+    }
+
     fun runSpatialQuery(wgsLat: Double, wgsLon: Double) {
+        cancelSpatialQuery()
+        val generation = spatialQueryGeneration
         spatialQueryPin = PreviewCoord(wgsLat, wgsLon)
         spatialQueryMatches = emptyList()
         spatialQueryError = null
         if (!authState.isSignedIn) {
             spatialQueryError = "请先登录云端账号再使用空间查询"
+            spatialQueryCompleted = true
+            isQueryingSpatial = false
             return
         }
+        spatialQueryCompleted = false
         isQueryingSpatial = true
-        scope.launch {
-            val res = runCatching { container.cloudSync.querySpatial(wgsLat, wgsLon, 1) }
-            spatialQueryMatches = res.getOrDefault(emptyList())
-            spatialQueryError = res.exceptionOrNull()?.message
-            isQueryingSpatial = false
+        spatialQueryJob = scope.launch {
+            try {
+                val result = container.cloudSync.querySpatial(wgsLat, wgsLon, 1)
+                if (generation != spatialQueryGeneration) return@launch
+                spatialQueryMatches = result
+                spatialQueryError = null
+                spatialQueryCompleted = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation != spatialQueryGeneration) return@launch
+                spatialQueryMatches = emptyList()
+                spatialQueryError = e.message?.takeIf { it.isNotBlank() } ?: "空间查询失败，请稍后重试"
+                spatialQueryCompleted = true
+            } finally {
+                if (generation == spatialQueryGeneration) {
+                    isQueryingSpatial = false
+                    spatialQueryJob = null
+                }
+            }
+        }
+    }
+
+    // If Explore is re-entered while a spatial query was in flight, its saved pin has
+    // completed=false: restart it instead of showing a fake confirmed-empty result.
+    LaunchedEffect(Unit) {
+        val pin = spatialQueryPin
+        if (pin != null && !spatialQueryCompleted && !isQueryingSpatial && spatialQueryError == null) {
+            runSpatialQuery(pin.lat, pin.lon)
         }
     }
 
@@ -458,9 +503,10 @@ fun ExploreScreen(
         onConsumedReplay()
     }
 
-    // Restore a selected cloud/local track after its tab left composition. Only metadata and the
-    // saved playback index/speed return; points are reloaded here and playback never auto-resumes.
-    LaunchedEffect(selectedTrackKey) {
+    // Restore a selected cloud/local track after its tab left composition (or after process
+    // recreation, when metadata arrives later). Only metadata and the saved playback index/speed
+    // return; points are reloaded without cancelling that load when the metadata lists refresh.
+    LaunchedEffect(selectedTrackKey, cloudState.tracks, localTracks) {
         val key = selectedTrackKey ?: return@LaunchedEffect
         if (selectedTrack?.id == key) return@LaunchedEffect
         val cloud = cloudState.tracks.firstOrNull { it.id == key }
@@ -469,11 +515,13 @@ fun ExploreScreen(
             selectedTrack = target
             selectedTrackPoints = null
             isLoadingTrackPoints = true
-            val pts = runCatching { container.cloudSync.loadCloudTrackPoints(cloud.id) }.getOrDefault(emptyList())
-            if (selectedTrack?.id == key) {
-                selectedTrackPoints = pts
-                playbackIndex = if (pts.isEmpty()) 0 else playbackIndex.coerceIn(0, pts.size - 1)
-                isLoadingTrackPoints = false
+            scope.launch {
+                val pts = runCatching { container.cloudSync.loadCloudTrackPoints(cloud.id) }.getOrDefault(emptyList())
+                if (selectedTrack?.id == key) {
+                    selectedTrackPoints = pts
+                    playbackIndex = if (pts.isEmpty()) 0 else playbackIndex.coerceIn(0, pts.size - 1)
+                    isLoadingTrackPoints = false
+                }
             }
             return@LaunchedEffect
         }
@@ -482,11 +530,13 @@ fun ExploreScreen(
         selectedTrack = target
         selectedTrackPoints = null
         isLoadingTrackPoints = true
-        val pts = runCatching { container.trackStore.loadFullPoints(rec) }.getOrDefault(emptyList())
-        if (selectedTrack?.id == key) {
-            selectedTrackPoints = pts
-            playbackIndex = if (pts.isEmpty()) 0 else playbackIndex.coerceIn(0, pts.size - 1)
-            isLoadingTrackPoints = false
+        scope.launch {
+            val pts = runCatching { container.trackStore.loadFullPoints(rec) }.getOrDefault(emptyList())
+            if (selectedTrack?.id == key) {
+                selectedTrackPoints = pts
+                playbackIndex = if (pts.isEmpty()) 0 else playbackIndex.coerceIn(0, pts.size - 1)
+                isLoadingTrackPoints = false
+            }
         }
     }
 
@@ -819,14 +869,17 @@ fun ExploreScreen(
                         SpatialQueryBanner(
                             pin = spatialQueryPin!!,
                             querying = isQueryingSpatial,
+                            interrupted = !isQueryingSpatial && !spatialQueryCompleted && spatialQueryError == null,
                             error = spatialQueryError,
                             matches = spatialQueryMatches,
                             tracks = cloudState.tracks,
                             onSelectMatch = { match -> cloudState.tracks.firstOrNull { it.id == match.trackId }?.let { selectCloudTrack(it) } },
                             onClose = {
+                                cancelSpatialQuery()
                                 spatialQueryPin = null
                                 spatialQueryMatches = emptyList()
                                 spatialQueryError = null
+                                spatialQueryCompleted = false
                                 isQueryingSpatial = false
                             },
                         )
@@ -842,7 +895,7 @@ fun ExploreScreen(
                     verticalArrangement = Arrangement.spacedBy(0.dp),
                 ) {
                     Box {
-                        MapRoundButton(icon = Icons.Rounded.Layers, active = false, onClick = { showStyleMenu = true })
+                        MapRoundButton(icon = Icons.Rounded.Layers, label = "选择底图样式", active = false, onClick = { showStyleMenu = true })
                         DropdownMenu(expanded = showStyleMenu, onDismissRequest = { showStyleMenu = false }) {
                             MapStyleChoice.entries.forEach { choice ->
                                 DropdownMenuItem(
@@ -861,12 +914,12 @@ fun ExploreScreen(
                             }
                         }
                     }
-                    MapRoundButton(icon = Icons.Rounded.Tune, active = activeOverlayStrategy != MapOverlayStrategy.NONE, onClick = { showFogSheet = true })
+                    MapRoundButton(icon = Icons.Rounded.Tune, label = "地图与迷雾设置", active = activeOverlayStrategy != MapOverlayStrategy.NONE, onClick = { showFogSheet = true })
                     if (cloudState.tracks.isNotEmpty()) {
-                        MapRoundButton(icon = Icons.Rounded.OpenInFull, active = false, onClick = { fitAllTracks() })
+                        MapRoundButton(icon = Icons.Rounded.OpenInFull, label = "适配全部轨迹", active = false, onClick = { fitAllTracks() })
                     }
                     if (liveCoord != null) {
-                        MapRoundButton(icon = Icons.Rounded.MyLocation, active = true, onClick = {
+                        MapRoundButton(icon = Icons.Rounded.MyLocation, label = "定位到实时位置", active = true, onClick = {
                             val c = disp(liveCoord!!.lat, liveCoord!!.lon)
                             cameraRequest = MapCameraRequest.Centered(c.lat, c.lon, 15.2)
                         })
@@ -1055,10 +1108,11 @@ fun ExploreScreen(
 }
 
 @Composable
-private fun MapRoundButton(icon: ImageVector, active: Boolean, onClick: () -> Unit) {
+private fun MapRoundButton(icon: ImageVector, label: String, active: Boolean, onClick: () -> Unit) {
     // 48 dp Material touch target around a compact 40 dp glass disc.
     Box(
-        Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
+        Modifier.size(48.dp).clip(CircleShape)
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
@@ -1068,7 +1122,7 @@ private fun MapRoundButton(icon: ImageVector, active: Boolean, onClick: () -> Un
             shadowElevation = 5.dp,
         ) {
             Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-                Icon(icon, contentDescription = null, tint = if (active) traceColors().sky else MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(20.dp))
+                Icon(icon, contentDescription = label, tint = if (active) traceColors().sky else MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(20.dp))
             }
         }
     }
@@ -1168,11 +1222,16 @@ private fun PlaybackBar(
                 }
                 Spacer(Modifier.width(6.dp))
                 Surface(onClick = onCycleSpeed, shape = CircleShape, color = cs.onSurface.copy(alpha = 0.08f)) {
-                    Text("${speed}×", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp))
+                    Text(
+                        "${speed}×",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
+                            .semantics { contentDescription = "播放速度 ${speed}×，点按切换" },
+                    )
                 }
                 Spacer(Modifier.width(5.dp))
             }
-            IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+            IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Rounded.Close, contentDescription = "关闭轨迹", tint = cs.onSurfaceVariant, modifier = Modifier.size(19.dp))
             }
         }
@@ -1225,7 +1284,9 @@ private fun SearchAndBreadcrumb(
     Column(Modifier.fillMaxWidth()) {
         if (mode == ExploreMode.REGIONS && stack.isNotEmpty()) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 8.dp),
+                Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp).padding(top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -1275,7 +1336,9 @@ private fun SearchAndBreadcrumb(
                 )
             }
             if (searchText.isNotEmpty()) {
-                Icon(Icons.Rounded.Close, contentDescription = "清除搜索", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp).clickable { onSearchChange("") })
+                IconButton(onClick = { onSearchChange("") }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "清除搜索", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                }
             }
         }
     }
@@ -1427,6 +1490,7 @@ private fun heatColor(heat: Double): Color = when {
 private fun SpatialQueryBanner(
     pin: PreviewCoord,
     querying: Boolean,
+    interrupted: Boolean,
     error: String?,
     matches: List<SpatialQueryMatch>,
     tracks: List<CloudTrackMetadata>,
@@ -1446,7 +1510,9 @@ private fun SpatialQueryBanner(
                 Icon(Icons.Rounded.Search, contentDescription = null, tint = extra.indigo, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("何时来过这里", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = extra.indigo, modifier = Modifier.weight(1f))
-                Icon(Icons.Rounded.Close, contentDescription = "关闭空间查询", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp).clickable { onClose() })
+                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "关闭空间查询", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                }
             }
             Spacer(Modifier.height(6.dp))
             Text(
@@ -1461,6 +1527,7 @@ private fun SpatialQueryBanner(
                     Spacer(Modifier.width(6.dp))
                     Text("正在查询经过此处的历史轨迹…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                interrupted -> Text("查询在离开页面时中断，正在重试或可长按地图重新查询。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 error != null -> Text(error, style = MaterialTheme.typography.bodySmall, color = extra.rose)
                 matches.isEmpty() -> Text("附近暂无已入库的历史轨迹记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 else -> {
