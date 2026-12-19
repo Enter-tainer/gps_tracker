@@ -193,8 +193,8 @@ internal fun sanitizeCloudTrackId(title: String): String = CLOUD_ID_DISALLOWED.r
  * single lock so the cloud adapter's synchronous calls are race-free, write files atomically
  * (temp file + rename) and publish the result through [tracks].
  *
- * Preview downsampling uses `maxCount = 96` ([DEFAULT_PREVIEW_MAX_COUNT]) as required for the
- * Android port; iOS uses 160. [LEGACY_IOS_PREVIEW_MAX_COUNT] is provided for compatibility tests.
+ * Preview downsampling uses `maxCount = 160` ([DEFAULT_PREVIEW_MAX_COUNT]), matching iOS
+ * `LocalTrackStore.downsamplePreview(_:maxCount:)` (`LocalTrackStore.swift:108`).
  */
 class LocalTrackStore @JvmOverloads constructor(
     filesDir: File,
@@ -546,10 +546,10 @@ class LocalTrackStore @JvmOverloads constructor(
         const val META_FILENAME = "meta.json"
         const val GPX_FILENAME = "track.gpx"
 
-        /** Preview point cap used by the Android port (assignment). */
-        const val DEFAULT_PREVIEW_MAX_COUNT = 96
+        /** Preview point cap; matches iOS `LocalTrackStore.swift:108` (`maxCount: 160`). */
+        const val DEFAULT_PREVIEW_MAX_COUNT = 160
 
-        /** Preview point cap used by iOS `LocalTrackStore.swift:108`. */
+        /** Alias kept for source compatibility; identical to [DEFAULT_PREVIEW_MAX_COUNT]. */
         const val LEGACY_IOS_PREVIEW_MAX_COUNT = 160
 
         /**

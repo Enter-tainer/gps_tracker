@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -124,6 +125,9 @@ class CloudAuthManagerTest {
         engine: CloudHttpEngine,
         launcher: CloudBrowserLauncher? = null,
         clock: () -> Long = { fixedNowMs },
+        probeTimeoutMs: Long? = null,
+        tokenTimeoutMs: Long? = null,
+        dcrTimeoutMs: Long? = null,
     ): CloudAuthManager = CloudAuthManager(
         credentialStore = store,
         urlStore = urlStore,
@@ -131,6 +135,9 @@ class CloudAuthManagerTest {
         browserLauncher = launcher,
         clock = clock,
         random = SecureRandom(),
+        probeTimeoutMs = probeTimeoutMs ?: 15_000L,
+        tokenTimeoutMs = tokenTimeoutMs ?: 60_000L,
+        dcrTimeoutMs = dcrTimeoutMs ?: 30_000L,
     )
 
     private fun missingJwtPayload(exp: Long = fixedNowSec + 3600L, email: String = "jwt@example.com", sub: String = "jwt-sub"): String {
@@ -723,5 +730,172 @@ class CloudAuthManagerTest {
         assertEquals("https://host.example", creds.resource) // resource_metadata.resource reduced to origin
         assertEquals("second@example.com", creds.email)
         assertEquals("s2", creds.sub)
+    }
+
+    // -----------------------------------------------------------------------
+    // Timeout vs cancellation
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun startLogin_probeTimeout_throwsDiscoveryFailedInsteadOfCancellation() = runBlocking {
+        val urlStore = MemoryUrlStore("host.example")
+        val engine = FakeEngine { req ->
+            delay(10_000)
+            response(req, 200, """{"local_dev":true}""")
+        }
+        val m = manager(MemoryCredentialStore(), urlStore, engine, probeTimeoutMs = 60L)
+
+        val started = System.nanoTime()
+        val e = expectCloudAuthError { m.startLogin(null) }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("probe timeout should fail quickly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertTrue("probe timeout must be DiscoveryFailed, got ${e.javaClass.simpleName}", e is CloudAuthError.DiscoveryFailed)
+        assertTrue(e.message!!.contains("超时"))
+        assertEquals(e.message, m.authError)
+        assertFalse(m.isAuthenticating)
+    }
+
+    @Test
+    fun startLogin_parentCancellationStillCancels() = runBlocking {
+        val engine = FakeEngine { req ->
+            delay(10_000)
+            response(req, 200, """{"local_dev":true}""")
+        }
+        val m = manager(MemoryCredentialStore(), MemoryUrlStore("host.example"), engine)
+
+        val outcome = withTimeoutOrNull(60L) {
+            m.startLogin(null)
+            "completed"
+        }
+
+        assertNull("outer cancellation must not be converted into a normal result", outcome)
+        assertNull(m.authError)
+        assertFalse(m.isAuthenticating)
+    }
+
+    @Test
+    fun refreshCredentials_tokenTimeout_throwsRefreshFailedAndNextRefreshWorks() = runBlocking {
+        val store = MemoryCredentialStore(sampleCredentials(expiresAt = fixedNowSec + 30L))
+        val newAccess = missingJwtPayload(exp = fixedNowSec + 7200L)
+        val tokenCalls = AtomicInteger(0)
+        val engine = FakeEngine { req ->
+            when {
+                req.url.encodedPath.endsWith("/oauth/token") -> {
+                    if (tokenCalls.incrementAndGet() == 1) {
+                        delay(10_000)
+                        response(req, 200, "{}")
+                    } else {
+                        response(
+                            req, 200,
+                            """{"access_token":"$newAccess","refresh_token":"rt-timeout","expires_in":3600}""",
+                        )
+                    }
+                }
+                req.url.encodedPath.endsWith("/api/agent/me") ->
+                    response(req, 200, """{"email":"timeout@example.com"}""")
+                else -> error("unexpected ${req.url}")
+            }
+        }
+        val m = manager(store, engine = engine, tokenTimeoutMs = 60L)
+
+        val started = System.nanoTime()
+        val e = expectCloudAuthError { m.refreshCredentials() }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("token timeout should fail quickly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertTrue("token timeout must be RefreshFailed, got ${e.javaClass.simpleName}", e is CloudAuthError.RefreshFailed)
+        assertEquals("刷新 Token 失败：请求超时", e.message)
+        assertEquals(1, tokenCalls.get())
+
+        // The single-flight slot clears after a timeout so the caller can retry immediately.
+        val updated = m.refreshCredentials()
+        assertEquals(newAccess, updated.accessToken)
+        assertEquals("rt-timeout", updated.refreshToken)
+        assertEquals("timeout@example.com", updated.email)
+        assertEquals(2, tokenCalls.get())
+        assertEquals(updated, store.creds)
+        assertEquals(updated, m.credentials)
+    }
+
+    @Test
+    fun startLogin_dcrFirstAttemptTimeoutFallsThroughToSecondShape() = runBlocking {
+        val urlStore = MemoryUrlStore("host.example")
+        val store = MemoryCredentialStore()
+        val accessToken = missingJwtPayload(exp = fixedNowSec + 1000L)
+        val dcrRequests = CopyOnWriteArrayList<Request>()
+        val dcrBodies = CopyOnWriteArrayList<String>()
+        val engine = FakeEngine { req ->
+            when {
+                req.url.encodedPath == "/api/agent/me" ->
+                    if (req.header("Authorization") == null) {
+                        response(
+                            req, 401, "",
+                            headers = mapOf("WWW-Authenticate" to "Bearer resource_metadata=\"https://host.example/prm\""),
+                        )
+                    } else {
+                        response(req, 200, """{"email":"dcr-timeout@example.com","sub":"s3"}""")
+                    }
+                req.url.host == "host.example" && req.url.encodedPath == "/prm" ->
+                    response(req, 200, """{"resource":"https://host.example","authorization_servers":["https://as.example"]}""")
+                req.url.host == "as.example" && req.url.encodedPath == "/.well-known/oauth-authorization-server" ->
+                    response(
+                        req, 200,
+                        """{"authorization_endpoint":"https://as.example/auth","token_endpoint":"https://as.example/token","registration_endpoint":"https://as.example/register"}""",
+                    )
+                req.url.host == "as.example" && req.url.encodedPath == "/register" -> {
+                    dcrRequests.add(req)
+                    dcrBodies.add(bodyText(req))
+                    if (dcrRequests.size == 1) {
+                        delay(10_000)
+                        response(req, 200, """{"client_id":"never"}""")
+                    } else {
+                        response(req, 200, """{"client_id":"cid-dcr-timeout","client_secret":"sec-timeout"}""")
+                    }
+                }
+                req.url.host == "as.example" && req.url.encodedPath == "/token" -> {
+                    val form = bodyText(req)
+                    assertTrue("client_secret must be sent when DCR returned one", form.contains("client_secret=sec-timeout"))
+                    response(req, 200, """{"access_token":"$accessToken","refresh_token":"rt-3","expires_in":600}""")
+                }
+                else -> error("unexpected ${req.url}")
+            }
+        }
+        val launcher = CloudBrowserLauncher { authUrl ->
+            Thread {
+                try {
+                    Thread.sleep(120)
+                    val u = authUrl.toHttpUrl()
+                    val conn = URL("${u.queryParameter("redirect_uri")}?code=DCRTIMEOUT&state=${u.queryParameter("state")}").openConnection() as HttpURLConnection
+                    conn.connectTimeout = 3_000
+                    conn.readTimeout = 3_000
+                    conn.inputStream.readBytes()
+                    conn.disconnect()
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
+        val m = manager(store, urlStore, engine, launcher, dcrTimeoutMs = 60L)
+
+        val started = System.nanoTime()
+        val creds = m.startLogin(null)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("DCR timeout should fail over quickly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals(2, dcrRequests.size)
+        assertEquals(2, dcrBodies.size)
+        assertTrue(dcrBodies[0].contains("\"resource\":"))
+        assertTrue(dcrBodies[0].contains("\"refresh_token\""))
+        assertFalse(dcrBodies[1].contains("\"resource\":"))
+        assertFalse(dcrBodies[1].contains("\"refresh_token\""))
+        assertEquals("cid-dcr-timeout", creds.clientId)
+        assertEquals("sec-timeout", creds.clientSecret)
+        assertEquals("https://as.example", creds.issuer)
+        assertEquals("https://host.example", creds.resource)
+        assertEquals("dcr-timeout@example.com", creds.email)
+        assertEquals("s3", creds.sub)
+        assertEquals("已登录 dcr-timeout@example.com", m.authStatusMessage)
+        assertNull(m.authError)
+        assertFalse(m.isAuthenticating)
     }
 }

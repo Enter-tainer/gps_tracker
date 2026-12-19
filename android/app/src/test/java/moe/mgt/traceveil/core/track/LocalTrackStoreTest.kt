@@ -154,7 +154,7 @@ class LocalTrackStoreTest {
         assertTrue(store.tracksDirectory.isDirectory)
         assertEquals(File(filesDir, "tracks").canonicalFile, store.tracksDirectory.canonicalFile)
 
-        val pts = samplePoints(120)
+        val pts = samplePoints(200)
         val raw = encodeGpzV2(pts)
         val record = store.saveDownloaded("2025-05-03_Shanghai.gpz", raw)
 
@@ -167,10 +167,10 @@ class LocalTrackStoreTest {
         assertFalse(record.isUploaded)
         assertNull(record.uploadedTrackId)
         assertNull(record.uploadedAt)
-        assertEquals(120, record.stats.pointCount)
-        assertEquals(238L, record.stats.durationSeconds)
+        assertEquals(200, record.stats.pointCount)
+        assertEquals(398L, record.stats.durationSeconds)
         assertEquals(1_710_000_000L, record.stats.startTimestamp)
-        assertEquals(1_710_000_238L, record.stats.endTimestamp)
+        assertEquals(1_710_000_398L, record.stats.endTimestamp)
         assertEquals(listOf(record), store.tracks.value)
 
         val dir = File(store.tracksDirectory, record.id.toString())
@@ -187,14 +187,15 @@ class LocalTrackStoreTest {
         assertEquals(TrackCodec.toGpxString(pts, "2025-05-03_Shanghai"), gpxText)
         assertTrue(gpxText.contains("<name>2025-05-03_Shanghai</name>"))
         assertTrue(gpxText.contains("creator=\"Traceveil Android\""))
-        assertEquals(120, Regex("<trkpt ").findAll(gpxText).count())
+        assertEquals(200, Regex("<trkpt ").findAll(gpxText).count())
         assertTrue(TrackCodec.toGpxString(pts, "x").startsWith("<?xml"))
 
-        // Preview downsampling: exactly 96 points, first and last preserved, index = round(i*step).
+        // Preview downsampling: exactly 160 points (iOS parity), first/last preserved, index = round(i*step).
         val preview = record.previewCoords
-        assertEquals(96, preview.size)
-        val step = (pts.size - 1).toDouble() / 95.0
-        for (i in 0 until 96) {
+        assertEquals(160, preview.size)
+        assertEquals(LocalTrackStore.DEFAULT_PREVIEW_MAX_COUNT, preview.size)
+        val step = (pts.size - 1).toDouble() / 159.0
+        for (i in 0 until 160) {
             val idx = min(pts.size - 1, floor(i * step + 0.5).toInt())
             assertEquals(pts[idx].latitude, preview[i].lat, 0.0)
             assertEquals(pts[idx].longitude, preview[i].lon, 0.0)
@@ -228,14 +229,14 @@ class LocalTrackStoreTest {
             setOf("pointCount", "distanceMeters", "durationSeconds", "elevationGainMeters", "startTimestamp", "endTimestamp"),
             statsObj.keys,
         )
-        assertEquals(120, statsObj["pointCount"]!!.jsonPrimitive.int)
-        assertEquals(238L, statsObj["durationSeconds"]!!.jsonPrimitive.content.toLong())
+        assertEquals(200, statsObj["pointCount"]!!.jsonPrimitive.int)
+        assertEquals(398L, statsObj["durationSeconds"]!!.jsonPrimitive.content.toLong())
         assertEquals(1_710_000_000L, statsObj["startTimestamp"]!!.jsonPrimitive.content.toLong())
-        assertEquals(1_710_000_238L, statsObj["endTimestamp"]!!.jsonPrimitive.content.toLong())
+        assertEquals(1_710_000_398L, statsObj["endTimestamp"]!!.jsonPrimitive.content.toLong())
         assertEquals(record.stats.distanceMeters, statsObj["distanceMeters"]!!.jsonPrimitive.double, 0.0)
 
         val previewJson = meta["previewCoords"]!!.jsonArray
-        assertEquals(96, previewJson.size)
+        assertEquals(160, previewJson.size)
         val firstPreview = previewJson[0].jsonObject
         assertEquals(setOf("lat", "lon"), firstPreview.keys)
         assertEquals(pts.first().latitude, firstPreview["lat"]!!.jsonPrimitive.double, 0.0)
@@ -346,13 +347,27 @@ class LocalTrackStoreTest {
         assertEquals(pts[5].latitude, sampled[2].lat, 0.0)
 
         val many = samplePoints(1000)
-        assertEquals(96, LocalTrackStore.downsamplePreview(many).size)
-        assertEquals(96, LocalTrackStore.DEFAULT_PREVIEW_MAX_COUNT)
+        assertEquals(160, LocalTrackStore.downsamplePreview(many).size)
+        assertEquals(160, LocalTrackStore.DEFAULT_PREVIEW_MAX_COUNT)
         assertEquals(160, LocalTrackStore.LEGACY_IOS_PREVIEW_MAX_COUNT)
         assertEquals(160, LocalTrackStore.downsamplePreview(many, LocalTrackStore.LEGACY_IOS_PREVIEW_MAX_COUNT).size)
         assertEquals(many.first().latitude, LocalTrackStore.downsamplePreview(many)[0].lat, 0.0)
         assertEquals(many.last().latitude, LocalTrackStore.downsamplePreview(many).last().lat, 0.0)
         assertEquals(many.last().longitude, LocalTrackStore.downsamplePreview(many).last().lon, 0.0)
+
+        // Hard cap: exactly 160 points stay untouched (no downsampling); 161 points are capped at 160.
+        val exactly = samplePoints(160)
+        val uncapped = LocalTrackStore.downsamplePreview(exactly)
+        assertEquals(160, uncapped.size)
+        for (i in exactly.indices) assertEquals(exactly[i].latitude, uncapped[i].lat, 0.0)
+        val overByOne = LocalTrackStore.downsamplePreview(samplePoints(161))
+        assertEquals(160, overByOne.size)
+        val pts161 = samplePoints(161)
+        assertEquals(pts161.first().latitude, overByOne.first().lat, 0.0)
+        assertEquals(pts161.last().longitude, overByOne.last().lon, 0.0)
+        // Explicit maxCount still honoured below/above the default.
+        assertEquals(50, LocalTrackStore.downsamplePreview(many, 50).size)
+        assertEquals(200, LocalTrackStore.downsamplePreview(samplePoints(200), 200).size)
 
         assertThrows(IllegalArgumentException::class.java) { LocalTrackStore.downsamplePreview(many, 0) }
     }

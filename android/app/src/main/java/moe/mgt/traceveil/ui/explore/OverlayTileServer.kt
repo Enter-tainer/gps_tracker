@@ -167,7 +167,7 @@ class OverlayTileServer(
                     layerId = layerId,
                     tileZ = z, tileX = x, tileY = y,
                     mvtZ = mvtZ, mvtX = mvtX, mvtY = mvtY,
-                    useGcj02 = snap.useGcj02,
+                    useGcj02 = snap.rasterGcjEnabled,
                     shroudAlpha = shroudAlpha,
                     selectedRid = snap.selectedRegionRid,
                     outSize = 256,
@@ -175,7 +175,7 @@ class OverlayTileServer(
             } else {
                 snap.fogHandle?.renderTileRgba(
                     z = z, x = x, y = y,
-                    useGcj02 = snap.useGcj02,
+                    useGcj02 = snap.rasterGcjEnabled,
                     style = snap.fogStyle.wire,
                     opacity = snap.fogOpacity,
                 )
@@ -189,16 +189,21 @@ class OverlayTileServer(
         return png
     }
 
-    /** Raw region vector tile bytes; empty arrays are cached as empty tiles (ocean / offline). */
+    /**
+     * Raw region vector tile bytes. Only non-empty successful tiles are cached; genuine empty
+     * tiles (ocean 204/404) and transient failures/timeouts stay uncached so the next request can
+     * retry instead of permanently poisoning the vector region layer until the snapshot changes.
+     */
     private fun regionVectorTile(z: Int, x: Int, y: Int): ByteArray? {
         if (snapshot == null) return null
         val key = "$z/$x/$y"
         rawRegionCache[key]?.let { return it }
-        val fetched: ByteArray = try {
-            runBlocking { withTimeoutOrNull(12_000L) { mvtFetcher(z, x, y) } } ?: ByteArray(0)
+        val fetched: ByteArray? = try {
+            runBlocking { withTimeoutOrNull(12_000L) { mvtFetcher(z, x, y) } }
         } catch (_: Throwable) {
-            ByteArray(0)
+            null
         }
+        if (fetched == null || fetched.isEmpty()) return ByteArray(0)
         rawRegionCache[key] = fetched
         return fetched
     }

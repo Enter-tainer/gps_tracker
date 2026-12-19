@@ -1,6 +1,9 @@
 package moe.mgt.traceveil.core.ble
 
 import android.annotation.SuppressLint
+import android.Manifest
+import android.app.Activity
+import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
@@ -14,9 +17,15 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import android.os.ParcelUuid
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +67,37 @@ class BleGattException(message: String) : BleException(message)
 
 data class PendingRpc(val op: Int, val fragments: MutableList<ByteArray>, val deferred: CompletableDeferred<ByteArray>)
 
+/**
+ * Pure completion holder for one bulk download. It is allocated together with [ActiveDownload]
+ * (before DOWN_OPEN is written) so a DATA/FIN or error notification that arrives before the
+ * opener resumes from `opened.await()` can never be lost. First completion wins; later
+ * completion/failure attempts are harmless no-ops.
+ */
+class DownloadCompletion {
+    val opened = CompletableDeferred<Pair<Long, Int>>()
+    val done = CompletableDeferred<ByteArray>()
+
+    /** OPEN response accepted: `(totalSize, actualFlags)`. */
+    fun completeOpen(totalSize: Long, actualFlags: Int) {
+        opened.complete(totalSize to actualFlags)
+    }
+
+    /** Terminal failure (open error, DATA error, offset mismatch, watchdog, abort, disconnect). */
+    fun fail(error: Throwable) {
+        opened.completeExceptionally(error)
+        done.completeExceptionally(error)
+    }
+
+    /**
+     * FIN received. Usually OPEN was already accepted; if not (early/out-of-order FIN) `opened`
+     * is failed instead of staying pending forever, so the downloader cannot hang.
+     */
+    fun completeDone(data: ByteArray) {
+        if (!opened.isCompleted) opened.completeExceptionally(BleMuxException("下载在 OPEN 响应前结束"))
+        done.complete(data)
+    }
+}
+
 data class ActiveDownload(
     val xferId: Int,
     val filename: String,
@@ -67,11 +107,123 @@ data class ActiveDownload(
     var bytesSinceCredit: Int = 0,
     val chunks: MutableList<ByteArray> = mutableListOf(),
     val startedAt: Long = System.currentTimeMillis(),
-    var openDeferred: CompletableDeferred<Pair<Long, Int>>? = null,
-    var doneDeferred: CompletableDeferred<ByteArray>? = null,
     var watchdog: Job? = null,
     var lastProgressAt: Long = System.currentTimeMillis(),
+    val completion: DownloadCompletion = DownloadCompletion(),
 )
+
+/**
+ * Pure serialized GATT setup state machine: request ATT MTU → enable local notification + write
+ * RX CCCD → wait for descriptor-write success → only then allow the mux handshake.
+ *
+ * MTU negotiation is best-effort (proceed on callback, immediate failure, or timeout so legacy
+ * devices without `onMtuChanged` still work). The CCCD write is mandatory: missing descriptor,
+ * failed write start, error status, or timeout ends in [State.FAILED] and never yields
+ * [Step.BeginHandshake]. Late/duplicate callbacks after a state moved on are ignored.
+ */
+internal class GattSetupMachine(
+    val mtuTimeoutMs: Long = 1_300L,
+    val cccdTimeoutMs: Long = 3_000L,
+) {
+    enum class State { IDLE, REQUESTING_MTU, WRITING_CCCD, AWAITING_DESCRIPTOR_WRITE, HANDSHAKING, FAILED }
+
+    sealed class Step {
+        data object Wait : Step()
+        data object WriteCccd : Step()
+        data object BeginHandshake : Step()
+        data class Fail(val reason: String) : Step()
+    }
+
+    var state: State = State.IDLE
+        private set
+
+    /** Start a new setup attempt. Repeated/duplicate service-discovery callbacks are ignored. */
+    fun onServicesDiscovered(): Step {
+        if (state != State.IDLE) return Step.Wait
+        state = State.REQUESTING_MTU
+        return Step.Wait
+    }
+
+    /** `requestMtu()` finished: `started=false` (returned false/threw) skips the MTU wait. */
+    fun onMtuRequestFinished(started: Boolean): Step {
+        if (state != State.REQUESTING_MTU) return Step.Wait
+        if (started) return Step.Wait
+        state = State.WRITING_CCCD
+        return Step.WriteCccd
+    }
+
+    /** onMtuChanged arrived (success or failure): proceed with whatever MTU is currently active. */
+    fun onMtuResult(): Step {
+        if (state != State.REQUESTING_MTU) return Step.Wait
+        state = State.WRITING_CCCD
+        return Step.WriteCccd
+    }
+
+    /** MTU callback timed out: proceed with current MTU (devices that never invoke onMtuChanged). */
+    fun onMtuTimeout(): Step = onMtuResult()
+
+    fun onCccdUnavailable(reason: String): Step {
+        if (state != State.WRITING_CCCD) return Step.Wait
+        state = State.FAILED
+        return Step.Fail(reason)
+    }
+
+    /** Result of `setCharacteristicNotification` + `writeDescriptor` start attempt. */
+    fun onCccdWriteStarted(started: Boolean): Step {
+        if (state != State.WRITING_CCCD) return Step.Wait
+        return if (started) {
+            state = State.AWAITING_DESCRIPTOR_WRITE
+            Step.Wait
+        } else {
+            state = State.FAILED
+            Step.Fail("写入 RX CCCD 失败")
+        }
+    }
+
+    /** onDescriptorWrite for the RX CCCD; `status == 0` is BluetoothGatt.GATT_SUCCESS. */
+    fun onDescriptorWrite(status: Int): Step {
+        if (state != State.AWAITING_DESCRIPTOR_WRITE) return Step.Wait
+        return if (status == 0) {
+            state = State.HANDSHAKING
+            Step.BeginHandshake
+        } else {
+            state = State.FAILED
+            Step.Fail("开启 RX 通知失败 (status=$status)")
+        }
+    }
+
+    fun onCccdTimeout(): Step {
+        if (state != State.AWAITING_DESCRIPTOR_WRITE) return Step.Wait
+        state = State.FAILED
+        return Step.Fail("开启 RX 通知超时")
+    }
+
+    fun reset() {
+        state = State.IDLE
+    }
+}
+
+/** Pure auto-reconnect gating and bounded-backoff policy (no Android dependencies). */
+internal object AutoReconnectPolicy {
+    private val BACKOFF_MS = longArrayOf(1_500L, 3_000L, 6_000L, 12_000L, 24_000L, 30_000L)
+
+    /** Delay before the next attempt: 1.5 s, 3 s, 6 s, 12 s, 24 s, then capped at 30 s forever. */
+    fun delayForAttempt(attempt: Int): Long = BACKOFF_MS[attempt.coerceIn(0, BACKOFF_MS.lastIndex)]
+
+    fun shouldSchedule(
+        autoReconnect: Boolean,
+        userDisconnected: Boolean,
+        bluetoothEnabled: Boolean,
+        connectPermissionGranted: Boolean,
+        hasRememberedDevice: Boolean,
+        isScanning: Boolean,
+        phase: ConnectionPhase,
+    ): Boolean {
+        if (!autoReconnect || userDisconnected || !bluetoothEnabled || !connectPermissionGranted) return false
+        if (!hasRememberedDevice || isScanning) return false
+        return phase == ConnectionPhase.Disconnected
+    }
+}
 
 data class ActiveUpload(
     val xferId: Int,
@@ -140,6 +292,8 @@ class BleManager(context: Context) {
     var onLc76gConnected: (() -> Unit)? = null
     /** Wired by the application container to check cached EPO freshness. */
     var onRefreshEpoCache: ((Boolean) -> Unit)? = null
+    /** Wired by the application container to reset A-GNSS auto-renew state on transport reset. */
+    var onTransportReset: (() -> Unit)? = null
 
     val lastDeviceName: String? get() = prefs.getString(KEY_LAST_NAME, null)
     val hasRememberedDevice: Boolean get() = !prefs.getString(KEY_LAST_ADDRESS, null).isNullOrEmpty()
@@ -169,6 +323,13 @@ class BleManager(context: Context) {
     private var telemetrySyncGen = 0L
     private var scanPruneJob: Job? = null
     private var scanCallback: ScanCallback? = null
+    private val gattSetup = GattSetupMachine()
+    private var setupMtuTimeoutJob: Job? = null
+    private var setupCccdTimeoutJob: Job? = null
+    private var setupGeneration = 0L
+    private var bluetoothReceiverRegistered = false
+    private var activityCallbacksRegistered = false
+    @Volatile private var closed = false
 
     private val scanDevices = HashMap<String, BluetoothDevice>()
     private val advertisedNames = HashMap<String, String>()
@@ -194,14 +355,47 @@ class BleManager(context: Context) {
     private var lastLiveTrailSampleAt: Long? = null
     private var liveTrailBreakPending = false
 
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_ON -> onBluetoothAdapterOn()
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> onBluetoothAdapterOff()
+            }
+        }
+    }
+
+    // A foreground resume is another chance to reconnect on cold start / after the adapter was
+    // re-enabled while the process stayed alive. Existing backoff jobs are left untouched.
+    private val activityLifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+        override fun onActivityStarted(activity: Activity) {}
+        override fun onActivityResumed(activity: Activity) {
+            scheduleReconnectIfNeeded()
+        }
+        override fun onActivityPaused(activity: Activity) {}
+        override fun onActivityStopped(activity: Activity) {}
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+        override fun onActivityDestroyed(activity: Activity) {}
+    }
+
     init {
         _autoReconnect.value = prefs.getBoolean(KEY_AUTO_RECONNECT, true)
         _autoRenewAgnss.value = prefs.getBoolean(KEY_AUTO_RENEW, true)
+        registerBluetoothStateReceiver()
+        registerActivityCallbacks()
+        scheduleReconnectIfNeeded()
     }
 
     fun setAutoReconnect(value: Boolean) {
         _autoReconnect.value = value
         prefs.edit().putBoolean(KEY_AUTO_RECONNECT, value).apply()
+        reconnectAttempts = 0
+        if (!value) {
+            cancelReconnectJob()
+        } else {
+            scheduleReconnectIfNeeded()
+        }
     }
 
     fun setAutoRenewAgnss(value: Boolean) {
@@ -229,6 +423,8 @@ class BleManager(context: Context) {
     // MARK: - Scanning & connection
 
     fun startScanning() {
+        // A manual scan (DevicePicker) takes precedence over any automatic reconnect/backoff.
+        cancelReconnectJob()
         if (!isBluetoothEnabled()) {
             log("蓝牙未就绪，请检查系统蓝牙开关与附近设备权限", BleLogLevel.WARN)
             return
@@ -356,9 +552,14 @@ class BleManager(context: Context) {
     fun stopScanning() {
         stopScanningInternal(stopScanner = true)
         if (_phase.value == ConnectionPhase.Scanning) _phase.value = ConnectionPhase.Disconnected
+        // Closing the picker without picking a device resumes the auto-reconnect opportunity
+        // (subject to backoff, explicit-user-disconnect and autoReconnect preference).
+        scheduleReconnectIfNeeded()
     }
 
     fun connect(tracker: DiscoveredTracker) {
+        cancelReconnectJob()
+        reconnectAttempts = 0
         val device = scanDevices[tracker.id] ?: try {
             adapter?.getRemoteDevice(tracker.id)
         } catch (_: Exception) {
@@ -372,6 +573,9 @@ class BleManager(context: Context) {
     }
 
     fun reconnectLastDevice() {
+        cancelReconnectJob()
+        reconnectAttempts = 0
+        userDisconnect = false
         if (!isBluetoothEnabled()) {
             log("蓝牙未就绪", BleLogLevel.WARN)
             return
@@ -391,9 +595,9 @@ class BleManager(context: Context) {
 
     private fun connectDevice(device: BluetoothDevice, displayName: String) {
         stopScanningInternal(stopScanner = true)
+        reconnectJob?.cancel(); reconnectJob = null
         disconnectInternal("切换连接", userInitiated = true)
         userDisconnect = false
-        reconnectJob?.cancel(); reconnectJob = null
         connectingName = displayName
         _phase.value = ConnectionPhase.Connecting(displayName)
         log("正在连接 $displayName…")
@@ -417,7 +621,8 @@ class BleManager(context: Context) {
 
     fun disconnect() {
         userDisconnect = true
-        reconnectJob?.cancel(); reconnectJob = null
+        reconnectAttempts = 0
+        cancelReconnectJob()
         disconnectInternal("用户主动断开", userInitiated = true)
     }
 
@@ -438,23 +643,127 @@ class BleManager(context: Context) {
         if (!userInitiated) scheduleReconnectIfNeeded()
     }
 
-    private fun scheduleReconnectIfNeeded() {
-        if (userDisconnect || !_autoReconnect.value) return
-        val address = prefs.getString(KEY_LAST_ADDRESS, null) ?: return
-        if (reconnectAttempts >= 4) return
-        reconnectAttempts++
+    private fun cancelReconnectJob() {
         reconnectJob?.cancel()
+        reconnectJob = null
+    }
+
+    private fun scheduleReconnectIfNeeded() {
+        if (closed) return
+        if (reconnectJob?.isActive == true) return
+        val address = prefs.getString(KEY_LAST_ADDRESS, null)
+        val allowed = AutoReconnectPolicy.shouldSchedule(
+            autoReconnect = _autoReconnect.value,
+            userDisconnected = userDisconnect,
+            bluetoothEnabled = isBluetoothEnabled(),
+            connectPermissionGranted = hasBluetoothConnectPermission(),
+            hasRememberedDevice = !address.isNullOrEmpty(),
+            isScanning = _isScanning.value,
+            phase = _phase.value,
+        )
+        if (!allowed || address.isNullOrEmpty()) return
+        val delayMs = AutoReconnectPolicy.delayForAttempt(reconnectAttempts)
+        reconnectAttempts++
         reconnectJob = scope.launch {
-            delay(1_500)
-            if (_phase.value.isConnected || _phase.value is ConnectionPhase.Connecting || _phase.value is ConnectionPhase.Handshaking) return@launch
-            if (!_autoReconnect.value || !isBluetoothEnabled()) return@launch
+            delay(delayMs)
+            if (closed) return@launch
+            val stillAllowed = AutoReconnectPolicy.shouldSchedule(
+                autoReconnect = _autoReconnect.value,
+                userDisconnected = userDisconnect,
+                bluetoothEnabled = isBluetoothEnabled(),
+                connectPermissionGranted = hasBluetoothConnectPermission(),
+                hasRememberedDevice = true,
+                isScanning = _isScanning.value,
+                phase = _phase.value,
+            )
+            if (!stillAllowed) return@launch
             val device = try { adapter?.getRemoteDevice(address) } catch (_: Exception) { null } ?: return@launch
+            // Hand off to connectDevice; a synchronous failure there must be able to schedule again.
+            reconnectJob = null
             connectDevice(device, lastDeviceName ?: "Traceveil")
         }
     }
 
+    private fun hasBluetoothConnectPermission(): Boolean = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun onBluetoothAdapterOn() {
+        if (closed) return
+        // Adapter became ready: forget previous backoff and offer an immediate attempt.
+        reconnectAttempts = 0
+        scheduleReconnectIfNeeded()
+    }
+
+    private fun onBluetoothAdapterOff() {
+        if (closed) return
+        cancelReconnectJob()
+        stopScanningInternal(stopScanner = false)
+        if (activeGatt != null || _phase.value != ConnectionPhase.Disconnected) {
+            disconnectInternal("蓝牙已关闭", userInitiated = false)
+        }
+    }
+
+    private fun registerBluetoothStateReceiver() {
+        if (bluetoothReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                appContext,
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            bluetoothReceiverRegistered = true
+        } catch (_: Exception) {
+            bluetoothReceiverRegistered = false
+        }
+    }
+
+    private fun unregisterBluetoothStateReceiver() {
+        if (!bluetoothReceiverRegistered) return
+        bluetoothReceiverRegistered = false
+        try {
+            appContext.unregisterReceiver(bluetoothStateReceiver)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerActivityCallbacks() {
+        if (activityCallbacksRegistered) return
+        val app = appContext as? Application ?: return
+        try {
+            app.registerActivityLifecycleCallbacks(activityLifecycleCallbacks)
+            activityCallbacksRegistered = true
+        } catch (_: Exception) {
+            activityCallbacksRegistered = false
+        }
+    }
+
+    private fun unregisterActivityCallbacks() {
+        if (!activityCallbacksRegistered) return
+        activityCallbacksRegistered = false
+        try {
+            (appContext as? Application)?.unregisterActivityLifecycleCallbacks(activityLifecycleCallbacks)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun resetTransportState(reason: String) {
+        // Notify the container first so an in-flight auto-renew job is cancelled before pending
+        // RPC/upload deferreds are failed below (cancellation must win over BleDisconnectedException).
+        try {
+            onTransportReset?.invoke()
+        } catch (_: Throwable) {
+        }
         val err = BleDisconnectedException()
+        resetGattSetup()
         _helloInfo.value = null
         _telemetryStatus.value = null
         _trackProfile.value = null
@@ -483,8 +792,7 @@ class BleManager(context: Context) {
         synchronized(downloadLock) {
             activeDownload?.let { dl ->
                 dl.watchdog?.cancel()
-                dl.openDeferred?.completeExceptionally(err)
-                dl.doneDeferred?.completeExceptionally(err)
+                dl.completion.fail(err)
             }
             activeDownload = null
         }
@@ -502,6 +810,96 @@ class BleManager(context: Context) {
 
         if (_phase.value.isConnected) log("连接已断开: $reason", BleLogLevel.WARN)
         _phase.value = ConnectionPhase.Disconnected
+    }
+
+    private fun cancelSetupTimers() {
+        setupMtuTimeoutJob?.cancel(); setupMtuTimeoutJob = null
+        setupCccdTimeoutJob?.cancel(); setupCccdTimeoutJob = null
+    }
+
+    private fun resetGattSetup() {
+        setupGeneration++
+        cancelSetupTimers()
+        gattSetup.reset()
+    }
+
+    private fun armMtuTimeout(gatt: BluetoothGatt) {
+        setupMtuTimeoutJob?.cancel()
+        val gen = setupGeneration
+        setupMtuTimeoutJob = scope.launch {
+            delay(gattSetup.mtuTimeoutMs)
+            if (gen != setupGeneration || gatt !== activeGatt) return@launch
+            setupMtuTimeoutJob = null
+            val step = gattSetup.onMtuTimeout()
+            if (step == GattSetupMachine.Step.WriteCccd) {
+                log("ATT MTU 协商超时，使用当前 MTU $negotiatedMtu", BleLogLevel.WARN)
+                proceedToCccd(gatt)
+            }
+        }
+    }
+
+    private fun armCccdTimeout(gatt: BluetoothGatt) {
+        setupCccdTimeoutJob?.cancel()
+        val gen = setupGeneration
+        setupCccdTimeoutJob = scope.launch {
+            delay(gattSetup.cccdTimeoutMs)
+            if (gen != setupGeneration || gatt !== activeGatt) return@launch
+            setupCccdTimeoutJob = null
+            val step = gattSetup.onCccdTimeout()
+            if (step is GattSetupMachine.Step.Fail) failGattSetup(gatt, step.reason)
+        }
+    }
+
+    /** State is already [GattSetupMachine.State.WRITING_CCCD] when called. */
+    private fun proceedToCccd(gatt: BluetoothGatt) {
+        if (gatt !== activeGatt) return
+        setupMtuTimeoutJob?.cancel(); setupMtuTimeoutJob = null
+        val rxTmp = rxChar
+        if (rxTmp == null) {
+            val step = gattSetup.onCccdUnavailable("RX 特征不可用")
+            if (step is GattSetupMachine.Step.Fail) failGattSetup(gatt, step.reason)
+            return
+        }
+        val enabledLocal = try {
+            gatt.setCharacteristicNotification(rxTmp, true)
+        } catch (_: Exception) {
+            false
+        }
+        if (!enabledLocal) {
+            val step = gattSetup.onCccdUnavailable("开启 RX 本地通知失败")
+            if (step is GattSetupMachine.Step.Fail) failGattSetup(gatt, step.reason)
+            return
+        }
+        val cccd = rxTmp.getDescriptor(UUID.fromString(CCCD_UUID))
+        if (cccd == null) {
+            val step = gattSetup.onCccdUnavailable("RX 特征无 CCCD")
+            if (step is GattSetupMachine.Step.Fail) failGattSetup(gatt, step.reason)
+            return
+        }
+        val started = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                gatt.writeDescriptor(cccd, ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                cccd.value = ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(cccd)
+            }
+        } catch (_: Exception) {
+            false
+        }
+        val step = gattSetup.onCccdWriteStarted(started)
+        if (step is GattSetupMachine.Step.Fail) {
+            failGattSetup(gatt, step.reason)
+            return
+        }
+        armCccdTimeout(gatt)
+    }
+
+    private fun failGattSetup(gatt: BluetoothGatt, reason: String) {
+        if (gatt !== activeGatt) return
+        log(reason, BleLogLevel.ERROR)
+        disconnectInternal(reason, userInitiated = false)
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -555,31 +953,20 @@ class BleManager(context: Context) {
                     disconnectInternal("NUS 特征不完整", userInitiated = false)
                     return@launch
                 }
-                try {
+                // Serialized setup: requestMtu → (onMtuChanged | failure | timeout) → CCCD write
+                // → onDescriptorWrite SUCCESS → beginMuxHandshake. Never handshake without the
+                // RX notification descriptor being acknowledged.
+                val startStep = gattSetup.onServicesDiscovered()
+                if (startStep != GattSetupMachine.Step.Wait) return@launch
+                if (gattSetup.state != GattSetupMachine.State.REQUESTING_MTU) return@launch
+                val mtuStarted = try {
                     gatt.requestMtu(517)
                 } catch (_: Exception) {
-                }
-                val enabledLocal = try {
-                    gatt.setCharacteristicNotification(rxTmp, true)
-                } catch (_: SecurityException) {
                     false
                 }
-                if (!enabledLocal) {
-                    log("开启 RX 本地通知失败", BleLogLevel.ERROR)
-                    disconnectInternal("开启 RX 通知失败", userInitiated = false)
-                    return@launch
-                }
-                val cccd = rxTmp.getDescriptor(UUID.fromString(CCCD_UUID))
-                if (cccd != null) {
-                    cccd.value = byteArrayOf(0x01, 0x00)
-                    val started = try { gatt.writeDescriptor(cccd) } catch (_: Exception) { false }
-                    if (!started) {
-                        log("写入 RX CCCD 失败，尝试直接握手", BleLogLevel.WARN)
-                        beginMuxHandshake(connectingName)
-                    }
-                } else {
-                    log("RX 特征无 CCCD，尝试直接握手", BleLogLevel.WARN)
-                    beginMuxHandshake(connectingName)
+                when (val step = gattSetup.onMtuRequestFinished(mtuStarted)) {
+                    is GattSetupMachine.Step.WriteCccd -> proceedToCccd(gatt)
+                    else -> if (mtuStarted) armMtuTimeout(gatt)
                 }
             }
         }
@@ -588,12 +975,14 @@ class BleManager(context: Context) {
             scope.launch {
                 if (gatt !== activeGatt) return@launch
                 if (descriptor.uuid != UUID.fromString(CCCD_UUID)) return@launch
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    log("开启 RX 通知失败 (status=$status)", BleLogLevel.ERROR)
-                    disconnectInternal("开启 RX 通知失败", userInitiated = false)
-                    return@launch
+                when (val step = gattSetup.onDescriptorWrite(status)) {
+                    is GattSetupMachine.Step.BeginHandshake -> {
+                        cancelSetupTimers()
+                        beginMuxHandshake(connectingName)
+                    }
+                    is GattSetupMachine.Step.Fail -> failGattSetup(gatt, step.reason)
+                    else -> Unit // late/duplicate descriptor callback: ignored
                 }
-                beginMuxHandshake(connectingName)
             }
         }
 
@@ -606,6 +995,11 @@ class BleManager(context: Context) {
                     log("ATT MTU 协商完成: $mtu（单帧有效负载 $maxPayload B）")
                 } else {
                     log("ATT MTU 协商未成功 (status=$status)，使用默认 23", BleLogLevel.WARN)
+                }
+                val step = gattSetup.onMtuResult()
+                if (step == GattSetupMachine.Step.WriteCccd) {
+                    setupMtuTimeoutJob?.cancel(); setupMtuTimeoutJob = null
+                    proceedToCccd(gatt)
                 }
             }
         }
@@ -958,6 +1352,8 @@ class BleManager(context: Context) {
         val useCompressed = preferCompressed ?: (_helloInfo.value?.isGpsl0Dl == true)
         val xferId = allocXferId()
         val filename = path.substringAfterLast('/')
+        // Completion holder is allocated before OPEN is written: DATA/FIN/error notifications
+        // racing ahead of the opener's resumption complete these already-registered deferreds.
         val dl = ActiveDownload(xferId, filename, 0)
         synchronized(downloadLock) {
             if (activeDownload != null) throw BleMuxException("已有下载任务在进行中")
@@ -981,8 +1377,7 @@ class BleManager(context: Context) {
                         _activeDownloadProgress.value = null
                         val err = BleTimeoutException("文件下载流超时")
                         scope.launch { runCatching { rawWrite(BleMuxCodec.encodeFrame(MuxChannel.BULK_DOWN, op = BulkDownOp.ABORT.wire, seq = xferId)) } }
-                        dl.openDeferred?.completeExceptionally(err)
-                        dl.doneDeferred?.completeExceptionally(err)
+                        dl.completion.fail(err)
                     }
                     break
                 }
@@ -994,11 +1389,10 @@ class BleManager(context: Context) {
             val openPayload = BleMuxCodec.encodeDownOpenPayload(path, useCompressed, 0, BleConstants.DEFAULT_DOWN_CREDIT_BYTES.toLong())
             val openFrame = BleMuxCodec.encodeFrame(MuxChannel.BULK_DOWN, op = BulkDownOp.OPEN.wire, seq = xferId, payload = openPayload)
             var totalSize = 0L
-            val openDef = CompletableDeferred<Pair<Long, Int>>()
-            synchronized(downloadLock) { dl.openDeferred = openDef }
+            val completion = dl.completion
             try {
                 rawWrite(openFrame)
-                val (size, _) = openDef.await()
+                val (size, _) = completion.opened.await()
                 totalSize = size
                 dl.lastProgressAt = System.currentTimeMillis()
                 synchronized(downloadLock) {
@@ -1006,18 +1400,19 @@ class BleManager(context: Context) {
                     dl.opened = true
                 }
             } catch (e: Exception) {
+                completion.fail(e)
                 synchronized(downloadLock) { if (activeDownload === dl) activeDownload = null }
                 dl.watchdog?.cancel()
                 throw e
             }
-            armWatchdog(8_000)
+            // If FIN/error already won the race while we were resuming, do not re-arm a watchdog.
+            if (!completion.done.isCompleted && synchronized(downloadLock) { activeDownload === dl }) armWatchdog(8_000)
             log("开始下载 $filename ($totalSize B)")
-            val doneDef = CompletableDeferred<ByteArray>()
-            synchronized(downloadLock) { dl.doneDeferred = doneDef }
-            val data = doneDef.await()
+            val data = completion.done.await()
             _activeDownloadProgress.value = null
             return data
         } catch (e: Exception) {
+            dl.completion.fail(e)
             synchronized(downloadLock) { if (activeDownload === dl) activeDownload = null }
             dl.watchdog?.cancel()
             _activeDownloadProgress.value = null
@@ -1034,8 +1429,7 @@ class BleManager(context: Context) {
         dl.watchdog?.cancel()
         _activeDownloadProgress.value = null
         scope.launch { runCatching { rawWrite(BleMuxCodec.encodeFrame(MuxChannel.BULK_DOWN, op = BulkDownOp.ABORT.wire, seq = dl.xferId)) } }
-        dl.openDeferred?.completeExceptionally(BleAbortedException())
-        dl.doneDeferred?.completeExceptionally(BleAbortedException())
+        dl.completion.fail(BleAbortedException())
         log("已中止下载", BleLogLevel.WARN)
     }
 
@@ -1313,8 +1707,7 @@ class BleManager(context: Context) {
                 synchronized(downloadLock) { if (activeDownload === dl) activeDownload = null }
                 dl.watchdog?.cancel()
                 _activeDownloadProgress.value = null
-                dl.openDeferred?.completeExceptionally(err)
-                dl.doneDeferred?.completeExceptionally(err)
+                dl.completion.fail(err)
                 return
             }
             try {
@@ -1322,13 +1715,12 @@ class BleManager(context: Context) {
                 dl.totalSize = meta.first
                 dl.opened = true
                 _activeDownloadProgress.value = TransferProgress(dl.filename, 0, meta.first.toInt(), 0.0)
-                dl.openDeferred?.complete(meta)
+                dl.completion.completeOpen(meta.first, meta.second)
             } catch (e: Exception) {
                 synchronized(downloadLock) { if (activeDownload === dl) activeDownload = null }
                 dl.watchdog?.cancel()
                 _activeDownloadProgress.value = null
-                dl.openDeferred?.completeExceptionally(e)
-                dl.doneDeferred?.completeExceptionally(e)
+                dl.completion.fail(e)
             }
             return
         }
@@ -1337,8 +1729,7 @@ class BleManager(context: Context) {
             dl.watchdog?.cancel()
             _activeDownloadProgress.value = null
             val e = BleAbortedException()
-            dl.openDeferred?.completeExceptionally(e)
-            dl.doneDeferred?.completeExceptionally(e)
+            dl.completion.fail(e)
             return
         }
         if (frame.op == BulkDownOp.DATA.wire) {
@@ -1348,7 +1739,7 @@ class BleManager(context: Context) {
                 synchronized(downloadLock) { if (activeDownload === dl) activeDownload = null }
                 dl.watchdog?.cancel()
                 _activeDownloadProgress.value = null
-                dl.doneDeferred?.completeExceptionally(RpcException(frame.op, code))
+                dl.completion.fail(RpcException(frame.op, code))
                 return
             }
             val parsed = BleMuxCodec.parseDownDataPayload(frame.payload) ?: return
@@ -1358,7 +1749,7 @@ class BleManager(context: Context) {
                 dl.watchdog?.cancel()
                 _activeDownloadProgress.value = null
                 scope.launch { runCatching { rawWrite(BleMuxCodec.encodeFrame(MuxChannel.BULK_DOWN, op = BulkDownOp.ABORT.wire, seq = dl.xferId)) } }
-                dl.doneDeferred?.completeExceptionally(BleOffsetMismatchException(dl.expectedOffset, offset))
+                dl.completion.fail(BleOffsetMismatchException(dl.expectedOffset, offset))
                 return
             }
             if (data.isNotEmpty()) {
@@ -1373,7 +1764,7 @@ class BleManager(context: Context) {
                 dl.watchdog?.cancel()
                 _activeDownloadProgress.value = null
                 val full = dl.chunks.fold(ByteArray(0)) { acc, b -> acc + b }
-                dl.doneDeferred?.complete(full)
+                dl.completion.completeDone(full)
                 return
             }
             if (dl.bytesSinceCredit >= BleConstants.DOWN_CREDIT_REFILL_THRESHOLD) {
@@ -1491,13 +1882,18 @@ class BleManager(context: Context) {
     }
 
     fun close() {
+        closed = true
+        cancelReconnectJob()
         disconnect()
         stopScanningInternal(stopScanner = true)
+        unregisterBluetoothStateReceiver()
+        unregisterActivityCallbacks()
         scope.cancel()
     }
 
     companion object {
         private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+        private val ENABLE_NOTIFICATION_VALUE = byteArrayOf(0x01, 0x00)
         private const val KEY_LAST_ADDRESS = "traceveil.lastPeripheralAddress"
         private const val KEY_LAST_NAME = "traceveil.lastPeripheralName"
         private const val KEY_AUTO_RECONNECT = "traceveil.autoReconnect"

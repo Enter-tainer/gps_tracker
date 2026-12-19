@@ -175,6 +175,21 @@ object CoordTransform {
         GcjCorrectionMode.OFF -> LatLon(lat, lon)
     }
 
+    /**
+     * Inverse of [displayCoordinate] for a user gesture expressed in map display coordinates.
+     * [GcjCorrectionMode.AUTO] only unshifts inside China; [GcjCorrectionMode.ON] inverts the forced
+     * offset everywhere (including outside the bounds); [GcjCorrectionMode.OFF] is the identity.
+     */
+    @JvmStatic
+    fun wgs84FromDisplayCoordinate(lat: Double, lon: Double, mode: GcjCorrectionMode): LatLon = when (mode) {
+        GcjCorrectionMode.AUTO -> if (outOfChina(lat, lon)) LatLon(lat, lon) else gcj02ToWgs84(lat, lon)
+        GcjCorrectionMode.ON -> {
+            val shifted = wgs84ToGcj02(lat, lon, ignoreBounds = true)
+            LatLon(lat * 2.0 - shifted.lat, lon * 2.0 - shifted.lon)
+        }
+        GcjCorrectionMode.OFF -> LatLon(lat, lon)
+    }
+
     /** Great-circle distance in metres (haversine, mean earth radius 6,371,000 m). */
     @JvmStatic
     fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {

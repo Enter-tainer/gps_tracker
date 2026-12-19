@@ -133,8 +133,9 @@ fun FilesScreen(
     var entries by remember { mutableStateOf<List<DeviceFileEntry>>(emptyList()) }
     var isLoadingDir by remember { mutableStateOf(false) }
     var directoryLoadFailed by remember { mutableStateOf(false) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    // Simple feedback strings survive tab switches via the root SaveableStateHolder.
+    var statusBanner by rememberSaveable { mutableStateOf<String?>(null) }
+    var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var downloadingPath by remember { mutableStateOf<String?>(null) }
     var deletingPath by remember { mutableStateOf<String?>(null) }
     var exportingGpxId by remember { mutableStateOf<String?>(null) }
@@ -311,7 +312,7 @@ fun FilesScreen(
                     }
                     canonicalGpx
                 }
-                TrackShare.shareGpx(appContext, file, rec.displayTitle)
+                TrackShare.shareGpx(appContext, rec, file)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -327,7 +328,7 @@ fun FilesScreen(
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         errorMessage = null
         try {
-            TrackShare.shareRaw(appContext, trackStore.rawFile(rec), rec.displayTitle)
+            TrackShare.shareRaw(appContext, rec, trackStore.rawFile(rec))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -1,11 +1,14 @@
 package moe.mgt.traceveil
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -54,13 +57,29 @@ class AppContainer(context: Context) {
     private val _epoPreparingNote = MutableStateFlow<String?>(null)
     val epoPreparingNote: StateFlow<String?> = _epoPreparingNote
 
-    @Volatile private var lastAutoRenewAttemptAt: Long = 0L
+    private val autoRenewAttempts = AutoRenewAttemptTracker()
     private var autoRenewJob: Job? = null
     private var epoRefreshJob: Job? = null
 
     init {
         ble.onLc76gConnected = { scheduleAgnssCheckAndAutoRenew() }
         ble.onRefreshEpoCache = { force -> refreshEpoCacheInBackground(force) }
+        ble.onTransportReset = { handleTransportReset() }
+    }
+
+    /**
+     * Transport reset (disconnect / adapter off / connection switch): mirrors iOS resetting
+     * `lastAutoRenewAttemptAt` and cancelling the in-flight auto-renew task. Any pending upload
+     * or poll must stop immediately and never write while disconnected.
+     */
+    private fun handleTransportReset() {
+        autoRenewJob?.cancel()
+        autoRenewJob = null
+        autoRenewAttempts.reset()
+        _epoAutoRenewing.value = false
+        _epoPreparingNote.value = null
+        ble.setAgnssAutoRenewing(false)
+        ble.clearAgnssTransferPhase()
     }
 
     private fun refreshEpoCacheInBackground(forceCheck: Boolean) {
@@ -83,9 +102,9 @@ class AppContainer(context: Context) {
     private fun scheduleAgnssCheckAndAutoRenew() {
         autoRenewJob?.cancel()
         autoRenewJob = scope.launch {
-            val info = runCatching { ble.getAgnssInfo() }.getOrNull() ?: return@launch
+            val info = runCatchingCancellable { ble.getAgnssInfo() }.getOrNull() ?: return@launch
             if (!ble.autoRenewAgnss.value) return@launch
-            if (System.currentTimeMillis() - lastAutoRenewAttemptAt < 6 * 3600 * 1000L) return@launch
+            if (!autoRenewAttempts.canAttempt()) return@launch
             if (info.protocolId != 1 || !info.needsAutoRenew()) return@launch
 
             if (ble.sysInfo.value == null) {
@@ -99,7 +118,7 @@ class AppContainer(context: Context) {
                 return@launch
             }
 
-            lastAutoRenewAttemptAt = System.currentTimeMillis()
+            autoRenewAttempts.markAttempt()
             _epoAutoRenewing.value = true
             ble.setAgnssAutoRenewing(true)
             ble.setAgnssStatusNote("检测到星历即将过期或缺失，正在自动续期…")
@@ -107,7 +126,7 @@ class AppContainer(context: Context) {
             try {
                 _epoPreparingNote.value = "检查在线星历更新…"
                 ble.setAgnssPreparing("检查在线星历更新…")
-                val outcome = runCatching { epoCache.refreshIfStale(forceCheck = true) }.getOrNull()
+                val outcome = runCatchingCancellable { epoCache.refreshIfStale(forceCheck = true) }.getOrNull()
                 var bundle = epoCache.loadCached()
                 when (outcome) {
                     is EpoCacheManager.RefreshOutcome.Downloaded -> {
@@ -159,7 +178,13 @@ class AppContainer(context: Context) {
                 } else {
                     ble.setAgnssStatusNote("已自动推送星历，模块仍在后台写入")
                 }
+            } catch (e: CancellationException) {
+                // Job cancelled by transport reset / shutdown / a newer attempt: never report as failure.
+                throw e
             } catch (e: Exception) {
+                // A synchronously thrown disconnect error after concurrent cancellation must also
+                // propagate as cancellation instead of being logged as a renewal failure.
+                currentCoroutineContext().ensureActive()
                 ble.clearAgnssTransferPhase()
                 ble.setAgnssStatusNote("自动续期失败: ${e.message}")
                 ble.log("A-GNSS 自动续期失败: ${e.message}", BleLogLevel.WARN)
@@ -214,4 +239,44 @@ class AppContainer(context: Context) {
         epoRefreshJob?.cancel()
         ble.close()
     }
+}
+
+/**
+ * Pure auto-renew attempt bookkeeping (6 h cooldown measured from attempt start, reset on
+ * transport reset). Mirrors the iOS `lastAutoRenewAttemptAt` field without Android dependencies.
+ */
+internal class AutoRenewAttemptTracker(private val clockMs: () -> Long = System::currentTimeMillis) {
+    var lastAttemptAtMs: Long = 0L
+        private set
+
+    /** Cooldown has elapsed (or no attempt has been made since the last transport reset). */
+    fun canAttempt(nowMs: Long = clockMs()): Boolean {
+        val last = lastAttemptAtMs
+        return last == 0L || nowMs - last >= ATTEMPT_COOLDOWN_MS
+    }
+
+    fun markAttempt(nowMs: Long = clockMs()) {
+        lastAttemptAtMs = nowMs
+    }
+
+    /** Called on transport reset (disconnect / adapter off / connection switch). */
+    fun reset() {
+        lastAttemptAtMs = 0L
+    }
+
+    companion object {
+        const val ATTEMPT_COOLDOWN_MS = 6 * 60 * 60 * 1000L
+    }
+}
+
+/**
+ * Like [runCatching], but coroutine cancellation is rethrown instead of being captured as a
+ * failure Result (which would turn transport-reset cancellation into a logged renewal error).
+ */
+internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    Result.failure(e)
 }

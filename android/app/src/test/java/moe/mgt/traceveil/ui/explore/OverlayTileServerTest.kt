@@ -45,4 +45,67 @@ class OverlayTileServerTest {
             assertEquals(404, outOfRange.responseCode)
         }
     }
+
+    @Test
+    fun regionVectorTransientFailureIsNotCachedAndLaterSuccessIsCached() {
+        val payload = byteArrayOf(0x1a, 0x02, 0x0a, 0x00)
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        OverlayTileServer { _, _, _ ->
+            if (calls.incrementAndGet() == 1) throw IllegalStateException("transient network failure")
+            payload
+        }.use { server ->
+            assertTrue(server.updateSnapshot(MapDataSnapshot()))
+
+            val failed = get(server.port, "/regions/5/26/13.mvt")
+            assertEquals(204, failed.responseCode)
+            failed.disconnect()
+            assertEquals(1, calls.get())
+
+            // The transient failure must not poison the vector cache: retry reaches the fetcher.
+            val retried = get(server.port, "/regions/5/26/13.mvt")
+            assertEquals(200, retried.responseCode)
+            assertArrayEquals(payload, retried.inputStream.readBytes())
+            retried.disconnect()
+            assertEquals(2, calls.get())
+
+            // The non-empty successful tile is cached for subsequent requests.
+            val cached = get(server.port, "/regions/5/26/13.mvt")
+            assertEquals(200, cached.responseCode)
+            assertArrayEquals(payload, cached.inputStream.readBytes())
+            cached.disconnect()
+            assertEquals(2, calls.get())
+        }
+    }
+
+    @Test
+    fun regionVectorExplicitEmptyTileRemains204ButIsNotPermanentlyCached() {
+        val payload = byteArrayOf(0x1a, 0x02, 0x12, 0x00)
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        OverlayTileServer { _, _, _ ->
+            if (calls.incrementAndGet() == 1) ByteArray(0) else payload
+        }.use { server ->
+            assertTrue(server.updateSnapshot(MapDataSnapshot()))
+
+            val empty = get(server.port, "/regions/5/26/14.mvt")
+            assertEquals(204, empty.responseCode)
+            assertNull(empty.contentType)
+            empty.disconnect()
+            assertEquals(1, calls.get())
+
+            // A tile that was empty/failed once can appear on a later request (e.g. after
+            // connectivity returns or a server update); only non-empty bytes are cached.
+            val later = get(server.port, "/regions/5/26/14.mvt")
+            assertEquals(200, later.responseCode)
+            assertEquals("application/x-protobuf", later.contentType)
+            assertArrayEquals(payload, later.inputStream.readBytes())
+            later.disconnect()
+            assertEquals(2, calls.get())
+
+            val cached = get(server.port, "/regions/5/26/14.mvt")
+            assertEquals(200, cached.responseCode)
+            assertArrayEquals(payload, cached.inputStream.readBytes())
+            cached.disconnect()
+            assertEquals(2, calls.get())
+        }
+    }
 }

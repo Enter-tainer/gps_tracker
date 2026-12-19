@@ -88,6 +88,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -144,6 +146,87 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private enum class ExploreDrawerDetent { MINI, MEDIUM, EXPANDED }
+
+/** Saves the active camera request (including its token) across tab switches/configuration changes. */
+private val MapCameraRequestSaver: Saver<MapCameraRequest?, String> = Saver(
+    save = { req ->
+        when (req) {
+            null -> ""
+            is MapCameraRequest.Centered ->
+                listOf<Any>("C", req.lat, req.lon, req.zoom, req.token).joinToString("|")
+            is MapCameraRequest.Fitting ->
+                listOf<Any>(
+                    "F", req.minLat, req.maxLat, req.minLon, req.maxLon, req.padding,
+                    req.insetLeftDp, req.insetTopDp, req.insetRightDp, req.insetBottomDp, req.token,
+                ).joinToString("|")
+        }
+    },
+    restore = { raw -> decodeCameraRequest(raw) },
+)
+
+private fun decodeCameraRequest(raw: String): MapCameraRequest? {
+    if (raw.isEmpty()) return null
+    val p = raw.split('|')
+    return when (p[0]) {
+        "C" -> {
+            if (p.size != 5) return null
+            val lat = p[1].toDoubleOrNull() ?: return null
+            val lon = p[2].toDoubleOrNull() ?: return null
+            val zoom = p[3].toDoubleOrNull() ?: return null
+            MapCameraRequest.Centered(lat, lon, zoom, p[4])
+        }
+        "F" -> {
+            if (p.size != 11) return null
+            val minLat = p[1].toDoubleOrNull() ?: return null
+            val maxLat = p[2].toDoubleOrNull() ?: return null
+            val minLon = p[3].toDoubleOrNull() ?: return null
+            val maxLon = p[4].toDoubleOrNull() ?: return null
+            val padding = p[5].toIntOrNull() ?: return null
+            val left = p[6].toIntOrNull() ?: return null
+            val top = p[7].toIntOrNull() ?: return null
+            val right = p[8].toIntOrNull() ?: return null
+            val bottom = p[9].toIntOrNull() ?: return null
+            MapCameraRequest.Fitting(minLat, maxLat, minLon, maxLon, padding, left, top, right, bottom, p[10])
+        }
+        else -> null
+    }
+}
+
+/** Saves the raw WGS-84 spatial-query pin (lat, lon); null/empty means no pin. */
+private val PreviewPinSaver: Saver<PreviewCoord?, String> = Saver(
+    save = { p -> if (p == null) "" else "${p.lat}|${p.lon}" },
+    restore = { raw ->
+        if (raw.isEmpty()) null else {
+            val p = raw.split('|')
+            val lat = p.getOrNull(0)?.toDoubleOrNull()
+            val lon = p.getOrNull(1)?.toDoubleOrNull()
+            if (p.size == 2 && lat != null && lon != null) PreviewCoord(lat, lon) else null
+        }
+    },
+)
+
+/** Saves completed spatial-query matches so the restored pin banner keeps its result list. */
+private val SpatialMatchesSaver = listSaver<List<SpatialQueryMatch>, String>(
+    save = { list ->
+        list.map { "${it.trackId}\u001F${it.matchedPoints}\u001F${it.firstTs}\u001F${it.lastTs}" }
+    },
+    restore = { saved ->
+        saved.mapNotNull { row ->
+            val p = row.split('\u001F')
+            if (p.size != 4) return@mapNotNull null
+            val matched = p[1].toLongOrNull() ?: return@mapNotNull null
+            val first = p[2].toLongOrNull() ?: return@mapNotNull null
+            val last = p[3].toLongOrNull() ?: return@mapNotNull null
+            SpatialQueryMatch(p[0], matched, first, last)
+        }
+    },
+)
+
+/** Saves region drill-down as an ordered list of rids; region objects are re-resolved from cloud state. */
+private val RegionRidStackSaver = listSaver<List<Int>, Int>(
+    save = { it },
+    restore = { it },
+)
 
 data class ActiveExploreTrack(
     val id: String,
@@ -208,6 +291,7 @@ fun ExploreScreen(
     val fogStyle by container.settings.fogStyle.collectAsStateWithLifecycle()
     val fogLod by container.settings.fogLod.collectAsStateWithLifecycle()
     val fogOpacity by container.settings.fogOpacity.collectAsStateWithLifecycle()
+    val localTracks by container.trackStore.tracks.collectAsStateWithLifecycle()
 
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -216,35 +300,47 @@ fun ExploreScreen(
     var mode by rememberSaveable { mutableStateOf(ExploreMode.FOG) }
     var detent by rememberSaveable { mutableStateOf(ExploreDrawerDetent.MINI) }
     var searchText by rememberSaveable { mutableStateOf("") }
-    var currentZoom by remember { mutableFloatStateOf(5.0f) }
+    var currentZoom by rememberSaveable { mutableFloatStateOf(5.0f) }
     var showFogSheet by remember { mutableStateOf(false) }
     var showStyleMenu by remember { mutableStateOf(false) }
     var showModeMenu by remember { mutableStateOf(false) }
 
     var selectedTrack by remember { mutableStateOf<ActiveExploreTrack?>(null) }
+    // The track object itself is not saveable; its stable id lets the restored tab reload metadata/points.
+    var selectedTrackKey by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTrackPoints by remember { mutableStateOf<List<GpsPoint>?>(null) }
     var isLoadingTrackPoints by remember { mutableStateOf(false) }
-    var playbackIndex by remember { mutableIntStateOf(0) }
+    var playbackIndex by rememberSaveable { mutableIntStateOf(0) }
     var isPlaying by remember { mutableStateOf(false) }
     var isScrubbingPlayback by remember { mutableStateOf(false) }
-    var playbackSpeed by remember { mutableIntStateOf(8) }
+    var playbackSpeed by rememberSaveable { mutableIntStateOf(8) }
 
-    var regionParentStack by remember { mutableStateOf<List<CloudVisitedRegion>>(emptyList()) }
-    var selectedRegionRid by remember { mutableIntStateOf(0) }
+    var regionParentRids by rememberSaveable(stateSaver = RegionRidStackSaver) {
+        mutableStateOf<List<Int>>(emptyList())
+    }
+    val regionParentStack: List<CloudVisitedRegion> = remember(regionParentRids, cloudState.visitedRegions) {
+        regionParentRids.mapNotNull { rid -> cloudState.visitedRegions.firstOrNull { it.rid == rid } }
+    }
+    var selectedRegionRid by rememberSaveable { mutableIntStateOf(0) }
 
-    var spatialQueryPin by remember { mutableStateOf<PreviewCoord?>(null) }
-    var spatialQueryMatches by remember { mutableStateOf<List<SpatialQueryMatch>>(emptyList()) }
+    var spatialQueryPin by rememberSaveable(stateSaver = PreviewPinSaver) { mutableStateOf<PreviewCoord?>(null) }
+    var spatialQueryMatches by rememberSaveable(stateSaver = SpatialMatchesSaver) {
+        mutableStateOf<List<SpatialQueryMatch>>(emptyList())
+    }
     var isQueryingSpatial by remember { mutableStateOf(false) }
-    var spatialQueryError by remember { mutableStateOf<String?>(null) }
+    var spatialQueryError by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var cameraRequest by remember { mutableStateOf<MapCameraRequest?>(null) }
-    var didInitialAutoFit by remember { mutableStateOf(false) }
+    var cameraRequest by rememberSaveable(stateSaver = MapCameraRequestSaver) {
+        mutableStateOf<MapCameraRequest?>(null)
+    }
+    var didInitialAutoFit by rememberSaveable { mutableStateOf(false) }
     val hasCloudStats = authState.isSignedIn || cloudState.tracks.isNotEmpty()
 
-    val useGcjForOverlay = gcjMode != GcjCorrectionMode.OFF
-    fun disp(lat: Double, lon: Double): PreviewCoord =
-        if (!useGcjForOverlay) PreviewCoord(lat, lon)
-        else CoordTransform.wgs84ToGcj02(lat, lon, true).let { PreviewCoord(it.lat, it.lon) }
+    fun disp(lat: Double, lon: Double): PreviewCoord {
+        if (gcjMode == GcjCorrectionMode.OFF) return PreviewCoord(lat, lon)
+        val d = CoordTransform.displayCoordinate(lat, lon, gcjMode)
+        return PreviewCoord(d.lat, d.lon)
+    }
 
     fun fitWgsBounds(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double, padding: Int = 120) {
         val a = disp(minLat, minLon)
@@ -276,6 +372,7 @@ fun ExploreScreen(
         stopPlayback()
         val target = ActiveExploreTrack.fromCloud(tr)
         selectedTrack = target
+        selectedTrackKey = target.id
         selectedTrackPoints = null
         playbackIndex = 0
         isLoadingTrackPoints = true
@@ -298,6 +395,7 @@ fun ExploreScreen(
         stopPlayback()
         val target = ActiveExploreTrack.fromLocal(rec)
         selectedTrack = target
+        selectedTrackKey = target.id
         selectedTrackPoints = null
         playbackIndex = 0
         isLoadingTrackPoints = true
@@ -358,6 +456,38 @@ fun ExploreScreen(
         val rec = pendingReplay ?: return@LaunchedEffect
         selectLocalTrack(rec)
         onConsumedReplay()
+    }
+
+    // Restore a selected cloud/local track after its tab left composition. Only metadata and the
+    // saved playback index/speed return; points are reloaded here and playback never auto-resumes.
+    LaunchedEffect(selectedTrackKey) {
+        val key = selectedTrackKey ?: return@LaunchedEffect
+        if (selectedTrack?.id == key) return@LaunchedEffect
+        val cloud = cloudState.tracks.firstOrNull { it.id == key }
+        if (cloud != null) {
+            val target = ActiveExploreTrack.fromCloud(cloud)
+            selectedTrack = target
+            selectedTrackPoints = null
+            isLoadingTrackPoints = true
+            val pts = runCatching { container.cloudSync.loadCloudTrackPoints(cloud.id) }.getOrDefault(emptyList())
+            if (selectedTrack?.id == key) {
+                selectedTrackPoints = pts
+                playbackIndex = if (pts.isEmpty()) 0 else playbackIndex.coerceIn(0, pts.size - 1)
+                isLoadingTrackPoints = false
+            }
+            return@LaunchedEffect
+        }
+        val rec = localTracks.firstOrNull { "local-${it.id}" == key } ?: return@LaunchedEffect
+        val target = ActiveExploreTrack.fromLocal(rec)
+        selectedTrack = target
+        selectedTrackPoints = null
+        isLoadingTrackPoints = true
+        val pts = runCatching { container.trackStore.loadFullPoints(rec) }.getOrDefault(emptyList())
+        if (selectedTrack?.id == key) {
+            selectedTrackPoints = pts
+            playbackIndex = if (pts.isEmpty()) 0 else playbackIndex.coerceIn(0, pts.size - 1)
+            isLoadingTrackPoints = false
+        }
     }
 
     LaunchedEffect(cloudState.tracks.size) {
@@ -479,7 +609,7 @@ fun ExploreScreen(
         fogStyle = fogStyle,
         fogOpacity = fogOpacity,
         selectedRegionRid = if (mode == ExploreMode.REGIONS) selectedRegionRid else 0,
-        useGcj02 = useGcjForOverlay,
+        gcjMode = gcjMode,
         overviewSegments = overviewSegments,
         selectedSegments = selectedSegments,
         playbackPoint = playbackPoint,
@@ -855,6 +985,7 @@ fun ExploreScreen(
                         onClose = {
                             stopPlayback()
                             selectedTrack = null
+                            selectedTrackKey = null
                             selectedTrackPoints = null
                             playbackIndex = 0
                             isLoadingTrackPoints = false
@@ -869,11 +1000,11 @@ fun ExploreScreen(
                     onSearchChange = { searchText = it },
                     stack = regionParentStack,
                     onGlobal = {
-                        regionParentStack = emptyList()
+                        regionParentRids = emptyList()
                         selectedRegionRid = 0
                     },
                     onCrumb = { idx, reg ->
-                        regionParentStack = regionParentStack.take(idx + 1)
+                        regionParentRids = regionParentRids.take(idx + 1)
                         flyToRegion(reg)
                     },
                 )
@@ -886,7 +1017,7 @@ fun ExploreScreen(
                             val hasChildren = cloudState.visitedRegions.any { it.parentRid == reg.rid }
                             selectedRegionRid = reg.rid
                             flyToRegion(reg)
-                            if (hasChildren) regionParentStack = regionParentStack + reg
+                            if (hasChildren) regionParentRids = regionParentRids + reg.rid
                         },
                         modifier = Modifier.fillMaxWidth().weight(1f),
                     )

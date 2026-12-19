@@ -75,6 +75,14 @@ class AppSettings(context: Context) {
         prefs.edit().putString(KEY_EPO_PROFILE, profile.raw).apply()
     }
 
+    /** Device picker: also list non-MGT NUS peripherals (iOS `traceveil.picker.showAllNus`, default off). */
+    val showAllNusDevices: StateFlow<Boolean> = MutableStateFlow(prefs.getBoolean(KEY_PICKER_SHOW_ALL_NUS, false))
+    private val _showAllNusDevices = showAllNusDevices as MutableStateFlow<Boolean>
+    fun setShowAllNusDevices(value: Boolean) {
+        _showAllNusDevices.value = value
+        prefs.edit().putBoolean(KEY_PICKER_SHOW_ALL_NUS, value).apply()
+    }
+
     companion object {
         const val KEY_MAP_STYLE = "traceveil.map.style"
         const val KEY_FOG_STYLE = "traceveil.fog.style"
@@ -82,5 +90,6 @@ class AppSettings(context: Context) {
         const val KEY_FOG_OPACITY = "traceveil.fog.opacity"
         const val KEY_KEEP_ALIVE_CUSTOM = "traceveil.keepAlive.customMin"
         const val KEY_EPO_PROFILE = "traceveil.agnss.profile"
+        const val KEY_PICKER_SHOW_ALL_NUS = "traceveil.picker.showAllNus"
     }
 }

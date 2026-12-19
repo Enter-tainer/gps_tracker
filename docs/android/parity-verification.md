@@ -1,6 +1,6 @@
 # Traceveil Android 对等实现与验收记录
 
-更新：2026-12-19 15:40（Asia/Shanghai）
+更新：2026-12-19 16:25（Asia/Shanghai）
 
 ## 1. 基线与范围
 
@@ -59,6 +59,30 @@
 
 - 状态栏/导航栏图标明暗与顶部 112dp 渐变 scrim、浅色 EmptyState 对比度、GNSS 未连接暂停按钮禁用态、Files 空态按钮 onSecondary 文字、播放栏日期去重、相机 fit insets、抽屉裁剪防穿透、Explore 顶栏已登录设备名宽度上限。
 
+### 2.8 第二轮只读对等审计修复
+
+在用户反馈修复完成并提交 `b0a82e7` 后，又派 3 个只读审计代理对照 iOS/Web 全量代码，再分 5 个代理修复发现的问题：
+
+- **P0 定位权限（MainActivity）**：Android 12+ 原先只请求 `ACCESS_FINE_LOCATION`，且进入条件只认 FINE；改为同一批请求 FINE+COARSE，`hasCorePermissions` 接受 FINE **或** COARSE（蓝牙权限仍需齐全）。模拟器清数据全新安装验证：系统对话框提供「精确/大致位置」，选 Approximate + While using the app 后 `dumpsys` 为 `FINE granted=false, COARSE granted=true`，仍正常进入首页（不再卡在引导页）。
+- **Root 生命周期重复触发**：`TraceveilRoot` 只把 `ON_RESUME` 映射为 foreground 恢复（telemetry demand、A-GNSS resume check、EPO refresh），只把 `ON_STOP` 映射为 background；新增 `RootLifecycleTest` 3 例。
+- **切 Tab 丢页面状态**：Root 使用 `rememberSaveableStateHolder` + `SaveableStateProvider("tab_$selectedTab")`；DeviceHub 子页（概览/GNSS）、Files 当前 pane/目录/banner 使用 `rememberSaveable`；Explore 的 mode/detent/search、播放进度/速度、选中云/本地轨迹 key（回来后重载点集）、区域下钻栈/选中 rid、空间查询 pin/matches、相机请求等改为可保存并按 key 恢复（不自动续播）。模拟器实测 Device GNSS 子页、Files 本机离线、Explore 足迹模式切 Tab 返回均保持。
+- **BLE 协议健壮性（BleManager/AppContainer）**：
+  - GATT 初始化串行状态机 `GattSetupMachine`：`requestMtu(517)` → 等待 `onMtuChanged`（或 1300ms 超时/启动失败）→ 本地通知 + 写 RX CCCD → 仅在 `onDescriptorWrite(status=SUCCESS)` 后进入 mux 握手；缺失/失败/超时直接断开重试，绝不在 RX 未开启时握手。对晚到/重复回调做 generation 防护。
+  - 下载完成竞态修复：`DownloadCompletion`（opened/done 两个 deferred）随 `ActiveDownload` 在发送 OPEN 之前创建，FIN/DATA/错误即可达或早到也不会丢失；看门狗/断连/ABORT 统一失败并清理。
+  - 自动重连补齐：注册 `BluetoothAdapter.ACTION_STATE_CHANGED` 与 Activity 生命周期回调；冷启动/蓝牙重新开启/回前台时若开启自动重连、非用户主动断开、蓝牙与权限就绪且不在扫描，则进行有界退避（1.5→3→6→12→24→30s，之后保持 30s）；`startScanning()` 取消待重连任务，避免劫持 DevicePicker 扫描；用户主动断开/关闭自动重连时不重连。
+  - A-GNSS 自动续期：`BleManager.onTransportReset` 回调让 `AppContainer` 取消 autoRenewJob、清 `AutoRenewAttemptTracker`（6h 冷却）、running/preparing/phase 状态；协程取消不再被吞为失败；上传前仍有连接检查。新增 `BleStateMachinesTest` 20 例、`AppContainerTest` 5 例。
+- **云请求超时与缓存一致性（CloudSyncStore/CloudAuthManager/OverlayTileServer）**：
+  - `withTimeout` 的 `TimeoutCancellationException` 仅在父协程仍活跃时转成普通失败（`IOException("请求超时")` / `TokenExchangeFailed` / `RefreshFailed` / `DiscoveryFailed`），真实取消继续透传。bootstrap/fog 超时进入 `syncError`；DCR 首次形态超时后继续第二形态；regions meta/MVT 版本/瓦片等可选请求超时不再中断整体入库/上传/批次。
+  - MVT 版本持久化到 `mvt/version.txt` + `server.txt`，离线冷启动可命中非 v1 前缀缓存，清缓存/换服务器清空；缓存写入用唯一临时名+fsync+原子替换；refresh 与 ingest 通过共享 `cloudStateMutex` 串行提交。
+  - OverlayTileServer 的原始 region MVT 缓存只缓存非空成功瓦片，网络失败/超时不再永久缓存为空白。
+  - 云测试新增超时/取消/DCR 回退/版本持久化/并发串行/服务端失败不缓存等用例（`CloudPureTest` 28、`CloudAuthManagerTest` 24、`CloudSyncStoreTest` 20、`OverlayTileServerTest` 3 全过）。
+- **GCJ-02 自动模式**：不再把所有非 OFF 模式强制当 ON；`CoordTransform.wgs84FromDisplayCoordinate` + `displayCoordinate`/`shouldApplyGcj` 让 AUTO 仅在中国境内偏移/反算，ON 仍强制、OFF 不变；长按空间查询反向转换沿用相同规则；MapDataSnapshot 改携带 `gcjMode`，原生矢量行政区仅 OFF 使用，AUTO/ON 保留 Rust raster 回退。`GcjDisplayModeTest` 4 例。
+- **设备选择器蓝牙关闭 + MGT 过滤**：DevicePicker 生命周期内监听蓝牙开关，关闭时显示「系统蓝牙已关闭，请先打开蓝牙」并禁用重新扫描/不显示“没有发现 MGT”，重新开启自动开始扫描并重置计时；新增默认关闭的持久化 `showAllNus`（`traceveil.picker.showAllNus`），默认只显示 MGT/Traceveil NUS 设备并显示隐藏数量，可切换查看/连接其他 NUS 设备。`DevicePickerSheetTest` 扩至 8 例；模拟器实测蓝牙关/开动态切换与持久化。
+- **本地轨迹/导出/备份**：
+  - 预览采样上限 96 → **160** 点，对齐 iOS `LocalTrackStore`；更新 `LocalTrackStoreTest` 13 例。
+  - 分享/导出在 `cacheDir/shared/` 原子生成带安全标题的副本：GPX `<safeBase>.gpx`、原始文件 `<safeBase>_<unixSeconds>.<ext>`，处理非法字符/保留名/同名冲突/24 文件或 24h 清理，保留原文件字节；`ExportNamesTest` 8、`ExportStagingTest` 9。
+  - Auto Backup/设备迁移规则（API≤30 backup_rules + API31+ data_extraction_rules）排除 `traceveil_cloud` 凭据 prefs、`CloudCache`、`epo` 缓存；保留本地离线轨迹与设置；`ExportBackupPolicyTest` 5 例校验常量与实际文件名一致。
+
 ## 3. 最新 master 追赶
 
 ### 3.1 `0e95339` 播放滑块/抽屉手势（已并入 Explore）
@@ -79,20 +103,21 @@
 
 | 项目 | 命令 | 结果 |
 | --- | --- | --- |
-| 全量 JVM 单测 | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；23 suites，**278 tests，0 failures，0 errors，13 skipped** |
+| 全量 JVM 单测（第二轮审计修复后最终） | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；30 suites，**351 tests，0 failures，0 errors，13 skipped** |
 | 最终 arm64 Debug APK | `.\gradlew.bat :app:assembleDebug --console=plain` | **BUILD SUCCESSFUL** |
 | 模拟器 x86_64 测试包 | `.\gradlew.bat -PemulatorX64=true :app:assembleDebug --console=plain` | 构建/安装/截图验证通过（仅测试用 x86_64 ABI） |
 
 - 13 skipped 全部来自 `RustNativeIntegrationTest`：Android Gradle 单测 JVM 默认不提供桌面 host JNA 动态库；代理此前另用宿主 DLL/JUnitCore 跑过原生 EPO/云/ETL 集成用例（见各自 notes）。App 内 arm64/x86_64 `.so` 已实际在真机/模拟器运行（连接、GPSL0 下载解码、迷雾/行政区 ETL 等）。
-- 最终 APK：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,526,935 bytes**，SHA-256 `4496285A3F36623D3BFDE1F4A18FBB84A41DE7848DFB4D48E8468BA5B80CB1C3`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so`），minSdk 26 / targetSdk & compileSdk 37。
-- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DevicePickerSheetTest` 4、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 1、`MiniMapMathTest` 13，全部通过。
+- 最终 APK（16:18 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,296,679 bytes**，SHA-256 `1B84E169C36329C5A5B069E131EE809B9EE8B34BC5BE56CE93C3A18A63C9C016`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37。
+- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DevicePickerSheetTest` 8、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 3、`MiniMapMathTest` 13、`GcjDisplayModeTest` 4、`BleStateMachinesTest` 20、`RootLifecycleTest` 3、`AppContainerTest` 5、`FilesExportTest`（ExportNames 8 / ExportStaging 9 / ExportBackupPolicy 5）、云测试套件扩充，全部通过。
 
 ## 5. 真机与模拟器验收
 
 ### 5.1 真机（Redmi K90，Android 17 API 37）
 
-- 最终 arm64 包 `adb install -r` 成功；冷启动 917 ms，登录态保留，首页正常，无 FATAL/AndroidRuntime 崩溃。
-- 真机最终包逐项实测：探索真实云数据矢量行政区清晰正常；云端 2026-12-14 轨迹连续显示（仅两处真实断点）；本机离线两条真实轨迹真实 OSM 缩略图（起点/终点/署名无遮挡）；本机离线空态按钮对比度正常；右上连接胶囊弹层停留；智能混合/全程精细模式切换正常。
+- 15:35 的 UI 修复包 `adb install -r` 成功，逐项实测：探索真实云数据矢量行政区清晰正常；云端 2026-12-14 轨迹连续显示（仅两处真实断点）；本机离线两条真实轨迹真实 OSM 缩略图（起点/终点/署名无遮挡）；本机离线空态按钮对比度正常；右上连接胶囊弹层停留；智能混合/全程精细模式切换正常。
+- 16:18 第二轮审计修复后的最终 arm64 包 `adb install -r` 成功；强制停止后冷启动 `Status: ok / COLD / 891ms`，登录态保留，首页正常，无 FATAL/AndroidRuntime 崩溃。
+- **重要安全说明**：最终包冷启动时，由于用户此前开启了「自动重连」且 App 记住了 `MGT Tracker V2-565A`，新的 iOS 对等自动重连逻辑在启动后自动连上了该追踪器并显示实时遥测（92% / 4.13V、33.1°C、V2·LC76G、休眠待机、无有效定位）——这也实际验证了新的 GATT MTU→CCCD→握手状态机与冷启动自动重连在真机上可工作。发现后立即 `am force-stop`（进程已结束，BLE 断开）；**未点击唤醒 GPS/EPO 推送/keepalive 等任何写操作**，页面显示无定位、未进入 EPO 推送；但连接本身及握手/遥测读取是自动发生的，如实记录。最终 App 处于停止状态；如不想自动重连，可在设备页关闭「自动重连」。
 - 权限引导、GNSS 无连接暂停禁用、文件目录/下载/GPX 分享、Tools 等已在同之前真机轮次验证，后续改动未回退这些页面。
 - 说明：为保护用户隐私，真机真实账号/真实位置截图不纳入仓库，仅保留文字记录。
 
@@ -102,6 +127,7 @@
 - 合成行政区 MVT 矢量图层（浅色选中区域白框 + 热力填充）：`evidence/explore-vector-regions-synthetic-light.png`。
 - 本地西湖环湖轨迹播放中拖动：`evidence/explore-local-track-scrub-light.png`。
 - 四 Tab 连接弹层停留验证；无 BLE 硬件，未在模拟器验证真实连接/亮度 bit7。
+- 第二轮审计模拟器验证：清数据全新安装 → 权限对话框可选「大致位置」→ 只授 COARSE（FINE denied）仍成功进入首页；Device 切 GNSS 信号 / Files 本机离线 / Explore 足迹模式切 Tab 返回保持；设备选择器蓝牙关闭提示与重新开启自动扫描；`showAllNus` 开关持久化；均无崩溃。
 
 ### 5.3 历史真机 BLE/云验证与安全披露
 
@@ -124,3 +150,4 @@
 5. **缩略图瓦片源**：使用社区 `tile.openstreetmap.de`（无 API key，必带署名/UA/限并发/缓存）。正式上架前应评估其用量政策或替换为商用/自建栅格源（仅需改 `MINI_MAP_TILE_URL` 与署名）。
 6. **发布构建**：交付为 debug APK（arm64-v8a），未做 release/R8/minify 与商店签名；x86_64 仅用于模拟器测试。
 7. 真实设备上的「已连接时打开设备选择器」因安全约束不再重连验证，由边沿逻辑单测与 iOS 对照覆盖；模拟器与最终真机已验证未连接路径。
+8. 第二轮审计后的残余边角：损坏/非空 GPZ 仍保持 Android 的严格失败语义（iOS 会存 0 点空记录）——有意不复刻静默空记录；`network_security_config` 仅放行 loopback 明文，`http://10.0.2.2`/LAN 本地开发服务器需要 HTTPS 或改配置；`clearOfflineCache()` 同步清理未纳入在途请求互斥；`CloudCache`/MVT 磁盘缓存无统一容量上限；BLE 的 GATT 连接/握手已由最终真机自动重连实际验证，但下载 FIN 早到、蓝牙开关动态切换、扫描中自动重连退避等路径仅有纯 JVM 状态机测试，未在真机/固件模拟器再测；空间查询在请求进行中切 Tab 不会自动重发。

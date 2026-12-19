@@ -28,10 +28,13 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -444,6 +447,9 @@ class CloudAuthManager internal constructor(
     private val browserLauncher: CloudBrowserLauncher?,
     private val clock: () -> Long = System::currentTimeMillis,
     private val random: SecureRandom = SecureRandom(),
+    private val probeTimeoutMs: Long = 15_000L,
+    private val tokenTimeoutMs: Long = 60_000L,
+    private val dcrTimeoutMs: Long = 30_000L,
 ) {
     constructor(context: Context, client: OkHttpClient = defaultCloudHttpClient()) : this(
         credentialStore = AndroidKeystoreCredentialStore(context),
@@ -561,7 +567,13 @@ class CloudAuthManager internal constructor(
         val probeCode: Int
         val probeBody: ByteArray
         val wwwAuthenticate: String?
-        withTimeout(15_000L) { engine.executeNoRedirect(probeRequest) }.use { resp ->
+        val probeResponse = try {
+            withTimeout(probeTimeoutMs) { engine.executeNoRedirect(probeRequest) }
+        } catch (e: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            throw CloudAuthError.DiscoveryFailed("探测 /api/agent/me 超时")
+        }
+        probeResponse.use { resp ->
             probeCode = resp.code
             wwwAuthenticate = resp.header("WWW-Authenticate")
             probeBody = resp.body?.bytes() ?: ByteArray(0)
@@ -770,9 +782,13 @@ class CloudAuthManager internal constructor(
                 .post(bodyJson.toRequestBody("application/json".toMediaType()))
                 .build()
             val (code, body) = try {
-                withTimeout(30_000L) {
+                withTimeout(dcrTimeoutMs) {
                     engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
                 }
+            } catch (e: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                lastErr = "请求超时"
+                continue
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -858,7 +874,9 @@ class CloudAuthManager internal constructor(
         if (!creds.clientSecret.isNullOrEmpty()) {
             pairs.add("client_secret" to creds.clientSecret)
         }
-        val tokens = postFormToken(creds.tokenEndpoint, pairs)
+        val tokens = postFormToken(creds.tokenEndpoint, pairs) { detail ->
+            CloudAuthError.RefreshFailed(detail)
+        }
         val newAccess = tokens.accessToken
         if (newAccess.isNullOrEmpty()) {
             throw CloudAuthError.RefreshFailed(tokens.errorDescription ?: tokens.error ?: "刷新失败")
@@ -953,12 +971,17 @@ class CloudAuthManager internal constructor(
             "resource" to resource,
         )
         if (!clientSecret.isNullOrEmpty()) pairs.add("client_secret" to clientSecret)
-        return postFormToken(tokenEndpoint, pairs)
+        return postFormToken(tokenEndpoint, pairs) { detail ->
+            CloudAuthError.TokenExchangeFailed(detail)
+        }
     }
 
     private suspend fun postFormToken(
         endpoint: String,
         pairs: List<Pair<String, String>>,
+        timeoutError: (String) -> CloudAuthError = { detail ->
+            CloudAuthError.NetworkError(detail)
+        },
     ): TokenEndpointResponse {
         val url = endpoint.toHttpUrlOrNull()
             ?: throw CloudAuthError.TokenExchangeFailed("无效的 token_endpoint")
@@ -969,9 +992,12 @@ class CloudAuthManager internal constructor(
             .post(encodeForm(pairs).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
             .build()
         val (code, body) = try {
-            withTimeout(60_000L) {
+            withTimeout(tokenTimeoutMs) {
                 engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
             }
+        } catch (e: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            throw timeoutError("请求超时")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

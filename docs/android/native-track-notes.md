@@ -97,7 +97,7 @@
   - `meta.json`（`StoredTrackRecord`）。
 - `meta.json` 与 iOS `index.json` 元素字段/形态互通：`id` 大写连字符 UUID；`sourceName`、`rawFilename`、`gpxFilename?`（空省略）、`downloadedAt`（自 `2001-01-01T00:00:00Z` 的秒数 Double，即 Swift `JSONEncoder` 默认 Date 形态；Kotlin 暴露为 epoch **毫秒** `Long`，±1 ms 舍入）、`rawByteCount`、`isCompressedSource`、`stats`（`pointCount,distanceMeters,durationSeconds,elevationGainMeters,startTimestamp?,endTimestamp?`，空值省略）、`previewCoords`（`{lat,lon}`）、`uploadedTrackId?`、`uploadedAt?`（同 Date 编码）。`localTrackJson`：`ignoreUnknownKeys=true, encodeDefaults=false, explicitNulls=false`；解码缺省的 nullable 键（iOS 省略 nil）自动为 null，测试覆盖。
 - `tracks: StateFlow<List<StoredTrackRecord>>`（`downloadedAt` 降序，新建置顶；写入后同步发布）；构造时同步扫描 `tracks/*/meta.json`（跳过损坏 meta、无 meta 目录、目录名与 record.id 不匹配的目录，不删除原文件）；`refresh()`（suspend/IO）与 `refreshBlocking()` 重新扫描。
-- `saveDownloaded(sourceName, rawData): StoredTrackRecord`（suspend，IO）：先 `TrackCodec.decodeTrack` + `computeStats`（失败不落盘）→ 预览降采样 `maxCount=96`（`DEFAULT_PREVIEW_MAX_COUNT`；`LEGACY_IOS_PREVIEW_MAX_COUNT=160` 仅供兼容）→ 原子写 raw/gpx/meta（同目录临时文件 + fsync + `ATOMIC_MOVE`，回退 `REPLACE_EXISTING`）→ 失败清理新建目录 → 更新 StateFlow。`gpx` 标题用去扩展名后的 `sourceName` 并把 `/` 替换为 `_`（Swift `safeBase`）。预览算法与 Swift 相同：`step=(n-1)/(maxCount-1)`，`idx=min(n-1, floor(i*step+0.5))`（正数 half-up），首尾保留；96 替代 iOS 160（按任务要求）。
+- `saveDownloaded(sourceName, rawData): StoredTrackRecord`（suspend，IO）：先 `TrackCodec.decodeTrack` + `computeStats`（失败不落盘）→ 预览降采样 `maxCount=160`（`DEFAULT_PREVIEW_MAX_COUNT=160`，与 iOS `LocalTrackStore.swift:108` 一致；`LEGACY_IOS_PREVIEW_MAX_COUNT=160` 为兼容别名）→ 原子写 raw/gpx/meta（同目录临时文件 + fsync + `ATOMIC_MOVE`，回退 `REPLACE_EXISTING`）→ 失败清理新建目录 → 更新 StateFlow。`gpx` 标题用去扩展名后的 `sourceName` 并把 `/` 替换为 `_`（Swift `safeBase`）。预览算法与 Swift 相同：`step=(n-1)/(maxCount-1)`，`idx=min(n-1, floor(i*step+0.5))`（正数 half-up），首尾保留；≤160 点不降采样，>160 截为 160。
 - `delete(record)` / `deleteById(id)`（suspend/IO）：只删 `tracks/<uuid>`（校验 canonical 在 tracksDir 下），移除 StateFlow 项；返回是否存在。`rawFile(record)`、`gpxFile(record)`、`gpxFile(rawFile)`（同目录 `track.gpx` 或唯一 `.gpx`）、`directoryFor(record)`；`rawFilename` 含路径分隔符/`..` 时 `rawFile` 抛 `IllegalArgumentException`，`gpxFile` 返回 null。
 - `loadFullPoints(record)`（suspend/IO）：读取并 `decodeTrack`，任何读/解码错误返回 `[]`（iOS 行为）；`readRawBytes(record)` 同步读、缺失抛 `IOException`。
 - `markUploaded(recordId, cloudTrackId, uploadedAt = now)`（suspend，返回更新后 record 或 null），持久化 meta + StateFlow。
@@ -105,6 +105,31 @@
   - 便捷：`reconcileWithCloudIds(Set<String>)`（`candidateId ∈ set`，id 取 candidateId、时间 now）；`reconcileWithCloudTitles(Set<String>)`（`displayTitle ∈ set`，id 取 sanitize 后的 candidateId、时间 now）；`reconcileWithCloudMetadata(List<CloudTrackMetadata>)`（取 `id/sourceFile/createdAt`）。
 - 线程安全：所有文件/状态写操作在同一 monitor（`stateLock`）内执行；suspend API 用 `withContext(ioDispatcher)`，同步 adapter 调用同锁，StateFlow 供 UI 观察。并发 12 路保存测试通过。
 - `asCloudTrackStore(): CloudTrackStore` → `LocalTrackStoreCloudAdapter`：`tracks` 返回 `List<StoredTrackCloudRecord>`（`id` = 大写 UUID 字符串，`sourceName`、`uploadedTrackId`）；`readRawTrack` 兼容 adapter 对象或按 `id`（忽略大小写）回查；`markUploaded(recordId: String, cloudTrackId)` 解析 UUID 大小写；`reconcileWithCloudTracks(List<CloudTrackMetadata>)` 同步调用。另有顶层 `LocalTrackStore.toCloudTrackStore()`、`StoredTrackCloudRecord(record)`。
+
+### 3.1 导出 / 分享副本（`ui/files/FilesExport.kt`，`cacheDir/shared/`）
+
+内部文件保持 `tracks/<uuid>/track.gpx|raw.*` 不变；导出/分享时先在同应用 `cacheDir/shared/` 生成**标题命名副本**再经 `FileProvider` 分享（`file_paths.xml` 的 `<cache-path name="shared_cache" path="shared/"/>` 已覆盖）。`cacheDir` 不参与 Auto Backup，副本不会进入备份。
+
+- 命名（`ExportNames`，纯函数，单测覆盖）：
+  - GPX：`<safeBase>.gpx`（`gpxName`；无时间戳，与 iOS `gpxFilename = "\(safeBase).gpx"` 一致）；
+  - 原始文件：`<safeBase>_<unixSeconds>.<ext>`（`rawName`；`stamp = downloadedAt / 1000` 截断到秒，负值夹 0，与 iOS `safeBase_stamp.rawExt` 一致）；
+  - 扩展名：`isCompressedSource=true`（真 GPSL0）恒为 `gpsl0`；否则取 `rawFilename` 首个 `.` 之后的后缀（转小写、1..16 位 ASCII 字母数字、且不得为 `gpsl0`），不合规则回退 `gpz`（误标成 `.gpsl0` 的非 GPSL0 数据不会以 `.gpsl0` 导出）。
+  - `safeBase`：`/`、`\`、控制字符、`: " * ? < > |` → `_`；两端空白与 `.` 去除（`.`/`..`/空 → `track`）；Windows 保留设备名（`CON/PRN/AUX/NUL/COM1-9/LPT1-9`，即使带扩展名）前置 `_`；按 UTF-8 码点边界截断到 160 字节（不拆代理对），保证追加 `_<stamp>.<ext>`/`.gpx` 后 < 255 字节；保留 Unicode、空格与内部点号。
+- `ExportStaging.stageGpx/stageRaw/stageCopy`：读取源文件字节→确保 `shared/` 目录→原子写（临时文件 + fsync + `ATOMIC_MOVE`/回退 `REPLACE_EXISTING`，`finally` 清理临时文件）→ 设置 mtime → 清理。源文件缺失抛 `IOException("文件不存在: …")`；`shared` 被普通文件占用抛 `IOException` 且不覆盖；非法目标名抛 `IllegalArgumentException`。
+- 冲突策略：`shared/` 中已有同名普通文件且字节相同 → 复用该文件名（不产生 `_2` 副本，刷新 mtime）；字节不同 → 在扩展名前追加 `_2`、`_3`…（最多 1000 次，之后用纳秒后缀），**不覆盖已有不同内容的导出副本**；已有目录/符号链接直接跳过永不复用或删除。
+- 有界清理（`prune`）：每次 stage 后最多保留 `MAX_STAGED_FILES = 24` 个文件（刚暂存的目标始终保留且计入上限）并删除 mtime 早于 `MAX_STAGED_AGE_MS = 24h` 的文件；只能删除 `shared/` 顶级普通文件，目录/符号链接保留；返回删除数。清理只在后续导出时触发（无后台定时任务），系统清缓存目录仍可能提前删除暂存副本。
+- `TrackShare`：`shareGpx(context, record, sourceGpx)` / `shareRaw(context, record, sourceRaw)` 使用 `record.displayTitle`、`downloadedAt`、`isCompressedSource`、`rawFilename` 生成标题命名副本并分享；保留无 record 的 `shareGpx(context, file, title)` / `shareRaw(context, file, title, downloadedAtMillis = file.lastModified())` 兼容重载。`FilesScreen.kt` 仅在两个导出调用点改传 `rec`（`exportGpx`/`exportRaw`）；GPX 源文件仍由既有逻辑生成/复用规范 `track.gpx`（`TrackCodec.toGpxString`），复制字节不变，故暂存 GPX 有效（测试用 XML 解析器验证 gpx 1.1/creator/trkpt）。`ClipData`/`EXTRA_STREAM` 指向暂存副本的 `FileProvider` URI。
+
+### 3.2 Auto Backup / 设备迁移规则（`AndroidManifest.xml` + `res/xml/`）
+
+- Manifest `application`：`allowBackup="true"`、`fullBackupContent="@xml/backup_rules"`、`dataExtractionRules="@xml/data_extraction_rules"`（API 31+ 使用后者，≤30 使用前者；不全局关闭备份）。
+- `backup_rules.xml`（`<full-backup-content>`，仅 exclude，无 include 白名单）：排除 `sharedpref/traceveil_cloud.xml`、`file/CloudCache`、`file/epo`。
+- `data_extraction_rules.xml`：`<cloud-backup>` 与 `<device-transfer>` 均排除同样三项：
+  - `traceveil_cloud.xml`：`CloudAuthManager.CLOUD_PREFS = "traceveil_cloud"`，存 OAuth/服务器凭据（AES-GCM 密文由 Android Keystore 不可导出密钥包裹，Keystore 本身不参与备份/迁移，密文恢复后不可用且不应离机）；设置/设备偏好（`traceveil_settings.xml`、`traceveil_ble.xml`）与用户离线轨迹 `filesDir/tracks/` 保持默认包含、**可备份/可迁移**；
+  - `CloudCache`：`CloudSyncStore.CACHE_DIR_NAME = "CloudCache"`，含 `bootstrap.json`、`global-fog.bin`、`fog.etag`、`regions-meta.json`、`tracks/*.gpsl0`、`mvt/*.mvt` 等可再生云缓存；
+  - `epo`：`EpoCacheManager` 的 `filesDir/epo`（`epo_bundle.bin`/manifest/meta），可再生星历辅助缓存。
+  - `cacheDir`（`minimap-tiles`、导出暂存 `shared/`）本身不在 Auto Backup/迁移范围内，无需规则。
+- 测试 `ExportBackupPolicyTest` 解析 Manifest 与三份 XML，断言属性/排除项/FileProvider 路径，并校验规则中的名字与 `CloudSyncStore.kt`、`CloudAuthManager.kt`、`EpoCacheManager.kt`、`LocalTrackStore.kt`、`AppSettings.kt` 源码常量一致（防止改名后规则静默失效）。
 
 ## 4. CoordTransform
 
@@ -137,25 +162,32 @@ val cloudSync = CloudSyncStore(
 
 ## 6. 测试与验证
 
-### 6.1 自动化测试（62 个）
+### 6.1 自动化测试（84 个）
 
 - `CoordTransformTest`：常量、GCJ 模式、边界（含/不含）、北京/上海/广州/深圳/成都与 Rust 对拍、境外 AUTO 恒等 vs ON 强制偏移、单步逆变换、haversine、Web Mercator、tile key 回绕与 32 位边界、z15 环绕/极点、boundingRegion。
 - `TrackCodecPureTest`：`isGpsl0`、V1 full+delta（含 `×100` 与 Int32 wrapping）、V2 multi-byte zigzag / 混合 V1→V2、坏尾前缀容错/无有效块抛错、V2 140 点往返、`decodeTrack` 路由与错误、`computeStats` 空/Rust/兜底、GPX 模板逐字符、转义顺序、空点列时间、越界过滤、Locale 独立、2038 后时间。
-- `LocalTrackStoreTest`：保存布局/GPX/预览 96 精确索引/half-up 舍入、meta JSON 键与 Foundation Date/UUID、iOS `index.json` 夹具解码（缺失 nullable 键）、删除/标已上传/刷新、损坏/异名/缺 meta 目录跳过且保留 raw、对账（byId/bySource 首个、重复、已上传不改、`無題→__`、`Day 1 (final)→Day_1__final_`）、ids/titles/CloudTrackMetadata 对账、CloudTrackStore 适配器、12 路并发保存、标题/扩展名规则、非法路径防护；原生可用时另测 canonical GPSL0 向量保存/重载。
+- `LocalTrackStoreTest`：保存布局/GPX/预览 160 精确索引（200 点→160，half-up 舍入、≤160 不降采样、161 截为 160）/meta JSON 键与 Foundation Date/UUID、iOS `index.json` 夹具解码（缺失 nullable 键）、删除/标已上传/刷新、损坏/异名/缺 meta 目录跳过且保留 raw、对账（byId/bySource 首个、重复、已上传不改、`無題→__`、`Day 1 (final)→Day_1__final_`）、ids/titles/CloudTrackMetadata 对账、CloudTrackStore 适配器、12 路并发保存、标题/扩展名规则、非法路径防护；原生可用时另测 canonical GPSL0 向量保存/重载。
 - `EtlTileConverterTest` / `EtlRegionModelsTest`：预乘通道去预乘（半上舍入/夹紧/alpha 0/255）、ARGB 合成、RGBA 长度校验、常量；`VisitedRegion` JSON（`parentRid:null` 显式、缺失兼容）、分类结果 JSON 与行视图、cloud 双向映射、`tileKeyToRid` u32 校验、rebuild 模型字段。
+- `ExportNamesTest`（8）：`safeBase` 保留 Unicode/空格/内部点、替换 `/ \\`/控制符/`:"*?<>|`、前后空白与点去除、空/`.`/`..` 回退、Windows 保留设备名（`CON`/`nul.txt`/`COM1`…）、UTF-8 码点边界截断（ASCII/CJK/emoji 不拆代理对）、`gpxName`/`rawName` 的 iOS 模式与秒截断/负值夹 0、`rawExtension`（GPSL0、大小写、非法/过长/多后缀/`raw.gpsl0` 误标回退 `gpz`）、record 便捷命名。
+- `ExportStagingTest`（9）：`stageGpx` 生成标题命名副本、字节一致、源文件不动、暂存 GPX 经 XML 解析验证为 GPX 1.1（creator/2 个 trkpt/时间）；`stageRaw` 原样保留含 `0x00/0xFF` 的 256 字节、GPZ→`.gpz`、GPSL0→`.gpsl0`、误标/自定义扩展；同名同内容复用无 `_2`、同名异内容 `_2/_3`（raw 同 title+秒、sanitize 碰撞、目录占位冲突不覆盖）、原有副本不被改写；数量上限（30→24、自定义 5）、年龄边界（`age==maxAge` 保留、`+1ms` 删除）、陈旧 `.tmp` 清理、目录不删、`prune` exclude 保护与返回删除数；非法目标名/缺源/目录被文件占用/参数非法；重复 40 次无临时文件残留且内容稳定。
+- `ExportBackupPolicyTest`（5）：Manifest `allowBackup=true` + 两个规则引用；`backup_rules.xml` 排除 3 项且无 include；`data_extraction_rules.xml` 的 `cloud-backup` 与 `device-transfer` 均排除 3 项且不排除 `tracks`/设置；`file_paths.xml` 暴露 `shared_cache=shared/` 与 `tracks/`；规则名字与 `CloudSyncStore.kt`/`CloudAuthManager.kt`/`EpoCacheManager.kt`/`LocalTrackStore.kt`/`AppSettings.kt` 源码实际名字一致。
 - `RustNativeIntegrationTest`（JNA + 真实库；不可用则 `Assume` 跳过）：GPZ 往返/容错前缀；GPSL0 v3 往返、meta/block index/量子化误差、`inspectHeader`、空/截断/位翻转错误、`decodeGpsl0` 错误包装；文档 §7 canonical 6 点 71 字节向量（`modelId=22`, `coordMode=2`, `coordQuantum=100`, `altQuantum=10`, `flagsMode=0x202`, `headerCrc32=0x01f14335`, `indexCrc32=0x385fe14e`, block `[offset=46,len=25,crc=0xf4ae6197]`）；summary 逐字段与空输入；TrackTiles 解析/光栅化、FGP1 合并（空 base、增量、visit、非法 magic/截断/零长）、FogRendererHandle stats/渲染/样式/GCJ 差异/透明/夹紧/关闭生命周期/`CloudFogHandle`；RegionRendererHandle shroud/尺寸夹紧/heat 构造/非法参数/关闭/`CloudRegionHandle`；z15 keys、MVT 空输入守卫；`classifyTrackRegions` 合成 meta（叶子 200 + 父级 100，含 `existingVisited` 合并：exploredCells/trackCount/visitDays/firstTs/lastTs/heat）、请求构造、错误路径、`RustCloudEtlAdapter` 全方法；`rebuildVisitedRegions` 合成数据往返；手写 TrackTiles 大端/UInt32 头解析。
 
 ### 6.2 实际执行结果
 
-- 无原生库（纯 JVM）：`OK (62 tests)`（集成测试按 assumption 跳过；`TrackCodec.decodeGpz` 走 `GpzDecoder` 兜底，GPZ 保存测试通过；GPSL0 测试断言可读 `TrackCodecException` 且不留目录）。
-- host 原生库 `gpsl0/target/release/gpsl0_ffi.dll`（455,168 B）+ JNA 5.17.0 桌面 jar + `-Dtraceveil.native.lib=<abs dll>`：`OK (62 tests)`，0 失败（含真实 FFI 集成与 `RustCloudEtlAdapter`）。
-- 复现构建：`pwsh -File scripts/build-android-rust.ps1` 成功；host DLL 455,168 B；Android `libgpsl0_ffi.so` 595,456 B 与仓库现有文件 SHA256 一致。
-- Gradle：**`.\gradlew.bat :app:compileDebugKotlin` 最终 `BUILD SUCCESSFUL`**（本写作用域全部文件以及 cloud/UI 对各 API 的调用均通过编译；仅剩其它文件既有 deprecation warning）。`.\gradlew.bat :app:testDebugUnitTest` 能通过 `:app:compileDebugKotlin`，但在 `:app:compileDebugUnitTestKotlin` 被其它并行 WIP 测试文件 `ui/dashboard/DashboardLogicTest.kt:8,97` 的 `Unresolved reference 'EpoManifest'` 阻断（不是本写作用域文件；我们新增测试未报任何编译错误）。因此 62 项测试的实际执行证据来自：用 Gradle 缓存中的 Kotlin 2.3.20 编译器独立编译本模块源码 + 测试（含 serialization 插件、coroutines 1.10.2、serialization 1.9.0、JNA 5.17.0、Android 36 stub 仅编译期供 `EtlTileImages`）并以 JUnitCore 执行（无 native 与 host DLL 两种配置均为 `OK (62 tests)`）。另外 Gradle 的 JVM 单测运行 classpath 只含 JNA 的 Android AAR（无桌面 `jnidispatch`），所以即使测试编译恢复，集成测试在普通 `:app:testDebugUnitTest` 下会自动 `Assume` 跳过；需在测试 runtime 加桌面 JNA（`jna-5.17.0.jar`）并设置 `traceveil.native.lib` / `TRACEVEIL_NATIVE_LIB` 才会启用（本会话未改 gradle，遵守写作用域）。
+- 审计修复后独立 JUnitCore（本模块源码子集 + 全部相关测试，Kotlin 2.3.20 编译器）：
+  - 无原生库（纯 JVM）：`OK (84 tests)`（集成测试按 assumption 跳过；`TrackCodec.decodeGpz` 走 `GpzDecoder` 兜底，GPZ 保存测试通过；GPSL0 测试断言可读 `TrackCodecException` 且不留目录）。
+  - host 原生库 `gpsl0/target/release/gpsl0_ffi.dll`（455,168 B）+ JNA 5.17.0 桌面 jar + `-Dtraceveil.native.lib=<abs dll>`：`OK (84 tests)`，0 失败（含真实 FFI 集成与 `RustCloudEtlAdapter`）。
+- 审计修复后 Gradle：
+  - `.\gradlew.bat :app:compileDebugKotlin` → `BUILD SUCCESSFUL`（首轮曾遇其他 agent 正在编辑的 `BleManager.kt` 暂态错误；恢复后通过）。
+  - `.\gradlew.bat :app:testDebugUnitTest --tests "moe.mgt.traceveil.core.track.LocalTrackStoreTest" --tests "moe.mgt.traceveil.ui.files.*"` → `BUILD SUCCESSFUL`；报告：`LocalTrackStoreTest` 13/13、`ExportBackupPolicyTest` 5/5、`ExportNamesTest` 8/8、`ExportStagingTest` 9/9、`FilesLogicTest` 18/18、`MiniMapMathTest` 13/13，全部 0 failures/0 skipped（共 66 项）。`:app:processDebugResources` `BUILD SUCCESSFUL`，合并后 Manifest 含 `allowBackup="true"`、`fullBackupContent="@xml/backup_rules"`、`dataExtractionRules="@xml/data_extraction_rules"`。
+- 原生库构建（前轮产物未变）：`pwsh -File scripts/build-android-rust.ps1` 成功；host DLL 455,168 B；Android `libgpsl0_ffi.so` 595,456 B 与仓库现有文件 SHA256 一致。
+- Gradle JVM 单测运行 classpath 只含 JNA 的 Android AAR（无桌面 `jnidispatch`），所以 `:app:testDebugUnitTest` 中 `RustNativeIntegrationTest` 会自动 `Assume` 跳过；需测试 runtime 加桌面 JNA（`jna-5.17.0.jar`）并设置 `traceveil.native.lib` / `TRACEVEIL_NATIVE_LIB` 才会启用（未改 gradle，遵守写作用域）。
 
 ### 6.3 已知限制 / 与 iOS 的差异
 
-1. **预览点数**：Android 按要求 `maxCount = 96`（iOS 160）；常量 `LEGACY_IOS_PREVIEW_MAX_COUNT=160` 可手动传入。
-2. **GPZ 无点错误**：`TrackCodec.decodeGpz` 对非空但解不出任何点的输入抛 `TrackCodecException`（不落空记录）；iOS 的 `decodeGpz` 静默返回 `[]`，Kotlin 保留 `decodeGpzOrEmpty` 以及 `RustCloudEtlAdapter.decodeTrack` 的容错行为。
+1. **预览点数**：与 iOS 一致 `maxCount = 160`（`DEFAULT_PREVIEW_MAX_COUNT=160`，`LEGACY_IOS_PREVIEW_MAX_COUNT=160` 为同值别名）。
+2. **GPZ 无点错误（保持未改）**：`TrackCodec.decodeGpz` 对非空但解不出任何点的输入抛 `TrackCodecException`（不落空记录）；iOS 的 `decodeGpz` 静默返回 `[]`，Kotlin 保留 `decodeGpzOrEmpty` 以及 `RustCloudEtlAdapter.decodeTrack` 的容错行为。审计修复轮明确不改变该校验语义。
 3. **布局**：按任务要求使用 `tracks/<uuid>/raw.* + track.gpx + meta.json`，不是 iOS 的扁平 `Tracks/` + `index.json`；`meta.json` 字段与 iOS 记录 JSON 一致，可按记录级互操作；不自动读取 iOS 式 `index.json` 整库。
 4. **`gpxFile(rawFile)`**：返回存在的同目录 `track.gpx`（或唯一 `.gpx`），文件不存在时返回 null；`gpxFile(record)` 与 iOS `gpxURL` 一样在 `gpxFilename != null` 时返回路径（即使文件被手动删）。
 5. **`finalize`**：仅兜底；Android 不保证终结器时机，业务代码必须 `use {}` 或 `close()`。JNA 调用在持有 Kotlin monitor 时执行（对渲染句柄的并发调用串行化；FogPack 只读，吞吐足够且避免 close 竞争）。未做基准/真机帧率测试。
@@ -167,3 +199,5 @@ val cloudSync = CloudSyncStore(
 11. **JNA `u32` 参数**：通过 Java `Int` 位模式传递；Java/Kotlin 调用方传负 `Int`（如 `-1`）代表 `0xFFFFFFFF`（例如 `selectedRid`/keys 的 `Int` 重载）；`Long` 重载会拒绝超出 `0..0xFFFFFFFF` 的值。
 12. **`RustEtlBridge.decodeGpsl0(ByteArray(0))`** 与其他非法 GPSL0 一样抛 `RustEtlException(RUST_ERROR)`；`TrackCodec.decodeTrack(empty)` 先抛 `TrackCodecException("轨迹文件为空")`（iOS `emptyInput`）。
 13. **`LocalTrackStore` 构造扫描**：与 iOS `init { loadIndex() }` 一样同步执行（创建 `tracks`、扫描 `meta.json`）；记录数很大时应在应用启动的 IO 上下文构造，或先构造后调用 `refresh()`。`CloudTrackStore` 适配器方法按接口为非 suspend（同步文件读写），由 `CloudSyncStore` 在其工作上下文调用；不要在 UI 主线程直接调用 `readRawTrack`/`markUploaded`/`reconcileWithCloudTracks`。
+14. **导出暂存副本**：仅在点「导出/分享」时在 `cacheDir/shared/` 生成；IO 在主线程调用点同步执行（单个文件通常 KB 级，与旧 share 同步校验一致，未改异步 UI 状态机）。系统/用户清缓存或 `shared/` 内 24h 过期副本会在后续导出时被清理，Android 可能对 `cacheDir` 自动回收；分享目标收到的是暂存时内容的 `FileProvider` URI（`EXTRA_STREAM` + `ClipData`，只读授权），不保证长期可访问。既有 UI 的 GPX 兜底生成逻辑未重写；导出调用点已改为传 `rec` 以使用记录的时间戳/类型/标题。未在真机/模拟器实际调起系统分享面板验证接收 App 的显示文件名（命名/字节/URI 路径由单测与 FileProvider XML 校验）。
+15. **备份规则**：仅配置 Auto Backup / 设备迁移的 include/exclude XML 并在 Manifest 接好（不全局关闭），未在真机运行 `bmgr backupnow`/恢复或设备迁移验证；依据 Android 规则，`fullBackupContent` 仅 API ≤30 生效，`dataExtractionRules` 在 API 31+ 对 `cloud-backup` 与 `device-transfer` 生效，`cacheDir` 与 Keystore 本身不参与备份。`traceveil_cloud.xml` 全量排除（恢复后需重新登录/配置服务器地址）；`CloudCache` 与 `epo` 由服务端重新拉取；用户 `tracks/` 与 `traceveil_settings.xml`/`traceveil_ble.xml` 保持可备份/迁移。规则中的路径名若未来被 cloud/epo 模块改名，`ExportBackupPolicyTest` 会失败提醒同步修订。

@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,12 +57,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
@@ -95,6 +96,8 @@ private val RootTabs = listOf(
 fun TraceveilRoot(container: AppContainer) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    // Keeps each tab's rememberSaveable state (sub-page, directory, filters...) across switches.
+    val tabStateHolder = rememberSaveableStateHolder()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showDevicePicker by remember { mutableStateOf(false) }
     var showLiveMap by remember { mutableStateOf(false) }
@@ -120,19 +123,21 @@ fun TraceveilRoot(container: AppContainer) {
     }
 
     // Foreground/background telemetry demand and EPO housekeeping (RootTabView.swift + BleManager.swift).
+    // Only the single foreground edge (ON_RESUME) and background edge (ON_STOP) run, so a
+    // start/stop sequence never doubles resume side effects or background demand updates.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+            when (rootLifecycleEffect(event)) {
+                RootLifecycleEffect.FOREGROUND -> {
                     val liveTab = selectedTab == 0 || selectedTab == 1
                     container.ble.updateTelemetryDemand(appInForeground = true, liveTabVisible = liveTab, force = true)
                     container.handleForegroundResumeAgnssCheck()
                     scope.launch { container.refreshEpoCache(forceCheck = false) }
                 }
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                RootLifecycleEffect.BACKGROUND -> {
                     container.ble.updateTelemetryDemand(appInForeground = false)
                 }
-                else -> Unit
+                RootLifecycleEffect.NONE -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -176,7 +181,8 @@ fun TraceveilRoot(container: AppContainer) {
         ) { innerPadding ->
             val bottom = innerPadding.calculateBottomPadding()
             Box(Modifier.fillMaxSize().padding(bottom = bottom)) {
-                when (selectedTab) {
+                tabStateHolder.SaveableStateProvider(key = "tab_$selectedTab") {
+                    when (selectedTab) {
                     0 -> Box(Modifier.fillMaxSize().statusBarsPadding()) {
                         DeviceHubScreen(
                             container = container,
@@ -225,6 +231,7 @@ fun TraceveilRoot(container: AppContainer) {
                             )
                         }
                     }
+                    }
                 }
             }
         }
@@ -234,6 +241,7 @@ fun TraceveilRoot(container: AppContainer) {
         DevicePickerSheet(
             ble = container.ble,
             onDismiss = { showDevicePicker = false },
+            settings = container.settings,
         )
     }
     if (showLiveMap) {
@@ -242,6 +250,19 @@ fun TraceveilRoot(container: AppContainer) {
             onDismiss = { showLiveMap = false },
         )
     }
+}
+
+/** Which single lifecycle edge (if any) should run the root's foreground / background work. */
+internal enum class RootLifecycleEffect { FOREGROUND, BACKGROUND, NONE }
+
+/**
+ * ON_START and ON_RESUME both fire on launch/resume, and ON_PAUSE/ON_STOP both fire when leaving;
+ * only ON_RESUME drives foreground work and only ON_STOP drives background work.
+ */
+internal fun rootLifecycleEffect(event: Lifecycle.Event): RootLifecycleEffect = when (event) {
+    Lifecycle.Event.ON_RESUME -> RootLifecycleEffect.FOREGROUND
+    Lifecycle.Event.ON_STOP -> RootLifecycleEffect.BACKGROUND
+    else -> RootLifecycleEffect.NONE
 }
 
 @Composable

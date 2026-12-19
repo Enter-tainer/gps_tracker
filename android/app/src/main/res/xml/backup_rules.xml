@@ -1,13 +1,23 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Auto Backup rules for Android 11 (API 30) and lower (android:fullBackupContent).
+   API 31+ uses res/xml/data_extraction_rules.xml (android:dataExtractionRules).
+
+   Kept backed up (default include, not listed here):
+     - filesDir/tracks/            user-owned offline tracks (raw + GPX + meta)
+     - sharedpref/traceveil_settings.xml, traceveil_ble.xml   user settings/device prefs
+
+   Excluded:
+     - sharedpref/traceveil_cloud.xml  OAuth/server credentials (AES blob wrapped by an
+                                       Android Keystore key that is never backed up, plus URL
+                                       and token metadata)
+     - filesDir/CloudCache/            regenerable cloud sync cache: bootstrap, fog, regions
+                                       meta, MVT tiles and cached cloud track downloads
+     - filesDir/epo/                   regenerable EGNOS/EPO assistance data cache
+   cacheDir (mini-map tiles, staged share exports under shared/) is never auto-backed-up.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="sharedpref" path="traceveil_cloud.xml" />
+    <exclude domain="file" path="CloudCache" />
+    <exclude domain="file" path="epo" />
 </full-backup-content>

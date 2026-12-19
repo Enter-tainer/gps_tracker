@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -227,11 +228,16 @@ class CloudSyncStoreTest {
         File(it, "CloudCache").mkdirs()
     }.let { File(it, "CloudCache") }
 
-    private fun validCredentials(accessToken: String = "tok", refreshToken: String? = "rt", expiresAt: Long = fixedNowSec + 3600L) =
+    private fun validCredentials(
+        accessToken: String = "tok",
+        refreshToken: String? = "rt",
+        expiresAt: Long = fixedNowSec + 3600L,
+        url: String = "https://host.example",
+    ) =
         CloudCredentials(
-            url = "https://host.example",
+            url = url,
             localDev = false,
-            resource = "https://host.example",
+            resource = url,
             issuer = "https://team.cloudflareaccess.com",
             clientId = "cid",
             clientSecret = null,
@@ -263,11 +269,13 @@ class CloudSyncStoreTest {
         etl: CloudEtl? = null,
         cacheDir: File? = null,
         auth: CloudAuthManager? = null,
+        timeouts: CloudSyncTimeouts? = null,
     ): CloudSyncStore = CloudSyncStore(
         auth = auth ?: newAuth(engine),
         etl = etl ?: FakeEtl(),
         cacheDir = cacheDir ?: newCacheDir(),
         clock = { clockMs },
+        timeouts = timeouts ?: CloudSyncTimeouts(),
     )
 
     // -----------------------------------------------------------------------
@@ -968,5 +976,425 @@ class CloudSyncStoreTest {
         // 204 tile disk cache also restores the known-empty entry.
         assertArrayEquals(ByteArray(0), offline.fetchRegionMvtTile(10, 1, 1))
         assertTrue(offlineEngine.requests.isEmpty())
+    }
+
+    // -----------------------------------------------------------------------
+    // Timeout vs cancellation
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun refreshFromCloud_bootstrapTimeout_setsSyncErrorAndStops() = runBlocking {
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/bootstrap" -> {
+                    delay(10_000)
+                    response(req, 200, bootstrapJson())
+                }
+                "/api/fog" -> error("fog must not be requested after bootstrap timeout")
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val store = newStore(
+            engine,
+            FakeEtl(),
+            newCacheDir(),
+            timeouts = CloudSyncTimeouts(bootstrapMs = 60L),
+        )
+        val started = System.nanoTime()
+        store.refreshFromCloud(null)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("timeout should complete quickly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals("请求超时", store.syncError)
+        assertFalse(store.isRefreshing)
+        assertNull(store.stats)
+        assertNull(store.lastSyncedAtMillis)
+        assertEquals(1, engine.countMethodPath("GET", "/api/bootstrap"))
+        assertEquals(0, engine.countMethodPath("GET", "/api/fog"))
+    }
+
+    @Test
+    fun refreshFromCloud_fogTimeout_setsSyncErrorAfterBootstrap() = runBlocking {
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/bootstrap" -> response(req, 200, bootstrapJson())
+                "/api/fog" -> {
+                    delay(10_000)
+                    response(req, 200, fgp1(), "application/octet-stream")
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val store = newStore(
+            engine,
+            FakeEtl(),
+            newCacheDir(),
+            timeouts = CloudSyncTimeouts(refreshFogMs = 60L),
+        )
+        val started = System.nanoTime()
+        store.refreshFromCloud(null)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("timeout should complete quickly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals("请求超时", store.syncError)
+        assertFalse(store.isRefreshing)
+        assertNotNull(store.stats)
+        assertEquals(listOf("t1"), store.tracks.map { it.id })
+        assertNull(store.lastSyncedAtMillis)
+        assertTrue(store.fogBytes.isEmpty())
+    }
+
+    @Test
+    fun refreshFromCloud_parentCancellationPropagatesWithoutSyncError() = runBlocking {
+        val calls = AtomicInteger(0)
+        val engine = FakeEngine { req, _ ->
+            if (calls.getAndIncrement() == 0) delay(10_000)
+            response(req, 200, bootstrapJson())
+        }
+        val store = newStore(engine, FakeEtl(), newCacheDir())
+
+        val outcome = withTimeoutOrNull(80L) {
+            store.refreshFromCloud(null)
+            "completed"
+        }
+
+        assertNull("outer cancellation must not be converted into a normal success", outcome)
+        assertFalse(store.isRefreshing)
+        assertNull("parent cancellation must not set syncError", store.syncError)
+        assertNull(store.stats)
+        // The refresh mutex must have been released: a subsequent refresh works.
+        store.refreshFromCloud(null)
+        assertNull(store.syncError)
+        assertNotNull(store.stats)
+    }
+
+    // -----------------------------------------------------------------------
+    // Optional region timeout during ingest must remain best-effort
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun ingestLocalTrack_optionalRegionMetaTimeout_stillUploads() = runBlocking {
+        val freshFog = fgp1(tileCount = 1, totalCells = 5)
+        val mergedFog = fgp1(tileCount = 2, totalCells = 50)
+        val etl = FakeEtl().apply { merged = mergedFog }
+        val uploadBodies = ArrayList<String>()
+        val engine = FakeEngine { req, body ->
+            when {
+                req.method == "GET" && req.url.encodedPath == "/api/fog" ->
+                    response(req, 200, freshFog, "application/octet-stream")
+                req.method == "GET" && req.url.encodedPath == "/api/regions/meta" -> {
+                    delay(10_000)
+                    response(req, 200, """{"rows":[]}""")
+                }
+                req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
+                    uploadBodies.add(String(body, Charsets.ISO_8859_1))
+                    response(
+                        req, 200,
+                        """{"ok":true,"track":${trackJson(id = "server-meta-timeout", date = "2026-05-03", title = "T", source = "Ride.gpz")}}""",
+                    )
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val store = newStore(
+            engine,
+            etl,
+            newCacheDir(),
+            timeouts = CloudSyncTimeouts(regionsMetaMs = 60L),
+        )
+        val record = TestRecord("rec-meta-timeout", "Ride.gpz")
+        val trackStore = FakeTrackStore(listOf(record)) { ByteArray(0) }
+
+        val started = System.nanoTime()
+        val finalTrack = store.ingestLocalTrack(record, trackStore)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("ingest should not wait for the full optional timeout, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals("server-meta-timeout", finalTrack.id)
+        assertEquals(1, uploadBodies.size)
+        assertFalse(uploadBodies.single().contains("trackRegions"))
+        assertFalse(uploadBodies.single().contains("visitedRegions"))
+        assertEquals(1, etl.mergeCalls)
+        assertEquals(0, etl.classifyRegionsCalls)
+        assertEquals(0, etl.classifyMvtCalls)
+        assertEquals(listOf("rec-meta-timeout" to "server-meta-timeout"), trackStore.markUploadedCalls)
+        assertArrayEquals(mergedFog, store.fogBytes)
+        assertEquals(listOf("server-meta-timeout"), store.tracks.map { it.id })
+        assertNull(store.activeIngestStage)
+        assertTrue(store.ingestingRecordIds.isEmpty())
+    }
+
+    @Test
+    fun ingestLocalTrack_mvtVersionTimeout_isBestEffortAndUploads() = runBlocking {
+        val freshFog = fgp1(tileCount = 1, totalCells = 5)
+        val mergedFog = fgp1(tileCount = 2, totalCells = 50)
+        val etl = FakeEtl().apply { merged = mergedFog }
+        val metaJson = """{"rows":[[123,3,null,0,0,1210.4,1,"CN","浦东新区","Pudong",121.4,31.0,121.9,31.4]],"note":"regions-meta-cache-must-exceed-sixty-four-bytes-xxxxxxxx"}"""
+        val versionCalls = AtomicInteger(0)
+        val uploadCalls = AtomicInteger(0)
+        val engine = FakeEngine { req, _ ->
+            when {
+                req.method == "GET" && req.url.encodedPath == "/api/fog" ->
+                    response(req, 200, freshFog, "application/octet-stream")
+                req.method == "GET" && req.url.encodedPath == "/api/regions/meta" ->
+                    response(req, 200, metaJson)
+                req.method == "GET" && req.url.encodedPath == "/api/regions/tiles/version" -> {
+                    versionCalls.incrementAndGet()
+                    delay(10_000)
+                    response(req, 200, """{"version":"never"}""")
+                }
+                req.method == "GET" && req.url.encodedPath == "/api/regions/tiles/10/857/418.mvt" ->
+                    response(req, 204, ByteArray(0), "application/octet-stream")
+                req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
+                    uploadCalls.incrementAndGet()
+                    response(
+                        req, 200,
+                        """{"ok":true,"track":${trackJson(id = "server-version-timeout", date = "2026-05-03", title = "T", source = "Ride.gpz")}}""",
+                    )
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val store = newStore(
+            engine,
+            etl,
+            newCacheDir(),
+            timeouts = CloudSyncTimeouts(regionsMetaMs = 500L, mvtVersionMs = 60L, regionTileMs = 500L),
+        )
+        val record = TestRecord("rec-version-timeout", "Ride.gpz")
+        val trackStore = FakeTrackStore(listOf(record)) { ByteArray(0) }
+
+        val started = System.nanoTime()
+        val finalTrack = store.ingestLocalTrack(record, trackStore)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("optional version timeouts must not block upload indefinitely, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals("server-version-timeout", finalTrack.id)
+        assertEquals(1, uploadCalls.get())
+        assertTrue("version endpoint should have timed out at least once", versionCalls.get() >= 1)
+        assertEquals(0, etl.classifyRegionsCalls)
+        assertEquals(listOf("rec-version-timeout" to "server-version-timeout"), trackStore.markUploadedCalls)
+        assertArrayEquals(mergedFog, store.fogBytes)
+        assertEquals(listOf("server-version-timeout"), store.tracks.map { it.id })
+        assertNull(store.activeIngestStage)
+        assertTrue(store.ingestingRecordIds.isEmpty())
+    }
+
+    @Test
+    fun ingestAllPending_uploadTimeout_countsFailureAndContinues() = runBlocking {
+        val uploadCalls = AtomicInteger(0)
+        val engine = FakeEngine { req, _ ->
+            when {
+                req.method == "GET" && req.url.encodedPath == "/api/fog" ->
+                    response(req, 200, fgp1(), "application/octet-stream")
+                req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
+                    val call = uploadCalls.incrementAndGet()
+                    if (call == 1) {
+                        delay(10_000)
+                        response(req, 200, """{"ok":true}""")
+                    } else {
+                        response(
+                            req, 200,
+                            """{"ok":true,"track":${trackJson(id = "good", date = "2026-05-03", title = "Good", source = "good.gpz")}}""",
+                        )
+                    }
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val etl = FakeEtl().apply { tiles = ByteArray(4) } // no tile headers -> skip optional region classification
+        val store = newStore(
+            engine,
+            etl,
+            newCacheDir(),
+            timeouts = CloudSyncTimeouts(uploadMs = 80L),
+        )
+        val bad = TestRecord("bad", "bad.gpz")
+        val good = TestRecord("good", "good.gpz")
+        val trackStore = FakeTrackStore(listOf(bad, good)) { ByteArray(0) }
+
+        val started = System.nanoTime()
+        val result = store.ingestAllPending(trackStore)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertTrue("timed-out upload should not stall the batch, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals(1, result.succeeded)
+        assertEquals(1, result.failed)
+        assertEquals("请求超时", result.lastError)
+        assertEquals(2, uploadCalls.get())
+        assertEquals(listOf("good" to "good"), trackStore.markUploadedCalls)
+        assertEquals(listOf("good"), store.tracks.map { it.id })
+        assertNull(store.activeIngestStage)
+        assertTrue(store.ingestingRecordIds.isEmpty())
+    }
+
+    // -----------------------------------------------------------------------
+    // MVT version persistence / server change
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun mvtVersionPersisted_coldStartOfflineFindsNonV1_andClearResets() = runBlocking {
+        var version = "v2026-12/qa"
+        var payload = "MVT-NONV1".toByteArray()
+        val versionCalls = AtomicInteger(0)
+        val engine = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/regions/tiles/version" -> {
+                    versionCalls.incrementAndGet()
+                    response(req, 200, """{"version":"$version"}""")
+                }
+                "/api/regions/tiles/10/857/418.mvt" ->
+                    response(req, 200, payload, "application/octet-stream")
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val cacheDir = newCacheDir()
+        val store = newStore(engine, FakeEtl(), cacheDir)
+        assertArrayEquals(payload, store.fetchRegionMvtTile(10, 857, 418))
+        assertEquals("v2026-12_qa", File(cacheDir, "mvt/version.txt").readText())
+        assertEquals("https://host.example", File(cacheDir, "mvt/server.txt").readText())
+        assertArrayEquals(payload, File(cacheDir, "mvt/v2026-12_qa_10_857_418.mvt").readBytes())
+
+        val offlineEngine = FakeEngine { _, _ -> error("offline cold start must not hit network") }
+        val offline = newStore(offlineEngine, FakeEtl(), cacheDir)
+        assertArrayEquals(payload, offline.fetchRegionMvtTile(10, 857, 418))
+        assertTrue(offlineEngine.requests.isEmpty())
+
+        // Even without version.txt, the tile suffix locates a cached non-v1 tile offline.
+        assertTrue(File(cacheDir, "mvt/version.txt").delete())
+        val offlineNoVersion = newStore(offlineEngine, FakeEtl(), cacheDir)
+        assertArrayEquals(payload, offlineNoVersion.fetchRegionMvtTile(10, 857, 418))
+        assertTrue(offlineEngine.requests.isEmpty())
+
+        // Clearing drops persisted version/server markers, disk tiles and the in-memory version.
+        store.clearOfflineCache()
+        assertFalse(File(cacheDir, "mvt/version.txt").exists())
+        assertFalse(File(cacheDir, "mvt/server.txt").exists())
+        assertFalse(File(cacheDir, "mvt/v2026-12_qa_10_857_418.mvt").exists())
+
+        version = "v2027-01"
+        payload = "MVT-NEW".toByteArray()
+        assertArrayEquals(payload, store.fetchRegionMvtTile(10, 857, 418))
+        assertEquals("v2027-01", File(cacheDir, "mvt/version.txt").readText())
+        assertEquals(2, versionCalls.get())
+        assertArrayEquals(payload, File(cacheDir, "mvt/v2027-01_10_857_418.mvt").readBytes())
+    }
+
+    @Test
+    fun mvtCache_serverChangeClearsPreviousServerCache() = runBlocking {
+        val engineA = FakeEngine { req, _ ->
+            when (req.url.encodedPath) {
+                "/api/regions/tiles/version" -> response(req, 200, """{"version":"vA"}""")
+                "/api/regions/tiles/10/857/418.mvt" ->
+                    response(req, 200, "A-TILE", "application/octet-stream")
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val cacheDir = newCacheDir()
+        val storeA = newStore(engineA, FakeEtl(), cacheDir)
+        assertArrayEquals("A-TILE".toByteArray(), storeA.fetchRegionMvtTile(10, 857, 418))
+        assertTrue(File(cacheDir, "mvt/version.txt").exists())
+        assertTrue(File(cacheDir, "mvt/server.txt").exists())
+
+        val engineB = FakeEngine { req, _ ->
+            assertEquals("other.example", req.url.host)
+            when (req.url.encodedPath) {
+                "/api/regions/tiles/version" -> response(req, 200, """{"version":"vB"}""")
+                "/api/regions/tiles/10/857/418.mvt" ->
+                    response(req, 204, ByteArray(0), "application/octet-stream")
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val storeB = newStore(
+            engineB,
+            FakeEtl(),
+            cacheDir,
+            auth = newAuth(engineB, validCredentials(url = "https://other.example")),
+        )
+        // The constructor detects the server mismatch and drops old MVT version/disk data.
+        assertFalse(File(cacheDir, "mvt/version.txt").exists())
+        assertFalse(File(cacheDir, "mvt/vA_10_857_418.mvt").exists())
+
+        assertArrayEquals(ByteArray(0), storeB.fetchRegionMvtTile(10, 857, 418))
+        assertTrue(engineB.requests.any { it.url.host == "other.example" && it.url.encodedPath == "/api/regions/tiles/version" })
+        assertEquals("vB", File(cacheDir, "mvt/version.txt").readText())
+        assertEquals("https://other.example", File(cacheDir, "mvt/server.txt").readText())
+    }
+
+    // -----------------------------------------------------------------------
+    // Refresh/ingest serialization
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun refreshAndIngest_areSerialized_soRefreshWaitsForIngestCommit() = runBlocking {
+        val freshFog = fgp1(tileCount = 1, totalCells = 5)
+        val mergedFog = fgp1(tileCount = 2, totalCells = 50)
+        val serverAfterFog = fgp1(tileCount = 3, totalCells = 90)
+        val uploadGate = CompletableDeferred<Unit>()
+        val fogCalls = AtomicInteger(0)
+        val bootstrapCalls = AtomicInteger(0)
+        val events = CopyOnWriteArrayList<String>()
+        val engine = FakeEngine { req, _ ->
+            when {
+                req.method == "GET" && req.url.encodedPath == "/api/fog" -> {
+                    val n = fogCalls.incrementAndGet()
+                    events.add("fog-$n")
+                    if (n == 1) {
+                        response(req, 200, freshFog, "application/octet-stream")
+                    } else {
+                        response(req, 200, serverAfterFog, "application/octet-stream", mapOf("ETag" to "etag-after"))
+                    }
+                }
+                req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
+                    events.add("upload-start")
+                    uploadGate.await()
+                    events.add("upload-end")
+                    response(
+                        req, 200,
+                        """{"ok":true,"track":${trackJson(id = "server-ingest", date = "2026-05-03", title = "T", source = "Ride.gpz")}}""",
+                    )
+                }
+                req.method == "GET" && req.url.encodedPath == "/api/bootstrap" -> {
+                    bootstrapCalls.incrementAndGet()
+                    events.add("bootstrap")
+                    response(
+                        req, 200,
+                        bootstrapJson(
+                            tracksJson = trackJson(id = "server-ingest", date = "2026-05-03", title = "T", source = "Ride.gpz"),
+                            regionsJson = "",
+                        ),
+                    )
+                }
+                else -> error("unexpected ${req.method} ${req.url}")
+            }
+        }
+        val etl = FakeEtl().apply {
+            tiles = ByteArray(4)
+            merged = mergedFog
+        }
+        val store = newStore(engine, etl, newCacheDir())
+        val record = TestRecord("rec-serial", "Ride.gpz")
+        val trackStore = FakeTrackStore(listOf(record)) { ByteArray(0) }
+
+        val ingestJob = async(Dispatchers.Default) { store.ingestLocalTrack(record, trackStore) }
+        withTimeout(5_000L) {
+            while (!events.contains("upload-start")) delay(5)
+        }
+        val refreshJob = async(Dispatchers.Default) { store.refreshFromCloud(null) }
+        delay(100)
+        assertEquals("refresh must wait while ingest holds the shared cloud-state commit lock", 0, bootstrapCalls.get())
+
+        uploadGate.complete(Unit)
+        assertEquals("server-ingest", ingestJob.await().id)
+        refreshJob.await()
+
+        assertEquals(listOf("fog-1", "upload-start", "upload-end", "bootstrap", "fog-2"), events.toList())
+        assertEquals(1, bootstrapCalls.get())
+        assertNull(store.syncError)
+        assertFalse(store.isRefreshing)
+        assertEquals(listOf("server-ingest"), store.tracks.map { it.id })
+        assertArrayEquals(serverAfterFog, store.fogBytes)
+        assertTrue(store.ingestingRecordIds.isEmpty())
+        assertNull(store.activeIngestStage)
     }
 }

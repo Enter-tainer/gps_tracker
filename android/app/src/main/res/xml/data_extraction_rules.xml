@@ -1,19 +1,28 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Auto Backup and device-to-device transfer rules for Android 12+ (API 31+,
+   android:dataExtractionRules). Android 11 and lower use res/xml/backup_rules.xml.
+
+   Excluded from both cloud backup and device transfer:
+     - sharedpref/traceveil_cloud.xml  cloud/OAuth credentials; the wrapping Keystore key is
+                                       non-exportable so a restored ciphertext is unusable and
+                                       must not leave the device
+     - filesDir/CloudCache/            regenerable cloud sync cache (bootstrap/fog/regions/MVT/
+                                       downloaded cloud track copies)
+     - filesDir/epo/                   regenerable EPO/A-GNSS assistance cache
+   Kept (default include): filesDir/tracks/ local offline tracks and traceveil_settings.xml /
+   traceveil_ble.xml user settings. cacheDir (shared export copies, mini-map tiles) is never
+   auto-backed-up and is not transferable.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="traceveil_cloud.xml" />
+        <exclude domain="file" path="CloudCache" />
+        <exclude domain="file" path="epo" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="traceveil_cloud.xml" />
+        <exclude domain="file" path="CloudCache" />
+        <exclude domain="file" path="epo" />
     </device-transfer>
-    -->
 </data-extraction-rules>

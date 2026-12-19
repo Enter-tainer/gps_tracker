@@ -122,21 +122,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun hasCorePermissions(context: Context): Boolean =
-        corePermissions().all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+    private fun hasCorePermissions(context: Context): Boolean {
+        val bluetoothGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        // Android 12+ offers "approximate" location: COARSE alone is a valid grant for the phone
+        // location helper and must let the user into the app. FINE and COARSE are always requested
+        // together so the precise option is actually offered.
+        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        return bluetoothGranted && (fine || coarse)
+    }
 
-    private fun corePermissions(): Array<String> = buildList {
+    private fun runtimePermissions(): Array<String> = buildList {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             add(Manifest.permission.BLUETOOTH_SCAN)
             add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         add(Manifest.permission.ACCESS_FINE_LOCATION)
-    }.toTypedArray()
-
-    private fun runtimePermissions(): Array<String> = buildList {
-        addAll(corePermissions())
+        add(Manifest.permission.ACCESS_COARSE_LOCATION)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) add(Manifest.permission.ACCESS_COARSE_LOCATION)
     }.toTypedArray()
 }
 

@@ -73,12 +73,14 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
     val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
     val gcjMode by container.settings.gcjMode.collectAsStateWithLifecycle()
     val blePhase by container.ble.phase.collectAsStateWithLifecycle()
-    val useGcj = gcjMode != GcjCorrectionMode.OFF
     val liveCoord = sysInfo?.takeIf { it.locationValid && it.latitude != 0.0 && it.longitude != 0.0 }
         ?.let { PreviewCoord(it.latitude, it.longitude) } ?: container.ble.lastLiveTrailCoord
 
-    fun disp(p: PreviewCoord): PreviewCoord =
-        if (!useGcj) p else CoordTransform.wgs84ToGcj02(p.lat, p.lon, true).let { PreviewCoord(it.lat, it.lon) }
+    fun disp(p: PreviewCoord): PreviewCoord {
+        if (gcjMode == GcjCorrectionMode.OFF) return p
+        val d = CoordTransform.displayCoordinate(p.lat, p.lon, gcjMode)
+        return PreviewCoord(d.lat, d.lon)
+    }
 
     var cameraRequest by remember { mutableStateOf<MapCameraRequest?>(null) }
     LaunchedEffect(liveCoord != null) {
@@ -90,7 +92,7 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
 
     val snapshot = MapDataSnapshot(
         strategy = MapOverlayStrategy.NONE,
-        useGcj02 = useGcj,
+        gcjMode = gcjMode,
         liveCoord = liveCoord,
         liveEpeMeters = sky.lastEpe?.epe2dM,
         liveTrailSegments = liveTrail,
