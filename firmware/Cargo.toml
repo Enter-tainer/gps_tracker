@@ -69,6 +69,7 @@ defmt-rtt = { version = "1.1", features = ["disable-blocking-mode"] } # 永远�
 panic-probe = { version = "1.0", features = ["print-defmt"] } # Panic 时通过调试器打印
 
 # --- 你的硬件驱动 ---
+display-interface = "0.5"
 embedded-graphics = "0.8"
 ssd1306 = "0.10"
 embedded-hal-async = "1.0"

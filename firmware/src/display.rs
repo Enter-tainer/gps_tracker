@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use chrono::{Datelike, Timelike};
 #[cfg(feature = "board-v1")]
 use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
+use display_interface::{DataFormat, DisplayError};
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
 use embassy_nrf::twim;
@@ -146,12 +147,43 @@ fn ble_is_connected() -> bool {
     false
 }
 
+/// Transparent `WriteOnlyDataCommand` wrapper that expands `ssd1306::set_brightness`
+/// tagged precharge levels into full 3-register hardware dimming (`0xD9` Phase1/Phase2
+/// Pre-Charge + `0xDB` VCOMH Deselect + `0x81` Contrast) so low/pre-sleep dimming
+/// spans the full perceptual luminance range on SSD1306/SSD1315 panels.
+struct BrightnessDi<DI>(DI);
+
+impl<DI: WriteOnlyDataCommand> WriteOnlyDataCommand for BrightnessDi<DI> {
+    fn send_commands(&mut self, cmd: DataFormat<'_>) -> Result<(), DisplayError> {
+        if let DataFormat::U8(bytes) = cmd {
+            if bytes.len() == 2 && bytes[0] == 0xD9 {
+                let override_regs: Option<(u8, u8)> = match bytes[1] {
+                    0x11 => Some((0x1F, 0x00)), // Dimmest: Phase1=15, Phase2=1, VCOMH=0.65*Vcc
+                    0x31 => Some((0x22, 0x00)), // Dim:     Phase1=2,  Phase2=2, VCOMH=0.65*Vcc
+                    0x51 => Some((0x22, 0x20)), // Normal:  Phase1=2,  Phase2=2, VCOMH=0.77*Vcc
+                    0xF1 => Some((0xF1, 0x30)), // Brightest: Phase1=1, Phase2=15, VCOMH=0.83*Vcc
+                    _ => None,
+                };
+                if let Some((precharge, vcomh)) = override_regs {
+                    self.0.send_commands(DataFormat::U8(&[0xD9, precharge]))?;
+                    return self.0.send_commands(DataFormat::U8(&[0xDB, vcomh]));
+                }
+            }
+        }
+        self.0.send_commands(cmd)
+    }
+
+    fn send_data(&mut self, buf: DataFormat<'_>) -> Result<(), DisplayError> {
+        self.0.send_data(buf)
+    }
+}
+
 #[cfg(feature = "board-v1")]
 type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
 #[cfg(feature = "board-v1")]
-type DefaultDi = I2CInterface<SharedI2c>;
+type DefaultDi = BrightnessDi<I2CInterface<SharedI2c>>;
 #[cfg(feature = "board-v2")]
-type DefaultDi = I2CInterface<twim::Twim<'static>>;
+type DefaultDi = BrightnessDi<I2CInterface<twim::Twim<'static>>>;
 
 type Display<DI = DefaultDi> =
     Ssd1306<DI, DisplaySize128x64, BufferedGraphicsMode<DisplaySize128x64>>;
@@ -222,11 +254,13 @@ pub fn set_brightness_mode(mode: BrightnessMode) {
 }
 
 fn to_ssd1306_brightness(level: EffectiveBrightness) -> Brightness {
+    // High nibble tags (`1, 3, 5, 15`) are expanded by `BrightnessDi` into full
+    // (Pre-Charge 0xD9, VCOMH 0xDB) register pairs, followed by Contrast 0x81 here.
     match level {
-        EffectiveBrightness::Dimmest => Brightness::DIMMEST,
-        EffectiveBrightness::Dim => Brightness::DIM,
-        EffectiveBrightness::Normal => Brightness::NORMAL,
-        EffectiveBrightness::Brightest => Brightness::BRIGHTEST,
+        EffectiveBrightness::Dimmest => Brightness::custom(0x1, 0x00),
+        EffectiveBrightness::Dim => Brightness::custom(0x3, 0x18),
+        EffectiveBrightness::Normal => Brightness::custom(0x5, 0x8F),
+        EffectiveBrightness::Brightest => Brightness::custom(0xF, 0xFF),
     }
 }
 
@@ -287,6 +321,7 @@ fn apply_brightness_if_needed<DI: WriteOnlyDataCommand>(
             .is_ok()
         {
             *last_applied = Some(desired);
+            defmt::info!("OLED brightness -> {:?}", defmt::Debug2Format(&desired));
         }
     }
 }
@@ -315,7 +350,7 @@ pub async fn display_task(i2c: SharedI2c) {
         );
     }
 
-    let interface = I2CDisplayInterface::new(i2c);
+    let interface = BrightnessDi(I2CDisplayInterface::new(i2c));
     let mut display: Display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
         .into_buffered_graphics_mode();
 
@@ -573,8 +608,8 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 cfg,
                 &mut tx_buf,
             );
-            let interface = I2CDisplayInterface::new(twi);
-            let mut display: Display<I2CInterface<twim::Twim<'_>>> =
+            let interface = BrightnessDi(I2CDisplayInterface::new(twi));
+            let mut display: Display<BrightnessDi<I2CInterface<twim::Twim<'_>>>> =
                 Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
                     .into_buffered_graphics_mode();
 
