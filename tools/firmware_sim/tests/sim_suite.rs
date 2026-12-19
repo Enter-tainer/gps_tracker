@@ -3288,3 +3288,153 @@ fn test_ble_mux_bulk_down_over_simulated_littlefs() {
     }
     assert_eq!(reassembled, payload);
 }
+
+#[test]
+fn test_display_brightness_solar_elevation_and_auto_policy() {
+    use firmware_sim::ble_mux::{CAP_DISPLAY_BRIGHTNESS, OP_GET_BRIGHTNESS, OP_SET_BRIGHTNESS};
+    use firmware_sim::display_brightness::{
+        compute_effective_brightness, day_of_year, solar_elevation_deg, AutoBrightnessContext,
+        BrightnessMode, EffectiveBrightness, DIM_BEFORE_OFF_MS,
+    };
+
+    // Wire constants & mode round-trip
+    assert_eq!(CAP_DISPLAY_BRIGHTNESS, 1 << 7);
+    assert_eq!(OP_GET_BRIGHTNESS, 0x0E);
+    assert_eq!(OP_SET_BRIGHTNESS, 0x0F);
+    assert_eq!(BrightnessMode::from_u8(0), Some(BrightnessMode::Auto));
+    assert_eq!(BrightnessMode::from_u8(1), Some(BrightnessMode::Dim));
+    assert_eq!(BrightnessMode::from_u8(2), Some(BrightnessMode::Normal));
+    assert_eq!(BrightnessMode::from_u8(3), Some(BrightnessMode::Bright));
+    assert_eq!(BrightnessMode::from_u8(4), None);
+
+    // Day-of-year leap & non-leap sanity
+    assert_eq!(day_of_year(2026, 1, 1), 1);
+    assert_eq!(day_of_year(2026, 3, 1), 60);
+    assert_eq!(day_of_year(2024, 3, 1), 61);
+    assert_eq!(day_of_year(2024, 12, 31), 366);
+
+    // Beijing (39.9°N, 116.4°E, UTC+8):
+    // - Summer solstice local noon (04:00 UTC on 2026-06-21): sun ~73° high
+    let bj_summer_noon = solar_elevation_deg(2026, 6, 21, 4, 0, 39.9, 116.4);
+    assert!(
+        (70.0..=76.0).contains(&bj_summer_noon),
+        "unexpected Beijing summer noon solar elev: {bj_summer_noon}"
+    );
+    // - Winter solstice local noon (04:00 UTC on 2026-12-21): sun ~26° high
+    let bj_winter_noon = solar_elevation_deg(2026, 12, 21, 4, 0, 39.9, 116.4);
+    assert!(
+        (23.0..=29.0).contains(&bj_winter_noon),
+        "unexpected Beijing winter noon solar elev: {bj_winter_noon}"
+    );
+    // - Local midnight (16:00 UTC on 2026-06-21): sun well below horizon (< -20°)
+    let bj_midnight = solar_elevation_deg(2026, 6, 21, 16, 0, 39.9, 116.4);
+    assert!(
+        bj_midnight < -20.0,
+        "unexpected Beijing midnight solar elev: {bj_midnight}"
+    );
+
+    // Auto mode: daytime + outdoor sky visible -> Brightest
+    let day_outdoor = AutoBrightnessContext {
+        utc_date_time: Some((2026, 6, 21, 4, 0)),
+        coords: Some((39.9, 116.4)),
+        local_time_fallback: None,
+        sky_visible: true,
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &day_outdoor),
+        EffectiveBrightness::Brightest
+    );
+
+    // Auto mode: daytime + indoor / GPS sleeping -> Normal
+    let day_indoor = AutoBrightnessContext {
+        sky_visible: false,
+        ..day_outdoor
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 5_000, &day_indoor),
+        EffectiveBrightness::Normal
+    );
+
+    // Auto mode: nighttime (even outdoors with clear sky) -> Dim
+    let night_outdoor = AutoBrightnessContext {
+        utc_date_time: Some((2026, 6, 21, 16, 0)),
+        coords: Some((39.9, 116.4)),
+        local_time_fallback: None,
+        sky_visible: true,
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &night_outdoor),
+        EffectiveBrightness::Dim
+    );
+
+    // Auto mode: fallback local clock without coords (19:00..06:30 night, daytime otherwise)
+    let local_night = AutoBrightnessContext {
+        utc_date_time: None,
+        coords: None,
+        local_time_fallback: Some((21, 15)),
+        sky_visible: true,
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &local_night),
+        EffectiveBrightness::Dim
+    );
+    let local_early_morning = AutoBrightnessContext {
+        local_time_fallback: Some((6, 29)),
+        ..local_night
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &local_early_morning),
+        EffectiveBrightness::Dim
+    );
+    let local_morning_day = AutoBrightnessContext {
+        local_time_fallback: Some((6, 30)),
+        sky_visible: false,
+        ..local_night
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &local_morning_day),
+        EffectiveBrightness::Normal
+    );
+
+    // Auto mode: cold boot with no time or coords -> Normal
+    let unknown = AutoBrightnessContext::default();
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &unknown),
+        EffectiveBrightness::Normal
+    );
+
+    // Manual overrides ignore day/night context before dim-before-sleep
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Dim, 0, &day_outdoor),
+        EffectiveBrightness::Dim
+    );
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Normal, 0, &day_outdoor),
+        EffectiveBrightness::Normal
+    );
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Bright, 0, &night_outdoor),
+        EffectiveBrightness::Brightest
+    );
+
+    // Pre-sleep dimming at >= DIM_BEFORE_OFF_MS applies across every mode
+    for mode in [
+        BrightnessMode::Auto,
+        BrightnessMode::Dim,
+        BrightnessMode::Normal,
+        BrightnessMode::Bright,
+    ] {
+        assert_ne!(
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS - 1, &day_outdoor),
+            EffectiveBrightness::Dimmest
+        );
+        assert_eq!(
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS, &day_outdoor),
+            EffectiveBrightness::Dimmest
+        );
+        assert_eq!(
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS + 5_000, &night_outdoor),
+            EffectiveBrightness::Dimmest
+        );
+    }
+}

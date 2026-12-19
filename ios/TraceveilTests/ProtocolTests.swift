@@ -231,6 +231,17 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(RpcOp.setProfile.rawValue, 0x0D)
     }
 
+    func testDisplayBrightnessCapabilitiesAndRawValues() {
+        XCTAssertEqual(DisplayBrightnessMode(rawValue: 0), .auto)
+        XCTAssertEqual(DisplayBrightnessMode(rawValue: 1), .dim)
+        XCTAssertEqual(DisplayBrightnessMode(rawValue: 2), .normal)
+        XCTAssertEqual(DisplayBrightnessMode(rawValue: 3), .bright)
+        XCTAssertNil(DisplayBrightnessMode(rawValue: 4))
+        XCTAssertTrue(DeviceCapabilities(rawValue: 1 << 7).contains(.displayBrightness))
+        XCTAssertEqual(RpcOp.getBrightness.rawValue, 0x0E)
+        XCTAssertEqual(RpcOp.setBrightness.rawValue, 0x0F)
+    }
+
     func testCasicAidIniBuildAndPacketParsing() {
         let aidIni = CasicAgnssCodec.createAidIniPacket(
             latitude: 31.2304,

@@ -455,6 +455,58 @@ struct DashboardView: View {
                     }
                 }
 
+                if ble.helloInfo?.capabilities.contains(.displayBrightness) == true {
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("屏幕亮度 (OLED)", systemImage: ble.displayBrightness?.icon ?? "sun.horizon.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(TVTheme.amber)
+                            Spacer()
+                            if let cur = ble.displayBrightness {
+                                Text(cur.title)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(TVTheme.amber)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            ForEach(DisplayBrightnessMode.allCases) { mode in
+                                let isSelected = ble.displayBrightness == mode
+                                Button {
+                                    guard !isSelected else { return }
+                                    runControl("切换亮度…") {
+                                        let applied = try await ble.setDisplayBrightness(mode)
+                                        return "屏幕亮度已切换为\(applied.title)"
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: mode.icon)
+                                            .font(.caption2.weight(.semibold))
+                                        Text(mode.shortTitle)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(isSelected ? TVTheme.amber : Color.primary.opacity(0.08))
+                                .foregroundStyle(isSelected ? .white : .primary)
+                                .disabled(busyAction != nil)
+                            }
+                        }
+
+                        if let cur = ble.displayBrightness {
+                            Text(cur.hint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {

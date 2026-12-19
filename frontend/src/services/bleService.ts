@@ -5,6 +5,7 @@ import type {
   BulkDownloadOptions,
   BulkDownloadResult,
   BulkUploadOptions,
+  DisplayBrightnessMode,
   FileEntry,
   HelloInfo,
   SysInfo,
@@ -14,6 +15,7 @@ import type {
   TrackProfile
 } from "../types/ble";
 import {
+  CAP_DISPLAY_BRIGHTNESS,
   CAP_NMEA_TAP,
   CAP_TRACK_PROFILE,
   CH_BULK_DOWN,
@@ -34,6 +36,7 @@ import {
   MAX_GATT_PAYLOAD,
   OP_DELETE_FILE,
   OP_GET_AGNSS_INFO,
+  OP_GET_BRIGHTNESS,
   OP_GET_FINDMY_STATUS,
   OP_GET_PROFILE,
   OP_GET_SYS_INFO,
@@ -42,6 +45,7 @@ import {
   OP_HELLO,
   OP_LIST_DIR,
   OP_READ_FINDMY_KEYS,
+  OP_SET_BRIGHTNESS,
   OP_SET_PROFILE,
   OP_SET_TELEMETRY,
   OP_WRITE_FINDMY_KEYS,
@@ -760,6 +764,23 @@ export function createBleService(logger: Logger) {
     return profile;
   }
 
+  async function getDisplayBrightness(): Promise<DisplayBrightnessMode | null> {
+    if ((capabilities & CAP_DISPLAY_BRIGHTNESS) === 0) return null;
+    const rsp = await rpc(OP_GET_BRIGHTNESS, new Uint8Array(0), 5000);
+    if (rsp.length < 1 || rsp[0] > 3) return null;
+    return rsp[0] as DisplayBrightnessMode;
+  }
+
+  async function setDisplayBrightness(
+    mode: DisplayBrightnessMode
+  ): Promise<DisplayBrightnessMode> {
+    const rsp = await rpc(OP_SET_BRIGHTNESS, new Uint8Array([mode]), 5000);
+    if (rsp.length >= 1 && rsp[0] <= 3) {
+      return rsp[0] as DisplayBrightnessMode;
+    }
+    return mode;
+  }
+
   async function writeFindMyKeys(keysData: Uint8Array): Promise<{ success: boolean }> {
     try {
       await rpc(OP_WRITE_FINDMY_KEYS, new Uint8Array(keysData), 5000);
@@ -1050,6 +1071,8 @@ export function createBleService(logger: Logger) {
     setGpsKeepAlive,
     getTrackProfile,
     setTrackProfile,
+    getDisplayBrightness,
+    setDisplayBrightness,
     writeFindMyKeys,
     readFindMyKeys,
     getFindMyStatus

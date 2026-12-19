@@ -50,6 +50,7 @@ struct DeviceCapabilities: OptionSet, Sendable {
     static let nmeaTap    = DeviceCapabilities(rawValue: 1 << 4)
     static let gpsl0Dl    = DeviceCapabilities(rawValue: 1 << 5)
     static let trackProfile = DeviceCapabilities(rawValue: 1 << 6)
+    static let displayBrightness = DeviceCapabilities(rawValue: 1 << 7)
 
     var labels: [String] {
         var list: [String] = []
@@ -60,6 +61,7 @@ struct DeviceCapabilities: OptionSet, Sendable {
         if contains(.nmeaTap) { list.append("NMEA Tap") }
         if contains(.gpsl0Dl) { list.append("GPSL0") }
         if contains(.trackProfile) { list.append("Profile") }
+        if contains(.displayBrightness) { list.append("OLED 调光") }
         return list
     }
 }
@@ -104,6 +106,51 @@ enum TrackProfile: UInt8, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum DisplayBrightnessMode: UInt8, CaseIterable, Identifiable, Sendable {
+    case auto = 0
+    case dim = 1
+    case normal = 2
+    case bright = 3
+
+    var id: UInt8 { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "自动调光"
+        case .dim: return "低亮 (Dim)"
+        case .normal: return "标准 (Normal)"
+        case .bright: return "高亮 (Bright)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "自动"
+        case .dim: return "低"
+        case .normal: return "中"
+        case .bright: return "高"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .auto: return "sun.horizon.fill"
+        case .dim: return "moon.fill"
+        case .normal: return "sun.min.fill"
+        case .bright: return "sun.max.fill"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .auto: return "依日出日落与室外星况自动切换低/中/高亮 · 息屏前 10 秒渐暗"
+        case .dim: return "固定低亮（夜间不刺眼） · 息屏前 10 秒渐暗"
+        case .normal: return "固定标准亮度（室内省电均衡） · 息屏前 10 秒渐暗"
+        case .bright: return "固定最高亮度（户外强光可视） · 息屏前 10 秒渐暗"
+        }
+    }
+}
+
 enum RpcOp: UInt8 {
     case hello = 0x01
     case setTelemetry = 0x02
@@ -118,6 +165,8 @@ enum RpcOp: UInt8 {
     case getFindMyStatus = 0x0B
     case getProfile = 0x0C
     case setProfile = 0x0D
+    case getBrightness = 0x0E
+    case setBrightness = 0x0F
 }
 
 enum BulkDownOp: UInt8 {

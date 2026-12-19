@@ -14,16 +14,19 @@ use core::ops::AsyncFnMut;
 use crate::battery;
 use crate::ble_mux::{
     self, encode_err_frame, encode_frame, pack_dir_entry, parse_telemetry_req, parse_up_data,
-    parse_up_start, FrameHeader, CAP_GPSL0_DL, CAP_NMEA_TAP, CAP_TRACK_PROFILE, CH_BULK_UP,
-    CH_RPC, ERR_BUSY, ERR_INTERNAL, ERR_INVALID_ARG, ERR_LOW_BATTERY, ERR_NOT_FOUND,
-    ERR_OFFSET_MISMATCH, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE, FLAG_RESP, MAX_GATT_PAYLOAD,
-    MUX_HDR_LEN, OP_DELETE_FILE, OP_GET_AGNSS_INFO, OP_GET_FINDMY_STATUS, OP_GET_PROFILE,
-    OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE, OP_GPS_WAKEUP, OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS,
-    OP_SET_PROFILE, OP_SET_TELEMETRY, OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT,
-    UP_DATA, UP_FINISH, UP_FRAME_OVERHEAD, UP_START,
+    parse_up_start, FrameHeader, CAP_DISPLAY_BRIGHTNESS, CAP_GPSL0_DL, CAP_NMEA_TAP,
+    CAP_TRACK_PROFILE, CH_BULK_UP, CH_RPC, ERR_BUSY, ERR_INTERNAL, ERR_INVALID_ARG,
+    ERR_LOW_BATTERY, ERR_NOT_FOUND, ERR_OFFSET_MISMATCH, ERR_STORAGE, ERR_UNSUPPORTED, FLAG_MORE,
+    FLAG_RESP, MAX_GATT_PAYLOAD, MUX_HDR_LEN, OP_DELETE_FILE, OP_GET_AGNSS_INFO,
+    OP_GET_BRIGHTNESS, OP_GET_FINDMY_STATUS, OP_GET_PROFILE, OP_GET_SYS_INFO, OP_GPS_KEEP_ALIVE,
+    OP_GPS_WAKEUP, OP_HELLO, OP_LIST_DIR, OP_READ_FINDMY_KEYS, OP_SET_BRIGHTNESS, OP_SET_PROFILE,
+    OP_SET_TELEMETRY, OP_WRITE_FINDMY_KEYS, PROTO_VERSION, UP_ABORT, UP_CREDIT, UP_DATA,
+    UP_FINISH, UP_FRAME_OVERHEAD, UP_START,
 };
 #[cfg(feature = "board-v1")]
 use crate::bmp280;
+use crate::display;
+use crate::display_brightness::BrightnessMode;
 #[cfg(feature = "findmy")]
 use crate::findmy;
 use crate::gnss as gps;
@@ -54,7 +57,7 @@ pub enum RpcEffect {
 
 /// Device capability bitmask advertised in `OP_HELLO`.
 pub const fn device_capabilities() -> u32 {
-    let mut caps = CAP_NMEA_TAP | CAP_GPSL0_DL | CAP_TRACK_PROFILE;
+    let mut caps = CAP_NMEA_TAP | CAP_GPSL0_DL | CAP_TRACK_PROFILE | CAP_DISPLAY_BRIGHTNESS;
     #[cfg(feature = "board-v2")]
     {
         caps |= ble_mux::CAP_BOARD_V2;
@@ -232,6 +235,20 @@ impl ProtocolState {
                 let id = profile.as_u8();
                 let _ = storage::write_track_profile(id).await;
                 gps::set_track_profile(profile).await;
+                emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
+            }
+            OP_GET_BRIGHTNESS => {
+                let id = display::get_brightness_mode().as_u8();
+                emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
+            }
+            OP_SET_BRIGHTNESS => {
+                let Some(mode) = payload.first().copied().and_then(BrightnessMode::from_u8) else {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_INVALID_ARG, &mut emit).await;
+                    return RpcEffect::None;
+                };
+                let id = mode.as_u8();
+                let _ = storage::write_display_brightness(id).await;
+                display::set_brightness_mode(mode);
                 emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
             }
             #[cfg(feature = "findmy")]

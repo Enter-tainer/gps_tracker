@@ -608,6 +608,24 @@ pub async fn write_track_profile(profile_id: u8) -> bool {
     logger.write_track_profile(profile_id)
 }
 
+/// Read persisted OLED brightness mode from SD card (`/DISP.CFG`).
+pub async fn read_display_brightness() -> Option<u8> {
+    let mut logger = lock_sd_logger().await;
+    let Some(logger) = logger.as_mut() else {
+        return None;
+    };
+    logger.read_display_brightness()
+}
+
+/// Write persisted OLED brightness mode to SD card (`/DISP.CFG`).
+pub async fn write_display_brightness(mode_id: u8) -> bool {
+    let mut logger = lock_sd_logger().await;
+    let Some(logger) = logger.as_mut() else {
+        return false;
+    };
+    logger.write_display_brightness(mode_id)
+}
+
 fn create_logger(
     mut spi: Spim<'static>,
     mut cs: Output<'static>,
@@ -1383,6 +1401,36 @@ impl SdLogger {
             Err(_) => return false,
         };
         let data = [profile_id];
+        let ok = self.volume_mgr.write(file, &data).is_ok();
+        let flush_ok = ok && self.volume_mgr.flush_file(file).is_ok();
+        let _ = self.volume_mgr.close_file(file);
+        flush_ok
+    }
+
+    fn read_display_brightness(&mut self) -> Option<u8> {
+        let file = self
+            .volume_mgr
+            .open_file_in_dir(self.root_dir, "DISP.CFG", Mode::ReadOnly)
+            .ok()?;
+        let mut buf = [0u8; 1];
+        let n = self.volume_mgr.read(file, &mut buf).ok()?;
+        let _ = self.volume_mgr.close_file(file);
+        if n == 1 { Some(buf[0]) } else { None }
+    }
+
+    fn write_display_brightness(&mut self, mode_id: u8) -> bool {
+        let _ = self
+            .volume_mgr
+            .delete_file_in_dir(self.root_dir, "DISP.CFG");
+        let file = match self.volume_mgr.open_file_in_dir(
+            self.root_dir,
+            "DISP.CFG",
+            Mode::ReadWriteCreateOrTruncate,
+        ) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let data = [mode_id];
         let ok = self.volume_mgr.write(file, &data).is_ok();
         let flush_ok = ok && self.volume_mgr.flush_file(file).is_ok();
         let _ = self.volume_mgr.close_file(file);

@@ -26,7 +26,13 @@ import { useLogger } from "../hooks/useLogger.ts";
 import { processAGNSSData } from "../modules/agnss/CasicAgnssProcessor.ts";
 import { compressEpoToEpocV1 } from "../modules/agnss/EpoCodec.ts";
 import { prepareLc76gEpoUpload } from "../modules/agnss/Lc76gEpoProcessor.ts";
-import { CAP_BOARD_V2, CAP_EPOC_V1, CAP_LC76G_EPO, CAP_TRACK_PROFILE } from "../services/bleMux.ts";
+import {
+  CAP_BOARD_V2,
+  CAP_DISPLAY_BRIGHTNESS,
+  CAP_EPOC_V1,
+  CAP_LC76G_EPO,
+  CAP_TRACK_PROFILE
+} from "../services/bleMux.ts";
 import { createBleService } from "../services/bleService.ts";
 import { createMockBleService } from "../services/mockBleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
@@ -46,7 +52,14 @@ import type { FindMyKeyBundle } from "../services/findmyKeyGen.ts";
 import { createGpsDecoder } from "../services/gpsDecoder.ts";
 import { decodeGpsl0ToPoints, initGpsl0Wasm, isGpsl0Buffer } from "../services/gpsl0/index.ts";
 import { createGpxConverter } from "../services/gpxConverter.ts";
-import type { AgnssInfo, EpoProfile, FileEntry, SysInfo, TrackProfile } from "../types/ble.ts";
+import type {
+  AgnssInfo,
+  DisplayBrightnessMode,
+  EpoProfile,
+  FileEntry,
+  SysInfo,
+  TrackProfile
+} from "../types/ble.ts";
 import type {
   FogPackData,
   GpsPoint,
@@ -459,6 +472,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   const [keepAliveMinutes, setKeepAliveMinutes] = useState(30);
   const [trackProfile, setTrackProfile] = useState<TrackProfile | null>(null);
   const [isProfileBusy, setIsProfileBusy] = useState(false);
+  const [displayBrightness, setDisplayBrightness] = useState<DisplayBrightnessMode | null>(null);
+  const [isBrightnessBusy, setIsBrightnessBusy] = useState(false);
 
   // FindMy state
   const [findMyKeys, setFindMyKeys] = useState<FindMyKeyBundle | null>(null);
@@ -518,6 +533,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         setAgnssInfo(null);
         setAgnssStatus(null);
         setTrackProfile(null);
+        setDisplayBrightness(null);
         setFileEntries([]);
         setCurrentPath("/");
       }
@@ -703,6 +719,15 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           } catch {
             // Older firmware without OP_GET_PROFILE support
           }
+          if (cancelled || !bleServiceRef.current?.isConnected()) return;
+          try {
+            const mode = await bleServiceRef.current.getDisplayBrightness();
+            if (!cancelled && mode !== null) {
+              setDisplayBrightness(mode);
+            }
+          } catch {
+            // Older firmware without OP_GET_BRIGHTNESS support
+          }
         })();
       }, 300);
       return () => {
@@ -874,6 +899,30 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         logger.error(`切换导航模式失败: ${error}`);
       } finally {
         setIsProfileBusy(false);
+      }
+    },
+    [logger]
+  );
+
+  const handleSetDisplayBrightness = useCallback(
+    async (mode: DisplayBrightnessMode) => {
+      const bleService = bleServiceRef.current;
+      if (!bleService || !bleService.isConnected()) return;
+      setIsBrightnessBusy(true);
+      try {
+        const applied = await bleService.setDisplayBrightness(mode);
+        setDisplayBrightness(applied);
+        const names: Record<DisplayBrightnessMode, string> = {
+          0: "自动 (Auto)",
+          1: "低亮 (Dim)",
+          2: "标准 (Normal)",
+          3: "高亮 (Bright)"
+        };
+        logger.success(`OLED 亮度模式已切换为: ${names[applied]}`);
+      } catch (error) {
+        logger.error(`切换 OLED 亮度模式失败: ${error}`);
+      } finally {
+        setIsBrightnessBusy(false);
       }
     },
     [logger]
@@ -1751,6 +1800,43 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                             className={`h-7 rounded px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                               active
                                 ? "bg-indigo-600 text-white shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                {isConnected &&
+                  ((bleServiceRef.current?.getCapabilities() ?? 0) & CAP_DISPLAY_BRIGHTNESS) !==
+                    0 && (
+                    <div
+                      className="inline-flex h-8 items-center rounded-md border border-border bg-muted/40 p-0.5 text-xs"
+                      title="OLED 亮度模式：自动模式依据日出日落与室内外星况调光，息屏前 10 秒统一渐暗"
+                    >
+                      <span className="px-2 text-[11px] font-medium text-muted-foreground">
+                        亮度
+                      </span>
+                      {(
+                        [
+                          { id: 0 as DisplayBrightnessMode, label: "自动" },
+                          { id: 1 as DisplayBrightnessMode, label: "低" },
+                          { id: 2 as DisplayBrightnessMode, label: "中" },
+                          { id: 3 as DisplayBrightnessMode, label: "高" }
+                        ] as const
+                      ).map((opt) => {
+                        const active = displayBrightness === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={isBrightnessBusy}
+                            onClick={() => void handleSetDisplayBrightness(opt.id)}
+                            className={`h-7 rounded px-2 text-xs font-medium transition-colors disabled:opacity-50 ${
+                              active
+                                ? "bg-amber-600 text-white shadow-sm"
                                 : "text-muted-foreground hover:text-foreground"
                             }`}
                           >

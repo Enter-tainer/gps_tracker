@@ -1286,6 +1286,7 @@ async fn sync_system_info(
         info.course = fix.course_deg;
     }
     let mut valid_time = false;
+    let mut fresh_utc_secs: Option<u64> = None;
     if fix.has_fresh_datetime(now_ms) {
         if let (Some(date), Some(time)) = (fix.fix_date, fix.fix_time) {
             use chrono::{Datelike, Timelike};
@@ -1295,6 +1296,10 @@ async fn sync_system_info(
             info.hour = time.hour() as u8;
             info.minute = time.minute() as u8;
             info.second = time.second() as u8;
+            let ts = date.and_time(time).and_utc().timestamp();
+            if ts > 0 {
+                fresh_utc_secs = Some(ts as u64);
+            }
             valid_time = true;
         }
     }
@@ -1307,6 +1312,17 @@ async fn sync_system_info(
         info.second = 0;
     }
     info.date_time_valid = valid_time;
+    drop(info);
+
+    if fresh_utc_secs.is_some() || fix_valid {
+        let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
+        if let Some(ts) = fresh_utc_secs {
+            dt.last_utc_anchor = Some((ts, now_ms));
+        }
+        if fix_valid {
+            dt.last_coords = Some((fix.lat, fix.lon));
+        }
+    }
 }
 
 

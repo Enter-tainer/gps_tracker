@@ -54,6 +54,7 @@ pub const CAP_FINDMY: u32 = 1 << 3;
 pub const CAP_NMEA_TAP: u32 = 1 << 4;
 pub const CAP_GPSL0_DL: u32 = 1 << 5;
 pub const CAP_TRACK_PROFILE: u32 = 1 << 6;
+pub const CAP_DISPLAY_BRIGHTNESS: u32 = 1 << 7;
 
 /// `CH_RPC` operations.
 pub const OP_HELLO: u8 = 0x01;
@@ -69,6 +70,8 @@ pub const OP_READ_FINDMY_KEYS: u8 = 0x0A;
 pub const OP_GET_FINDMY_STATUS: u8 = 0x0B;
 pub const OP_GET_PROFILE: u8 = 0x0C;
 pub const OP_SET_PROFILE: u8 = 0x0D;
+pub const OP_GET_BRIGHTNESS: u8 = 0x0E;
+pub const OP_SET_BRIGHTNESS: u8 = 0x0F;
 
 /// `CH_BULK_DOWN` operations (file download with sliding credit flow control).
 pub const DOWN_OPEN: u8 = 0x01;

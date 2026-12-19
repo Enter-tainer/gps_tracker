@@ -37,6 +37,8 @@ export type EpoProfile = "3d" | "14d";
 
 export type TrackProfile = 0 | 1 | 2; // 0 = Auto (Car/HSR), 1 = Walk, 2 = Flight
 
+export type DisplayBrightnessMode = 0 | 1 | 2 | 3; // 0 = Auto, 1 = Dim, 2 = Normal, 3 = Bright
+
 export type AgnssInfo = {
   supported: boolean;
   version: number;
