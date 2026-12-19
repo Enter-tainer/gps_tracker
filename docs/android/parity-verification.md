@@ -50,7 +50,7 @@
 - 修复：
   - `OverlayTileServer` 新增 `/regions/{z}/{x}/{y}.mvt` 原始矢量瓦片回环代理（缓存、空/海洋 204、z 0..10、越界 404），数据来自 `CloudSyncStore.cachedRegionMvtTileSync` / `fetchRegionMvtTile`。
   - `TraceveilMapView` 使用 MapLibre `VectorSource` + l0..l3 `FillLayer`/`LineLayer`，WGS-84 下按 Web 色带/透明度/线宽/zoom 淡入淡出；visited 按 `rid` 的 heat 着色，unvisited 暗幕 + 淡边，selected 白边加粗。此前尝试的 feature-state 在 MapLibre 13.8 Android 上不可靠，已完全移除，改用纯样式 `match(rid)` 表达式。
-  - `MapDataSnapshot.usesNativeRegionVectors`：`HYBRID` 低 zoom 用矢量行政区、z≥11 交给精细街道迷雾 raster；`REGIONS_ONLY` 直接用矢量；GCJ-02 显示或缺少矢量上下文时回退旧 Rust raster 以保证坐标对齐。
+  - `MapDataSnapshot.usesNativeRegionVectors`：`HYBRID` 低 zoom 用矢量行政区、z≥11 交给精细街道迷雾 raster；`REGIONS_ONLY` 直接用矢量；缺少矢量上下文时回退旧 Rust raster。Android 后续已全面移除 GCJ-02（见 2.14），不再有坐标纠偏分支。
 - 验证：
   - 合成 5 个 visited + 1 unvisited MVT 的浅/暗色块、选中区域白框、模式切换与 crisp 边界截图与 `OverlayTileServerTest` 通过。
   - **真机最终包真实云数据（137 条轨迹 / 487 km² / 420 区域）**：切到「智能混合」后，探索页低 zoom 显示清晰的省界/海岸线与按热度着色的山东、江苏、上海、安徽等区域；logcat 可见 `/regions/4/13/6.mvt` 实际请求，无 MapLibre 样式/解析错误。`全程精细` 模式仍按原设计只显示 Z15/Z21 精细街道迷雾（raster）。
@@ -76,7 +76,7 @@
   - MVT 版本持久化到 `mvt/version.txt` + `server.txt`，离线冷启动可命中非 v1 前缀缓存，清缓存/换服务器清空；缓存写入用唯一临时名+fsync+原子替换；refresh 与 ingest 通过共享 `cloudStateMutex` 串行提交。
   - OverlayTileServer 的原始 region MVT 缓存只缓存非空成功瓦片，网络失败/超时不再永久缓存为空白。
   - 云测试新增超时/取消/DCR 回退/版本持久化/并发串行/服务端失败不缓存等用例（`CloudPureTest` 28、`CloudAuthManagerTest` 24、`CloudSyncStoreTest` 20、`OverlayTileServerTest` 3 全过）。
-- **GCJ-02 自动模式**：不再把所有非 OFF 模式强制当 ON；`CoordTransform.wgs84FromDisplayCoordinate` + `displayCoordinate`/`shouldApplyGcj` 让 AUTO 仅在中国境内偏移/反算，ON 仍强制、OFF 不变；长按空间查询反向转换沿用相同规则；MapDataSnapshot 改携带 `gcjMode`，原生矢量行政区仅 OFF 使用，AUTO/ON 保留 Rust raster 回退。`GcjDisplayModeTest` 4 例。
+- **GCJ-02 自动模式**：曾修正 AUTO/ON/OFF 语义并通过 `GcjDisplayModeTest` 4 例；后续确认 Android 使用 WGS-84 的 OpenFreeMap，不再需要显示纠偏，已在提交 `7556016` 整体移除（见 2.14）。
 - **设备选择器蓝牙关闭 + MGT 过滤**：DevicePicker 生命周期内监听蓝牙开关，关闭时显示「系统蓝牙已关闭，请先打开蓝牙」并禁用重新扫描/不显示“没有发现 MGT”，重新开启自动开始扫描并重置计时；新增默认关闭的持久化 `showAllNus`（`traceveil.picker.showAllNus`），默认只显示 MGT/Traceveil NUS 设备并显示隐藏数量，可切换查看/连接其他 NUS 设备。`DevicePickerSheetTest` 扩至 8 例；模拟器实测蓝牙关/开动态切换与持久化。
 - **本地轨迹/导出/备份**：
   - 预览采样上限 96 → **160** 点，对齐 iOS `LocalTrackStore`；更新 `LocalTrackStoreTest` 13 例。
@@ -128,6 +128,17 @@
   - Explore 地图圆钮与倍速按钮补充 TalkBack 语义；面包屑可横向滚动；空间查询取消旧任务/代际保护并持久化完成状态，不再误报“暂无轨迹”或旧结果覆盖新 pin；冷启动云元数据晚到后可恢复选中轨迹；搜索清除/查询关闭/轨迹关闭改为 48dp 触控容器。
   - DevicePicker 长设备名用 `MiddleEllipsis`、ID 行让出宽度；Dashboard 超长上次设备名省略；Files 一次性成功/错误 banner 改回 `remember` 避免进程重建重复弹出；Tools 日志添加 `[信息]/[OK]/[警告]/[错误]` 文本前缀，不再只靠颜色区分。
 
+### 2.14 移除 Android GCJ-02 显示纠偏；CI 门禁与 PR
+
+- 背景：Android 已统一使用 OpenFreeMap / OpenMapTiles（WGS-84）与 OSM 栅格（WGS-84），设备/轨迹仍是 WGS-84；保留 iOS 的「坐标纠偏 AUTO/ON/OFF」只会在开启时让轨迹与路网错位。因此在独立提交 `7556016 refactor(android): remove obsolete GCJ-02 display correction` 中整体移除：
+  - 删除 `GcjCorrectionMode`、WGS-84↔GCJ-02 正反变换与 `gcjMode` 设置/Flow；Explore「地图与迷雾设置」去掉「坐标纠偏」整段 UI，副标题改为「迷雾分级、主题与浓度」。
+  - `TraceveilMapView` / `MapDataSnapshot` / `OverlayTileServer` / `LiveTrackerMapSheet` / `ExploreScreen` / Dashboard 小地图 / Files 缩略图管线（`MiniMapMath` / `MiniMapTileLoader` / `TrackMiniMapPreview`）不再做任何显示偏移或 GCJ 参数；长按/相机/GeoJSON/缓存键全部使用原始 WGS-84，缩略图缓存键升级 `v2`。
+  - 共享 Rust FFI 为保持与 iOS / 预编译 `.so` 的 ABI，兼容参数在 Android JNI 调用处固定传 `0`（WGS-84）；Rust 源码与预编译 `.so` 未改，Android Kotlin 层不再暴露 GCJ 选项。
+  - `CoordTransformTest` 只保留 WGS-84/Mercator/区域计算；`MiniMapMathTest`、`DashboardLogicTest`、`OverlayTileServerTest`、`RustNativeIntegrationTest` 去除 GCJ 参数；删除 `GcjDisplayModeTest`。Kotlin 源码已无 GCJ 业务引用（历史 parity 归档文档除外）。
+- CI：新增 `.github/workflows/android.yml` — PR / push master / 手动触发，Ubuntu 24.04 + Temurin JDK 17 + Android SDK 37/36，依次跑 `:app:testDebugUnitTest` → `:app:lintDebug` → `:app:assembleDebug`，上传单测/Lint 报告和 debug APK（APK 仅全绿上传）；Gradle 9.3.1 官方校验和 Wrapper；Actions 使用 Node 24 版本（checkout@v7、setup-java@v6、upload-artifact@v7）；新增 `android/README.md`。
+- PR：**#75 feat(android): native Traceveil Android app (OpenFreeMap, GNSS, CI)** — https://github.com/Enter-tainer/gps_tracker/pull/75 ；分支 `feat/android-traceveil` 已 rebase 到最新 `origin/master`，OPEN / MERGEABLE / CLEAN，GitHub Actions `Android CI / Unit tests, lint & debug APK` 通过（run 50476270666）。
+- 本地复验（rebase 后 18:38）：`testDebugUnitTest` 31 suites / 356 tests / 0 failures / 0 errors / 13 skipped；arm64 APK 已重建并安装真机后强制停止；模拟器 UI dump 确认探索设置不再有「坐标纠偏 / WGS-84 / GCJ」控件。
+
 ## 3. 最新 master 追赶
 
 ### 3.1 `0e95339` 播放滑块/抽屉手势（已并入 Explore）
@@ -148,14 +159,14 @@
 
 | 项目 | 命令 | 结果 |
 | --- | --- | --- |
-| 全量 JVM 单测（最终） | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；32 suites，**367 tests，0 failures，0 errors，13 skipped** |
+| 全量 JVM 单测（rebase + 移除 GCJ 后最终） | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；31 suites，**356 tests，0 failures，0 errors，13 skipped**（GCJ 4 例随功能删除） |
 | 最终 arm64 Debug APK | `.\gradlew.bat :app:assembleDebug --console=plain` | **BUILD SUCCESSFUL** |
 | 模拟器 x86_64 测试包 | `.\gradlew.bat -PemulatorX64=true :app:assembleDebug --console=plain` | 构建/安装/截图验证通过（仅测试用 x86_64 ABI） |
 | Android Lint | `.\gradlew.bat :app:lintDebug --console=plain` | **BUILD SUCCESSFUL**；**0 errors / 44 warnings**，主要是版本升级建议（UseKtx 18、GradleDependency 11、NewerVersionAvailable 6 等）与 `MiniMapTileLoader` 的 3 条 LogNotTimber，无阻断问题 |
 
 - 13 skipped 全部来自 `RustNativeIntegrationTest`：Android Gradle 单测 JVM 默认不提供桌面 host JNA 动态库；代理此前另用宿主 DLL/JUnitCore 跑过原生 EPO/云/ETL 集成用例（见各自 notes）。App 内 arm64/x86_64 `.so` 已实际在真机/模拟器运行（连接、GPSL0 下载解码、迷雾/行政区 ETL 等）。
-- 最终 APK（17:49 首页 MapLibre/OpenFreeMap 统一 + GNSS 休眠清空等收尾后 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,329,471 bytes**，SHA-256 `EAAEF02BA1D41B492E294757C1DF33BA0D1D96B2E8DC01FD584C028769213745`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37；已安装真机并保持停止（避免触发自动重连）。
-- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DashboardLogicTest` 19、`DevicePickerSheetTest` 8、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 4、`MiniMapMathTest` 13、`GcjDisplayModeTest` 4、`BleStateMachinesTest` 20、`BleScanManifestTest` 1、`GnssSleepClearTest` 2、`RootLifecycleTest` 3、`AppContainerTest` 7、`FilesExportTest`（ExportNames 8 / ExportStaging 9 / ExportBackupPolicy 5）、`ToolsScreenTest` 10、云测试套件（CloudPure 28 / CloudAuthManager 24 / CloudSyncStore 25）等，全部通过。
+- 最终 APK（18:38 rebase + 移除 GCJ 后 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,313,087 bytes**，SHA-256 `7825FEB2D17F1913FAF8EE5A32CA1939558CEE28EF9A341EFB1CB031488ED8D1`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37；已安装真机并保持停止（避免触发自动重连）。CI 上传的 debug APK 对应同一提交的 arm64 构建。
+- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DashboardLogicTest` 19、`DevicePickerSheetTest` 8、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 4、`MiniMapMathTest` 13、`BleStateMachinesTest` 20、`BleScanManifestTest` 1、`GnssSleepClearTest` 2、`RootLifecycleTest` 3、`AppContainerTest` 7、`FilesExportTest`（ExportNames 8 / ExportStaging 9 / ExportBackupPolicy 5）、`ToolsScreenTest` 10、云测试套件（CloudPure 28 / CloudAuthManager 24 / CloudSyncStore 25）等，全部通过（`GcjDisplayModeTest` 随 GCJ 移除删除）。
 
 ## 5. 真机与模拟器验收
 
@@ -189,7 +200,7 @@
 
 ## 7. 已知限制
 
-1. **GCJ-02 纠偏显示**：行政区叠加回退 Rust 栅格（需逐顶点偏移），边界不如 WGS-84 矢量清晰；默认 WGS-84 使用原生矢量。
+1. **GCJ-02**：Android 已完全移除显示纠偏（WGS-84 only）；iOS 的 GCJ AUTO/ON 选项仍保留（Apple 地图中国区需要）。因此导入本身以 GCJ-02 编码的外部轨迹在 Android 不会自动纠偏。共享 Rust FFI 的 GCJ 参数为 ABI 兼容保留，Android 恒传 0；若未来 Rust/iOS 一起删除需同步重编各平台 native 库。
 2. **全程精细模式**：仅绘制精细街道迷雾 raster，不含行政区热力填色/矢量边界（与 iOS 模式语义一致）；要清晰行政区边界请用「智能混合」或「足迹」模式。
 3. **真实 OLED bit7 硬件**：仅编译 + 单测 + 适配 UI，未在搭载新固件的实体追踪器上实际切换亮度；旧固件无 bit7 时自动隐藏该分区。
 4. **云 OAuth**：需要人工登录 Cloudflare Access，未做无人值守 OAuth 自动化；离线缓存/过期逻辑由既有云模块负责。
@@ -197,4 +208,4 @@
 6. **发布构建**：交付为 debug APK（arm64-v8a），未做 release/R8/minify 与商店签名；x86_64 仅用于模拟器测试。
 7. 真实设备上的「已连接时打开设备选择器」因安全约束不再重连验证，由边沿逻辑单测与 iOS 对照覆盖；模拟器与最终真机已验证未连接路径。
 8. 残余边角：损坏/非空 GPZ 仍保持 Android 的严格失败语义（iOS 会存 0 点空记录）——有意不复刻静默空记录；`network_security_config` 仅放行 loopback 明文，`http://10.0.2.2`/LAN 本地开发服务器需要 HTTPS 或改配置；`CloudCache`/MVT 磁盘缓存无统一容量上限；BLE 的 GATT 连接/握手已由最终真机自动重连实际验证，但下载 FIN 早到、蓝牙开关动态切换、扫描中自动重连退避等路径仅有纯 JVM 状态机测试，未在真机/固件模拟器再测。
-9. 第三轮后更新：`clearOfflineCache` 已用 epoch 防止在途 refresh/ingest/MVT 回填，但“校验后、写入前”仍非严格线性化；失败 MVT 暂无 5–15s 负缓存，离线重绘可能反复重试（单测要求失败后可立即重试成功）；矢量行政区在 HYBRID 的 z≈10.2–11 交接及世界遮罩 zoom 淡出仍与 Web 有细微差异（WGS OFF 默认观感已验证，未在真机复测该窄区间）；首页实时小地图已统一为 MapLibre/OpenFreeMap，但 Files 本机轨迹缩略图仍用 OSM 栅格静态快照（OpenFreeMap 无静态栅格 API，属文件缩略图的轻量快照差异；正式上线仍建议换商用/自建栅格源或改用矢量快照）；首页实时小地图只在模拟器以合成实时坐标验证（未再连接真机追踪器取实时位置）；GNSS 卫星行/摘要视觉验证使用临时合成数据 harness（已删除），未在真机连接设备后用真实卫星数据复测字体缩放极限；GNSS 休眠清空由 JVM 单测/代码路径验证，未在真机连接设备触发休眠复测。
+9. 第三轮后更新：`clearOfflineCache` 已用 epoch 防止在途 refresh/ingest/MVT 回填，但“校验后、写入前”仍非严格线性化；失败 MVT 暂无 5–15s 负缓存，离线重绘可能反复重试（单测要求失败后可立即重试成功）；矢量行政区在 HYBRID 的 z≈10.2–11 交接及世界遮罩 zoom 淡出仍与 Web 有细微差异（WGS-84 默认观感已验证，未在真机复测该窄区间）；首页实时小地图已统一为 MapLibre/OpenFreeMap，但 Files 本机轨迹缩略图仍用 OSM 栅格静态快照（OpenFreeMap 无静态栅格 API，属文件缩略图的轻量快照差异；正式上线仍建议换商用/自建栅格源或改用矢量快照）；首页实时小地图只在模拟器以合成实时坐标验证（未再连接真机追踪器取实时位置）；GNSS 卫星行/摘要视觉验证使用临时合成数据 harness（已删除），未在真机连接设备后用真实卫星数据复测字体缩放极限；GNSS 休眠清空由 JVM 单测/代码路径验证，未在真机连接设备触发休眠复测；lint 为 0 errors / 46 warnings（无 error gate）。
