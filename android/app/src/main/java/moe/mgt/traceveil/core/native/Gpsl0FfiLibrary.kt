@@ -102,7 +102,7 @@ public interface Gpsl0FfiLibrary : Library {
         z: Int,
         x: Int,
         y: Int,
-        useGcj02: Int,
+        unusedFlag: Int,
         style: Int,
         opacity: Int,
     ): Pointer?
@@ -123,7 +123,7 @@ public interface Gpsl0FfiLibrary : Library {
         mvtZ: Int,
         mvtX: Int,
         mvtY: Int,
-        useGcj02: Int,
+        unusedFlag: Int,
         shroudAlpha: Int,
         selectedRid: Int,
         outSize: Int,

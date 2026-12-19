@@ -8,7 +8,6 @@ import moe.mgt.traceveil.core.ble.ConnectionPhase
 import moe.mgt.traceveil.core.ble.GpsStateKind
 import moe.mgt.traceveil.core.ble.SysInfo
 import moe.mgt.traceveil.core.ble.TrackProfile
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.epo.CachedEpoBundle
 import moe.mgt.traceveil.core.epo.EpoCacheManager
 import moe.mgt.traceveil.core.epo.EpoManifest
@@ -357,7 +356,7 @@ class DashboardLogicTest {
         // made-up second location, and its minimum-span region still centers the marker.
         assertEquals(listOf(fix, fix), path.fitCoords)
 
-        val geometry = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 3.5, 900, 520)
+        val geometry = buildLiveMapGeometry(path, 3.5, 900, 520)
         assertTrue(geometry.trail.isEmpty())
         assertNotNull(geometry.marker)
         assertNotNull(geometry.epeRadiusPx)
@@ -389,7 +388,7 @@ class DashboardLogicTest {
         val realTrail = listOf(listOf(valid, PreviewCoord(31.001, 121.001)))
         val trailOnly = requireNotNull(buildLiveMapPath(nan, realTrail))
         assertNull(trailOnly.marker)
-        val geometry = buildLiveMapGeometry(trailOnly, GcjCorrectionMode.OFF, 5.0, 400, 200)
+        val geometry = buildLiveMapGeometry(trailOnly, 5.0, 400, 200)
         assertNull(geometry.marker)
         assertNull(geometry.epeRadiusPx)
         assertEquals(1, geometry.trail.size)
@@ -453,7 +452,6 @@ class DashboardLogicTest {
 
         val geometry = buildLiveMapGeometry(
             path = path,
-            gcjMode = GcjCorrectionMode.OFF,
             epeMeters = 2.0,
             widthPx = 800,
             heightPx = 480,
@@ -487,35 +485,27 @@ class DashboardLogicTest {
     }
 
     @Test
-    fun gcjModeDisplayTransformAppliesToFitTrailAndMarker() {
+    fun rawWgs84FixAndTrailStayUnshiftedInChinaAndAbroad() {
         val fix = PreviewCoord(31.230416, 121.473701)
         val trailPoint = PreviewCoord(31.2320, 121.4750)
         val path = requireNotNull(buildLiveMapPath(fix, listOf(listOf(trailPoint, fix))))
-        val off = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 3.0, 640, 320, minEpePx = 0.01f)
-        val on = buildLiveMapGeometry(path, GcjCorrectionMode.ON, 3.0, 640, 320, minEpePx = 0.01f)
-        assertEquals(fix, off.displayMarker)
-        assertTrue(off.displayFit.contains(fix))
+        val geometry = buildLiveMapGeometry(path, 3.0, 640, 320, minEpePx = 0.01f)
+        // OpenFreeMap and the data are both WGS-84: no offset is ever applied, including in China.
+        assertEquals(fix, geometry.markerCoord)
+        assertTrue(geometry.fitCoords.contains(fix))
+        assertTrue(geometry.fitCoords.contains(trailPoint))
+        val marker = requireNotNull(geometry.marker)
+        assertTrue(marker.x in 0f..640f && marker.y in 0f..320f)
+        assertTrue(geometry.trail.size == 1 && geometry.trail.single().size == 2)
+        assertTrue(geometry.trail.single().all { it.x in 0f..640f && it.y in 0f..320f })
+        assertNotNull(geometry.epeRadiusPx)
 
-        val shifted = requireNotNull(on.displayMarker)
-        assertTrue(abs(shifted.lat - fix.lat) > 1e-4 || abs(shifted.lon - fix.lon) > 1e-4)
-        assertTrue(on.displayFit.none { it == fix })
-        assertTrue(abs(on.displayFit.first().lat - shifted.lat) < 1e-12)
-        for (geometry in listOf(off, on)) {
-            val marker = requireNotNull(geometry.marker)
-            assertTrue(marker.x in 0f..640f && marker.y in 0f..320f)
-            assertTrue(geometry.trail.size == 1 && geometry.trail.single().size == 2)
-            assertTrue(geometry.trail.single().all { it.x in 0f..640f && it.y in 0f..320f })
-            assertNotNull(geometry.epeRadiusPx)
-        }
-
-        // Outside China AUTO is unchanged; forced ON still shifts like the local track previews.
+        // Coordinates abroad are passed through identically as well.
         val outside = PreviewCoord(48.8566, 2.3522)
         val outPath = requireNotNull(buildLiveMapPath(outside, emptyList()))
-        val autoGeometry = buildLiveMapGeometry(outPath, GcjCorrectionMode.AUTO, null, 320, 160)
-        assertEquals(outside, autoGeometry.displayMarker)
-        assertNull(autoGeometry.epeRadiusPx)
-        val forcedGeometry = buildLiveMapGeometry(outPath, GcjCorrectionMode.ON, null, 320, 160)
-        assertTrue(requireNotNull(forcedGeometry.displayMarker) != outside)
+        val outGeometry = buildLiveMapGeometry(outPath, null, 320, 160)
+        assertEquals(outside, outGeometry.markerCoord)
+        assertNull(outGeometry.epeRadiusPx)
     }
 
     @Test
@@ -526,19 +516,19 @@ class DashboardLogicTest {
         // Same visibility window as TraceveilMapView's tv-epe-fill layer (1 m < EPE < 1000 m).
         // In range, a tiny projected radius floors at the readable minimum and a large radius
         // is capped at a fraction of the shorter card side.
-        val small = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 2.0, 800, 480, minEpePx = 14f)
+        val small = buildLiveMapGeometry(path, 2.0, 800, 480, minEpePx = 14f)
         assertEquals(14f, requireNotNull(small.epeRadiusPx), 0.001f)
-        val large = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 900.0, 800, 480, minEpePx = 14f)
+        val large = buildLiveMapGeometry(path, 900.0, 800, 480, minEpePx = 14f)
         assertEquals(480f * 0.35f, requireNotNull(large.epeRadiusPx), 0.01f)
 
         for (bad in listOf(
             null, Double.NaN, Double.POSITIVE_INFINITY, 0.0, -4.0,
             1.0, 0.999, 1000.0, 1_000_000_000.0,
         )) {
-            assertNull(buildLiveMapGeometry(path, GcjCorrectionMode.OFF, bad, 800, 480).epeRadiusPx)
+            assertNull(buildLiveMapGeometry(path, bad, 800, 480).epeRadiusPx)
         }
         // Degenerate canvas sizes yield no viewport/overlay geometry instead of crashing.
-        val zero = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 5.0, 0, 0)
+        val zero = buildLiveMapGeometry(path, 5.0, 0, 0)
         assertNull(zero.viewport)
         assertTrue(zero.trail.isEmpty())
         assertNull(zero.marker)

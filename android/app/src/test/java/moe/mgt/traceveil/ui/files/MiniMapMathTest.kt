@@ -1,9 +1,6 @@
 package moe.mgt.traceveil.ui.files
 
 import java.io.File
-import kotlin.math.abs
-import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.track.PreviewCoord
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -16,7 +13,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 /**
- * Pure JVM tests for the real map thumbnail pipeline: region padding, GCJ display coordinates,
+ * Pure JVM tests for the real map thumbnail pipeline: region padding, WGS-84 coordinates,
  * zoom / tile selection, Web-Mercator projection, antimeridian wrapping, cache keys, and the
  * bounded disk tile cache. Android bitmap fetching/composition is verified on the emulator.
  */
@@ -25,12 +22,12 @@ class MiniMapMathTest {
     @get:Rule
     val temp = TemporaryFolder()
 
-    // ---- region / display coords -----------------------------------------------------------
+    // ---- region / WGS-84 coords ------------------------------------------------------------
 
     @Test
     fun region_usesPaddingFactorAndMinimumSpanLikeIos() {
         val coords = listOf(PreviewCoord(31.0, 121.0), PreviewCoord(31.01, 121.02))
-        val region = miniMapRegion(coords, GcjCorrectionMode.OFF)!!
+        val region = miniMapRegion(coords)!!
         assertEquals(31.005, region.centerLat, 1e-9)
         assertEquals(121.01, region.centerLon, 1e-9)
         assertEquals(0.01 * 1.48, region.latSpan, 1e-9)
@@ -38,41 +35,17 @@ class MiniMapMathTest {
 
         val tiny = miniMapRegion(
             listOf(PreviewCoord(30.0, 120.0), PreviewCoord(30.0001, 120.0001)),
-            GcjCorrectionMode.OFF,
         )!!
         assertEquals(0.004, tiny.latSpan, 1e-12)
         assertEquals(0.004, tiny.lonSpan, 1e-12)
 
-        assertNull(miniMapRegion(emptyList(), GcjCorrectionMode.OFF))
-    }
-
-    @Test
-    fun displayCoords_applyGcjOnlyWhenModeAsks() {
-        val raw = PreviewCoord(31.2304, 121.4737) // Shanghai
-        val off = miniMapDisplayCoords(listOf(raw), GcjCorrectionMode.OFF)
-        assertEquals(raw.lat, off[0].lat, 0.0)
-        assertEquals(raw.lon, off[0].lon, 0.0)
-
-        val on = miniMapDisplayCoords(listOf(raw), GcjCorrectionMode.ON)
-        val expected = CoordTransform.displayCoordinate(raw.lat, raw.lon, GcjCorrectionMode.ON)
-        assertEquals(expected.lat, on[0].lat, 1e-12)
-        assertEquals(expected.lon, on[0].lon, 1e-12)
-        assertTrue(abs(on[0].lat - raw.lat) + abs(on[0].lon - raw.lon) > 1e-4)
-
-        // AUTO shifts inside China, leaves a European coordinate untouched.
-        val autoInside = miniMapDisplayCoords(listOf(raw), GcjCorrectionMode.AUTO)
-        assertTrue(abs(autoInside[0].lat - raw.lat) > 1e-4)
-        val zurich = PreviewCoord(47.3769, 8.5417)
-        val autoOutside = miniMapDisplayCoords(listOf(zurich), GcjCorrectionMode.AUTO)
-        assertEquals(zurich.lat, autoOutside[0].lat, 0.0)
-        assertEquals(zurich.lon, autoOutside[0].lon, 0.0)
-
-        // The measured region follows the shifted coordinates.
-        val shanghai = listOf(PreviewCoord(31.2304, 121.4737), PreviewCoord(31.24, 121.49))
-        val rOff = miniMapRegion(shanghai, GcjCorrectionMode.OFF)!!
-        val rOn = miniMapRegion(shanghai, GcjCorrectionMode.ON)!!
-        assertNotEquals(rOff.centerLat, rOn.centerLat, 1e-7)
-        assertNotEquals(rOff.centerLon, rOn.centerLon, 1e-7)
+        assertNull(miniMapRegion(emptyList()))
+        // A single coordinate still yields the minimum-span padded region.
+        val single = miniMapRegion(listOf(PreviewCoord(31.2304, 121.4737)))!!
+        assertEquals(31.2304, single.centerLat, 0.0)
+        assertEquals(121.4737, single.centerLon, 0.0)
+        assertEquals(0.004, single.latSpan, 0.0)
+        assertEquals(0.004, single.lonSpan, 0.0)
     }
 
     // ---- zoom selection --------------------------------------------------------------------
@@ -183,7 +156,7 @@ class MiniMapMathTest {
             PreviewCoord(30.2600, 120.1550),
             PreviewCoord(30.2450, 120.1300),
         )
-        val region = miniMapRegion(coords, GcjCorrectionMode.OFF)!!
+        val region = miniMapRegion(coords)!!
         val viewport = miniMapViewport(region, 782, 320)!!
         val center = viewport.project(region.centerLat, region.centerLon)
         assertEquals(391f, center.x, 0.05f)
@@ -247,28 +220,26 @@ class MiniMapMathTest {
     @Test
     fun thumbnailKey_changesWithEveryRelevantInput() {
         val coords = listOf(PreviewCoord(30.0, 120.0), PreviewCoord(30.01, 120.01))
-        val base = miniMapThumbnailKey("id-1", coords, GcjCorrectionMode.OFF, dark = false, width = 782, height = 320)
+        val base = miniMapThumbnailKey("id-1", coords, dark = false, width = 782, height = 320)
         assertEquals(
             base,
-            miniMapThumbnailKey("id-1", coords.toList(), GcjCorrectionMode.OFF, dark = false, width = 782, height = 320),
+            miniMapThumbnailKey("id-1", coords.toList(), dark = false, width = 782, height = 320),
         )
-        assertNotEquals(base, miniMapThumbnailKey("id-2", coords, GcjCorrectionMode.OFF, false, 782, 320))
+        assertNotEquals(base, miniMapThumbnailKey("id-2", coords, false, 782, 320))
         assertNotEquals(
             base,
             miniMapThumbnailKey(
                 "id-1",
                 listOf(PreviewCoord(30.0, 120.0), PreviewCoord(30.02, 120.02)),
-                GcjCorrectionMode.OFF,
                 false,
                 782,
                 320,
             ),
         )
-        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, GcjCorrectionMode.ON, false, 782, 320))
-        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, GcjCorrectionMode.AUTO, false, 782, 320))
-        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, GcjCorrectionMode.OFF, true, 782, 320))
-        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, GcjCorrectionMode.OFF, false, 783, 320))
-        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, GcjCorrectionMode.OFF, false, 782, 321))
+        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, true, 782, 320))
+        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, false, 783, 320))
+        assertNotEquals(base, miniMapThumbnailKey("id-1", coords, false, 782, 321))
+        assertTrue(base.startsWith("v2|id-1|2|"))
         assertEquals("v1/15/26980/13363", miniMapTileKey(15, 26980, 13363))
         assertNotEquals(miniMapTileKey(15, 26980, 13363), miniMapTileKey(15, 26980, 13364))
         assertNotEquals(miniMapTileKey(15, 26980, 13363), miniMapTileKey(16, 26980, 13363))

@@ -68,7 +68,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 import moe.mgt.traceveil.ui.theme.TraceExtraColors
@@ -77,7 +76,6 @@ import moe.mgt.traceveil.ui.theme.TraceExtraColors
 private data class MiniMapLoadKey(
     val cacheId: String,
     val coords: List<PreviewCoord>,
-    val gcjMode: GcjCorrectionMode,
     val dark: Boolean,
     val width: Int,
     val height: Int,
@@ -103,8 +101,8 @@ private sealed interface MiniMapThumbState {
  * Real map thumbnail for a local track card (iOS `TrackMiniMapPreview`, `MapViews.swift:401-530`).
  *
  * - **Ready**: a real OpenStreetMap raster basemap around the track's padded bounding box
- *   (1.48x, minimum 0.004°, GCJ-adjusted when the user enabled coordinate correction), fetched
- *   and composited by [MiniMapTileLoader]. The real raw preview coordinates are then drawn on
+ *   (1.48x, minimum 0.004°), fetched and composited by [MiniMapTileLoader]. The real WGS-84
+ *   preview coordinates are then drawn on
  *   top in Web-Mercator space: iOS-style sky stroke with a white halo, soft keyline for busy
  *   maps, emerald start dot and rose end dot, with a short draw-in animation. A small
  *   "© OpenStreetMap contributors" attribution chip sits bottom-left.
@@ -120,7 +118,6 @@ private sealed interface MiniMapThumbState {
 internal fun TrackMiniMapPreview(
     cacheId: String,
     coords: List<PreviewCoord>,
-    gcjMode: GcjCorrectionMode,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -132,7 +129,6 @@ internal fun TrackMiniMapPreview(
     val loadKey = MiniMapLoadKey(
         cacheId = cacheId,
         coords = coords,
-        gcjMode = gcjMode,
         dark = dark,
         width = viewSize.width,
         height = viewSize.height,
@@ -146,7 +142,6 @@ internal fun TrackMiniMapPreview(
                 context = context,
                 cacheId = loadKey.cacheId,
                 coords = loadKey.coords,
-                gcjMode = loadKey.gcjMode,
                 dark = loadKey.dark,
                 width = loadKey.width,
                 height = loadKey.height,
@@ -158,7 +153,7 @@ internal fun TrackMiniMapPreview(
         }
         thumbState = if (loaded != null) MiniMapThumbState.Ready(loaded) else MiniMapThumbState.Unavailable
     }
-    val displayCoords = remember(coords, gcjMode) { miniMapDisplayCoords(coords, gcjMode) }
+    val mapCoords = coords
 
     val fallbackPlate = if (dark) {
         Brush.linearGradient(listOf(Color(0xFF0B1C22), Color(0xFF0F2A2E), Color(0xFF10272D)))
@@ -194,7 +189,7 @@ internal fun TrackMiniMapPreview(
                 )
                 is MiniMapThumbState.Ready -> MiniMapTilesLayer(
                     image = state.image,
-                    displayCoords = displayCoords,
+                    mapCoords = mapCoords,
                     width = loadKey.width,
                     height = loadKey.height,
                     dark = dark,
@@ -202,7 +197,7 @@ internal fun TrackMiniMapPreview(
                     modifier = Modifier.fillMaxSize(),
                 )
                 MiniMapThumbState.Unavailable -> MiniMapOfflineLayer(
-                    displayCoords = displayCoords,
+                    mapCoords = mapCoords,
                     dark = dark,
                     extra = extra,
                     modifier = Modifier.fillMaxSize(),
@@ -226,21 +221,21 @@ internal fun TrackMiniMapPreview(
 @Composable
 private fun MiniMapTilesLayer(
     image: ImageBitmap,
-    displayCoords: List<PreviewCoord>,
+    mapCoords: List<PreviewCoord>,
     width: Int,
     height: Int,
     dark: Boolean,
     extra: TraceExtraColors,
     modifier: Modifier = Modifier,
 ) {
-    val viewport = remember(displayCoords, width, height) {
-        miniMapRegionForDisplay(displayCoords)?.let { miniMapViewport(it, width, height) }
+    val viewport = remember(mapCoords, width, height) {
+        miniMapRegion(mapCoords)?.let { miniMapViewport(it, width, height) }
     }
-    val pathPoints = remember(viewport, displayCoords) {
-        if (viewport == null) emptyList() else displayCoords.map { viewport.project(it.lat, it.lon) }
+    val pathPoints = remember(viewport, mapCoords) {
+        if (viewport == null) emptyList() else mapCoords.map { viewport.project(it.lat, it.lon) }
     }
-    val reveal = remember(image, displayCoords) { Animatable(0f) }
-    LaunchedEffect(image, displayCoords) {
+    val reveal = remember(image, mapCoords) { Animatable(0f) }
+    LaunchedEffect(image, mapCoords) {
         reveal.snapTo(0f)
         reveal.animateTo(
             targetValue = 1f,
@@ -537,13 +532,13 @@ private fun DrawScope.drawSkeletonBlock(
 
 @Composable
 private fun MiniMapOfflineLayer(
-    displayCoords: List<PreviewCoord>,
+    mapCoords: List<PreviewCoord>,
     dark: Boolean,
     extra: TraceExtraColors,
     modifier: Modifier = Modifier,
 ) {
-    val reveal = remember(displayCoords) { Animatable(0f) }
-    LaunchedEffect(displayCoords) {
+    val reveal = remember(mapCoords) { Animatable(0f) }
+    LaunchedEffect(mapCoords) {
         reveal.snapTo(0f)
         reveal.animateTo(
             targetValue = 1f,
@@ -557,8 +552,8 @@ private fun MiniMapOfflineLayer(
                 .semantics { contentDescription = "离线轨迹示意缩略图" },
         ) {
             drawMiniBackdrop(dark, extra)
-            if (displayCoords.size >= 2 && size.width > 0f && size.height > 0f) {
-                drawMiniTrack(displayCoords, reveal.value, dark, extra)
+        if (mapCoords.size >= 2 && size.width > 0f && size.height > 0f) {
+            drawMiniTrack(mapCoords, reveal.value, dark, extra)
             }
         }
         Box(

@@ -2,7 +2,6 @@ package moe.mgt.traceveil.ui.explore
 
 import androidx.compose.ui.graphics.Color
 import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.cloud.CloudVisitedRegion
 import moe.mgt.traceveil.core.native.FogRenderStyle
 import moe.mgt.traceveil.core.track.GpsPoint
@@ -93,8 +92,6 @@ data class MapDataSnapshot(
     val fogStyle: FogRenderStyle = FogRenderStyle.DARK,
     val fogOpacity: Int = 215,
     val selectedRegionRid: Int = 0,
-    /** Display correction mode for all GeoJSON layers/markers and the long-press inverse. */
-    val gcjMode: GcjCorrectionMode = GcjCorrectionMode.OFF,
     val overviewSegments: List<List<PreviewCoord>> = emptyList(),
     val selectedSegments: List<List<PreviewCoord>> = emptyList(),
     val playbackPoint: PreviewCoord? = null,
@@ -111,27 +108,19 @@ data class MapDataSnapshot(
     val overlayKey: String
         get() = listOf(
             strategy.raw, fogStyle.wire, fogOpacity, selectedRegionRid,
-            if (rasterGcjEnabled) 1 else 0,
         ).joinToString("_")
 
     /**
-     * Native Rust fog/region raster tiles accept a boolean GCJ flag (the native transform itself
-     * checks China bounds). This only drives that raster path; GeoJSON layers use [gcjMode] directly.
-     */
-    val rasterGcjEnabled: Boolean
-        get() = gcjMode != GcjCorrectionMode.OFF
-
-    /**
      * Administrative regions are drawn as native MapLibre vector tiles (crisp outlines and
-     * data-driven fills) whenever WGS-84 display is active. GCJ-02 display needs per-vertex
-     * reprojection, so that path keeps the Rust-rendered raster overlay.
+     * data-driven fills) whenever a region handle and a region-showing strategy are present;
+     * the Rust-rendered raster overlay remains for fine fog and older handles without vector state.
      */
     val usesNativeRegionVectors: Boolean
-        get() = gcjMode == GcjCorrectionMode.OFF && regionHandle != null &&
+        get() = regionHandle != null &&
             (strategy == MapOverlayStrategy.REGIONS_ONLY || strategy == MapOverlayStrategy.HYBRID)
 }
 
-/** A track segment in display (already coordinate-adjusted) or WGS-84 coordinates. */
+/** A WGS-84 bounding box or track segment. */
 data class MapBounds(val minLat: Double, val maxLat: Double, val minLon: Double, val maxLon: Double)
 
 /** Same break threshold as Web `FogMapView.selectedTracksGeoJson` (haversine metres between fixes). */

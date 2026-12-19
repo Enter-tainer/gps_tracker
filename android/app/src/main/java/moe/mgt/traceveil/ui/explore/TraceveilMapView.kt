@@ -29,9 +29,6 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
-import moe.mgt.traceveil.core.LatLon
 import moe.mgt.traceveil.core.cloud.CloudVisitedRegion
 import moe.mgt.traceveil.core.track.PreviewCoord
 import org.maplibre.android.MapLibre
@@ -70,9 +67,8 @@ private data class RegionTier(val sourceLayer: String, val minZoom: Float, val m
  * Full-screen MapLibre GL map with OpenFreeMap styles, a local Rust-rendered fog/region raster overlay,
  * and GeoJSON layers for cloud track overviews, the selected track, playback pin and the live BLE trail.
  *
- * All camera coordinates are display coordinates (already corrected for the active [GcjCorrectionMode]).
- * GeoJSON layers are converted from stored WGS-84 coordinates with [CoordTransform.displayCoordinate]:
- * AUTO shifts only inside China, ON forces the offset everywhere, OFF keeps raw WGS-84.
+ * Every coordinate (camera, GeoJSON layers, long-press reports) is plain WGS-84: the OpenFreeMap
+ * basemap and all Traceveil data share the same datum, so no display correction is applied.
  */
 @Composable
 fun TraceveilMapView(
@@ -126,16 +122,6 @@ fun TraceveilMapView(
     LaunchedEffect(cameraRequest?.token, mapBound) {
         if (cameraRequest != null) controller.submitCamera(cameraRequest)
     }
-    LaunchedEffect(snapshot.gcjMode, mapBound) {
-        if (mapBound) {
-            val mode = snapshot.gcjMode
-            controller.setPendingLongPress { displayLat, displayLon ->
-                val wgs: LatLon = CoordTransform.wgs84FromDisplayCoordinate(displayLat, displayLon, mode)
-                latestLongPress(wgs.lat, wgs.lon)
-            }
-        }
-    }
-
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, mapView) {
         val lifecycle = lifecycleOwner.lifecycle
@@ -194,7 +180,6 @@ private class TraceveilMapController(
     private var hasSnapshot = false
     private var latestCamera: MapCameraRequest? = null
     private var appliedCameraToken: String? = null
-    private var pendingLongPress: ((Double, Double) -> Unit)? = null
 
     private var anchorBelowLabels: String? = null
     private var overlaySourceId: String? = null
@@ -205,7 +190,6 @@ private class TraceveilMapController(
     private var overviewGeom: List<List<PreviewCoord>>? = null
     private var selectedGeom: List<List<PreviewCoord>>? = null
     private var liveTrailGeom: List<List<PreviewCoord>>? = null
-    private var lineGeomGcj: GcjCorrectionMode? = null
     // Native vector admin-region state: visibility, fog-dependent opacities and property-driven paint.
     private var regionLayersVisible: Boolean? = null
     private var regionPaintKey: String? = null
@@ -242,7 +226,7 @@ private class TraceveilMapController(
             .zoom(4.8)
             .build()
         map.addOnMapLongClickListener { latLng ->
-            if (latLng != null) pendingLongPress?.invoke(latLng.latitude, latLng.longitude)
+            if (latLng != null) longPressCallback(latLng.latitude, latLng.longitude)
             true
         }
         map.addOnCameraIdleListener {
@@ -252,10 +236,6 @@ private class TraceveilMapController(
                 zoomCallback(z)
             }
         }
-    }
-
-    fun setPendingLongPress(handler: (Double, Double) -> Unit) {
-        pendingLongPress = handler
     }
 
     fun setStyleIfNeeded(choice: MapStyleChoice) {
@@ -318,7 +298,6 @@ private class TraceveilMapController(
         overviewGeom = null
         selectedGeom = null
         liveTrailGeom = null
-        lineGeomGcj = null
         regionLayersVisible = null
         regionPaintKey = null
         regionStateVisited = null
@@ -525,7 +504,7 @@ private class TraceveilMapController(
     private fun applySnapshot(mStyle: Style, snap: MapDataSnapshot, forceOverlay: Boolean) {
         // --- Fog / region overlay raster source ---
         // Native vector regions replace the raster region renderer; HYBRID keeps the raster only
-        // for fine fog above z11. GCJ-02 display and missing vector state still use the Rust raster.
+        // for fine fog above z11. Missing vector state still uses the Rust raster.
         val vectorRegions = snap.usesNativeRegionVectors
         val needsRasterOverlay = snap.strategy != MapOverlayStrategy.NONE &&
             (snap.fogHandle != null || snap.regionHandle != null) &&
@@ -566,25 +545,22 @@ private class TraceveilMapController(
             }
         }
 
-        val gcjMode = snap.gcjMode
-        fun pt(p: PreviewCoord): LatLng = displayLatLng(p, gcjMode)
+        fun pt(p: PreviewCoord): LatLng = LatLng(p.lat, p.lon)
 
-        // Track linework: only re-encode when its geometry (or GCJ display mode) changed.
-        val gcjChanged = lineGeomGcj != gcjMode
-        if (gcjChanged) lineGeomGcj = gcjMode
-        if (gcjChanged || snap.overviewSegments !== overviewGeom) {
+        // Track linework: only re-encode when its geometry changed.
+        if (snap.overviewSegments !== overviewGeom) {
             overviewGeom = snap.overviewSegments
             mStyle.getSourceAs<GeoJsonSource>(SRC_OVERVIEW)?.setGeoJson(
                 multiLineFeature(snap.overviewSegments.map { seg -> seg.map(::pt) }),
             )
         }
-        if (gcjChanged || snap.selectedSegments !== selectedGeom) {
+        if (snap.selectedSegments !== selectedGeom) {
             selectedGeom = snap.selectedSegments
             mStyle.getSourceAs<GeoJsonSource>(SRC_SELECTED)?.setGeoJson(
                 multiLineFeature(snap.selectedSegments.map { seg -> seg.map(::pt) }),
             )
         }
-        if (gcjChanged || snap.liveTrailSegments !== liveTrailGeom) {
+        if (snap.liveTrailSegments !== liveTrailGeom) {
             liveTrailGeom = snap.liveTrailSegments
             mStyle.getSourceAs<GeoJsonSource>(SRC_LIVE_TRAIL)?.setGeoJson(
                 multiLineFeature(snap.liveTrailSegments.map { seg -> seg.map(::pt) }),
@@ -820,12 +796,6 @@ private class TraceveilMapController(
                 features += "{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[$ring]]}}"
             }
             return "{\"type\":\"FeatureCollection\",\"features\":[${features.joinToString(",")}]}"
-        }
-
-        private fun displayLatLng(p: PreviewCoord, mode: GcjCorrectionMode): LatLng {
-            if (mode == GcjCorrectionMode.OFF) return LatLng(p.lat, p.lon)
-            val g = CoordTransform.displayCoordinate(p.lat, p.lon, mode)
-            return LatLng(g.lat, g.lon)
         }
 
         private fun featureCollection(featuresJson: String): String =

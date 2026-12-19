@@ -66,14 +66,13 @@ class RegionRendererHandle private constructor(
         mvtZ: Int,
         mvtX: Int,
         mvtY: Int,
-        useGcj02: Boolean,
         shroudAlpha: Int,
         selectedRid: Int,
         outSize: Int,
     ): ByteArray? = try {
         renderInternal(
             mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-            useGcj02, shroudAlpha, selectedRid, outSize,
+            shroudAlpha, selectedRid, outSize,
         )
     } catch (_: Throwable) {
         null
@@ -93,7 +92,6 @@ class RegionRendererHandle private constructor(
         mvtZ: Int,
         mvtX: Int,
         mvtY: Int,
-        useGcj02: Boolean,
         shroudAlpha: Int,
         selectedRid: Long,
         outSize: Int = 512,
@@ -101,7 +99,7 @@ class RegionRendererHandle private constructor(
         require(selectedRid in 0L..0xFFFFFFFFL) { "selectedRid 超出 u32 范围: $selectedRid" }
         return renderInternal(
             mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-            useGcj02, shroudAlpha, selectedRid.toInt(), outSize,
+            shroudAlpha, selectedRid.toInt(), outSize,
         )
     }
 
@@ -115,7 +113,6 @@ class RegionRendererHandle private constructor(
         mvtZ: Int,
         mvtX: Int,
         mvtY: Int,
-        useGcj02: Boolean,
         shroudAlpha: Int,
         selectedRid: Long,
         outSize: Int = 512,
@@ -123,7 +120,7 @@ class RegionRendererHandle private constructor(
         require(selectedRid in 0L..0xFFFFFFFFL) { "selectedRid 超出 u32 范围: $selectedRid" }
         renderInternal(
             mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-            useGcj02, shroudAlpha, selectedRid.toInt(), outSize,
+            shroudAlpha, selectedRid.toInt(), outSize,
         )
     } catch (_: Throwable) {
         null
@@ -138,7 +135,6 @@ class RegionRendererHandle private constructor(
         mvtZ: Int,
         mvtX: Int,
         mvtY: Int,
-        useGcj02: Boolean,
         shroudAlpha: Int,
         selectedRidBits: Int,
         outSize: Int,
@@ -167,7 +163,7 @@ class RegionRendererHandle private constructor(
                 mvtZ,
                 mvtX,
                 mvtY,
-                if (useGcj02) 1 else 0,
+                0, // legacy shared-FFI coordinate flag slot; Android always renders raw WGS-84
                 shroudAlpha.coerceIn(0, 255),
                 selectedRidBits,
                 dim,

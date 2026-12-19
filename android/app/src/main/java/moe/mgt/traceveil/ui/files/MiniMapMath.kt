@@ -1,7 +1,6 @@
 package moe.mgt.traceveil.ui.files
 
 import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.LatLon
 import moe.mgt.traceveil.core.track.PreviewCoord
 import kotlin.math.abs
@@ -15,7 +14,7 @@ import kotlin.math.min
  * `MapViews.swift:401-530`). Kept free of Android types so it can be unit-tested on the JVM.
  *
  * Geometry mirrors the iOS snapshotter request:
- *  - display coordinates are GCJ-02 adjusted according to [GcjCorrectionMode] when needed;
+ *  - coordinates are plain WGS-84 (OpenFreeMap/OSM and Traceveil data share the same datum);
  *  - the region is the coordinate bounding box padded by [MINI_MAP_PADDING_FACTOR] (1.48x) with a
  *    minimum span of [MINI_MAP_MIN_SPAN_DEGREES] (0.004°, same as `MKCoordinateSpan` there);
  *  - the visible Web-Mercator window covers that region and extends along the wider axis to fill
@@ -82,8 +81,8 @@ internal data class MiniMapViewport(
     val worldSizePx: Double get() = tileSize.toDouble() * (1 shl zoom)
 
     /**
-     * Projects a WGS-84 lat/lon (already GCJ-adjusted when the user enabled the correction) into
-     * thumbnail pixels using the same Web-Mercator frame as the tiles. Handles antimeridian wrap
+ * Projects a WGS-84 lat/lon into thumbnail pixels using the same Web-Mercator frame as the tiles.
+ * Handles antimeridian wrap
      * by taking the shortest longitude delta from the viewport centre.
      */
     fun project(lat: Double, lon: Double): MiniMapPoint {
@@ -109,25 +108,10 @@ internal fun miniMapMercatorY(lat: Double): Double {
     return (1.0 - ln(kotlin.math.tan(rad) + 1.0 / kotlin.math.cos(rad)) / Math.PI) / 2.0
 }
 
-/**
- * Display coordinates for the thumbnail: applies the same GCJ-02 shift as iOS
- * `CoordTransform.displayCoordinate(lat, lon, mode: gcjMode)` when the mode asks for it.
- */
-internal fun miniMapDisplayCoords(
-    coords: List<PreviewCoord>,
-    mode: GcjCorrectionMode,
-): List<PreviewCoord> {
-    if (mode == GcjCorrectionMode.OFF) return coords
-    return coords.map { c ->
-        val d = CoordTransform.displayCoordinate(c.lat, c.lon, mode)
-        PreviewCoord(d.lat, d.lon)
-    }
-}
-
-/** Region computed from already display-adjusted coordinates. */
-internal fun miniMapRegionForDisplay(displayCoords: List<PreviewCoord>): MiniMapRegion? {
-    if (displayCoords.isEmpty()) return null
-    val latLons = displayCoords.map { LatLon(it.lat, it.lon) }
+/** Padded WGS-84 bounding region for preview coordinates. */
+internal fun miniMapRegion(coords: List<PreviewCoord>): MiniMapRegion? {
+    if (coords.isEmpty()) return null
+    val latLons = coords.map { LatLon(it.lat, it.lon) }
     val region = CoordTransform.boundingRegion(latLons, MINI_MAP_PADDING_FACTOR) ?: return null
     return MiniMapRegion(
         centerLat = region.centerLat,
@@ -136,10 +120,6 @@ internal fun miniMapRegionForDisplay(displayCoords: List<PreviewCoord>): MiniMap
         lonSpan = region.lonSpan,
     )
 }
-
-/** Region for raw preview coordinates, applying [mode] before measuring the bounding box. */
-internal fun miniMapRegion(coords: List<PreviewCoord>, mode: GcjCorrectionMode): MiniMapRegion? =
-    miniMapRegionForDisplay(miniMapDisplayCoords(coords, mode))
 
 /**
  * Chooses the OSM zoom level for [region] rendered into a [widthPx] x [heightPx] viewport.
@@ -252,13 +232,12 @@ internal fun miniMapTileKey(zoom: Int, x: Int, y: Int): String = "v1/$zoom/$x/$y
 
 /**
  * Cache key for a composed thumbnail. Mirrors the inputs that change the bitmap: track identity,
- * preview coordinates, GCJ display mode, light/dark styling and pixel size.
+ * preview coordinates, light/dark styling and pixel size.
  */
 internal fun miniMapThumbnailKey(
     cacheId: String,
     coords: List<PreviewCoord>,
-    gcjMode: GcjCorrectionMode,
     dark: Boolean,
     width: Int,
     height: Int,
-): String = "v1|$cacheId|${coords.size}|${coords.hashCode()}|${gcjMode.rawValue}|${if (dark) "dark" else "light"}|${width}x$height"
+): String = "v2|$cacheId|${coords.size}|${coords.hashCode()}|${if (dark) "dark" else "light"}|${width}x$height"

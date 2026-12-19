@@ -115,7 +115,6 @@ import moe.mgt.traceveil.core.ble.DisplayBrightnessMode
 import moe.mgt.traceveil.core.ble.HelloInfo
 import moe.mgt.traceveil.core.ble.SysInfo
 import moe.mgt.traceveil.core.ble.TrackProfile
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.components.Formatters
 import moe.mgt.traceveil.ui.components.MetricTile
@@ -152,7 +151,6 @@ fun DashboardContent(
     val sky by ble.skyModel.state.collectAsStateWithLifecycle()
     val trailSegments by ble.liveTrailSegments.collectAsStateWithLifecycle()
     val customKeepAliveMinutes by container.settings.keepAliveCustomMinutes.collectAsStateWithLifecycle()
-    val gcjMode by container.settings.gcjMode.collectAsStateWithLifecycle()
     val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
 
     var busyAction by remember { mutableStateOf<String?>(null) }
@@ -263,7 +261,6 @@ fun DashboardContent(
                     info = sysInfo,
                     trailSegments = trailSegments,
                     epeMeters = lastEpe,
-                    gcjMode = gcjMode,
                     mapStyle = mapStyle,
                     mvtFetcher = { z, x, y ->
                         container.cloudSync.cachedRegionMvtTileSync(z, x, y)
@@ -919,7 +916,6 @@ private fun CoordinatesCard(
     info: SysInfo?,
     trailSegments: List<List<PreviewCoord>>,
     epeMeters: Double?,
-    gcjMode: GcjCorrectionMode,
     mapStyle: MapStyleChoice,
     mvtFetcher: suspend (z: Int, x: Int, y: Int) -> ByteArray,
     onOpenLiveMap: () -> Unit,
@@ -979,7 +975,6 @@ private fun CoordinatesCard(
                 speedKmh = info.speed,
                 epeMeters = epeMeters,
                 trailSegments = trailSegments,
-                gcjMode = gcjMode,
                 styleChoice = mapStyle,
                 mvtFetcher = mvtFetcher,
                 onClick = onOpenLiveMap,

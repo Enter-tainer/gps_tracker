@@ -436,43 +436,41 @@ class RustNativeIntegrationTest {
             assertTrue(handle.stats.exploredAreaKm2 > 0.0)
             assertFalse(handle.isClosed)
 
-            val rgba = handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 215)
+            val rgba = handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 215)
             assertEquals(262_144, rgba.size)
             assertFalse("fog tile should contain cleared/affected pixels", isUniform(rgba))
             assertTrue("some pixel alpha should be > 0", rgba.indices.any { it % 4 == 3 && (rgba[it].toInt() and 0xFF) > 0 })
             // Macro path z <= 12 and iOS anchor tiles also return 256x256 buffers.
-            assertEquals(262_144, handle.renderTileRgba(12, 3430, 1673, true, FogRenderStyle.DARK, 215).size)
-            assertEquals(262_144, handle.renderTileRgba(14, 13721, 6689, true, FogRenderStyle.DARK, 215).size)
+            assertEquals(262_144, handle.renderTileRgba(12, 3430, 1673, FogRenderStyle.DARK, 215).size)
+            assertEquals(262_144, handle.renderTileRgba(14, 13721, 6689, FogRenderStyle.DARK, 215).size)
             // Deterministic
-            assertArrayEquals(rgba, handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 215))
+            assertArrayEquals(rgba, handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 215))
 
-            // Styles differ (background colors) and GCJ-02 sampling shifts the fog.
-            val dark = handle.renderTileRgba(14, 13720, 6694, false, FogRenderStyle.DARK, 255)
-            val midnight = handle.renderTileRgba(14, 13720, 6694, false, FogRenderStyle.MIDNIGHT, 255)
-            val paper = handle.renderTileRgba(14, 13720, 6694, false, FogRenderStyle.PAPER, 255)
+            // Styles differ (background colors); the renderer uses raw WGS-84 sampling.
+            val dark = handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 255)
+            val midnight = handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.MIDNIGHT, 255)
+            val paper = handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.PAPER, 255)
             assertFalse(dark.contentEquals(midnight))
             assertFalse(dark.contentEquals(paper))
             assertFalse(midnight.contentEquals(paper))
-            val gcj = handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 255)
-            assertFalse("GCJ-02 vs WGS-84 sampling should differ for a Shanghai tile", dark.contentEquals(gcj))
 
             // style Int overload (CloudFogHandle contract): returns null on failure, bytes otherwise.
-            val viaInt = handle.renderTileRgba(14, 13720, 6694, true, 0, 215)
+            val viaInt = handle.renderTileRgba(14, 13720, 6694, 0, 215)
             assertNotNull(viaInt)
             assertArrayEquals(rgba, viaInt)
             // Unknown wire style falls back to dark in Rust (matches `_` arm).
-            assertNotNull(handle.renderTileRgba(14, 13720, 6694, true, 99, 215))
+            assertNotNull(handle.renderTileRgba(14, 13720, 6694, 99, 215))
             // Negative coordinates: typed throws, Int overload returns null.
             assertThrows(IllegalArgumentException::class.java) {
-                handle.renderTileRgba(-1, 0, 0, true, FogRenderStyle.DARK, 215)
+                handle.renderTileRgba(-1, 0, 0, FogRenderStyle.DARK, 215)
             }
-            assertNull(handle.renderTileRgba(-1, 0, 0, true, 0, 215))
-            assertNull(handle.renderTileRgbaOrNull(0, 0, -1, true, FogRenderStyle.DARK, 215))
+            assertNull(handle.renderTileRgba(-1, 0, 0, 0, 215))
+            assertNull(handle.renderTileRgbaOrNull(0, 0, -1, FogRenderStyle.DARK, 215))
 
             // CloudFogHandle interface view
             val cloud: CloudFogHandle = handle
             assertEquals(headers.size.toLong(), cloud.stats.tileCount)
-            val cloudBytes = cloud.renderTileRgba(14, 13720, 6694, true, 0, 215)
+            val cloudBytes = cloud.renderTileRgba(14, 13720, 6694, 0, 215)
             assertNotNull(cloudBytes)
             assertEquals(262_144, cloudBytes!!.size)
         } finally {
@@ -480,9 +478,9 @@ class RustNativeIntegrationTest {
         }
         assertTrue(handle.isClosed)
         assertThrows(IllegalStateException::class.java) {
-            handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 215)
+            handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 215)
         }
-        assertNull(handle.renderTileRgba(14, 13720, 6694, true, 0, 215))
+        assertNull(handle.renderTileRgba(14, 13720, 6694, 0, 215))
         handle.close() // idempotent
     }
 
@@ -503,7 +501,7 @@ class RustNativeIntegrationTest {
         val handle = FogRendererHandle(fog)
         try {
             // Opacity 0 -> uniform transparent premultiplied RGBA.
-            val zero = handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 0)
+            val zero = handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 0)
             assertTrue("opacity 0 must be uniform", isUniform(zero))
             assertEquals(0, zero[0].toInt())
             assertEquals(0, zero[1].toInt())
@@ -517,7 +515,7 @@ class RustNativeIntegrationTest {
                 FogRenderStyle.PAPER to byteArrayOf(2, 6, 23, 255.toByte()),
             )) {
                 // A tile far away from Shanghai renders pure background.
-                val far = handle.renderTileRgba(10, 1, 1, false, style, 255)
+                val far = handle.renderTileRgba(10, 1, 1, style, 255)
                 assertTrue("far tile should be uniform background for $style", isUniform(far))
                 assertArrayEquals(expected, far.copyOfRange(0, 4))
                 // far=11? ensure this tile truly has no fog: tile z10 x=1 y=1 covers mid-Pacific
@@ -525,10 +523,10 @@ class RustNativeIntegrationTest {
 
             // Opacity clamping: >255 behaves as 255; negative behaves as 0.
             assertArrayEquals(
-                handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 255),
-                handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 999),
+                handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 255),
+                handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 999),
             )
-            val neg = handle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, -5)
+            val neg = handle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, -5)
             assertTrue(isUniform(neg))
             assertEquals(0, neg[3].toInt())
         } finally {
@@ -541,7 +539,7 @@ class RustNativeIntegrationTest {
             assertEquals(0L, emptyHandle.stats.tileCount)
             assertEquals(0L, emptyHandle.stats.totalCells)
             assertEquals(0.0, emptyHandle.stats.exploredAreaKm2, 0.0)
-            val bg = emptyHandle.renderTileRgba(14, 13720, 6694, true, FogRenderStyle.DARK, 215)
+            val bg = emptyHandle.renderTileRgba(14, 13720, 6694, FogRenderStyle.DARK, 215)
             assertTrue(isUniform(bg))
             // pr = (15*215+127)/255 = 13, pg = (23*215+127)/255 = 19, pb = (42*215+127)/255 = 35, a = 215
             assertArrayEquals(byteArrayOf(13, 19, 35, 215.toByte()), bg.copyOfRange(0, 4))
@@ -553,7 +551,7 @@ class RustNativeIntegrationTest {
         val invalidHandle = FogRendererHandle(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))
         try {
             assertEquals(0L, invalidHandle.stats.tileCount)
-            val bg = invalidHandle.renderTileRgba(0, 0, 0, false, FogRenderStyle.DARK, 255)
+            val bg = invalidHandle.renderTileRgba(0, 0, 0, FogRenderStyle.DARK, 255)
             assertTrue(isUniform(bg))
         } finally {
             invalidHandle.close()
@@ -564,7 +562,7 @@ class RustNativeIntegrationTest {
         val tileCount = used.use { it.stats.tileCount }
         assertTrue(tileCount > 0)
         assertTrue(used.isClosed)
-        assertNull(used.renderTileRgba(14, 13720, 6694, true, 0, 215))
+        assertNull(used.renderTileRgba(14, 13720, 6694, 0, 215))
     }
 
     @Test
@@ -625,7 +623,7 @@ class RustNativeIntegrationTest {
         // Ocean / empty MVT tile -> uniform shroud; any out_size is clamped to 64..512.
         val small = empty.renderRegionTileRgba(
             ByteArray(0), layerId = 1, tileZ = 4, tileX = 13, tileY = 6,
-            mvtZ = 4, mvtX = 13, mvtY = 6, useGcj02 = true, shroudAlpha = 180, selectedRid = 0L, outSize = 256,
+            mvtZ = 4, mvtX = 13, mvtY = 6, shroudAlpha = 180, selectedRid = 0L, outSize = 256,
         )
         try {
             assertEquals(256 * 256 * 4, small.size)
@@ -635,43 +633,43 @@ class RustNativeIntegrationTest {
             // CloudRegionHandle contract (Int selectedRid + nullable return)
             val cloud: CloudRegionHandle = empty
             val cloudRgba = cloud.renderRegionTileRgba(
-                ByteArray(0), 1, 4, 13, 6, 4, 13, 6, true, 180, 0, 256,
+                ByteArray(0), 1, 4, 13, 6, 4, 13, 6, 180, 0, 256,
             )
             assertNotNull(cloudRgba)
             assertArrayEquals(small, cloudRgba)
 
             val big = empty.renderRegionTileRgba(
-                ByteArray(0), 3, 4, 13, 6, 4, 13, 6, false, 90, 0L, outSize = 512,
+                ByteArray(0), 3, 4, 13, 6, 4, 13, 6, 90, 0L, outSize = 512,
             )
             assertEquals(512 * 512 * 4, big.size)
             // Clamping: 32 -> 64, 1000 -> 512
-            assertEquals(64 * 64 * 4, empty.renderRegionTileRgba(ByteArray(0), 0, 0, 0, 0, 0, 0, 0, false, 0, 0L, 32).size)
-            assertEquals(512 * 512 * 4, empty.renderRegionTileRgba(ByteArray(0), 0, 0, 0, 0, 0, 0, 0, false, 0, 0L, 1000).size)
+            assertEquals(64 * 64 * 4, empty.renderRegionTileRgba(ByteArray(0), 0, 0, 0, 0, 0, 0, 0, 0, 0L, 32).size)
+            assertEquals(512 * 512 * 4, empty.renderRegionTileRgba(ByteArray(0), 0, 0, 0, 0, 0, 0, 0, 0, 0L, 1000).size)
 
             // Deterministic
             assertArrayEquals(
                 small,
-                empty.renderRegionTileRgba(ByteArray(0), 1, 4, 13, 6, 4, 13, 6, true, 180, 0L, 256),
+                empty.renderRegionTileRgba(ByteArray(0), 1, 4, 13, 6, 4, 13, 6, 180, 0L, 256),
             )
 
             // Invalid arguments: typed overload throws, nullable contract returns null.
             assertThrows(IllegalArgumentException::class.java) {
-                empty.renderRegionTileRgba(ByteArray(0), 1, -1, 0, 0, 0, 0, 0, true, 180, 0L, 256)
+                empty.renderRegionTileRgba(ByteArray(0), 1, -1, 0, 0, 0, 0, 0, 180, 0L, 256)
             }
             assertThrows(IllegalArgumentException::class.java) {
-                empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, -1, true, 180, 0L, 256)
+                empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, -1, 180, 0L, 256)
             }
             assertThrows(IllegalArgumentException::class.java) {
-                empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, 0, true, 180, -1L, 256)
+                empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, 0, 180, -1L, 256)
             }
-            assertNull(cloud.renderRegionTileRgba(ByteArray(0), 1, -1, 0, 0, 0, 0, 0, true, 180, 0, 256))
+            assertNull(cloud.renderRegionTileRgba(ByteArray(0), 1, -1, 0, 0, 0, 0, 0, 180, 0, 256))
         } finally {
             empty.close()
         }
         assertThrows(IllegalStateException::class.java) {
-            empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, 0, true, 180, 0L, 256)
+            empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, 0, 180, 0L, 256)
         }
-        assertNull(empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, 0, true, 180, 0, 256))
+        assertNull(empty.renderRegionTileRgba(ByteArray(0), 1, 0, 0, 0, 0, 0, 0, 180, 0, 256))
         empty.close() // idempotent
 
         // Handle built from cloud DTOs / ETL regions / explicit heats; empty MVT gives the same shroud.
@@ -683,7 +681,7 @@ class RustNativeIntegrationTest {
         for (h in listOf(fromCloud, fromEtl, fromHeats, fromArrays)) {
             try {
                 val rgba = h.renderRegionTileRgba(
-                    ByteArray(0), 0, 4, 13, 6, 4, 13, 6, true, 180, 0L, 256,
+                    ByteArray(0), 0, 4, 13, 6, 4, 13, 6, 180, 0L, 256,
                 )
                 assertEquals(256 * 256 * 4, rgba.size)
                 // No MVT -> same uniform shroud regardless of heat table.

@@ -105,7 +105,6 @@ interface CloudFogHandle : AutoCloseable {
         z: Int,
         x: Int,
         y: Int,
-        useGcj02: Boolean,
         style: Int,
         opacity: Int,
     ): ByteArray?
@@ -126,7 +125,6 @@ interface CloudRegionHandle : AutoCloseable {
         mvtZ: Int,
         mvtX: Int,
         mvtY: Int,
-        useGcj02: Boolean,
         shroudAlpha: Int,
         selectedRid: Int,
         outSize: Int,

@@ -75,11 +75,10 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
         z: Int,
         x: Int,
         y: Int,
-        useGcj02: Boolean,
         style: Int,
         opacity: Int,
     ): ByteArray? = try {
-        renderTileRgbaInternal(z, x, y, useGcj02, style, opacity)
+        renderTileRgbaInternal(z, x, y, style, opacity)
     } catch (_: Throwable) {
         null
     }
@@ -92,21 +91,19 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
         z: Int,
         x: Int,
         y: Int,
-        useGcj02: Boolean,
         style: FogRenderStyle,
         opacity: Int,
-    ): ByteArray = renderTileRgbaInternal(z, x, y, useGcj02, style.wire, opacity)
+    ): ByteArray = renderTileRgbaInternal(z, x, y, style.wire, opacity)
 
     /** Nullable variant of the typed overload (Swift `renderTileCGImage` returns nil on failure). */
     fun renderTileRgbaOrNull(
         z: Int,
         x: Int,
         y: Int,
-        useGcj02: Boolean,
         style: FogRenderStyle,
         opacity: Int,
     ): ByteArray? = try {
-        renderTileRgbaInternal(z, x, y, useGcj02, style.wire, opacity)
+        renderTileRgbaInternal(z, x, y, style.wire, opacity)
     } catch (_: Throwable) {
         null
     }
@@ -115,7 +112,6 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
         z: Int,
         x: Int,
         y: Int,
-        useGcj02: Boolean,
         styleWire: Int,
         opacity: Int,
     ): ByteArray {
@@ -133,7 +129,7 @@ class FogRendererHandle(fogPackData: ByteArray) : CloudFogHandle, Closeable {
                 z,
                 x,
                 y,
-                if (useGcj02) 1 else 0,
+                0, // legacy shared-FFI coordinate flag slot; Android always renders raw WGS-84
                 styleWire,
                 opacity.coerceIn(0, 255),
             )

@@ -40,11 +40,10 @@ fun FogRendererHandle.renderTileBitmap(
     z: Int,
     x: Int,
     y: Int,
-    useGcj02: Boolean = true,
     style: FogRenderStyle = FogRenderStyle.DARK,
     opacity: Int = 215,
 ): Bitmap? {
-    val rgba = renderTileRgbaOrNull(z, x, y, useGcj02, style, opacity) ?: return null
+    val rgba = renderTileRgbaOrNull(z, x, y, style, opacity) ?: return null
     return try {
         EtlTileImages.rgbaToBitmap(rgba, EtlTileConverter.FOG_TILE_SIZE, EtlTileConverter.FOG_TILE_SIZE, premultiplied = true)
     } catch (_: Throwable) {
@@ -61,11 +60,10 @@ fun FogRendererHandle.renderTilePng(
     z: Int,
     x: Int,
     y: Int,
-    useGcj02: Boolean = true,
     style: FogRenderStyle = FogRenderStyle.DARK,
     opacity: Int = 215,
 ): ByteArray? {
-    val bmp = renderTileBitmap(z, x, y, useGcj02, style, opacity) ?: return null
+    val bmp = renderTileBitmap(z, x, y, style, opacity) ?: return null
     return try {
         with(EtlTileImages) { bmp.toPngBytes() }
     } catch (_: Throwable) {
@@ -89,14 +87,13 @@ fun RegionRendererHandle.renderRegionTileBitmap(
     mvtZ: Int,
     mvtX: Int,
     mvtY: Int,
-    useGcj02: Boolean,
     shroudAlpha: Int,
     selectedRid: Long = 0L,
     outSize: Int = 512,
 ): Bitmap? {
     val rgba = renderRegionTileRgbaOrNull(
         mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-        useGcj02, shroudAlpha, selectedRid, outSize,
+        shroudAlpha, selectedRid, outSize,
     ) ?: return null
     val dim = outSize.coerceIn(EtlTileConverter.REGION_TILE_MIN_SIZE, EtlTileConverter.REGION_TILE_MAX_SIZE)
     return try {
@@ -119,14 +116,13 @@ fun RegionRendererHandle.renderRegionTilePng(
     mvtZ: Int,
     mvtX: Int,
     mvtY: Int,
-    useGcj02: Boolean,
     shroudAlpha: Int,
     selectedRid: Long = 0L,
     outSize: Int = 512,
 ): ByteArray? {
     val bmp = renderRegionTileBitmap(
         mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-        useGcj02, shroudAlpha, selectedRid, outSize,
+        shroudAlpha, selectedRid, outSize,
     ) ?: return null
     return try {
         with(EtlTileImages) { bmp.toPngBytes() }

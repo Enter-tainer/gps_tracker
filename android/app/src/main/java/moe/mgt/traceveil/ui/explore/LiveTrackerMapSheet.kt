@@ -49,8 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.mgt.traceveil.AppContainer
-import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.ble.GpsStateKind
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.components.DotPill
@@ -71,28 +69,19 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
     val lastAt by container.ble.lastSysInfoAt.collectAsStateWithLifecycle()
     val sky by container.ble.skyModel.state.collectAsStateWithLifecycle()
     val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
-    val gcjMode by container.settings.gcjMode.collectAsStateWithLifecycle()
     val blePhase by container.ble.phase.collectAsStateWithLifecycle()
     val liveCoord = sysInfo?.takeIf { it.locationValid && it.latitude != 0.0 && it.longitude != 0.0 }
         ?.let { PreviewCoord(it.latitude, it.longitude) } ?: container.ble.lastLiveTrailCoord
 
-    fun disp(p: PreviewCoord): PreviewCoord {
-        if (gcjMode == GcjCorrectionMode.OFF) return p
-        val d = CoordTransform.displayCoordinate(p.lat, p.lon, gcjMode)
-        return PreviewCoord(d.lat, d.lon)
-    }
-
     var cameraRequest by remember { mutableStateOf<MapCameraRequest?>(null) }
     LaunchedEffect(liveCoord != null) {
         if (liveCoord != null && cameraRequest == null) {
-            val c = disp(liveCoord)
-            cameraRequest = MapCameraRequest.Centered(c.lat, c.lon, 15.6)
+            cameraRequest = MapCameraRequest.Centered(liveCoord.lat, liveCoord.lon, 15.6)
         }
     }
 
     val snapshot = MapDataSnapshot(
         strategy = MapOverlayStrategy.NONE,
-        gcjMode = gcjMode,
         liveCoord = liveCoord,
         liveEpeMeters = sky.lastEpe?.epe2dM,
         liveTrailSegments = liveTrail,
@@ -189,8 +178,7 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
             if (liveCoord != null) {
                 Surface(
                     onClick = {
-                        val c = disp(liveCoord)
-                        cameraRequest = MapCameraRequest.Centered(c.lat, c.lon, 15.6)
+                        cameraRequest = MapCameraRequest.Centered(liveCoord.lat, liveCoord.lon, 15.6)
                     },
                     modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp),
                     shape = CircleShape,

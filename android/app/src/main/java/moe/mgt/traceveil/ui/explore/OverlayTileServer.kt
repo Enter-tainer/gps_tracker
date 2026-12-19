@@ -176,7 +176,6 @@ class OverlayTileServer(
                     layerId = layerId,
                     tileZ = z, tileX = x, tileY = y,
                     mvtZ = mvtZ, mvtX = mvtX, mvtY = mvtY,
-                    useGcj02 = snap.rasterGcjEnabled,
                     shroudAlpha = shroudAlpha,
                     selectedRid = snap.selectedRegionRid,
                     outSize = 256,
@@ -184,7 +183,6 @@ class OverlayTileServer(
             } else {
                 snap.fogHandle?.renderTileRgba(
                     z = z, x = x, y = y,
-                    useGcj02 = snap.rasterGcjEnabled,
                     style = snap.fogStyle.wire,
                     opacity = snap.fogOpacity,
                 )

@@ -19,14 +19,12 @@ import moe.mgt.traceveil.core.ble.DisplayBrightnessMode
 import moe.mgt.traceveil.core.ble.GpsStateKind
 import moe.mgt.traceveil.core.ble.SysInfo
 import moe.mgt.traceveil.core.ble.TrackProfile
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.epo.CachedEpoBundle
 import moe.mgt.traceveil.core.epo.EpoCacheManager
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.components.Formatters
 import moe.mgt.traceveil.ui.files.MiniMapViewport
-import moe.mgt.traceveil.ui.files.miniMapDisplayCoords
-import moe.mgt.traceveil.ui.files.miniMapRegionForDisplay
+import moe.mgt.traceveil.ui.files.miniMapRegion
 import moe.mgt.traceveil.ui.files.miniMapViewport
 import moe.mgt.traceveil.ui.explore.MapStyleChoice
 
@@ -429,14 +427,14 @@ internal fun buildLiveMapPath(
 /** A projected thumbnail pixel (origin at the top-left of the map card). */
 internal data class LiveMapPxPoint(val x: Float, val y: Float)
 
-/** Display-adjusted, projected real geometry for drawing over the loaded OSM thumbnail. */
+/** Projected real WGS-84 geometry used by the offline fallback canvas. */
 internal data class LiveMapGeometry(
     val trail: List<List<LiveMapPxPoint>>,
     val marker: LiveMapPxPoint?,
     val epeRadiusPx: Float?,
     val viewport: MiniMapViewport?,
-    val displayMarker: PreviewCoord?,
-    val displayFit: List<PreviewCoord>,
+    val markerCoord: PreviewCoord?,
+    val fitCoords: List<PreviewCoord>,
 )
 
 /**
@@ -447,16 +445,16 @@ internal data class LiveMapGeometry(
  */
 internal fun liveMapEpeRadiusPx(
     viewport: MiniMapViewport,
-    displayLat: Double,
-    displayLon: Double,
+    lat: Double,
+    lon: Double,
     epeMeters: Double?,
     minPx: Float = 8f,
     maxFraction: Float = 0.35f,
 ): Float? {
     if (epeMeters == null || !epeMeters.isFinite() || epeMeters <= 1.0 || epeMeters >= 1000.0) return null
-    if (!displayLat.isFinite() || !displayLon.isFinite()) return null
-    val center = viewport.project(displayLat, displayLon)
-    val north = viewport.project(displayLat + epeMeters / 111_320.0, displayLon)
+    if (!lat.isFinite() || !lon.isFinite()) return null
+    val center = viewport.project(lat, lon)
+    val north = viewport.project(lat + epeMeters / 111_320.0, lon)
     val radius = hypot((north.x - center.x).toDouble(), (north.y - center.y).toDouble()).toFloat()
     if (!radius.isFinite()) return null
     val shortSide = min(viewport.width, viewport.height).toFloat()
@@ -467,46 +465,44 @@ internal fun liveMapEpeRadiusPx(
 }
 
 /**
- * Projects the real fix/trail of [path] with [gcjMode] on the same viewport that
- * [moe.mgt.traceveil.ui.files.MiniMapTileLoader.loadThumbnail] uses for the given size.
+ * Projects the real WGS-84 fix/trail of [path] into a Web-Mercator viewport of the given size
+ * for the offline fallback canvas.
  */
 internal fun buildLiveMapGeometry(
     path: LiveMapPath,
-    gcjMode: GcjCorrectionMode,
     epeMeters: Double?,
     widthPx: Int,
     heightPx: Int,
     minEpePx: Float = 8f,
     maxEpeFraction: Float = 0.35f,
 ): LiveMapGeometry {
-    val displayFit = miniMapDisplayCoords(path.fitCoords, gcjMode)
-    val region = miniMapRegionForDisplay(displayFit)
+    val region = miniMapRegion(path.fitCoords)
     val viewport = if (widthPx > 0 && heightPx > 0 && region != null) {
         miniMapViewport(region, widthPx, heightPx)
     } else {
         null
     }
-    val displayMarker = path.marker?.let { miniMapDisplayCoords(listOf(it), gcjMode).first() }
+    val markerCoord = path.marker
     val trail = if (viewport == null) {
         emptyList()
     } else {
         path.trail.map { segment ->
-            miniMapDisplayCoords(segment, gcjMode).map { coord ->
+            segment.map { coord ->
                 val projected = viewport.project(coord.lat, coord.lon)
                 LiveMapPxPoint(projected.x, projected.y)
             }
         }
     }
-    val markerPx = if (viewport != null && displayMarker != null) {
-        viewport.project(displayMarker.lat, displayMarker.lon).let { LiveMapPxPoint(it.x, it.y) }
+    val markerPx = if (viewport != null && markerCoord != null) {
+        viewport.project(markerCoord.lat, markerCoord.lon).let { LiveMapPxPoint(it.x, it.y) }
     } else {
         null
     }
-    val epeRadiusPx = if (viewport != null && displayMarker != null) {
+    val epeRadiusPx = if (viewport != null && markerCoord != null) {
         liveMapEpeRadiusPx(
             viewport = viewport,
-            displayLat = displayMarker.lat,
-            displayLon = displayMarker.lon,
+            lat = markerCoord.lat,
+            lon = markerCoord.lon,
             epeMeters = epeMeters,
             minPx = minEpePx,
             maxFraction = maxEpeFraction,
@@ -519,7 +515,7 @@ internal fun buildLiveMapGeometry(
         marker = markerPx,
         epeRadiusPx = epeRadiusPx,
         viewport = viewport,
-        displayMarker = displayMarker,
-        displayFit = displayFit,
+        markerCoord = markerCoord,
+        fitCoords = path.fitCoords,
     )
 }

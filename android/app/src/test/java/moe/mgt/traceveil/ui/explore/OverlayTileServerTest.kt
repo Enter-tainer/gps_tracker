@@ -2,7 +2,6 @@ package moe.mgt.traceveil.ui.explore
 
 import java.net.HttpURLConnection
 import java.net.URL
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.cloud.CloudRegionHandle
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -124,7 +123,6 @@ class OverlayTileServerTest {
                     MapDataSnapshot(
                         strategy = MapOverlayStrategy.REGIONS_ONLY,
                         regionHandle = rasterRegionHandle(),
-                        gcjMode = GcjCorrectionMode.ON,
                     ),
                 ),
             )
@@ -163,7 +161,6 @@ class OverlayTileServerTest {
             mvtZ: Int,
             mvtX: Int,
             mvtY: Int,
-            useGcj02: Boolean,
             shroudAlpha: Int,
             selectedRid: Int,
             outSize: Int,

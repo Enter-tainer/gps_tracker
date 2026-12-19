@@ -3,7 +3,6 @@ package moe.mgt.traceveil.ui
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.epo.EpoProfile
 import moe.mgt.traceveil.core.native.FogRenderStyle
 import moe.mgt.traceveil.ui.explore.FogLodPreference
@@ -20,16 +19,6 @@ class AppSettings(context: Context) {
     fun setMapStyle(choice: MapStyleChoice) {
         _mapStyle.value = choice
         prefs.edit().putString(KEY_MAP_STYLE, choice.raw).apply()
-    }
-
-    // OpenFreeMap tiles are native WGS-84, so the Android default is no visual shift. All iOS modes remain available.
-    val gcjMode: StateFlow<GcjCorrectionMode> = MutableStateFlow(
-        GcjCorrectionMode.fromRawValue(prefs.getString(GcjCorrectionMode.STORAGE_KEY, null) ?: "off"),
-    )
-    private val _gcjMode = gcjMode as MutableStateFlow<GcjCorrectionMode>
-    fun setGcjMode(mode: GcjCorrectionMode) {
-        _gcjMode.value = mode
-        prefs.edit().putString(GcjCorrectionMode.STORAGE_KEY, mode.rawValue).apply()
     }
 
     val fogStyle: StateFlow<FogRenderStyle> = MutableStateFlow(

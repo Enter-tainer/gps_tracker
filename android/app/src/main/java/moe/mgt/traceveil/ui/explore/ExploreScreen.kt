@@ -125,7 +125,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import moe.mgt.traceveil.AppContainer
 import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.ble.ConnectionPhase
 import moe.mgt.traceveil.core.cloud.CloudTrackMetadata
 import moe.mgt.traceveil.core.cloud.CloudVisitedRegion
@@ -292,7 +291,6 @@ fun ExploreScreen(
     val skyState by container.ble.skyModel.state.collectAsStateWithLifecycle()
     val authState by container.cloudAuth.state.collectAsStateWithLifecycle()
     val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
-    val gcjMode by container.settings.gcjMode.collectAsStateWithLifecycle()
     val fogStyle by container.settings.fogStyle.collectAsStateWithLifecycle()
     val fogLod by container.settings.fogLod.collectAsStateWithLifecycle()
     val fogOpacity by container.settings.fogOpacity.collectAsStateWithLifecycle()
@@ -346,15 +344,7 @@ fun ExploreScreen(
     var didInitialAutoFit by rememberSaveable { mutableStateOf(false) }
     val hasCloudStats = authState.isSignedIn || cloudState.tracks.isNotEmpty()
 
-    fun disp(lat: Double, lon: Double): PreviewCoord {
-        if (gcjMode == GcjCorrectionMode.OFF) return PreviewCoord(lat, lon)
-        val d = CoordTransform.displayCoordinate(lat, lon, gcjMode)
-        return PreviewCoord(d.lat, d.lon)
-    }
-
     fun fitWgsBounds(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double, padding: Int = 120) {
-        val a = disp(minLat, minLon)
-        val b = disp(maxLat, maxLon)
         // The map fills the whole Explore canvas, but the HUD covers the top strip and the
         // three-detent drawer covers the bottom. Fit inside the visible map window so markers
         // and track vertices never land under the status bar, HUD or bottom sheet.
@@ -366,8 +356,8 @@ fun ExploreScreen(
             ExploreDrawerDetent.EXPANDED -> 560
         }
         cameraRequest = MapCameraRequest.Fitting(
-            minLat = min(a.lat, b.lat), maxLat = max(a.lat, b.lat),
-            minLon = min(a.lon, b.lon), maxLon = max(a.lon, b.lon), padding = padding,
+            minLat = min(minLat, maxLat), maxLat = max(minLat, maxLat),
+            minLon = min(minLon, maxLon), maxLon = max(minLon, maxLon), padding = padding,
             insetLeftDp = 22, insetTopDp = 154, insetRightDp = 84, insetBottomDp = bottomInsetDp,
         )
     }
@@ -552,8 +542,7 @@ fun ExploreScreen(
         if (!didInitialAutoFit && cloudState.tracks.isEmpty()) {
             val info = sysInfo
             if (info != null && info.locationValid) {
-                val c = disp(info.latitude, info.longitude)
-                cameraRequest = MapCameraRequest.Centered(c.lat, c.lon, 15.0)
+                cameraRequest = MapCameraRequest.Centered(info.latitude, info.longitude, 15.0)
                 didInitialAutoFit = true
             }
         }
@@ -659,7 +648,6 @@ fun ExploreScreen(
         fogStyle = fogStyle,
         fogOpacity = fogOpacity,
         selectedRegionRid = if (mode == ExploreMode.REGIONS) selectedRegionRid else 0,
-        gcjMode = gcjMode,
         overviewSegments = overviewSegments,
         selectedSegments = selectedSegments,
         playbackPoint = playbackPoint,
@@ -920,8 +908,7 @@ fun ExploreScreen(
                     }
                     if (liveCoord != null) {
                         MapRoundButton(icon = Icons.Rounded.MyLocation, label = "定位到实时位置", active = true, onClick = {
-                            val c = disp(liveCoord!!.lat, liveCoord!!.lon)
-                            cameraRequest = MapCameraRequest.Centered(c.lat, c.lon, 15.2)
+                            cameraRequest = MapCameraRequest.Centered(liveCoord!!.lat, liveCoord!!.lon, 15.2)
                         })
                     }
                 }
@@ -1092,15 +1079,9 @@ fun ExploreScreen(
                 fogLod = fogLod,
                 fogStyle = fogStyle,
                 fogOpacity = fogOpacity,
-                gcjMode = gcjMode,
                 onFogLodChange = { container.settings.setFogLod(it) },
                 onFogStyleChange = { container.settings.setFogStyle(it) },
                 onFogOpacityChange = { container.settings.setFogOpacity(it) },
-                onGcjModeChange = {
-                    container.settings.setGcjMode(it)
-                    // Re-fit so displayed overlays/camera stay aligned with the new mode.
-                    didInitialAutoFit = true
-                },
                 onDismiss = { showFogSheet = false },
             )
         }
@@ -1559,11 +1540,9 @@ private fun FogSettingsSheet(
     fogLod: FogLodPreference,
     fogStyle: FogRenderStyle,
     fogOpacity: Int,
-    gcjMode: GcjCorrectionMode,
     onFogLodChange: (FogLodPreference) -> Unit,
     onFogStyleChange: (FogRenderStyle) -> Unit,
     onFogOpacityChange: (Int) -> Unit,
-    onGcjModeChange: (GcjCorrectionMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1588,7 +1567,7 @@ private fun FogSettingsSheet(
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text("地图与迷雾设置", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
-                    Text("迷雾分级、主题、浓度与坐标纠偏", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    Text("迷雾分级、主题与浓度", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 }
             }
             Spacer(Modifier.height(18.dp))
@@ -1623,21 +1602,9 @@ private fun FogSettingsSheet(
                 colors = SliderDefaults.colors(thumbColor = extra.sky, activeTrackColor = extra.sky),
             )
             Text("浓度范围 80–245（默认 215）。已走过区域会从迷雾中擦亮，未探索区域保持暗幕。", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(16.dp))
             SoftDivider()
             Spacer(Modifier.height(14.dp))
-            SettingLabel("坐标纠偏（仅影响显示）")
-            TraceSegmentedControl(
-                options = GcjCorrectionMode.entries.map { it.shortLabel },
-                selectedIndex = GcjCorrectionMode.entries.indexOf(gcjMode),
-                onSelect = { onGcjModeChange(GcjCorrectionMode.entries[it]) },
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "OpenFreeMap 底图为原生 WGS-84，通常保持「WGS-84」即可；若底图/数据源带 GCJ-02 偏移，可选择「纠偏:自动」或「纠偏:开」。",
-                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(10.dp))
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(extra.sky.copy(alpha = 0.08f)).padding(10.dp),
                 verticalAlignment = Alignment.Top,

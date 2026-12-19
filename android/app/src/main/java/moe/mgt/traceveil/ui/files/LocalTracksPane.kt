@@ -55,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.track.StoredTrackRecord
 import moe.mgt.traceveil.core.track.TrackStats
 import moe.mgt.traceveil.ui.components.EmptyState
@@ -76,7 +75,6 @@ internal fun LocalTracksPane(
     ingestingRecordIds: Set<String>,
     batchIngesting: Boolean,
     gpxExportingId: String?,
-    gcjMode: GcjCorrectionMode,
     onBrowseDevice: () -> Unit,
     onPreviewInExplore: (StoredTrackRecord) -> Unit,
     onIngest: (StoredTrackRecord) -> Unit,
@@ -133,7 +131,6 @@ internal fun LocalTracksPane(
                 anyIngesting = anyIngesting,
                 isExportingGpx = gpxExportingId == rec.id.toString(),
                 exportEnabled = !anyExportingGpx,
-                gcjMode = gcjMode,
                 onPreviewInExplore = { onPreviewInExplore(rec) },
                 onIngest = { onIngest(rec) },
                 onExportGpx = { onExportGpx(rec) },
@@ -232,7 +229,6 @@ private fun TrackCard(
     anyIngesting: Boolean,
     isExportingGpx: Boolean,
     exportEnabled: Boolean,
-    gcjMode: GcjCorrectionMode,
     onPreviewInExplore: () -> Unit,
     onIngest: () -> Unit,
     onExportGpx: () -> Unit,
@@ -351,7 +347,6 @@ private fun TrackCard(
                 TrackMiniMapPreview(
                     cacheId = rec.id.toString(),
                     coords = rec.previewCoords,
-                    gcjMode = gcjMode,
                     onClick = onPreviewInExplore,
                     modifier = Modifier
                         .fillMaxWidth()

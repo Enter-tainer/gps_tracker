@@ -1,200 +1,24 @@
 package moe.mgt.traceveil.core.track
 
 import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.LatLon
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Reference values for WGS-84 -> GCJ-02 and Web Mercator math were produced by compiling
- * `gpsl0/traceveil-etl/src/coord.rs` directly with rustc (same formulas as
- * `ios/Traceveil/Core/CoordTransform.swift` and `frontend/src/utils/coordTransform.ts`).
+ * WGS-84 geodesy and Web Mercator reference values produced by compiling
+ * `gpsl0/traceveil-etl/src/coord.rs` directly with rustc.
  */
 class CoordTransformTest {
-    private val coordEps = 1e-9
-
     @Test
-    fun constantsMatchSharedRustFrontendAndIos() {
-        assertEquals(6378245.0, CoordTransform.KRASOVSKY_A, 0.0)
-        assertEquals(0.00669342162296594323, CoordTransform.KRASOVSKY_EE, 0.0)
+    fun constantsMatchSharedRustAndWebMercator() {
         assertEquals(6_371_000.0, CoordTransform.EARTH_RADIUS_M, 0.0)
         assertEquals(40075.016686, CoordTransform.EARTH_CIRCUMFERENCE_KM, 0.0)
-        assertEquals(72.004, CoordTransform.GCJ_MIN_LON, 0.0)
-        assertEquals(137.8347, CoordTransform.GCJ_MAX_LON, 0.0)
-        assertEquals(0.8293, CoordTransform.GCJ_MIN_LAT, 0.0)
-        assertEquals(55.8271, CoordTransform.GCJ_MAX_LAT, 0.0)
         assertEquals(85.05112878, CoordTransform.MERCATOR_MAX_LAT, 0.0)
         assertEquals(Math.PI, CoordTransform.PI, 0.0)
-        // Swift literal and Rust `0.006_693_421_622_965_943` must round to the same double.
-        assertEquals("0.00669342162296594323".toDouble(), "0.006693421622965943".toDouble(), 0.0)
-        assertEquals(CoordTransform.KRASOVSKY_EE, "0.006693421622965943".toDouble(), 0.0)
-        assertEquals(CoordTransform.KRASOVSKY_A, "6378245".toDouble(), 0.0)
-    }
-
-    @Test
-    fun gcjCorrectionModeMatchesIosContract() {
-        assertEquals(listOf("auto", "on", "off"), GcjCorrectionMode.entries.map { it.rawValue })
-        assertEquals("火星纠偏：自动", GcjCorrectionMode.AUTO.label)
-        assertEquals("火星纠偏：开启", GcjCorrectionMode.ON.label)
-        assertEquals("原始 WGS-84", GcjCorrectionMode.OFF.label)
-        assertEquals("纠偏:自动", GcjCorrectionMode.AUTO.shortLabel)
-        assertEquals("纠偏:开", GcjCorrectionMode.ON.shortLabel)
-        assertEquals("WGS-84", GcjCorrectionMode.OFF.shortLabel)
-        assertEquals(GcjCorrectionMode.ON, GcjCorrectionMode.FORCE_ON)
-        assertEquals("traceveil.map.gcjMode", GcjCorrectionMode.STORAGE_KEY)
-        assertEquals(GcjCorrectionMode.AUTO, GcjCorrectionMode.DEFAULT)
-        assertEquals(GcjCorrectionMode.AUTO, GcjCorrectionMode.fromRawValue("auto"))
-        assertEquals(GcjCorrectionMode.ON, GcjCorrectionMode.fromRawValue("on"))
-        assertEquals(GcjCorrectionMode.OFF, GcjCorrectionMode.fromRawValue("off"))
-        assertEquals(GcjCorrectionMode.AUTO, GcjCorrectionMode.fromRawValue("bogus"))
-        assertEquals(GcjCorrectionMode.AUTO, GcjCorrectionMode.fromRawValue(null))
-        assertNull(GcjCorrectionMode.fromRawValueOrNull("bogus"))
-        assertEquals(GcjCorrectionMode.OFF, GcjCorrectionMode.fromRawValueOrNull("off"))
-    }
-
-    @Test
-    fun outOfChinaBoundariesAreInclusiveAsInSwiftAndRust() {
-        // outside
-        assertTrue(CoordTransform.outOfChina(30.0, 72.003))
-        assertTrue(CoordTransform.outOfChina(30.0, 137.8348))
-        assertTrue(CoordTransform.outOfChina(0.8292, 100.0))
-        assertTrue(CoordTransform.outOfChina(55.8272, 100.0))
-        assertTrue(CoordTransform.outOfChina(35.681236, 139.767125)) // Tokyo
-        assertTrue(CoordTransform.outOfChina(51.5074, -0.1278)) // London
-        assertTrue(CoordTransform.outOfChina(40.7128, -74.0060)) // New York
-        // boundary values are considered inside
-        assertFalse(CoordTransform.outOfChina(30.0, 72.004))
-        assertFalse(CoordTransform.outOfChina(30.0, 137.8347))
-        assertFalse(CoordTransform.outOfChina(0.8293, 100.0))
-        assertFalse(CoordTransform.outOfChina(55.8271, 100.0))
-        assertFalse(CoordTransform.outOfChina(39.908722, 116.397499))
-        assertFalse(CoordTransform.outOfChina(31.2304, 121.4737))
-    }
-
-    @Test
-    fun beijingMatchesRustReference() {
-        val lat = 39.908722
-        val lon = 116.397499
-        val g = CoordTransform.wgs84ToGcj02(lat, lon)
-        assertEquals(39.910125500078912, g.lat, coordEps)
-        assertEquals(116.403742575260495, g.lon, coordEps)
-
-        val offsetM = CoordTransform.haversineMeters(lat, lon, g.lat, g.lon)
-        assertEquals(554.930614, offsetM, 0.01)
-        assertTrue("offset must be within 200..800 m", offsetM in 200.0..800.0)
-
-        // Single-step approximate inverse (NOT iterative), identical to iOS/Rust.
-        val back = CoordTransform.gcj02ToWgs84(g.lat, g.lon)
-        assertEquals(39.908721412085974, back.lat, coordEps)
-        assertEquals(116.397498658316806, back.lon, coordEps)
-        val roundTripError = CoordTransform.haversineMeters(lat, lon, back.lat, back.lon)
-        assertTrue("wgs->gcj->wgs error should stay below ~1e-4 deg, got $roundTripError m", roundTripError < 11.0)
-        assertEquals(5.9e-7, Math.abs(back.lat - lat), 1.0e-8)
-    }
-
-    @Test
-    fun shanghaiGuangzhouShenzhenChengduMatchRustReference() {
-        val sh = CoordTransform.wgs84ToGcj02(31.2304, 121.4737)
-        assertEquals(31.228457737577269, sh.lat, coordEps)
-        assertEquals(121.478223059276928, sh.lon, coordEps)
-        assertEquals(481.246344, CoordTransform.haversineMeters(31.2304, 121.4737, sh.lat, sh.lon), 0.05)
-        val shBack = CoordTransform.gcj02ToWgs84(sh.lat, sh.lon)
-        assertEquals(31.230413425892500, shBack.lat, coordEps)
-        assertEquals(121.473715155049646, shBack.lon, coordEps)
-
-        val gz = CoordTransform.wgs84ToGcj02(23.1291, 113.2644)
-        assertEquals(23.126423339922844, gz.lat, coordEps)
-        assertEquals(113.269729592103076, gz.lon, coordEps)
-        val gzBack = CoordTransform.gcj02ToWgs84(gz.lat, gz.lon)
-        assertEquals(23.129097647123370, gzBack.lat, coordEps)
-        assertEquals(113.264396081215011, gzBack.lon, coordEps)
-
-        val sz = CoordTransform.wgs84ToGcj02(22.543096, 114.057865)
-        assertEquals(22.540378752292249, sz.lat, coordEps)
-        assertEquals(114.062978957399210, sz.lon, coordEps)
-
-        val cd = CoordTransform.wgs84ToGcj02(30.5728, 104.0668)
-        assertEquals(30.570346141080414, cd.lat, coordEps)
-        assertEquals(104.069305477249216, cd.lon, coordEps)
-        assertEquals(363.301996, CoordTransform.haversineMeters(30.5728, 104.0668, cd.lat, cd.lon), 0.05)
-    }
-
-    @Test
-    fun outsideChinaIsIdentityForAutoButForcedOnShiftsEvenAbroad() {
-        val tokyoLat = 35.681236
-        val tokyoLon = 139.767125
-        // Early return: exact identity outside China.
-        assertEquals(tokyoLat, CoordTransform.wgs84ToGcj02(tokyoLat, tokyoLon).lat, 0.0)
-        assertEquals(tokyoLon, CoordTransform.wgs84ToGcj02(tokyoLat, tokyoLon).lon, 0.0)
-        assertEquals(tokyoLat, CoordTransform.gcj02ToWgs84(tokyoLat, tokyoLon).lat, 0.0)
-        assertEquals(tokyoLon, CoordTransform.gcj02ToWgs84(tokyoLat, tokyoLon).lon, 0.0)
-
-        // ignoreBounds=true forces the offset formula everywhere.
-        val forced = CoordTransform.wgs84ToGcj02(tokyoLat, tokyoLon, ignoreBounds = true)
-        val forcedOffset = CoordTransform.haversineMeters(tokyoLat, tokyoLon, forced.lat, forced.lon)
-        assertTrue("forced Tokyo offset should be significant, got $forcedOffset", forcedOffset > 100.0)
-
-        val london = CoordTransform.wgs84ToGcj02(51.5074, -0.1278, ignoreBounds = true)
-        assertTrue(CoordTransform.haversineMeters(51.5074, -0.1278, london.lat, london.lon) > 100.0)
-
-        // shouldApplyGcj
-        assertFalse(CoordTransform.shouldApplyGcj(tokyoLat, tokyoLon, GcjCorrectionMode.AUTO))
-        assertTrue(CoordTransform.shouldApplyGcj(tokyoLat, tokyoLon, GcjCorrectionMode.ON))
-        assertFalse(CoordTransform.shouldApplyGcj(tokyoLat, tokyoLon, GcjCorrectionMode.OFF))
-        assertTrue(CoordTransform.shouldApplyGcj(31.2304, 121.4737, GcjCorrectionMode.AUTO))
-        assertTrue(CoordTransform.shouldApplyGcj(31.2304, 121.4737, GcjCorrectionMode.ON))
-        assertFalse(CoordTransform.shouldApplyGcj(31.2304, 121.4737, GcjCorrectionMode.OFF))
-
-        // displayCoordinate
-        val off = CoordTransform.displayCoordinate(31.2304, 121.4737, GcjCorrectionMode.OFF)
-        assertEquals(31.2304, off.lat, 0.0)
-        assertEquals(121.4737, off.lon, 0.0)
-        val autoCn = CoordTransform.displayCoordinate(31.2304, 121.4737, GcjCorrectionMode.AUTO)
-        assertEquals(shLat(), autoCn.lat, coordEps)
-        assertEquals(shLon(), autoCn.lon, coordEps)
-        val forceCn = CoordTransform.displayCoordinate(31.2304, 121.4737, GcjCorrectionMode.ON)
-        assertEquals(autoCn, forceCn)
-        // Tokyo: AUTO stays raw, ON shifts.
-        val autoTokyo = CoordTransform.displayCoordinate(tokyoLat, tokyoLon, GcjCorrectionMode.AUTO)
-        assertEquals(tokyoLat, autoTokyo.lat, 0.0)
-        assertEquals(tokyoLon, autoTokyo.lon, 0.0)
-        val onTokyo = CoordTransform.displayCoordinate(tokyoLat, tokyoLon, GcjCorrectionMode.ON)
-        assertEquals(forced, onTokyo)
-    }
-
-    private fun shLat() = 31.228457737577269
-    private fun shLon() = 121.478223059276928
-
-    @Test
-    fun boundaryInsideChinaValuesShiftAndMatchRust() {
-        // Coordinates exactly on the bounding-box edge are inside -> shifted. Moving out can make
-        // the approximate inverse short-circuit, exactly like Rust/Swift.
-        val lowLat = CoordTransform.wgs84ToGcj02(0.8293, 100.0)
-        assertEquals(0.830185532784289, lowLat.lat, coordEps)
-        assertEquals(100.000655548652233, lowLat.lon, coordEps)
-        val lowBack = CoordTransform.gcj02ToWgs84(lowLat.lat, lowLat.lon)
-        assertEquals(0.829298259177479, lowBack.lat, coordEps)
-        assertEquals(99.999998052424885, lowBack.lon, coordEps)
-
-        val highLat = CoordTransform.wgs84ToGcj02(55.8271, 100.0)
-        assertEquals(55.828330763295085, highLat.lat, coordEps)
-        assertEquals(100.002480621299298, highLat.lon, coordEps)
-        // After shifting, lat > 55.8271 so the single-step inverse returns the GCJ input unchanged.
-        assertEquals(highLat, CoordTransform.gcj02ToWgs84(highLat.lat, highLat.lon))
-
-        val lowLon = CoordTransform.wgs84ToGcj02(30.0, 72.004)
-        assertEquals(29.996900343898336, lowLon.lat, coordEps)
-        assertEquals(72.007885971416528, lowLon.lon, coordEps)
-
-        val highLon = CoordTransform.wgs84ToGcj02(30.0, 137.8347)
-        assertEquals(29.997672266773240, highLon.lat, coordEps)
-        assertEquals(137.839150104431809, highLon.lon, coordEps)
-        assertEquals(highLon, CoordTransform.gcj02ToWgs84(highLon.lat, highLon.lon))
     }
 
     @Test

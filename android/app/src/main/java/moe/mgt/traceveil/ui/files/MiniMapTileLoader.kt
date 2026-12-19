@@ -26,7 +26,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.track.PreviewCoord
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -55,7 +54,7 @@ private const val MINI_MAP_USER_AGENT =
 /**
  * Loads and composes real OpenStreetMap raster basemap thumbnails for the local track cards.
  *
- * - Composed thumbnails are cached in memory (LRU, bytes) keyed by track/coords/GCJ/theme/size.
+ * - Composed thumbnails are cached in memory (LRU, bytes) keyed by track/coords/theme/size.
  * - Individual 256 px tiles are cached in memory and on disk under
  *   `cacheDir/minimap-tiles/<z>/<x>/<y>.png` (24 MB cap, 21 day expiry) so revisiting the list
  *   or reopening the app avoids refetching.
@@ -103,17 +102,15 @@ internal object MiniMapTileLoader {
         context: Context,
         cacheId: String,
         coords: List<PreviewCoord>,
-        gcjMode: GcjCorrectionMode,
         dark: Boolean,
         width: Int,
         height: Int,
     ): ImageBitmap? = withContext(Dispatchers.IO) {
         if (coords.size < 2 || width <= 0 || height <= 0) return@withContext null
-        val key = miniMapThumbnailKey(cacheId, coords, gcjMode, dark, width, height)
+        val key = miniMapThumbnailKey(cacheId, coords, dark, width, height)
         thumbnails.get(key)?.let { return@withContext it.asImageBitmap() }
 
-        val displayCoords = miniMapDisplayCoords(coords, gcjMode)
-        val region = miniMapRegionForDisplay(displayCoords) ?: return@withContext null
+        val region = miniMapRegion(coords) ?: return@withContext null
         val viewport = miniMapViewport(region, width, height) ?: return@withContext null
         if (viewport.tiles.isEmpty()) return@withContext null
 

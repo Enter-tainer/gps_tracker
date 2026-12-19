@@ -56,8 +56,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-import moe.mgt.traceveil.core.CoordTransform
-import moe.mgt.traceveil.core.GcjCorrectionMode
 import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.ui.explore.MapCameraRequest
 import moe.mgt.traceveil.ui.explore.MapDataSnapshot
@@ -96,7 +94,6 @@ internal fun LiveMiniMapPreview(
     speedKmh: Float,
     epeMeters: Double?,
     trailSegments: List<List<PreviewCoord>>,
-    gcjMode: GcjCorrectionMode,
     styleChoice: MapStyleChoice,
     mvtFetcher: suspend (z: Int, x: Int, y: Int) -> ByteArray,
     onClick: () -> Unit,
@@ -115,11 +112,10 @@ internal fun LiveMiniMapPreview(
     val path = remember(latitude, longitude, trailSegments) {
         buildLiveMapPath(PreviewCoord(latitude, longitude), trailSegments)
     }
-    val geometry = remember(path, gcjMode, epeMeters, width, height, minEpePx) {
+    val geometry = remember(path, epeMeters, width, height, minEpePx) {
         path?.let {
             buildLiveMapGeometry(
                 path = it,
-                gcjMode = gcjMode,
                 epeMeters = epeMeters,
                 widthPx = width,
                 heightPx = height,
@@ -131,17 +127,12 @@ internal fun LiveMiniMapPreview(
     val moving = showLiveHeadingArrow(speedKmh = speedKmh, courseDegrees = course)
     val headingDegrees = if (course.isFinite()) course else 0f
 
-    val displayFix = remember(latitude, longitude, gcjMode) {
-        val d = CoordTransform.displayCoordinate(latitude, longitude, gcjMode)
-        PreviewCoord(d.lat, d.lon)
+    val cameraRequest = remember(latitude, longitude) {
+        MapCameraRequest.Centered(latitude, longitude, LIVE_MAP_ZOOM)
     }
-    val cameraRequest = remember(displayFix.lat, displayFix.lon) {
-        MapCameraRequest.Centered(displayFix.lat, displayFix.lon, LIVE_MAP_ZOOM)
-    }
-    val snapshot = remember(latitude, longitude, epeMeters, trailSegments, gcjMode) {
+    val snapshot = remember(latitude, longitude, epeMeters, trailSegments) {
         MapDataSnapshot(
             strategy = MapOverlayStrategy.NONE,
-            gcjMode = gcjMode,
             liveCoord = PreviewCoord(latitude, longitude),
             liveEpeMeters = epeMeters,
             liveTrailSegments = trailSegments,
