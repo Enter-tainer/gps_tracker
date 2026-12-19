@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ios-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The iOS app is an XcodeGen project that links Gpsl0FFI.xcframework, which is
@@ -47,7 +47,7 @@ jobs:
             gpsl0 -> gpsl0/target
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: brew install xcodegen swiftlint swiftformat
 
       - name: Show toolchain versions
         run: |
@@ -55,6 +55,20 @@ jobs:
           swift --version
           rustc --version
           xcodegen --version
+          swiftlint version
+          swiftformat --version
+
+      # Advisory for now: both linters run against the existing sources and
+      # report in the job log, but do not fail the build yet. Once the first
+      # reports are triaged they can be made blocking (or gated with a
+      # SwiftLint baseline) without touching the rest of the workflow.
+      - name: SwiftLint (advisory)
+        continue-on-error: true
+        run: swiftlint lint --config ios/.swiftlint.yml ios/Traceveil ios/TraceveilTests
+
+      - name: SwiftFormat check (advisory)
+        continue-on-error: true
+        run: swiftformat --lint --config ios/.swiftformat ios/Traceveil ios/TraceveilTests
 
       - name: Build Gpsl0FFI.xcframework
         run: bash ios/build_gpsl0_ios.sh

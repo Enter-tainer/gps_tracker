@@ -1,0 +1,6 @@
+# SwiftFormat configuration for the Traceveil iOS app.
+#
+# Check only:  swiftformat --lint --config ios/.swiftformat ios/Traceveil ios/TraceveilTests
+# Apply:       swiftformat --config ios/.swiftformat ios/Traceveil ios/TraceveilTests
+
+--indent 4
