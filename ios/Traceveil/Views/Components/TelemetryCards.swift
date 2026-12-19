@@ -23,19 +23,19 @@ struct ConnectionPillButton: View {
 
     private var dotColor: Color {
         switch phase {
-        case .connected: return TVTheme.emerald
-        case .scanning, .connecting, .handshaking: return TVTheme.amber
-        case .disconnected: return .secondary
+        case .connected: TVTheme.emerald
+        case .scanning, .connecting, .handshaking: TVTheme.amber
+        case .disconnected: .secondary
         }
     }
 
     private var shortLabel: String {
         switch phase {
-        case .connected(let name): return name
-        case .scanning: return "扫描中"
-        case .connecting: return "连接中"
-        case .handshaking: return "握手中"
-        case .disconnected: return "连接设备"
+        case let .connected(name): name
+        case .scanning: "扫描中"
+        case .connecting: "连接中"
+        case .handshaking: "握手中"
+        case .disconnected: "连接设备"
         }
     }
 }
@@ -47,7 +47,7 @@ struct MetricTile: View {
     let iconColor: Color
     let title: String
     let value: String
-    var detail: String? = nil
+    var detail: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -101,7 +101,7 @@ struct RssiBars: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 2) {
-            ForEach(0..<4, id: \.self) { idx in
+            ForEach(0 ..< 4, id: \.self) { idx in
                 RoundedRectangle(cornerRadius: 1)
                     .fill(idx < level ? TVTheme.emerald : Color.secondary.opacity(0.25))
                     .frame(width: 3, height: CGFloat(5 + idx * 3))
@@ -114,7 +114,7 @@ struct RssiBars: View {
 
 struct TransferProgressBanner: View {
     let progress: TransferProgress
-    var onAbort: (() -> Void)? = nil
+    var onAbort: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

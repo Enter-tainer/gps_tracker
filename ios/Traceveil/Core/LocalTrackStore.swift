@@ -96,7 +96,7 @@ final class LocalTrackStore: ObservableObject {
         let points = try TrackCodec.decodeTrack(rawData)
         let stats = TrackCodec.computeStats(points)
 
-        var gpxFilename: String? = nil
+        var gpxFilename: String?
         if !points.isEmpty {
             let gpxName = "\(safeBase).gpx"
             let gpxFile = tracksDir.appendingPathComponent(gpxName)
@@ -167,7 +167,7 @@ final class LocalTrackStore: ObservableObject {
             return points.map { PreviewCoord(lat: $0.latitude, lon: $0.longitude) }
         }
         let step = Double(points.count - 1) / Double(maxCount - 1)
-        return (0..<maxCount).map { idx in
+        return (0 ..< maxCount).map { idx in
             let p = points[min(points.count - 1, Int((Double(idx) * step).rounded()))]
             return PreviewCoord(lat: p.latitude, lon: p.longitude)
         }

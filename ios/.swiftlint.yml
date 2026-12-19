@@ -33,9 +33,20 @@ cyclomatic_complexity:
   warning: 25
   error: 40
 
+large_tuple:
+  # The code base returns 3-member labelled tuples from codecs and stores
+  # continuation payloads in them; 3 is the working limit, 4 is the error.
+  warning: 3
+  error: 4
+
 identifier_name:
   min_length:
     warning: 1
+  # Some decoded models mirror server JSON keys (OAuth metadata) or the Rust
+  # FFI struct field names (snake_case); keep the wire name to avoid a second
+  # CodingKeys mapping that could silently drift from the contract.
+  allowed_symbols:
+    - "_"
   excluded:
     - id
     - x

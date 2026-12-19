@@ -4,11 +4,11 @@ import Security
 // MARK: - Find My P-224 Key Bundle (68 bytes: [priv:28B][sk0:32B][epoch_le:8B])
 
 struct FindMyKeyBundle: Sendable {
-    let privateKey: Data     // 28 bytes
-    let publicKey: Data      // 57 bytes (0x04 || x || y)
-    let symmetricKey: Data   // 32 bytes
-    let epoch: UInt64        // Unix timestamp
-    let packed: Data         // 68 bytes
+    let privateKey: Data // 28 bytes
+    let publicKey: Data // 57 bytes (0x04 || x || y)
+    let symmetricKey: Data // 32 bytes
+    let epoch: UInt64 // Unix timestamp
+    let packed: Data // 68 bytes
 
     var epochDate: Date {
         Date(timeIntervalSince1970: TimeInterval(epoch))
@@ -75,8 +75,8 @@ enum FindMyKeyCodec {
 
     static func unpack(_ data: Data) -> FindMyKeyBundle? {
         guard data.count == packedSize else { return nil }
-        let priv = data.subdata(in: 0..<privateKeySize)
-        let sk0 = data.subdata(in: privateKeySize..<(privateKeySize + symmetricKeySize))
+        let priv = data.subdata(in: 0 ..< privateKeySize)
+        let sk0 = data.subdata(in: privateKeySize ..< (privateKeySize + symmetricKeySize))
         let epoch = data.readUInt64LE(at: privateKeySize + symmetricKeySize)
         guard let pub = P224.publicKey(forPrivateKey: priv) else { return nil }
         return FindMyKeyBundle(privateKey: priv, publicKey: pub, symmetricKey: sk0, epoch: epoch, packed: data)
@@ -86,7 +86,7 @@ enum FindMyKeyCodec {
 // MARK: - Pure-Swift NIST P-224 (secp224r1) Scalar Multiplication
 
 enum P224 {
-    // 256-bit unsigned integer stored as 4 little-endian UInt64 limbs (w[0] is LSW)
+    /// 256-bit unsigned integer stored as 4 little-endian UInt64 limbs (w[0] is LSW)
     struct U256: Equatable {
         var w0: UInt64
         var w1: UInt64
@@ -94,7 +94,7 @@ enum P224 {
         var w3: UInt64
 
         static let zero = U256(w0: 0, w1: 0, w2: 0, w3: 0)
-        static let one  = U256(w0: 1, w1: 0, w2: 0, w3: 0)
+        static let one = U256(w0: 1, w1: 0, w2: 0, w3: 0)
 
         init(w0: UInt64, w1: UInt64, w2: UInt64, w3: UInt64) {
             self.w0 = w0; self.w1 = w1; self.w2 = w2; self.w3 = w3
@@ -106,15 +106,15 @@ enum P224 {
             padded.append(data)
             func be64(_ off: Int) -> UInt64 {
                 var v: UInt64 = 0
-                for i in 0..<8 {
+                for i in 0 ..< 8 {
                     v = (v << 8) | UInt64(padded[off + i])
                 }
                 return v
             }
-            self.w3 = be64(0)
-            self.w2 = be64(8)
-            self.w1 = be64(16)
-            self.w0 = be64(24)
+            w3 = be64(0)
+            w2 = be64(8)
+            w1 = be64(16)
+            w0 = be64(24)
         }
 
         var bigEndian28: Data {
@@ -134,12 +134,11 @@ enum P224 {
         func bit(at index: Int) -> Bool {
             let limb = index / 64
             let shift = index % 64
-            let word: UInt64
-            switch limb {
-            case 0: word = w0
-            case 1: word = w1
-            case 2: word = w2
-            default: word = w3
+            let word: UInt64 = switch limb {
+            case 0: w0
+            case 1: w1
+            case 2: w2
+            default: w3
             }
             return ((word >> shift) & 1) != 0
         }
@@ -154,7 +153,7 @@ enum P224 {
         static func >= (lhs: U256, rhs: U256) -> Bool { !(lhs < rhs) }
     }
 
-    // p = 2^224 - 2^96 + 1 = 0xffffffffffffffffffffffffffffffff000000000000000000000001
+    /// p = 2^224 - 2^96 + 1 = 0xffffffffffffffffffffffffffffffff000000000000000000000001
     static let p = U256(
         w0: 0x0000_0000_0000_0001,
         w1: 0xFFFF_FFFF_0000_0000,
@@ -162,7 +161,7 @@ enum P224 {
         w3: 0x0000_0000_FFFF_FFFF
     )
 
-    // n = 0xffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d
+    /// n = 0xffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d
     static let n = U256(
         w0: 0x13DD_2945_5C5C_2A3D,
         w1: 0xFFFF_16A2_E0B8_F03E,
@@ -249,7 +248,7 @@ enum P224 {
         // Double-and-add mod p over 224 bits (fast enough for single key derivation: ~0.2ms)
         var acc = U256.zero
         var base = a
-        for i in 0..<224 {
+        for i in 0 ..< 224 {
             if b.bit(at: i) {
                 acc = fpAdd(acc, base)
             }
@@ -267,7 +266,7 @@ enum P224 {
         let exp = subRaw(p, U256(w0: 2, w1: 0, w2: 0, w3: 0)).0
         var result = U256.one
         var base = a
-        for i in 0..<224 {
+        for i in 0 ..< 224 {
             if exp.bit(at: i) {
                 result = fpMul(result, base)
             }
@@ -348,7 +347,7 @@ enum P224 {
     private static func scalarMul(_ base: JacobianPoint, _ scalar: U256) -> JacobianPoint {
         var r = JacobianPoint.infinity
         var q = base
-        for i in 0..<224 {
+        for i in 0 ..< 224 {
             if scalar.bit(at: i) {
                 r = pointAdd(r, q)
             }

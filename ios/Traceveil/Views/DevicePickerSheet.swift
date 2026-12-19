@@ -7,10 +7,9 @@ struct DevicePickerSheet: View {
     @AppStorage("traceveil.picker.showAllNus") private var showAllNusDevices = false
 
     private var visibleDevices: [DiscoveredTracker] {
-        let filtered = showAllNusDevices
+        showAllNusDevices
             ? ble.discoveredDevices
             : ble.discoveredDevices.filter(\.isMgtTracker)
-        return filtered
     }
 
     private var hiddenOtherCount: Int {
@@ -21,7 +20,7 @@ struct DevicePickerSheet: View {
         NavigationStack {
             List {
                 // Current connection section
-                if case .connected(let name) = ble.phase {
+                if case let .connected(name) = ble.phase {
                     Section("当前已连接") {
                         HStack(spacing: 12) {
                             Image(systemName: "checkmark.circle.fill")
@@ -99,8 +98,8 @@ struct DevicePickerSheet: View {
                                 Text(ble.isScanning ? "正在搜索附近 MGT Tracker…" : "未在扫描")
                                     .font(.subheadline.weight(.medium))
                                 Text(ble.isScanning
-                                     ? "按一下设备侧键或晃动触发快速广播"
-                                     : "点击右上角刷新按钮开始搜索附近设备")
+                                    ? "按一下设备侧键或晃动触发快速广播"
+                                    : "点击右上角刷新按钮开始搜索附近设备")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -175,7 +174,7 @@ struct DevicePickerSheet: View {
                         }
                     }
                 } footer: {
-                    if !showAllNusDevices && hiddenOtherCount > 0 {
+                    if !showAllNusDevices, hiddenOtherCount > 0 {
                         Text("已过滤 \(hiddenOtherCount) 台非 MGT / 未命名 NUS 蓝牙设备")
                     }
                 }
@@ -207,7 +206,7 @@ struct DevicePickerSheet: View {
                 }
             }
             .onChange(of: ble.bluetoothState) { _, newState in
-                if newState == .poweredOn && !ble.isScanning {
+                if newState == .poweredOn, !ble.isScanning {
                     ble.startScanning()
                 }
             }
@@ -219,10 +218,10 @@ struct DevicePickerSheet: View {
 
     private var bluetoothHint: String {
         switch ble.bluetoothState {
-        case .poweredOff: return "系统蓝牙已关闭，请在控制中心打开蓝牙"
-        case .unauthorized: return "未授予蓝牙权限，请在系统设置中允许 Traceveil 使用蓝牙"
-        case .unsupported: return "当前设备不支持低功耗蓝牙"
-        default: return "正在初始化蓝牙状态…"
+        case .poweredOff: "系统蓝牙已关闭，请在控制中心打开蓝牙"
+        case .unauthorized: "未授予蓝牙权限，请在系统设置中允许 Traceveil 使用蓝牙"
+        case .unsupported: "当前设备不支持低功耗蓝牙"
+        default: "正在初始化蓝牙状态…"
         }
     }
 }

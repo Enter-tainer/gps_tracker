@@ -8,9 +8,9 @@ enum CloudSyncError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .httpError(let code, let msg): return "云端请求失败 (HTTP \(code)): \(msg)"
-        case .emptyTrack: return "轨迹中无有效坐标点"
-        case .invalidResponse: return "云端返回数据格式异常"
+        case let .httpError(code, msg): "云端请求失败 (HTTP \(code)): \(msg)"
+        case .emptyTrack: "轨迹中无有效坐标点"
+        case .invalidResponse: "云端返回数据格式异常"
         }
     }
 }
@@ -56,6 +56,16 @@ private final class MvtTileMemoryCache: @unchecked Sendable {
     }
 }
 
+/// Inputs of one best-effort administrative-region classification pass after a track upload.
+private struct RegionClassificationJob {
+    let baseUrl: String
+    let trackStartTime: Int
+    let trackEndTime: Int
+    let trackTilesBin: Data
+    let tileHeaders: [RasterizedTileHeader]
+    let existingVisited: [CloudVisitedRegion]
+}
+
 @MainActor
 final class CloudSyncStore: ObservableObject {
     @Published private(set) var stats: CloudBootstrapStats?
@@ -74,7 +84,7 @@ final class CloudSyncStore: ObservableObject {
 
     private let auth: CloudAuthManager
     private let fm = FileManager.default
-    private var cachedFogBytes: Data = Data()
+    private var cachedFogBytes: Data = .init()
     private var cachedFogEtag: String?
     private var cachedMvtVersion: String?
     private nonisolated let mvtMemCache = MvtTileMemoryCache()
@@ -106,37 +116,41 @@ final class CloudSyncStore: ObservableObject {
 
     init(auth: CloudAuthManager) {
         self.auth = auth
-        self.fogHandle = FogRendererHandle(fogPackData: Data())
-        self.regionHandle = RegionRendererHandle(visitedRegions: [])
+        fogHandle = FogRendererHandle(fogPackData: Data())
+        regionHandle = RegionRendererHandle(visitedRegions: [])
         loadOfflineCache()
     }
 
     private func rebuildRegionHandle() {
-        self.regionHandle = RegionRendererHandle(visitedRegions: self.visitedRegions)
-        self.regionRevision &+= 1
+        regionHandle = RegionRendererHandle(visitedRegions: visitedRegions)
+        regionRevision &+= 1
     }
+}
 
+// MARK: - Sync operations
+
+extension CloudSyncStore {
     // MARK: - Offline Cache Persistence
 
     func loadOfflineCache() {
         if let data = try? Data(contentsOf: bootstrapFileURL),
            let decoded = try? JSONDecoder().decode(CloudBootstrapResponse.self, from: data) {
-            self.stats = decoded.stats
-            self.tracks = decoded.tracks
-            self.visitedRegions = decoded.regions
+            stats = decoded.stats
+            tracks = decoded.tracks
+            visitedRegions = decoded.regions
             rebuildRegionHandle()
         }
         if let fogData = try? Data(contentsOf: fogFileURL), !fogData.isEmpty {
-            self.cachedFogBytes = fogData
-            self.fogHandle = FogRendererHandle(fogPackData: fogData)
-            self.fogRevision &+= 1
+            cachedFogBytes = fogData
+            fogHandle = FogRendererHandle(fogPackData: fogData)
+            fogRevision &+= 1
         }
         if let etag = try? String(contentsOf: fogEtagURL, encoding: .utf8) {
-            self.cachedFogEtag = etag.trimmingCharacters(in: .whitespacesAndNewlines)
+            cachedFogEtag = etag.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let attrs = try? fm.attributesOfItem(atPath: bootstrapFileURL.path),
            let mdate = attrs[.modificationDate] as? Date {
-            self.lastSyncedAt = mdate
+            lastSyncedAt = mdate
         }
     }
 
@@ -199,13 +213,13 @@ final class CloudSyncStore: ObservableObject {
             bootReq.setValue("application/json", forHTTPHeaderField: "Accept")
             bootReq.timeoutInterval = 30
             let (bootData, bootResp) = try await auth.authorizedData(for: bootReq)
-            guard (200..<300).contains(bootResp.statusCode) else {
-                throw CloudSyncError.httpError(bootResp.statusCode, String(decoding: bootData.prefix(200), as: UTF8.self))
+            guard (200 ..< 300).contains(bootResp.statusCode) else {
+                throw CloudSyncError.httpError(bootResp.statusCode, String(bytes: bootData.prefix(200), encoding: .utf8) ?? "<non-UTF-8>")
             }
             let decoded = try JSONDecoder().decode(CloudBootstrapResponse.self, from: bootData)
-            self.stats = decoded.stats
-            self.tracks = decoded.tracks
-            self.visitedRegions = decoded.regions
+            stats = decoded.stats
+            tracks = decoded.tracks
+            visitedRegions = decoded.regions
             rebuildRegionHandle()
             saveBootstrapCache(decoded)
             trackStore?.reconcileWithCloudTracks(decoded.tracks)
@@ -219,16 +233,16 @@ final class CloudSyncStore: ObservableObject {
             let (fogData, fogResp) = try await auth.authorizedData(for: fogReq)
             if fogResp.statusCode == 304 {
                 // Local fog cache is already up to date.
-            } else if (200..<300).contains(fogResp.statusCode) {
+            } else if (200 ..< 300).contains(fogResp.statusCode) {
                 let newEtag = fogResp.value(forHTTPHeaderField: "ETag")
                 saveFogCache(fogData, etag: newEtag)
             } else {
                 throw CloudSyncError.httpError(fogResp.statusCode, "获取迷雾数据失败")
             }
 
-            self.lastSyncedAt = Date()
+            lastSyncedAt = Date()
         } catch {
-            self.syncError = error.localizedDescription
+            syncError = error.localizedDescription
         }
     }
 
@@ -299,17 +313,19 @@ final class CloudSyncStore: ObservableObject {
         }.value
 
         // Step 3: Best-effort global administrative region classification (MVT v2 + Rust PiP)
-        var trackRegionsOut: [[Int]]? = nil
-        var visitedRegionsOut: [CloudVisitedRegion]? = nil
+        var trackRegionsOut: [[Int]]?
+        var visitedRegionsOut: [CloudVisitedRegion]?
         if !etl.tileHeaders.isEmpty {
             activeIngestStage = "正在匹配全球行政区划…"
             if let classified = await bestEffortClassifyRegions(
-                baseUrl: baseUrl,
-                trackStartTime: etl.summary.startTime,
-                trackEndTime: etl.summary.endTime,
-                trackTilesBin: etl.trackTilesBin,
-                tileHeaders: etl.tileHeaders,
-                existingVisited: self.visitedRegions
+                RegionClassificationJob(
+                    baseUrl: baseUrl,
+                    trackStartTime: etl.summary.startTime,
+                    trackEndTime: etl.summary.endTime,
+                    trackTilesBin: etl.trackTilesBin,
+                    tileHeaders: etl.tileHeaders,
+                    existingVisited: visitedRegions
+                )
             ) {
                 trackRegionsOut = classified.trackRegions
                 visitedRegionsOut = classified.visitedRegions
@@ -384,8 +400,8 @@ final class CloudSyncStore: ObservableObject {
         req.timeoutInterval = 120
 
         let (respData, resp) = try await auth.authorizedData(for: req)
-        guard (200..<300).contains(resp.statusCode) else {
-            throw CloudSyncError.httpError(resp.statusCode, String(decoding: respData.prefix(240), as: UTF8.self))
+        guard (200 ..< 300).contains(resp.statusCode) else {
+            throw CloudSyncError.httpError(resp.statusCode, String(bytes: respData.prefix(240), encoding: .utf8) ?? "<non-UTF-8>")
         }
         let parsed = try JSONDecoder().decode(UploadTrackResponse.self, from: respData)
         let finalTrack = parsed.track ?? trackMeta
@@ -395,7 +411,7 @@ final class CloudSyncStore: ObservableObject {
         saveFogCache(mergedFog, etag: nil)
         upsertTrackLocally(finalTrack, updatedRegions: visitedRegionsOut)
         trackStore.markUploaded(recordId: record.id, cloudTrackId: finalTrack.id)
-        self.lastSyncedAt = Date()
+        lastSyncedAt = Date()
         return finalTrack
     }
 
@@ -403,7 +419,7 @@ final class CloudSyncStore: ObservableObject {
         let pending = trackStore.tracks.filter { !$0.isUploaded }
         var succeeded = 0
         var failed = 0
-        var lastErr: String? = nil
+        var lastErr: String?
         for rec in pending {
             do {
                 _ = try await ingestLocalTrack(rec, trackStore: trackStore)
@@ -435,7 +451,7 @@ final class CloudSyncStore: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         let (data, resp) = try await auth.authorizedData(for: req)
-        guard (200..<300).contains(resp.statusCode) else {
+        guard (200 ..< 300).contains(resp.statusCode) else {
             throw CloudSyncError.httpError(resp.statusCode, "下载轨迹详情失败")
         }
         try? data.write(to: localFile, options: .atomic)
@@ -460,7 +476,7 @@ final class CloudSyncStore: ObservableObject {
         req.timeoutInterval = 20
 
         let (data, resp) = try await auth.authorizedData(for: req)
-        guard (200..<300).contains(resp.statusCode) else {
+        guard (200 ..< 300).contains(resp.statusCode) else {
             throw CloudSyncError.httpError(resp.statusCode, "空间查询失败")
         }
         return try JSONDecoder().decode(SpatialQueryResponse.self, from: data).matches
@@ -476,7 +492,7 @@ final class CloudSyncStore: ObservableObject {
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 45
         let (data, resp) = try await auth.authorizedData(for: req)
-        guard (200..<300).contains(resp.statusCode) else {
+        guard (200 ..< 300).contains(resp.statusCode) else {
             throw CloudSyncError.httpError(resp.statusCode, "拉取最新迷雾失败")
         }
         return data
@@ -490,7 +506,7 @@ final class CloudSyncStore: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         guard let (data, resp) = try? await auth.authorizedData(for: req),
-              (200..<300).contains(resp.statusCode),
+              (200 ..< 300).contains(resp.statusCode),
               data.count > 64 else {
             return nil
         }
@@ -504,7 +520,7 @@ final class CloudSyncStore: ObservableObject {
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
         if let (data, resp) = try? await auth.authorizedData(for: req),
-           (200..<300).contains(resp.statusCode),
+           (200 ..< 300).contains(resp.statusCode),
            let parsed = try? JSONDecoder().decode(RegionTileVersionResponse.self, from: data),
            let v = parsed.version, !v.isEmpty {
             cachedMvtVersion = v
@@ -569,7 +585,7 @@ final class CloudSyncStore: ObservableObject {
                 mvtMemCache.set(Data(), forKey: key)
                 return Data()
             }
-            if (200..<300).contains(resp.statusCode), !data.isEmpty {
+            if (200 ..< 300).contains(resp.statusCode), !data.isEmpty {
                 try? data.write(to: verDiskFile, options: .atomic)
                 mvtMemCache.set(data, forKey: key)
                 return data
@@ -583,25 +599,18 @@ final class CloudSyncStore: ObservableObject {
         return result
     }
 
-    private func fetchMvtTile(baseUrl: String, version: String, x10: Int, y10: Int) async -> Data? {
+    private func fetchMvtTile(baseUrl _: String, version _: String, x10: Int, y10: Int) async -> Data? {
         let data = await fetchRegionMvtTile(z: 10, x: x10, y: y10)
         return data.isEmpty ? nil : data
     }
 
-    private func bestEffortClassifyRegions(
-        baseUrl: String,
-        trackStartTime: Int,
-        trackEndTime: Int,
-        trackTilesBin: Data,
-        tileHeaders: [RasterizedTileHeader],
-        existingVisited: [CloudVisitedRegion]
-    ) async -> TrackRegionClassificationResult? {
-        guard let metaData = await fetchRegionsMetaData(baseUrl: baseUrl) else { return nil }
-        let version = await fetchMvtVersion(baseUrl: baseUrl)
+    private func bestEffortClassifyRegions(_ job: RegionClassificationJob) async -> TrackRegionClassificationResult? {
+        guard let metaData = await fetchRegionsMetaData(baseUrl: job.baseUrl) else { return nil }
+        let version = await fetchMvtVersion(baseUrl: job.baseUrl)
 
         // Group Z15 tile keys by parent Z10 tile (tx15 >> 5, ty15 >> 5)
         var byZ10: [UInt32: [UInt32]] = [:]
-        for h in tileHeaders {
+        for h in job.tileHeaders {
             let x10 = UInt32(h.tx >> 5)
             let y10 = UInt32(h.ty >> 5)
             let z10Key = (x10 << 16) | y10
@@ -612,7 +621,7 @@ final class CloudSyncStore: ObservableObject {
         for (z10Key, z15Keys) in byZ10 {
             let x10 = Int((z10Key >> 16) & 0xFFFF)
             let y10 = Int(z10Key & 0xFFFF)
-            guard let mvtData = await fetchMvtTile(baseUrl: baseUrl, version: version, x10: x10, y10: y10) else {
+            guard let mvtData = await fetchMvtTile(baseUrl: job.baseUrl, version: version, x10: x10, y10: y10) else {
                 continue
             }
             if let pairs = try? RustEtlBridge.classifyMvtTile(mvtData: mvtData, z15Keys: z15Keys) {
@@ -625,12 +634,14 @@ final class CloudSyncStore: ObservableObject {
         guard !tileKeyToRid.isEmpty else { return nil }
         return await Task.detached(priority: .userInitiated) {
             try? RustEtlBridge.classifyTrackRegions(
-                trackStartTime: trackStartTime,
-                trackEndTime: trackEndTime,
-                trackTilesBin: trackTilesBin,
-                tileKeyToRid: tileKeyToRid,
-                metaFileData: metaData,
-                existingVisited: existingVisited
+                TrackRegionClassificationRequest(
+                    trackStartTime: job.trackStartTime,
+                    trackEndTime: job.trackEndTime,
+                    trackTilesBin: job.trackTilesBin,
+                    tileKeyToRid: tileKeyToRid,
+                    metaFileData: metaData,
+                    existingVisited: job.existingVisited
+                )
             )
         }.value
     }
@@ -642,14 +653,14 @@ final class CloudSyncStore: ObservableObject {
             if a.date != b.date { return a.date > b.date }
             return a.start_time > b.start_time
         }
-        self.tracks = nextTracks
+        tracks = nextTracks
 
         if let updatedRegions, !updatedRegions.isEmpty {
             var regMap = Dictionary(uniqueKeysWithValues: visitedRegions.map { ($0.rid, $0) })
             for r in updatedRegions {
                 regMap[r.rid] = r
             }
-            self.visitedRegions = regMap.values.sorted { a, b in
+            visitedRegions = regMap.values.sorted { a, b in
                 if a.level != b.level { return a.level < b.level }
                 if a.heat != b.heat { return a.heat > b.heat }
                 return a.exploredAreaKm2 > b.exploredAreaKm2
@@ -670,8 +681,8 @@ final class CloudSyncStore: ObservableObject {
             exploredCellsZ21: Int(fogHandle.stats.totalCells),
             exploredAreaKm2: fogHandle.stats.exploredAreaKm2
         )
-        self.stats = nextStats
-        saveBootstrapCache(CloudBootstrapResponse(stats: nextStats, tracks: nextTracks, regions: self.visitedRegions))
+        stats = nextStats
+        saveBootstrapCache(CloudBootstrapResponse(stats: nextStats, tracks: nextTracks, regions: visitedRegions))
     }
 
     private nonisolated static func sanitizeTrackId(_ raw: String) -> String {

@@ -1,5 +1,5 @@
-import XCTest
 @testable import Traceveil
+import XCTest
 
 final class ProtocolTests: XCTestCase {
     func testBleMuxFrameRoundtrip() throws {
@@ -34,7 +34,7 @@ final class ProtocolTests: XCTestCase {
         data.append(84)
         data.append(0)
         appendF32(24.5)
-        appendF32(101325.0)
+        appendF32(101_325.0)
         XCTAssertEqual(data.count, 63)
 
         let info = try BleMuxCodec.parseSysInfoPayload(data)
@@ -70,7 +70,7 @@ final class ProtocolTests: XCTestCase {
 
     func testNmeaGsvAndPqtmEpe() {
         let gsv = NmeaParser.parseLine("$GBGSV,1,1,02,05,60,100,38,11,50,200,41,1*70")
-        if case .gsv(let sats) = gsv {
+        if case let .gsv(sats) = gsv {
             XCTAssertEqual(sats.count, 2)
             XCTAssertEqual(sats[0].constellation, .gb)
             XCTAssertEqual(sats[0].cn0, 38)
@@ -80,7 +80,7 @@ final class ProtocolTests: XCTestCase {
         }
 
         let epe = NmeaParser.parseLine("$PQTMEPE,2,1.50,1.20,2.80,1.92,3.39*5A")
-        if case .pqtmepe(let val) = epe {
+        if case let .pqtmepe(val) = epe {
             XCTAssertEqual(val.epe2dM, 1.92, accuracy: 0.01)
             XCTAssertEqual(val.epe3dM, 3.39, accuracy: 0.01)
         } else {
@@ -95,8 +95,8 @@ final class ProtocolTests: XCTestCase {
         let pub = P224.publicKey(forPrivateKey: one)
         XCTAssertEqual(pub?.count, 57)
         XCTAssertEqual(pub?.first, 0x04)
-        XCTAssertEqual(pub?.subdata(in: 1..<29), P224.gx.bigEndian28)
-        XCTAssertEqual(pub?.subdata(in: 29..<57), P224.gy.bigEndian28)
+        XCTAssertEqual(pub?.subdata(in: 1 ..< 29), P224.gx.bigEndian28)
+        XCTAssertEqual(pub?.subdata(in: 29 ..< 57), P224.gy.bigEndian28)
 
         let bundle = FindMyKeyCodec.generate()
         XCTAssertEqual(bundle.packed.count, 68)
@@ -150,7 +150,7 @@ final class ProtocolTests: XCTestCase {
         // v2 (24-byte) with start_utc & expires_utc (uniform 3-day: 12 sets = 72h each)
         let startUtc: UInt32 = 1_800_000_000
         let now = Date(timeIntervalSince1970: TimeInterval(startUtc + 19 * 3600)) // 19h elapsed -> 2d 5h left
-        let expires3d: UInt32 = startUtc + 12 * 21_600
+        let expires3d: UInt32 = startUtc + 12 * 21600
         var v2 = v1
         v2[0] = 2
         v2.appendUInt32LE(startUtc)
@@ -172,7 +172,7 @@ final class ProtocolTests: XCTestCase {
         v2Mixed.appendUInt16LE(28) // gal
         v2Mixed.appendUInt16LE(12) // bds
         v2Mixed.appendUInt32LE(startUtc)
-        v2Mixed.appendUInt32LE(startUtc + 38 * 21_600)
+        v2Mixed.appendUInt32LE(startUtc + 38 * 21600)
         let parsedMixed = try BleMuxCodec.parseAgnssInfoPayload(v2Mixed)
         let earlyNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 16 * 3600))
         XCTAssertFalse(parsedMixed.needsAutoRenew(now: earlyNow))
@@ -185,7 +185,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(parsedMixed.headlineSummary(now: bdsExpiredNow).hasPrefix("部分星座已过期"))
 
         // All expired triggers auto-renew
-        let allExpiredNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 40 * 21_600))
+        let allExpiredNow = Date(timeIntervalSince1970: TimeInterval(startUtc + 40 * 21600))
         XCTAssertEqual(parsedMixed.validityStatus(now: allExpiredNow), .expired)
         XCTAssertTrue(parsedMixed.needsAutoRenew(now: allExpiredNow))
     }
@@ -193,31 +193,41 @@ final class ProtocolTests: XCTestCase {
     @MainActor
     func testLiveTrailSplitsOnBackgroundTimeGapAndSpatialJump() {
         var segs: [[PreviewCoord]] = []
-        var lastAt: Date? = nil
+        var lastAt: Date?
         var brk = false
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
+        func append(_ lat: Double, _ lon: Double, at time: Date) {
+            BleManager.appendLiveTrailSample(
+                segments: &segs,
+                lastSampleAt: &lastAt,
+                breakPending: &brk,
+                coord: PreviewCoord(lat: lat, lon: lon),
+                at: time
+            )
+        }
+
         // Normal continuous motion (each ~11 m apart, 1s apart) stays in segment 0
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2300, lon: 121.4700), at: t0)
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2301, lon: 121.4700), at: t0.addingTimeInterval(1))
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2302, lon: 121.4700), at: t0.addingTimeInterval(2))
+        append(31.2300, 121.4700, at: t0)
+        append(31.2301, 121.4700, at: t0.addingTimeInterval(1))
+        append(31.2302, 121.4700, at: t0.addingTimeInterval(2))
         XCTAssertEqual(segs.count, 1)
         XCTAssertEqual(segs[0].count, 3)
 
         // Explicit background break forces a new segment even if close in time
         brk = true
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2400, lon: 121.4800), at: t0.addingTimeInterval(5))
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2401, lon: 121.4800), at: t0.addingTimeInterval(6))
+        append(31.2400, 121.4800, at: t0.addingTimeInterval(5))
+        append(31.2401, 121.4800, at: t0.addingTimeInterval(6))
         XCTAssertEqual(segs.count, 2)
         XCTAssertEqual(segs[1].count, 2)
 
         // Time gap > 20s forces a new segment
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2402, lon: 121.4800), at: t0.addingTimeInterval(40))
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2403, lon: 121.4800), at: t0.addingTimeInterval(41))
+        append(31.2402, 121.4800, at: t0.addingTimeInterval(40))
+        append(31.2403, 121.4800, at: t0.addingTimeInterval(41))
         XCTAssertEqual(segs.count, 3)
 
         // Spatial jump > 250m within 1s forces a new segment
-        BleManager.appendLiveTrailSample(segments: &segs, lastSampleAt: &lastAt, breakPending: &brk, coord: PreviewCoord(lat: 31.2500, lon: 121.4900), at: t0.addingTimeInterval(42))
+        append(31.2500, 121.4900, at: t0.addingTimeInterval(42))
         XCTAssertEqual(segs.count, 4)
     }
 

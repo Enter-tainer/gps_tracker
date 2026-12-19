@@ -6,7 +6,7 @@ struct FilesView: View {
     @EnvironmentObject private var cloudAuth: CloudAuthManager
     @EnvironmentObject private var cloudSync: CloudSyncStore
     @Binding var showDevicePicker: Bool
-    var onPreviewInExplore: ((StoredTrackRecord) -> Void)? = nil
+    var onPreviewInExplore: ((StoredTrackRecord) -> Void)?
 
     enum SourceTab: String, CaseIterable {
         case device = "设备 Flash"
@@ -107,12 +107,12 @@ struct FilesView: View {
                 }
             }
             .onChange(of: ble.phase) { _, newPhase in
-                if newPhase.isConnected && entries.isEmpty {
+                if newPhase.isConnected, entries.isEmpty {
                     refreshDirectory(path: currentPath)
                 }
             }
             .onAppear {
-                if ble.phase.isConnected && entries.isEmpty {
+                if ble.phase.isConnected, entries.isEmpty {
                     refreshDirectory(path: currentPath)
                 }
             }
@@ -121,275 +121,277 @@ struct FilesView: View {
 
     // MARK: - Device Flash Browser
 
+    @ViewBuilder
     private var deviceFlashList: some View {
-        Group {
-            if !ble.phase.isConnected {
-                ContentUnavailableView {
-                    Label("未连接追踪器", systemImage: "externaldrive.badge.wifi")
-                } description: {
-                    Text("连接设备后即可浏览 Flash 轨迹并高速下载到本机离线保存")
-                } actions: {
-                    Button("连接设备") { showDevicePicker = true }
-                        .buttonStyle(.borderedProminent)
-                        .tint(TVTheme.sky)
-                }
-            } else {
-                List {
-                    Section {
-                        HStack {
-                            if currentPath != "/" {
-                                Button {
-                                    refreshDirectory(path: parentPath(of: currentPath))
-                                } label: {
-                                    Label("返回上级", systemImage: "arrow.uturn.left")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            Text(currentPath)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                refreshDirectory(path: currentPath)
-                            } label: {
-                                if isLoadingDir {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                }
-                            }
-                            .disabled(isLoadingDir)
-                        }
-                    }
-
-                    if entries.isEmpty && !isLoadingDir {
-                        Text("目录为空")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(entries) { entry in
-                            if entry.isDirectory {
-                                Button {
-                                    refreshDirectory(path: entry.path)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "folder.fill")
-                                            .foregroundStyle(TVTheme.amber)
-                                        Text(entry.name)
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                }
-                            } else {
-                                HStack(spacing: 12) {
-                                    Image(systemName: entry.name.lowercased().hasSuffix(".gpz") || entry.name.lowercased().hasSuffix(".gpsl0") ? "point.topleft.down.curvedto.point.bottomright.up.fill" : "doc.fill")
-                                        .foregroundStyle(TVTheme.sky)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(entry.name)
-                                            .font(.subheadline.weight(.semibold).monospaced())
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        if let sz = entry.size {
-                                            Text(Formatters.bytes(Int(sz)))
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .layoutPriority(1)
-                                    Spacer(minLength: 8)
-                                    Button {
-                                        downloadEntry(entry)
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "arrow.down.circle.fill")
-                                            Text("下载")
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .fixedSize()
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .buttonBorderShape(.capsule)
-                                    .tint(TVTheme.sky)
-                                    .controlSize(.small)
-                                    .fixedSize()
-                                    .disabled(ble.activeDownloadProgress != nil)
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        deleteDeviceEntry(entry)
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
+        if !ble.phase.isConnected {
+            ContentUnavailableView {
+                Label("未连接追踪器", systemImage: "externaldrive.badge.wifi")
+            } description: {
+                Text("连接设备后即可浏览 Flash 轨迹并高速下载到本机离线保存")
+            } actions: {
+                Button("连接设备") { showDevicePicker = true }
+                    .buttonStyle(.borderedProminent)
+                    .tint(TVTheme.sky)
             }
+        } else {
+            List {
+                Section {
+                    HStack {
+                        if currentPath != "/" {
+                            Button {
+                                refreshDirectory(path: parentPath(of: currentPath))
+                            } label: {
+                                Label("返回上级", systemImage: "arrow.uturn.left")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Text(currentPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            refreshDirectory(path: currentPath)
+                        } label: {
+                            if isLoadingDir {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .disabled(isLoadingDir)
+                    }
+                }
+
+                if entries.isEmpty, !isLoadingDir {
+                    Text("目录为空")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(entries) { entry in
+                        if entry.isDirectory {
+                            Button {
+                                refreshDirectory(path: entry.path)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "folder.fill")
+                                        .foregroundStyle(TVTheme.amber)
+                                    Text(entry.name)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 12) {
+                                let isTrackFile = entry.name.lowercased().hasSuffix(".gpz")
+                                    || entry.name.lowercased().hasSuffix(".gpsl0")
+                                Image(systemName: isTrackFile
+                                    ? "point.topleft.down.curvedto.point.bottomright.up.fill"
+                                    : "doc.fill")
+                                    .foregroundStyle(TVTheme.sky)
+                                    .frame(width: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.name)
+                                        .font(.subheadline.weight(.semibold).monospaced())
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    if let sz = entry.size {
+                                        Text(Formatters.bytes(Int(sz)))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .layoutPriority(1)
+                                Spacer(minLength: 8)
+                                Button {
+                                    downloadEntry(entry)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                        Text("下载")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .fixedSize()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .buttonBorderShape(.capsule)
+                                .tint(TVTheme.sky)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .disabled(ble.activeDownloadProgress != nil)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    deleteDeviceEntry(entry)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
         }
     }
 
     // MARK: - Local Offline Tracks
 
+    @ViewBuilder
     private var localOfflineList: some View {
-        Group {
-            if trackStore.tracks.isEmpty {
-                ContentUnavailableView(
-                    "暂无本机离线轨迹",
-                    systemImage: "tray",
-                    description: Text("从「设备 Flash」下载轨迹后，会自动解码并生成 GPX 保存在本机（亦可在系统「文件」App 中访问）")
-                )
-            } else {
-                let pendingCount = trackStore.tracks.filter { !$0.isUploaded }.count
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        if pendingCount > 0 {
-                            cloudBatchBar(pendingCount: pendingCount)
-                        }
-                        ForEach(trackStore.tracks) { rec in
-                            TVCard {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack(alignment: .top) {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 6) {
-                                                Text(rec.displayTitle)
-                                                    .font(.headline.monospaced())
-                                                    .lineLimit(1)
-                                                    .truncationMode(.middle)
-                                                if rec.isCompressedSource {
-                                                    Text("GPSL0")
-                                                        .font(.system(size: 10, weight: .bold))
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 2)
-                                                        .background(TVTheme.indigo.opacity(0.16))
-                                                        .foregroundStyle(TVTheme.indigo)
-                                                        .clipShape(Capsule())
-                                                        .fixedSize()
-                                                }
-                                                if rec.isUploaded {
-                                                    Label("已入库", systemImage: "checkmark.icloud.fill")
-                                                        .font(.system(size: 10, weight: .semibold))
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(TVTheme.emerald.opacity(0.16))
-                                                        .foregroundStyle(TVTheme.emerald)
-                                                        .clipShape(Capsule())
-                                                        .fixedSize()
-                                                }
-                                            }
-                                            Text("下载于 \(rec.downloadedAt.formatted(date: .abbreviated, time: .shortened)) · \(Formatters.bytes(rec.rawByteCount))")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+        if trackStore.tracks.isEmpty {
+            ContentUnavailableView(
+                "暂无本机离线轨迹",
+                systemImage: "tray",
+                description: Text("从「设备 Flash」下载轨迹后，会自动解码并生成 GPX 保存在本机（亦可在系统「文件」App 中访问）")
+            )
+        } else {
+            let pendingCount = trackStore.tracks.filter { !$0.isUploaded }.count
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if pendingCount > 0 {
+                        cloudBatchBar(pendingCount: pendingCount)
+                    }
+                    ForEach(trackStore.tracks) { rec in
+                        TVCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(rec.displayTitle)
+                                                .font(.headline.monospaced())
                                                 .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Menu {
-                                            if let gpxURL = trackStore.gpxURL(for: rec) {
-                                                ShareLink(item: gpxURL) {
-                                                    Label("导出 / 分享 GPX", systemImage: "square.and.arrow.up")
-                                                }
+                                                .truncationMode(.middle)
+                                            if rec.isCompressedSource {
+                                                Text("GPSL0")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(TVTheme.indigo.opacity(0.16))
+                                                    .foregroundStyle(TVTheme.indigo)
+                                                    .clipShape(Capsule())
+                                                    .fixedSize()
                                             }
-                                            ShareLink(item: trackStore.rawURL(for: rec)) {
-                                                Label("导出原始文件", systemImage: "doc")
-                                            }
-                                            Button(role: .destructive) {
-                                                trackStore.delete(rec)
-                                            } label: {
-                                                Label("删除本机缓存", systemImage: "trash")
-                                            }
-                                        } label: {
-                                            Image(systemName: "ellipsis.circle.fill")
-                                                .font(.title3)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-
-                                    if rec.previewCoords.count >= 2 {
-                                        Button {
-                                            TVTheme.hapticLight()
-                                            onPreviewInExplore?(rec)
-                                        } label: {
-                                            ZStack(alignment: .topTrailing) {
-                                                TrackMiniMapPreview(cacheId: rec.id.uuidString, coords: rec.previewCoords)
-                                                    .frame(height: 122)
-                                                Label("在探索地图回放", systemImage: "play.circle.fill")
+                                            if rec.isUploaded {
+                                                Label("已入库", systemImage: "checkmark.icloud.fill")
                                                     .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(TVTheme.sky)
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 4)
-                                                    .background(.ultraThinMaterial, in: Capsule())
-                                                    .padding(6)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(TVTheme.emerald.opacity(0.16))
+                                                    .foregroundStyle(TVTheme.emerald)
+                                                    .clipShape(Capsule())
+                                                    .fixedSize()
                                             }
                                         }
-                                        .buttonStyle(.plain)
-                                    }
-
-                                    HStack(spacing: 0) {
-                                        statPill(icon: "point.3.connected.trianglepath.dotted", text: "\(rec.stats.pointCount) 点")
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        statPill(icon: "road.lanes", text: Formatters.distance(rec.stats.distanceMeters))
-                                            .frame(maxWidth: .infinity, alignment: .center)
-                                        statPill(icon: "clock", text: Formatters.duration(rec.stats.durationSeconds))
-                                            .frame(maxWidth: .infinity, alignment: .trailing)
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.primary.opacity(0.04))
-                                    )
-
-                                    HStack(spacing: 10) {
-                                        let isUploading = cloudSync.ingestingRecordIds.contains(rec.id)
-                                        Button {
-                                            ingestRecord(rec)
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                if isUploading {
-                                                    ProgressView().controlSize(.mini)
-                                                } else {
-                                                    Image(systemName: rec.isUploaded ? "arrow.clockwise.icloud" : "icloud.and.arrow.up.fill")
-                                                }
-                                                Text(isUploading ? "入库中" : (rec.isUploaded ? "重新入库" : "云端入库"))
-                                            }
-                                            .font(.subheadline.weight(.semibold))
+                                        Text("下载于 \(rec.downloadedAt.formatted(date: .abbreviated, time: .shortened)) · \(Formatters.bytes(rec.rawByteCount))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
                                             .lineLimit(1)
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 26)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(rec.isUploaded ? TVTheme.indigo : TVTheme.sky)
-                                        .controlSize(.small)
-                                        .disabled(isUploading || !cloudSync.ingestingRecordIds.isEmpty)
-
+                                    }
+                                    Spacer()
+                                    Menu {
                                         if let gpxURL = trackStore.gpxURL(for: rec) {
                                             ShareLink(item: gpxURL) {
-                                                Label("导出 GPX", systemImage: "square.and.arrow.up")
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .lineLimit(1)
-                                                    .frame(maxWidth: .infinity)
-                                                    .frame(height: 26)
+                                                Label("导出 / 分享 GPX", systemImage: "square.and.arrow.up")
                                             }
-                                            .buttonStyle(.bordered)
-                                            .tint(TVTheme.emerald)
-                                            .controlSize(.small)
                                         }
+                                        ShareLink(item: trackStore.rawURL(for: rec)) {
+                                            Label("导出原始文件", systemImage: "doc")
+                                        }
+                                        Button(role: .destructive) {
+                                            trackStore.delete(rec)
+                                        } label: {
+                                            Label("删除本机缓存", systemImage: "trash")
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+
+                                if rec.previewCoords.count >= 2 {
+                                    Button {
+                                        TVTheme.hapticLight()
+                                        onPreviewInExplore?(rec)
+                                    } label: {
+                                        ZStack(alignment: .topTrailing) {
+                                            TrackMiniMapPreview(cacheId: rec.id.uuidString, coords: rec.previewCoords)
+                                                .frame(height: 122)
+                                            Label("在探索地图回放", systemImage: "play.circle.fill")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(TVTheme.sky)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(.ultraThinMaterial, in: Capsule())
+                                                .padding(6)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                HStack(spacing: 0) {
+                                    statPill(icon: "point.3.connected.trianglepath.dotted", text: "\(rec.stats.pointCount) 点")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    statPill(icon: "road.lanes", text: Formatters.distance(rec.stats.distanceMeters))
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                    statPill(icon: "clock", text: Formatters.duration(rec.stats.durationSeconds))
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.primary.opacity(0.04))
+                                )
+
+                                HStack(spacing: 10) {
+                                    let isUploading = cloudSync.ingestingRecordIds.contains(rec.id)
+                                    Button {
+                                        ingestRecord(rec)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            if isUploading {
+                                                ProgressView().controlSize(.mini)
+                                            } else {
+                                                Image(systemName: rec.isUploaded ? "arrow.clockwise.icloud" : "icloud.and.arrow.up.fill")
+                                            }
+                                            Text(isUploading ? "入库中" : (rec.isUploaded ? "重新入库" : "云端入库"))
+                                        }
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 26)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(rec.isUploaded ? TVTheme.indigo : TVTheme.sky)
+                                    .controlSize(.small)
+                                    .disabled(isUploading || !cloudSync.ingestingRecordIds.isEmpty)
+
+                                    if let gpxURL = trackStore.gpxURL(for: rec) {
+                                        ShareLink(item: gpxURL) {
+                                            Label("导出 GPX", systemImage: "square.and.arrow.up")
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                                .frame(maxWidth: .infinity)
+                                                .frame(height: 26)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(TVTheme.emerald)
+                                        .controlSize(.small)
                                     }
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
         }
     }

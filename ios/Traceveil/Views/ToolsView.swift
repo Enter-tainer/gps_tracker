@@ -355,10 +355,10 @@ struct ToolsView: View {
 
     private func colorForLog(_ level: BleLogEntry.Level) -> Color {
         switch level {
-        case .info: return .primary
-        case .ok: return TVTheme.emerald
-        case .warn: return TVTheme.amber
-        case .error: return TVTheme.rose
+        case .info: .primary
+        case .ok: TVTheme.emerald
+        case .warn: TVTheme.amber
+        case .error: TVTheme.rose
         }
     }
 

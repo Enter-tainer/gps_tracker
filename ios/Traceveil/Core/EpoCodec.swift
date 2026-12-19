@@ -69,12 +69,12 @@ enum EpoError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidLength(let n): return "EPO 数据长度无效 (\(n) B)"
-        case .checksumMismatch(let off): return "EPO 记录校验失败 (offset \(off))"
-        case .unknownSvid(let s): return "未知 EPO SVID: \(s)"
-        case .emptySelection: return "没有筛选出有效的 EPO 星历记录"
-        case .networkError(let m): return "星历下载失败: \(m)"
-        case .noCachedBundle: return "本机尚无离线星历缓存，请先在有网时更新"
+        case let .invalidLength(n): "EPO 数据长度无效 (\(n) B)"
+        case let .checksumMismatch(off): "EPO 记录校验失败 (offset \(off))"
+        case let .unknownSvid(s): "未知 EPO SVID: \(s)"
+        case .emptySelection: "没有筛选出有效的 EPO 星历记录"
+        case let .networkError(m): "星历下载失败: \(m)"
+        case .noCachedBundle: "本机尚无离线星历缓存，请先在有网时更新"
         }
     }
 }
@@ -92,15 +92,13 @@ enum EpoCodec {
     static let defaultDataURL = URL(string: "https://agnss.mgt.moe/api/epo")!
     static let defaultManifestURL = URL(string: "https://agnss.mgt.moe/api/epo/manifest")!
 
-    private static let crc32Table: [UInt32] = {
-        (0..<256).map { i -> UInt32 in
-            var c = UInt32(i)
-            for _ in 0..<8 {
-                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
-            }
-            return c
+    private static let crc32Table: [UInt32] = (0 ..< 256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0 ..< 8 {
+            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
         }
-    }()
+        return c
+    }
 
     static func crc32Update(_ crc: UInt32, data: Data) -> UInt32 {
         var c = crc ^ 0xFFFF_FFFF
@@ -112,35 +110,35 @@ enum EpoCodec {
 
     static func constellationOf(svid: UInt8) throws -> String? {
         if svid == 0 || svid == 254 || svid == 255 { return nil }
-        if (1...32).contains(svid) { return "G" }
-        if (65...88).contains(svid) { return "R" }
-        if (101...136).contains(svid) { return "E" }
-        if (190...253).contains(svid) { return "C" }
+        if (1 ... 32).contains(svid) { return "G" }
+        if (65 ... 88).contains(svid) { return "R" }
+        if (101 ... 136).contains(svid) { return "E" }
+        if (190 ... 253).contains(svid) { return "C" }
         throw EpoError.unknownSvid(svid)
     }
 
     static func sysId(for code: String) -> Int {
         switch code {
-        case "G": return 0
-        case "R": return 1
-        case "E": return 2
-        default: return 3
+        case "G": 0
+        case "R": 1
+        case "E": 2
+        default: 3
         }
     }
 
     static func slotOf(sysId: Int, svid: UInt8) throws -> Int {
         switch sysId {
-        case 0 where (1...32).contains(svid): return Int(svid) - 1
-        case 1 where (65...88).contains(svid): return Int(svid) - 65
-        case 2 where (101...136).contains(svid): return Int(svid) - 101
-        case 3 where (190...253).contains(svid): return Int(svid) - 190
+        case 0 where (1 ... 32).contains(svid): Int(svid) - 1
+        case 1 where (65 ... 88).contains(svid): Int(svid) - 65
+        case 2 where (101 ... 136).contains(svid): Int(svid) - 101
+        case 3 where (190 ... 253).contains(svid): Int(svid) - 190
         default: throw EpoError.unknownSvid(svid)
         }
     }
 
     static func validateRecord(_ data: Data, at offset: Int) throws -> (svid: UInt8, hour: UInt32, constellation: String?) {
         var xor: UInt32 = 0
-        for w in 0..<17 {
+        for w in 0 ..< 17 {
             xor ^= data.readUInt32LE(at: offset + w * 4)
         }
         let stored = data.readUInt32LE(at: offset + 68)
@@ -180,13 +178,17 @@ enum EpoCodec {
                     seenHours[sys] = set
                 }
             }
-            slices.append(rawData.subdata(in: off..<(off + recordBytes)))
+            slices.append(rawData.subdata(in: off ..< (off + recordBytes)))
             off += recordBytes
         }
         return slices
     }
 
-    static func selectProfile(rawData: Data, manifest: EpoManifest, profile: EpoProfile) throws -> (payload: Data, recordCount: Int, setsBySystem: [String: Int]) {
+    static func selectProfile(
+        rawData: Data,
+        manifest: EpoManifest,
+        profile: EpoProfile
+    ) throws -> (payload: Data, recordCount: Int, setsBySystem: [String: Int]) {
         guard !rawData.isEmpty, rawData.count % recordBytes == 0 else {
             throw EpoError.invalidLength(rawData.count)
         }
@@ -201,9 +203,9 @@ enum EpoCodec {
             let gal7 = manifest.sources.first { $0.name == "EPO_GAL_7.DAT" }
             let bds3 = manifest.sources.first { $0.name == "EPO_BDS_3.DAT" }
             if let gr31, let gal7, let bds3 {
-                selected.append(contentsOf: try collectValidSlices(rawData: rawData, startOffset: gr31.offset, byteLength: gr31.bytes, hourLimit: nil))
-                selected.append(contentsOf: try collectValidSlices(rawData: rawData, startOffset: gal7.offset, byteLength: gal7.bytes, hourLimit: limit3d))
-                selected.append(contentsOf: try collectValidSlices(rawData: rawData, startOffset: bds3.offset, byteLength: bds3.bytes, hourLimit: nil))
+                try selected.append(contentsOf: collectValidSlices(rawData: rawData, startOffset: gr31.offset, byteLength: gr31.bytes, hourLimit: nil))
+                try selected.append(contentsOf: collectValidSlices(rawData: rawData, startOffset: gal7.offset, byteLength: gal7.bytes, hourLimit: limit3d))
+                try selected.append(contentsOf: collectValidSlices(rawData: rawData, startOffset: bds3.offset, byteLength: bds3.bytes, hourLimit: nil))
             } else {
                 selected = try collectValidSlices(rawData: rawData, startOffset: 0, byteLength: rawData.count, hourLimit: limit3d)
             }
@@ -285,16 +287,15 @@ enum EpoCodec {
             var bestLen = 3
             var steps = 0
 
-            while cand >= 0 && steps < 16 {
+            while cand >= 0, steps < 16 {
                 let dist = i - cand
                 if dist <= 0 || dist > 65535 { break }
-                if src[cand] == src[i]
-                    && src[cand + 1] == src[i + 1]
-                    && src[cand + 2] == src[i + 2]
-                    && src[cand + 3] == src[i + 3]
-                {
+                if src[cand] == src[i],
+                   src[cand + 1] == src[i + 1],
+                   src[cand + 2] == src[i + 2],
+                   src[cand + 3] == src[i + 3] {
                     var ml = 4
-                    while i + ml < matchLimit && src[cand + ml] == src[i + ml] {
+                    while i + ml < matchLimit, src[cand + ml] == src[i + ml] {
                         ml += 1
                     }
                     if ml > bestLen {
@@ -311,7 +312,7 @@ enum EpoCodec {
                 let mCode = bestLen - 4
                 out.append(UInt8((min(litLen, 15) << 4) | min(mCode, 15)))
                 if litLen >= 15 { emitLen(litLen - 15) }
-                if anchor < i { out.append(contentsOf: src[anchor..<i]) }
+                if anchor < i { out.append(contentsOf: src[anchor ..< i]) }
 
                 let off = i - bestPos
                 out.append(UInt8(off & 0xFF))
@@ -320,7 +321,7 @@ enum EpoCodec {
 
                 let endMatch = i + bestLen
                 if i + 1 < endMatch {
-                    for k in (i + 1)..<min(endMatch, mfLimit + 1) {
+                    for k in (i + 1) ..< min(endMatch, mfLimit + 1) {
                         insertAt(k)
                     }
                 }
@@ -334,7 +335,7 @@ enum EpoCodec {
         let tailLit = n - anchor
         out.append(UInt8(min(tailLit, 15) << 4))
         if tailLit >= 15 { emitLen(tailLit - 15) }
-        if anchor < n { out.append(contentsOf: src[anchor..<n]) }
+        if anchor < n { out.append(contentsOf: src[anchor ..< n]) }
         return Data(out)
     }
 
@@ -361,8 +362,8 @@ enum EpoCodec {
                 throw EpoError.unknownSvid(info.svid)
             }
             let sid = sysId(for: sysCode)
-            let raw72 = rawRecords.subdata(in: off..<(off + recordBytes))
-            let body = [UInt8](rawRecords.subdata(in: (off + 4)..<(off + 68)))
+            let raw72 = rawRecords.subdata(in: off ..< (off + recordBytes))
+            let body = [UInt8](rawRecords.subdata(in: (off + 4) ..< (off + 68)))
             let item = RecItem(svid: info.svid, body: body, raw72: raw72)
             if let last = bySys[sid].last, last.hour == info.hour {
                 bySys[sid][bySys[sid].count - 1].items.append(item)
@@ -381,7 +382,7 @@ enum EpoCodec {
 
         var crc: UInt32 = 0
 
-        for sid in 0..<4 {
+        for sid in 0 ..< 4 {
             var sets = bySys[sid]
             if sets.isEmpty { continue }
 
@@ -394,7 +395,7 @@ enum EpoCodec {
                 var blockRecs = 0
                 var headerBytes = 1
 
-                while sIdx < sets.count && blockSets.count < 255 {
+                while sIdx < sets.count, blockSets.count < 255 {
                     let candidate = sets[sIdx]
                     let candRecs = candidate.items.count
                     if candRecs > maxBlockRecords {
@@ -413,7 +414,7 @@ enum EpoCodec {
                     let nextRecs = blockRecs + candRecs
                     let nextHeaderBytes = headerBytes + 5 + candRecs
                     let nextPlainBytes = nextHeaderBytes + nextRecs * 64
-                    if !blockSets.isEmpty && (nextRecs > maxBlockRecords || nextPlainBytes > epocBufBytes) {
+                    if !blockSets.isEmpty, nextRecs > maxBlockRecords || nextPlainBytes > epocBufBytes {
                         break
                     }
                     blockSets.append(candidate)
@@ -444,7 +445,7 @@ enum EpoCodec {
                         var d = [UInt8](repeating: 0, count: 64)
                         if prevValid[slot] {
                             let p = prevBody[slot]
-                            for b in 0..<64 { d[b] = item.body[b] ^ p[b] }
+                            for b in 0 ..< 64 { d[b] = item.body[b] ^ p[b] }
                         } else {
                             d = item.body
                         }
@@ -455,9 +456,9 @@ enum EpoCodec {
                     }
                 }
 
-                for b in 0..<64 {
+                for b in 0 ..< 64 {
                     let laneOff = cursor + b * blockRecs
-                    for r in 0..<blockRecs {
+                    for r in 0 ..< blockRecs {
                         plain[laneOff + r] = deltas[r][b]
                     }
                 }
@@ -594,7 +595,7 @@ final class EpoCacheManager {
     private func fetchRemoteManifest() async throws -> (Data, EpoManifest) {
         let req = makeUncachedRequest(url: EpoCodec.defaultManifestURL, timeout: 10)
         let (mData, mResp) = try await URLSession.shared.data(for: req)
-        if let http = mResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        if let http = mResp as? HTTPURLResponse, !(200 ... 299).contains(http.statusCode) {
             throw EpoError.networkError("manifest HTTP \(http.statusCode)")
         }
         let manifest = try JSONDecoder().decode(EpoManifest.self, from: mData)
@@ -604,13 +605,13 @@ final class EpoCacheManager {
     private func downloadAndStore(manifestData mData: Data, manifest: EpoManifest) async throws -> CachedEpoBundle {
         let req = makeUncachedRequest(url: EpoCodec.defaultDataURL, timeout: 25)
         let (eData, eResp) = try await URLSession.shared.data(for: req)
-        if let http = eResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        if let http = eResp as? HTTPURLResponse, !(200 ... 299).contains(http.statusCode) {
             throw EpoError.networkError("epo HTTP \(http.statusCode)")
         }
         guard !eData.isEmpty, eData.count % EpoCodec.recordBytes == 0 else {
             throw EpoError.invalidLength(eData.count)
         }
-        if manifest.bytes > 0 && manifest.bytes != eData.count {
+        if manifest.bytes > 0, manifest.bytes != eData.count {
             // Re-fetch manifest once in case server rolled over right between the two requests.
             let (mData2, manifest2) = try await fetchRemoteManifest()
             guard manifest2.bytes == 0 || manifest2.bytes == eData.count else {
@@ -704,11 +705,11 @@ final class PhoneLocationHelper: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         finish(with: locations.last)
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    func locationManager(_: CLLocationManager, didFailWithError _: Error) {
         finish(with: nil)
     }
 }
@@ -722,9 +723,9 @@ enum CasicAgnssError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .httpError(let code): return "CASIC 星历服务器返回 HTTP \(code)"
-        case .emptyPayload: return "未获取到 CASIC 星历数据"
-        case .noValidPackets: return "星历数据包校验失败，未解析到有效 CASIC 报文"
+        case let .httpError(code): "CASIC 星历服务器返回 HTTP \(code)"
+        case .emptyPayload: "未获取到 CASIC 星历数据"
+        case .noValidPackets: "星历数据包校验失败，未解析到有效 CASIC 报文"
         }
     }
 }
@@ -743,7 +744,7 @@ enum CasicAgnssCodec {
         checksum = checksum &+ UInt32(length)
 
         let wordCount = payload.count / 4
-        for i in 0..<wordCount {
+        for i in 0 ..< wordCount {
             let word = payload.readUInt32LE(at: i * 4)
             checksum = checksum &+ word
         }
@@ -784,7 +785,7 @@ enum CasicAgnssCodec {
         let timeOfWeek = totalSec.truncatingRemainder(dividingBy: secPerWeek)
 
         let freqBias: Float = 0.0
-        let posAcc: Float = hasPos ? 50.0 : 10_000.0
+        let posAcc: Float = hasPos ? 50.0 : 10000.0
         let timeAcc: Float = 1.0
         let freqAcc: Float = 1.0
         let reserved: UInt32 = 0
@@ -816,7 +817,7 @@ enum CasicAgnssCodec {
         var offset = 0
 
         while offset + minPacketBytes <= bytes.count {
-            guard bytes[offset] == 0xBA && bytes[offset + 1] == 0xCE else {
+            guard bytes[offset] == 0xBA, bytes[offset + 1] == 0xCE else {
                 offset += 1
                 continue
             }
@@ -827,7 +828,7 @@ enum CasicAgnssCodec {
             }
             let classId = bytes[offset + 4]
             let msgId = bytes[offset + 5]
-            let payload = Data(bytes[(offset + 6)..<(offset + 6 + payloadLen)])
+            let payload = Data(bytes[(offset + 6) ..< (offset + 6 + payloadLen)])
             let chkOff = offset + 6 + payloadLen
             let expectedChk = UInt32(bytes[chkOff])
                 | (UInt32(bytes[chkOff + 1]) << 8)
@@ -839,8 +840,8 @@ enum CasicAgnssCodec {
                 length: UInt16(payloadLen),
                 payload: payload
             )
-            if actualChk == expectedChk && totalLen <= maxPacketBytes {
-                result.append(Data(bytes[offset..<(offset + totalLen)]))
+            if actualChk == expectedChk, totalLen <= maxPacketBytes {
+                result.append(Data(bytes[offset ..< (offset + totalLen)]))
                 offset += totalLen
             } else {
                 offset += 2
@@ -854,7 +855,7 @@ enum CasicAgnssCodec {
         var req = URLRequest(url: endpointURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         req.setValue("Traceveil-iOS/1.0", forHTTPHeaderField: "User-Agent")
         let (rawData, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+        if let http = resp as? HTTPURLResponse, !(200 ..< 300).contains(http.statusCode) {
             throw CasicAgnssError.httpError(http.statusCode)
         }
         guard !rawData.isEmpty else {

@@ -56,7 +56,9 @@ struct DeviceAgnssCard: View {
     @State private var epoMessage: String?
 
     private let locationHelper = PhoneLocationHelper()
+}
 
+extension DeviceAgnssCard {
     private var selectedProfile: Binding<EpoProfile> {
         Binding(
             get: { EpoProfile(rawValue: selectedProfileRaw) ?? .threeDay },
@@ -287,14 +289,14 @@ struct DeviceAgnssCard: View {
         }
         .onAppear {
             cachedEpo = EpoCacheManager.shared.loadCached()
-            if ble.phase.isConnected && ble.agnssInfo == nil {
+            if ble.phase.isConnected, ble.agnssInfo == nil {
                 refreshAgnssStatus()
             }
             Task { await ble.refreshEpoCacheIfNeeded() }
         }
         .onChange(of: ble.phase) { _, newPhase in
             epoMessage = nil
-            if newPhase.isConnected && ble.agnssInfo == nil {
+            if newPhase.isConnected, ble.agnssInfo == nil {
                 refreshAgnssStatus()
             }
         }
@@ -311,45 +313,41 @@ struct DeviceAgnssCard: View {
     private func statusPill(for info: AgnssInfo) -> (text: String, color: Color) {
         switch info.validityStatus() {
         case .injecting:
-            return ("写入中", TVTheme.indigo)
+            ("写入中", TVTheme.indigo)
         case .failed:
-            return ("写入失败", TVTheme.rose)
+            ("写入失败", TVTheme.rose)
         case .empty:
-            return ("未注入", .secondary)
+            ("未注入", .secondary)
         case .expired:
-            return ("已过期", TVTheme.rose)
+            ("已过期", TVTheme.rose)
         case .partialExpired:
-            return ("需续期", TVTheme.amber)
+            ("需续期", TVTheme.amber)
         case .expiringSoon:
-            return ("即将过期", TVTheme.amber)
+            ("即将过期", TVTheme.amber)
         case .valid:
-            return ("有效", TVTheme.emerald)
+            ("有效", TVTheme.emerald)
         case .verifiedNoTimestamp:
-            return ("已生效", TVTheme.emerald)
+            ("已生效", TVTheme.emerald)
         }
     }
 
     @ViewBuilder
     private func validityBanner(for info: AgnssInfo) -> some View {
         let status = info.validityStatus()
-        let accent: Color = {
-            switch status {
-            case .valid, .verifiedNoTimestamp: return TVTheme.emerald
-            case .expiringSoon, .partialExpired: return TVTheme.amber
-            case .expired, .failed: return TVTheme.rose
-            case .injecting: return TVTheme.indigo
-            case .empty: return .secondary
-            }
-        }()
-        let icon: String = {
-            switch status {
-            case .valid, .verifiedNoTimestamp: return "checkmark.seal.fill"
-            case .expiringSoon, .partialExpired: return "clock.badge.exclamationmark"
-            case .expired, .failed: return "exclamationmark.triangle.fill"
-            case .injecting: return "arrow.triangle.2.circlepath"
-            case .empty: return "moon.zzz"
-            }
-        }()
+        let accent: Color = switch status {
+        case .valid, .verifiedNoTimestamp: TVTheme.emerald
+        case .expiringSoon, .partialExpired: TVTheme.amber
+        case .expired, .failed: TVTheme.rose
+        case .injecting: TVTheme.indigo
+        case .empty: .secondary
+        }
+        let icon = switch status {
+        case .valid, .verifiedNoTimestamp: "checkmark.seal.fill"
+        case .expiringSoon, .partialExpired: "clock.badge.exclamationmark"
+        case .expired, .failed: "exclamationmark.triangle.fill"
+        case .injecting: "arrow.triangle.2.circlepath"
+        case .empty: "moon.zzz"
+        }
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -395,10 +393,10 @@ struct DeviceAgnssCard: View {
 
     private func constellationColor(_ label: String) -> Color {
         switch label {
-        case "GPS": return ConstellationId.gp.color
-        case "BDS": return ConstellationId.gb.color
-        case "GAL": return ConstellationId.ga.color
-        default: return ConstellationId.gl.color
+        case "GPS": ConstellationId.gp.color
+        case "BDS": ConstellationId.gb.color
+        case "GAL": ConstellationId.ga.color
+        default: ConstellationId.gl.color
         }
     }
 
@@ -484,13 +482,13 @@ struct DeviceAgnssCard: View {
         }
     }
 
-    @ViewBuilder
     private func agnssTransferProgressPanel(_ phase: AgnssTransferPhase) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             switch phase {
             case .idle:
                 EmptyView()
-            case .preparing(let msg):
+
+            case let .preparing(msg):
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(TVTheme.indigo)
                     Text(msg)
@@ -501,7 +499,7 @@ struct DeviceAgnssCard: View {
                     .progressViewStyle(.linear)
                     .tint(TVTheme.indigo)
 
-            case .uploadingBle(let done, let total, let speed):
+            case let .uploadingBle(done, total, speed):
                 let frac = total > 0 ? min(1.0, Double(done) / Double(total)) : 0
                 HStack {
                     Text("阶段 1/2 · 蓝牙传输")
@@ -526,7 +524,7 @@ struct DeviceAgnssCard: View {
                     }
                 }
 
-            case .writingFlash(let sent, let total):
+            case let .writingFlash(sent, total):
                 let hasProgress = total > 0 && sent > 0
                 let frac = hasProgress ? min(1.0, Double(sent) / Double(total)) : 0
                 HStack {
@@ -557,7 +555,7 @@ struct DeviceAgnssCard: View {
                     Spacer()
                 }
 
-            case .injectingCasic(let sent, let total):
+            case let .injectingCasic(sent, total):
                 let hasProgress = total > 0 && sent > 0
                 let frac = hasProgress ? min(1.0, Double(sent) / Double(total)) : 0
                 HStack {
