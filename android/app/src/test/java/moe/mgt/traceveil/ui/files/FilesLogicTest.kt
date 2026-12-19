@@ -7,6 +7,7 @@ import moe.mgt.traceveil.core.track.PreviewCoord
 import moe.mgt.traceveil.core.track.StoredTrackCloudRecord
 import moe.mgt.traceveil.core.track.StoredTrackRecord
 import moe.mgt.traceveil.core.track.TrackStats
+import moe.mgt.traceveil.ui.explore.MapStyleChoice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -147,6 +148,27 @@ class FilesLogicTest {
         assertFalse(hasPreview(record(previewCoords = emptyList())))
         assertFalse(hasPreview(record(previewCoords = listOf(PreviewCoord(30.0, 120.0)))))
         assertTrue(hasPreview(record(previewCoords = listOf(PreviewCoord(30.0, 120.0), PreviewCoord(30.1, 120.1)))))
+    }
+
+    // ---- thumbnail attributions (OpenFreeMap vector styles / Esri satellite) ----------------
+
+    @Test
+    fun thumbnailAttributionLines_matchDashboardAndExploreCredits() {
+        val normal = listOf("© OpenFreeMap · OpenMapTiles", "© OpenStreetMap contributors")
+        for (style in MapStyleChoice.entries.filter { it != MapStyleChoice.SATELLITE }) {
+            assertEquals("credits for $style", normal, previewAttributionLines(style))
+        }
+        assertEquals(
+            listOf("© Esri World Imagery · OpenFreeMap", "© OpenStreetMap contributors"),
+            previewAttributionLines(MapStyleChoice.SATELLITE),
+        )
+        // No stale raster-provider credit remains in any variant.
+        for (style in MapStyleChoice.entries) {
+            val lines = previewAttributionLines(style)
+            assertEquals(2, lines.size)
+            assertTrue(lines.all { it.isNotBlank() })
+            assertTrue(lines.last() == "© OpenStreetMap contributors")
+        }
     }
 
     // ---- mini map projection ---------------------------------------------------------------

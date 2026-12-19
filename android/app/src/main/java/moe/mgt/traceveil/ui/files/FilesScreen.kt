@@ -122,6 +122,7 @@ fun FilesScreen(
     val tracks by trackStore.tracks.collectAsStateWithLifecycle()
     val cloudState by cloudSync.state.collectAsStateWithLifecycle()
     val authState by cloudAuth.state.collectAsStateWithLifecycle()
+    val styleChoice by container.settings.mapStyle.collectAsStateWithLifecycle()
 
     val isConnected = phase.isConnected
     val isSignedIn = authState.isSignedIn
@@ -423,6 +424,7 @@ fun FilesScreen(
                         ingestingRecordIds = cloudState.ingestingRecordIds,
                         batchIngesting = batchIngesting,
                         gpxExportingId = exportingGpxId,
+                        styleChoice = styleChoice,
                         onBrowseDevice = { selectedTab = FILES_TAB_DEVICE },
                         onPreviewInExplore = { rec ->
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
