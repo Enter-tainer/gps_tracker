@@ -19,6 +19,9 @@ pub mod ble_mux;
 #[path = "../../../firmware/src/casic.rs"]
 pub mod casic;
 
+#[path = "../../../firmware/src/display_brightness.rs"]
+pub mod display_brightness;
+
 pub mod gnss;
 pub mod imu;
 pub mod storage;

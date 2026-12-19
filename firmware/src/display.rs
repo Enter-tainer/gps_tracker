@@ -1,8 +1,10 @@
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use chrono::{Datelike, Timelike};
 #[cfg(feature = "board-v1")]
 use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
+use display_interface::{DataFormat, DisplayError};
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
 use embassy_nrf::twim;
@@ -22,7 +24,8 @@ use embedded_graphics::text::{Baseline, Text, TextStyleBuilder};
 use heapless::String;
 use ssd1306::mode::BufferedGraphicsMode;
 use ssd1306::prelude::{
-    DisplayConfig, DisplayRotation, DisplaySize128x64, I2CInterface, WriteOnlyDataCommand,
+    Brightness, DisplayConfig, DisplayRotation, DisplaySize128x64, I2CInterface,
+    WriteOnlyDataCommand,
 };
 use ssd1306::{I2CDisplayInterface, Ssd1306};
 
@@ -119,6 +122,10 @@ const USB_ICON: [u8; 128] = [
 ];
 
 use crate::battery::estimate_battery_level;
+use crate::display_brightness::{
+    compute_effective_brightness, compute_solar_panel, AutoBrightnessContext, BrightnessMode,
+    EffectiveBrightness, SolarPhase,
+};
 use crate::gnss as gps;
 use crate::system_info::{
     DISPLAY_TELEM, DisplayTelemetry, GpsState, SYSTEM_INFO, SystemInfo, flash_usage_kb,
@@ -128,7 +135,7 @@ use crate::timezone::TzCache;
 const DISPLAY_UPDATE_INTERVAL_MS: u64 = 500;
 const DISPLAY_TIMEOUT_MS: u64 = 30_000;
 const SCREEN_WIDTH: i32 = 128;
-const PAGE_COUNT: usize = 5;
+const PAGE_COUNT: usize = 6;
 
 #[cfg(feature = "ble")]
 fn ble_is_connected() -> bool {
@@ -140,12 +147,43 @@ fn ble_is_connected() -> bool {
     false
 }
 
+/// Transparent `WriteOnlyDataCommand` wrapper that expands `ssd1306::set_brightness`
+/// tagged precharge levels into full 3-register hardware dimming (`0xD9` Phase1/Phase2
+/// Pre-Charge + `0xDB` VCOMH Deselect + `0x81` Contrast) so low/pre-sleep dimming
+/// spans the full perceptual luminance range on SSD1306/SSD1315 panels.
+struct BrightnessDi<DI>(DI);
+
+impl<DI: WriteOnlyDataCommand> WriteOnlyDataCommand for BrightnessDi<DI> {
+    fn send_commands(&mut self, cmd: DataFormat<'_>) -> Result<(), DisplayError> {
+        if let DataFormat::U8(bytes) = cmd {
+            if bytes.len() == 2 && bytes[0] == 0xD9 {
+                let override_regs: Option<(u8, u8)> = match bytes[1] {
+                    0x11 => Some((0x22, 0x00)), // Dimmest: safe 0x22 pre-charge, VCOMH=0.65*Vcc
+                    0x31 => Some((0x22, 0x00)), // Dim:     safe 0x22 pre-charge, VCOMH=0.65*Vcc
+                    0x51 => Some((0x22, 0x20)), // Normal:  safe 0x22 pre-charge, VCOMH=0.77*Vcc
+                    0xF1 => Some((0xF1, 0x30)), // Brightest: Phase1=1, Phase2=15, VCOMH=0.83*Vcc
+                    _ => None,
+                };
+                if let Some((precharge, vcomh)) = override_regs {
+                    self.0.send_commands(DataFormat::U8(&[0xD9, precharge]))?;
+                    return self.0.send_commands(DataFormat::U8(&[0xDB, vcomh]));
+                }
+            }
+        }
+        self.0.send_commands(cmd)
+    }
+
+    fn send_data(&mut self, buf: DataFormat<'_>) -> Result<(), DisplayError> {
+        self.0.send_data(buf)
+    }
+}
+
 #[cfg(feature = "board-v1")]
 type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
 #[cfg(feature = "board-v1")]
-type DefaultDi = I2CInterface<SharedI2c>;
+type DefaultDi = BrightnessDi<I2CInterface<SharedI2c>>;
 #[cfg(feature = "board-v2")]
-type DefaultDi = I2CInterface<twim::Twim<'static>>;
+type DefaultDi = BrightnessDi<I2CInterface<twim::Twim<'static>>>;
 
 type Display<DI = DefaultDi> =
     Ssd1306<DI, DisplaySize128x64, BufferedGraphicsMode<DisplaySize128x64>>;
@@ -155,6 +193,7 @@ enum DisplayPage {
     Main,
     Gnss,
     Location,
+    Sun,
     FindMy,
     Diag,
 }
@@ -165,8 +204,9 @@ impl DisplayPage {
             DisplayPage::Main => 0,
             DisplayPage::Gnss => 1,
             DisplayPage::Location => 2,
-            DisplayPage::FindMy => 3,
-            DisplayPage::Diag => 4,
+            DisplayPage::Sun => 3,
+            DisplayPage::FindMy => 4,
+            DisplayPage::Diag => 5,
         }
     }
 }
@@ -193,18 +233,120 @@ pub enum DisplayCommand {
     UsbMode,
     SetFindMyAddress([u8; 6]),
     ClearFindMyAddress,
+    BrightnessChanged,
 }
 
 static DISPLAY_COMMANDS: Channel<CriticalSectionRawMutex, DisplayCommand, 8> = Channel::new();
+static DISPLAY_BRIGHTNESS_MODE: AtomicU8 = AtomicU8::new(BrightnessMode::Auto as u8);
 
 pub fn send_command(cmd: DisplayCommand) {
     let _ = DISPLAY_COMMANDS.try_send(cmd);
 }
 
+pub fn get_brightness_mode() -> BrightnessMode {
+    BrightnessMode::from_u8(DISPLAY_BRIGHTNESS_MODE.load(Ordering::Relaxed))
+        .unwrap_or(BrightnessMode::Auto)
+}
+
+pub fn set_brightness_mode(mode: BrightnessMode) {
+    DISPLAY_BRIGHTNESS_MODE.store(mode.as_u8(), Ordering::Relaxed);
+    send_command(DisplayCommand::BrightnessChanged);
+}
+
+fn to_ssd1306_brightness(level: EffectiveBrightness) -> Brightness {
+    // High nibble tags (`1, 3, 5, 15`) are expanded by `BrightnessDi` into full
+    // (Pre-Charge 0xD9, VCOMH 0xDB) register pairs, followed by Contrast 0x81 here.
+    // Note: Contrast=0x00 blanks SSD1315 panels and Contrast=0x01/PreCharge=0x12 can flicker,
+    // so `Dimmest` uses safe `0x06` + `PreCharge=0x22` + `VCOMH=0x00`.
+    match level {
+        EffectiveBrightness::Dimmest => Brightness::custom(0x1, 0x06),
+        EffectiveBrightness::Dim => Brightness::custom(0x3, 0x28),
+        EffectiveBrightness::Normal => Brightness::custom(0x5, 0x8F),
+        EffectiveBrightness::Brightest => Brightness::custom(0xF, 0xFF),
+    }
+}
+
+fn build_brightness_context(
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+    now_ms: u64,
+) -> AutoBrightnessContext {
+    let utc_date_time = if info.date_time_valid {
+        Some((info.year, info.month, info.day, info.hour, info.minute))
+    } else if let Some((anchor_ts, anchor_ms)) = telem.last_utc_anchor {
+        let est_ts = anchor_ts.saturating_add(now_ms.saturating_sub(anchor_ms) / 1000);
+        chrono::DateTime::from_timestamp(est_ts as i64, 0).map(|dt| {
+            (
+                dt.year() as u16,
+                dt.month() as u8,
+                dt.day() as u8,
+                dt.hour() as u8,
+                dt.minute() as u8,
+            )
+        })
+    } else {
+        None
+    };
+
+    let coords = if info.location_valid {
+        Some((info.latitude, info.longitude))
+    } else {
+        telem.last_coords
+    };
+
+    AutoBrightnessContext {
+        utc_date_time,
+        coords,
+        local_time_fallback: None,
+    }
+}
+
+fn apply_brightness_if_needed<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    last_applied: &mut Option<EffectiveBrightness>,
+    elapsed_ms: u64,
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+) {
+    let ctx = build_brightness_context(info, telem, Instant::now().as_millis());
+    let desired = compute_effective_brightness(get_brightness_mode(), elapsed_ms, &ctx);
+    if *last_applied != Some(desired) {
+        let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
+        if display
+            .set_brightness(to_ssd1306_brightness(desired))
+            .is_ok()
+        {
+            *last_applied = Some(desired);
+            defmt::info!("OLED brightness -> {:?}", defmt::Debug2Format(&desired));
+        }
+    }
+}
+
+async fn sync_brightness_from_globals<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    last_applied: &mut Option<EffectiveBrightness>,
+    elapsed_ms: u64,
+) {
+    let info = { *SYSTEM_INFO.lock().await };
+    let telem = { *DISPLAY_TELEM.lock().await };
+    apply_brightness_if_needed(display, last_applied, elapsed_ms, &info, &telem);
+}
+
 #[cfg(feature = "board-v1")]
 #[task]
 pub async fn display_task(i2c: SharedI2c) {
-    let interface = I2CDisplayInterface::new(i2c);
+    if let Some(saved) = crate::storage::read_display_brightness()
+        .await
+        .and_then(BrightnessMode::from_u8)
+    {
+        DISPLAY_BRIGHTNESS_MODE.store(saved.as_u8(), Ordering::Relaxed);
+        defmt::info!(
+            "Loaded OLED brightness mode: {:?}",
+            defmt::Debug2Format(&saved)
+        );
+    }
+
+    let interface = BrightnessDi(I2CDisplayInterface::new(i2c));
     let mut display: Display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
         .into_buffered_graphics_mode();
 
@@ -213,8 +355,11 @@ pub async fn display_task(i2c: SharedI2c) {
         return;
     }
 
+    let mut last_applied_brightness: Option<EffectiveBrightness> = None;
+
     // Show startup logo
     let _ = display.set_display_on(true);
+    sync_brightness_from_globals(&mut display, &mut last_applied_brightness, 0).await;
     render_logo(&mut display);
     Timer::after_millis(LOGO_DISPLAY_MS).await;
 
@@ -232,6 +377,10 @@ pub async fn display_task(i2c: SharedI2c) {
     // Render first frame after logo
     let mut info = { *SYSTEM_INFO.lock().await };
     info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
+    {
+        let telem = { *DISPLAY_TELEM.lock().await };
+        apply_brightness_if_needed(&mut display, &mut last_applied_brightness, 0, &info, &telem);
+    }
     render_current_page(
         &mut display,
         &text_style,
@@ -258,6 +407,7 @@ pub async fn display_task(i2c: SharedI2c) {
                         &mut display,
                         &mut display_on,
                         &mut last_activity,
+                        &mut last_applied_brightness,
                         &mut usb_mode,
                         &mut findmy_addr,
                         &mut current_page,
@@ -270,12 +420,14 @@ pub async fn display_task(i2c: SharedI2c) {
                 }
                 Either::Second(()) => {
                     let now_ms = Instant::now().as_millis();
-                    if now_ms.wrapping_sub(last_activity.as_millis()) > DISPLAY_TIMEOUT_MS {
+                    let elapsed_ms = now_ms.wrapping_sub(last_activity.as_millis());
+                    if elapsed_ms > DISPLAY_TIMEOUT_MS {
                         handle_command(
                             DisplayCommand::TurnOff,
                             &mut display,
                             &mut display_on,
                             &mut last_activity,
+                            &mut last_applied_brightness,
                             &mut usb_mode,
                             &mut findmy_addr,
                             &mut current_page,
@@ -288,10 +440,26 @@ pub async fn display_task(i2c: SharedI2c) {
                         continue;
                     }
                     if usb_mode {
+                        sync_brightness_from_globals(
+                            &mut display,
+                            &mut last_applied_brightness,
+                            elapsed_ms,
+                        )
+                        .await;
                         render_usb_mode(&mut display, &text_style, text_settings);
                     } else {
                         let mut info = { *SYSTEM_INFO.lock().await };
                         info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
+                        {
+                            let telem = { *DISPLAY_TELEM.lock().await };
+                            apply_brightness_if_needed(
+                                &mut display,
+                                &mut last_applied_brightness,
+                                elapsed_ms,
+                                &info,
+                                &telem,
+                            );
+                        }
                         render_current_page(
                             &mut display,
                             &text_style,
@@ -313,6 +481,7 @@ pub async fn display_task(i2c: SharedI2c) {
                 &mut display,
                 &mut display_on,
                 &mut last_activity,
+                &mut last_applied_brightness,
                 &mut usb_mode,
                 &mut findmy_addr,
                 &mut current_page,
@@ -330,6 +499,7 @@ pub async fn display_task(i2c: SharedI2c) {
                 &mut display,
                 &mut display_on,
                 &mut last_activity,
+                &mut last_applied_brightness,
                 &mut usb_mode,
                 &mut findmy_addr,
                 &mut current_page,
@@ -349,6 +519,17 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
     use crate::board;
     use crate::power::{self, RailLease};
     use crate::Irqs;
+
+    if let Some(saved) = crate::storage::read_display_brightness()
+        .await
+        .and_then(BrightnessMode::from_u8)
+    {
+        DISPLAY_BRIGHTNESS_MODE.store(saved.as_u8(), Ordering::Relaxed);
+        defmt::info!(
+            "Loaded OLED brightness mode: {:?}",
+            defmt::Debug2Format(&saved)
+        );
+    }
 
     let text_style = MonoTextStyle::new(&FONT_6X9, BinaryColor::On);
     let text_settings = TextStyleBuilder::new().baseline(Baseline::Top).build();
@@ -423,8 +604,8 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 cfg,
                 &mut tx_buf,
             );
-            let interface = I2CDisplayInterface::new(twi);
-            let mut display: Display<I2CInterface<twim::Twim<'_>>> =
+            let interface = BrightnessDi(I2CDisplayInterface::new(twi));
+            let mut display: Display<BrightnessDi<I2CInterface<twim::Twim<'_>>>> =
                 Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
                     .into_buffered_graphics_mode();
 
@@ -445,7 +626,9 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
             } else {
                 let mut display_on = true;
                 let mut last_activity = Instant::now();
+                let mut last_applied_brightness: Option<EffectiveBrightness> = None;
                 let _ = display.set_display_on(true);
+                sync_brightness_from_globals(&mut display, &mut last_applied_brightness, 0).await;
                 crate::imu::set_display_on(true);
 
                 if show_logo_on_wake {
@@ -462,6 +645,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                                 match cmd {
                                     DisplayCommand::TurnOff => {
                                         turn_display_off(&mut display, &mut display_on);
+                                        last_applied_brightness = None;
                                         current_page = DisplayPage::Main;
                                     }
                                     DisplayCommand::SetFindMyAddress(addr) => {
@@ -470,6 +654,14 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                                     DisplayCommand::ClearFindMyAddress => {
                                         findmy_addr = None;
                                         current_page = DisplayPage::Main;
+                                    }
+                                    DisplayCommand::BrightnessChanged => {
+                                        sync_brightness_from_globals(
+                                            &mut display,
+                                            &mut last_applied_brightness,
+                                            0,
+                                        )
+                                        .await;
                                     }
                                     _ => {}
                                 }
@@ -494,6 +686,16 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                         let mut info_snapshot = { SYSTEM_INFO.lock().await.clone() };
                         info_snapshot.keep_alive_remaining_s =
                             crate::gnss::get_keep_alive_remaining_s().await;
+                        {
+                            let telem = { *DISPLAY_TELEM.lock().await };
+                            apply_brightness_if_needed(
+                                &mut display,
+                                &mut last_applied_brightness,
+                                elapsed,
+                                &info_snapshot,
+                                &telem,
+                            );
+                        }
                         render_current_page(
                             &mut display,
                             &text_style,
@@ -516,6 +718,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                                 &mut display,
                                 &mut display_on,
                                 &mut last_activity,
+                                &mut last_applied_brightness,
                                 &mut usb_mode,
                                 &mut findmy_addr,
                                 &mut current_page,
@@ -535,6 +738,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                             &mut display,
                             &mut display_on,
                             &mut last_activity,
+                            &mut last_applied_brightness,
                             &mut usb_mode,
                             &mut findmy_addr,
                             &mut current_page,
@@ -561,6 +765,7 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
     display: &mut Display<DI>,
     display_on: &mut bool,
     last_activity: &mut Instant,
+    last_applied_brightness: &mut Option<EffectiveBrightness>,
     usb_mode: &mut bool,
     findmy_addr: &mut Option<[u8; 6]>,
     current_page: &mut DisplayPage,
@@ -574,6 +779,7 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
             if !*display_on {
                 *current_page = DisplayPage::Main;
                 turn_display_on(display, display_on, last_activity);
+                sync_brightness_from_globals(display, last_applied_brightness, 0).await;
                 if *usb_mode {
                     render_usb_mode(display, text_style, text_settings);
                 } else {
@@ -597,20 +803,33 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
             if *usb_mode {
                 *current_page = DisplayPage::Main;
                 turn_display_off(display, display_on);
+                *last_applied_brightness = None;
                 return;
             }
 
             let next_page = match *current_page {
                 DisplayPage::Main => Some(DisplayPage::Gnss),
                 DisplayPage::Gnss => Some(DisplayPage::Location),
-                DisplayPage::Location => Some(DisplayPage::FindMy),
+                DisplayPage::Location => Some(DisplayPage::Sun),
+                DisplayPage::Sun => Some(DisplayPage::FindMy),
                 DisplayPage::FindMy => Some(DisplayPage::Diag),
                 DisplayPage::Diag => None,
             };
             if let Some(page) = next_page {
                 *current_page = page;
+                *last_activity = Instant::now();
                 let mut info = *SYSTEM_INFO.lock().await;
                 info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
+                {
+                    let telem = { *DISPLAY_TELEM.lock().await };
+                    apply_brightness_if_needed(
+                        display,
+                        last_applied_brightness,
+                        0,
+                        &info,
+                        &telem,
+                    );
+                }
                 render_current_page(
                     display,
                     text_style,
@@ -622,15 +841,16 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
                     findmy_time_anchor,
                 )
                 .await;
-                *last_activity = Instant::now();
             } else {
                 *current_page = DisplayPage::Main;
                 turn_display_off(display, display_on);
+                *last_applied_brightness = None;
             }
         }
         DisplayCommand::TurnOn => {
             *current_page = DisplayPage::Main;
             turn_display_on(display, display_on, last_activity);
+            sync_brightness_from_globals(display, last_applied_brightness, 0).await;
             if *usb_mode {
                 render_usb_mode(display, text_style, text_settings);
             } else {
@@ -652,13 +872,18 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
         DisplayCommand::TurnOff => {
             *current_page = DisplayPage::Main;
             turn_display_off(display, display_on);
+            *last_applied_brightness = None;
         }
         DisplayCommand::ResetTimeout => {
             *last_activity = Instant::now();
+            if *display_on {
+                sync_brightness_from_globals(display, last_applied_brightness, 0).await;
+            }
         }
         DisplayCommand::UsbMode => {
             *usb_mode = true;
             turn_display_on(display, display_on, last_activity);
+            sync_brightness_from_globals(display, last_applied_brightness, 0).await;
             render_usb_mode(display, text_style, text_settings);
         }
         DisplayCommand::SetFindMyAddress(addr) => {
@@ -695,6 +920,12 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
                     findmy_time_anchor,
                 )
                 .await;
+            }
+        }
+        DisplayCommand::BrightnessChanged => {
+            if *display_on {
+                *last_activity = Instant::now();
+                sync_brightness_from_globals(display, last_applied_brightness, 0).await;
             }
         }
     }
@@ -788,6 +1019,9 @@ async fn render_current_page<DI: WriteOnlyDataCommand>(
         DisplayPage::Gnss => render_gnss_page(display, text_style, text_settings, info, &telem),
         DisplayPage::Location => {
             render_location_page(display, text_style, text_settings, info, &telem)
+        }
+        DisplayPage::Sun => {
+            render_sun_page(display, text_style, text_settings, info, &telem, tz_cache)
         }
         DisplayPage::FindMy => {
             let findmy_time = resolve_findmy_display_time(info, findmy_time_anchor);
@@ -952,7 +1186,7 @@ fn draw_page_dots<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, page: Dis
     let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
     let active = page.index();
     for i in 0..PAGE_COUNT {
-        let x = 102 + (i as i32) * 5;
+        let x = 97 + (i as i32) * 5;
         if i == active {
             let _ = Rectangle::new(Point::new(x, 58), Size::new(3, 3))
                 .into_styled(on_fill)
@@ -1449,6 +1683,196 @@ fn render_location_page<DI: WriteOnlyDataCommand>(
     }
 
     draw_page_dots(display, DisplayPage::Location);
+    flush_display(display);
+}
+
+fn fmt_opt_hm(min: Option<u16>, out: &mut String<8>) {
+    out.clear();
+    if let Some(m) = min {
+        let _ = write!(out, "{:02}:{:02}", (m / 60) % 24, m % 60);
+    } else {
+        let _ = out.push_str("--:--");
+    }
+}
+
+fn draw_degree_mark<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, x: i32, y: i32) {
+    draw_px(display, x + 1, y);
+    draw_px(display, x, y + 1);
+    draw_px(display, x + 2, y + 1);
+    draw_px(display, x + 1, y + 2);
+}
+
+fn draw_photo_row<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    y: i32,
+    tag: &str,
+    range: Option<(u16, u16)>,
+    highlighted: bool,
+) {
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+    if highlighted {
+        let _ = Rectangle::new(Point::new(1, y), Size::new(20, 9))
+            .into_styled(on_fill)
+            .draw(display);
+        let _ = Text::with_text_style(tag, Point::new(2, y), inv_text, text_settings)
+            .draw(display);
+    } else {
+        let _ = Text::with_text_style(tag, Point::new(2, y), *text_style, text_settings)
+            .draw(display);
+    }
+
+    let mut s_buf = String::<8>::new();
+    let mut e_buf = String::<8>::new();
+    fmt_opt_hm(range.map(|r| r.0), &mut s_buf);
+    fmt_opt_hm(range.map(|r| r.1), &mut e_buf);
+
+    let mut span = String::<16>::new();
+    let _ = write!(span, "{}-{}", s_buf, e_buf);
+    let _ = Text::with_text_style(&span, Point::new(24, y), *text_style, text_settings)
+        .draw(display);
+}
+
+fn render_sun_page<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+    tz_cache: &mut TzCache,
+) {
+    let _ = display.clear(BinaryColor::Off);
+    draw_top_bar(display, text_style, text_settings, info, telem);
+
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+
+    // Reuse live GNSS time/coords or cached monotonic anchor so Sun page works during GPS sleep.
+    let now_ms = Instant::now().as_millis();
+    let utc = if info.date_time_valid {
+        Some((info.year, info.month, info.day, info.hour, info.minute))
+    } else if let Some((anchor_ts, anchor_ms)) = telem.last_utc_anchor {
+        let est_ts = anchor_ts.saturating_add(now_ms.saturating_sub(anchor_ms) / 1000);
+        chrono::DateTime::from_timestamp(est_ts as i64, 0).map(|dt| {
+            (
+                dt.year() as u16,
+                dt.month() as u8,
+                dt.day() as u8,
+                dt.hour() as u8,
+                dt.minute() as u8,
+            )
+        })
+    } else {
+        None
+    };
+
+    let coords = if info.location_valid {
+        Some((info.latitude, info.longitude))
+    } else {
+        telem.last_coords
+    };
+
+    let panel = if let (Some((uy, um, ud, uh, umin)), Some((lat, lon))) = (utc, coords) {
+        let tz = tz_cache.get_offset(lat as f32, lon as f32, uy, um, ud, uh, umin, 0);
+        compute_solar_panel(uy, um, ud, uh, umin, tz.total_minutes, lat, lon)
+    } else {
+        None
+    };
+
+    let Some(sp) = panel else {
+        let _ = Text::with_text_style("SUN", Point::new(2, 15), *text_style, text_settings)
+            .draw(display);
+        let _ = Text::with_text_style(
+            "Waiting GPS time",
+            Point::new(2, 30),
+            *text_style,
+            text_settings,
+        )
+        .draw(display);
+        let _ = Text::with_text_style(
+            "& location...",
+            Point::new(2, 41),
+            *text_style,
+            text_settings,
+        )
+        .draw(display);
+        draw_page_dots(display, DisplayPage::Sun);
+        flush_display(display);
+        return;
+    };
+
+    // Row 1 (y=14): Window tag + Live solar elevation + Phase pill
+    let mut hdr = String::<16>::new();
+    let _ = write!(hdr, "SUN {}", sp.window.tag());
+    let _ = Text::with_text_style(&hdr, Point::new(2, 14), *text_style, text_settings)
+        .draw(display);
+
+    let mut elev_str = String::<10>::new();
+    let _ = write!(elev_str, "{:+.1}", sp.elevation_deg);
+    let elev_x = 48;
+    let _ = Text::with_text_style(&elev_str, Point::new(elev_x, 14), *text_style, text_settings)
+        .draw(display);
+    let deg_x = elev_x + text_width(text_style, &elev_str) + 1;
+    draw_degree_mark(display, deg_x, 15);
+
+    let badge = sp.phase.badge();
+    let bw = (badge.len() as i32) * 6 + 4;
+    let bx = SCREEN_WIDTH - bw - 1;
+    let highlight_phase = matches!(sp.phase, SolarPhase::GoldenHour | SolarPhase::BlueHour);
+    if highlight_phase {
+        let _ = Rectangle::new(Point::new(bx, 13), Size::new(bw as u32, 10))
+            .into_styled(on_fill)
+            .draw(display);
+        let _ = Text::with_text_style(badge, Point::new(bx + 2, 14), inv_text, text_settings)
+            .draw(display);
+    } else {
+        let _ = Rectangle::new(Point::new(bx, 13), Size::new(bw as u32, 10))
+            .into_styled(on_stroke)
+            .draw(display);
+        let _ = Text::with_text_style(badge, Point::new(bx + 2, 14), *text_style, text_settings)
+            .draw(display);
+    }
+
+    // Row 2 (y=23): Twilight group line 1 — Sunrise/Sunset (-0.83 deg) + Civil (-6 deg)
+    let mut t1 = String::<8>::new();
+    let mut t2 = String::<8>::new();
+    fmt_opt_hm(sp.sun_event_min, &mut t1);
+    fmt_opt_hm(sp.civil_min, &mut t2);
+    let mut row2 = String::<24>::new();
+    let sun_lbl = if sp.window.is_morning() { "RISE" } else { "SET " };
+    let _ = write!(row2, "{} {}  CIV {}", sun_lbl, t1, t2);
+    let _ = Text::with_text_style(&row2, Point::new(1, 23), *text_style, text_settings)
+        .draw(display);
+
+    // Row 3 (y=32): Twilight group line 2 — Nautical (-12 deg) + Astronomical (-18 deg)
+    fmt_opt_hm(sp.nautical_min, &mut t1);
+    fmt_opt_hm(sp.astro_min, &mut t2);
+    let mut row3 = String::<24>::new();
+    let _ = write!(row3, "NAU  {}  AST {}", t1, t2);
+    let _ = Text::with_text_style(&row3, Point::new(1, 32), *text_style, text_settings)
+        .draw(display);
+
+    // Divider separating Twilight (top) from Photography Hours (bottom)
+    let _ = Line::new(Point::new(0, 41), Point::new(SCREEN_WIDTH - 1, 41))
+        .into_styled(on_stroke)
+        .draw(display);
+
+    // Rows 4-5 (y=43, y=52): Photography Blue Hour (-6..-4) & Golden Hour (-4..+6)
+    // Ordered chronologically for the active half-day (AM: Blue -> Gold; PM: Gold -> Blue).
+    let in_blue = sp.phase == SolarPhase::BlueHour;
+    let in_gold = sp.phase == SolarPhase::GoldenHour;
+    if sp.window.is_morning() {
+        draw_photo_row(display, text_style, text_settings, 43, "BLU", sp.blue_hour, in_blue);
+        draw_photo_row(display, text_style, text_settings, 52, "GLD", sp.golden_hour, in_gold);
+    } else {
+        draw_photo_row(display, text_style, text_settings, 43, "GLD", sp.golden_hour, in_gold);
+        draw_photo_row(display, text_style, text_settings, 52, "BLU", sp.blue_hour, in_blue);
+    }
+
+    draw_page_dots(display, DisplayPage::Sun);
     flush_display(display);
 }
 

@@ -3288,3 +3288,248 @@ fn test_ble_mux_bulk_down_over_simulated_littlefs() {
     }
     assert_eq!(reassembled, payload);
 }
+
+#[test]
+fn test_display_brightness_solar_elevation_and_auto_policy() {
+    use firmware_sim::ble_mux::{CAP_DISPLAY_BRIGHTNESS, OP_GET_BRIGHTNESS, OP_SET_BRIGHTNESS};
+    use firmware_sim::display_brightness::{
+        compute_effective_brightness, day_of_year, solar_elevation_deg, AutoBrightnessContext,
+        BrightnessMode, EffectiveBrightness, DIM_BEFORE_OFF_MS,
+    };
+
+    // Wire constants & mode round-trip
+    assert_eq!(CAP_DISPLAY_BRIGHTNESS, 1 << 7);
+    assert_eq!(OP_GET_BRIGHTNESS, 0x0E);
+    assert_eq!(OP_SET_BRIGHTNESS, 0x0F);
+    assert_eq!(BrightnessMode::from_u8(0), Some(BrightnessMode::Auto));
+    assert_eq!(BrightnessMode::from_u8(1), Some(BrightnessMode::Dim));
+    assert_eq!(BrightnessMode::from_u8(2), Some(BrightnessMode::Normal));
+    assert_eq!(BrightnessMode::from_u8(3), Some(BrightnessMode::Bright));
+    assert_eq!(BrightnessMode::from_u8(4), None);
+
+    // Day-of-year leap & non-leap sanity
+    assert_eq!(day_of_year(2026, 1, 1), 1);
+    assert_eq!(day_of_year(2026, 3, 1), 60);
+    assert_eq!(day_of_year(2024, 3, 1), 61);
+    assert_eq!(day_of_year(2024, 12, 31), 366);
+
+    // Beijing (39.9°N, 116.4°E, UTC+8):
+    // - Summer solstice local noon (04:00 UTC on 2026-06-21): sun ~73° high
+    let bj_summer_noon = solar_elevation_deg(2026, 6, 21, 4, 0, 39.9, 116.4);
+    assert!(
+        (70.0..=76.0).contains(&bj_summer_noon),
+        "unexpected Beijing summer noon solar elev: {bj_summer_noon}"
+    );
+    // - Winter solstice local noon (04:00 UTC on 2026-12-21): sun ~26° high
+    let bj_winter_noon = solar_elevation_deg(2026, 12, 21, 4, 0, 39.9, 116.4);
+    assert!(
+        (23.0..=29.0).contains(&bj_winter_noon),
+        "unexpected Beijing winter noon solar elev: {bj_winter_noon}"
+    );
+    // - Local midnight (16:00 UTC on 2026-06-21): sun well below horizon (< -20°)
+    let bj_midnight = solar_elevation_deg(2026, 6, 21, 16, 0, 39.9, 116.4);
+    assert!(
+        bj_midnight < -20.0,
+        "unexpected Beijing midnight solar elev: {bj_midnight}"
+    );
+
+    // Auto mode: daytime -> Normal
+    let day_ctx = AutoBrightnessContext {
+        utc_date_time: Some((2026, 6, 21, 4, 0)),
+        coords: Some((39.9, 116.4)),
+        local_time_fallback: None,
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &day_ctx),
+        EffectiveBrightness::Normal
+    );
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 5_000, &day_ctx),
+        EffectiveBrightness::Normal
+    );
+
+    // Auto mode: nighttime -> Dim
+    let night_ctx = AutoBrightnessContext {
+        utc_date_time: Some((2026, 6, 21, 16, 0)),
+        coords: Some((39.9, 116.4)),
+        local_time_fallback: None,
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &night_ctx),
+        EffectiveBrightness::Dim
+    );
+
+    // Auto mode: fallback local clock without coords (19:00..06:30 night, daytime otherwise)
+    let local_night = AutoBrightnessContext {
+        utc_date_time: None,
+        coords: None,
+        local_time_fallback: Some((21, 15)),
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &local_night),
+        EffectiveBrightness::Dim
+    );
+    let local_early_morning = AutoBrightnessContext {
+        local_time_fallback: Some((6, 29)),
+        ..local_night
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &local_early_morning),
+        EffectiveBrightness::Dim
+    );
+    let local_morning_day = AutoBrightnessContext {
+        local_time_fallback: Some((6, 30)),
+        ..local_night
+    };
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &local_morning_day),
+        EffectiveBrightness::Normal
+    );
+
+    // Auto mode: cold boot with no time or coords -> Normal
+    let unknown = AutoBrightnessContext::default();
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Auto, 0, &unknown),
+        EffectiveBrightness::Normal
+    );
+
+    // Manual overrides ignore day/night context before dim-before-sleep
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Dim, 0, &day_ctx),
+        EffectiveBrightness::Dim
+    );
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Normal, 0, &day_ctx),
+        EffectiveBrightness::Normal
+    );
+    assert_eq!(
+        compute_effective_brightness(BrightnessMode::Bright, 0, &night_ctx),
+        EffectiveBrightness::Brightest
+    );
+
+    // Pre-sleep dimming at >= DIM_BEFORE_OFF_MS applies across every mode
+    for mode in [
+        BrightnessMode::Auto,
+        BrightnessMode::Dim,
+        BrightnessMode::Normal,
+        BrightnessMode::Bright,
+    ] {
+        assert_ne!(
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS - 1, &day_ctx),
+            EffectiveBrightness::Dimmest
+        );
+        assert_eq!(
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS, &day_ctx),
+            EffectiveBrightness::Dimmest
+        );
+        assert_eq!(
+            compute_effective_brightness(mode, DIM_BEFORE_OFF_MS + 5_000, &night_ctx),
+            EffectiveBrightness::Dimmest
+        );
+    }
+}
+
+#[test]
+fn test_solar_panel_twilight_blue_and_golden_hour() {
+    use firmware_sim::display_brightness::{
+        compute_solar_panel, next_calendar_day, prev_calendar_day, SolarPhase, SolarWindowKind,
+    };
+
+    // Calendar rollover sanity
+    assert_eq!(next_calendar_day(2024, 2, 28), (2024, 2, 29));
+    assert_eq!(next_calendar_day(2026, 2, 28), (2026, 3, 1));
+    assert_eq!(next_calendar_day(2026, 12, 31), (2027, 1, 1));
+    assert_eq!(prev_calendar_day(2026, 1, 1), (2025, 12, 31));
+    assert_eq!(prev_calendar_day(2024, 3, 1), (2024, 2, 29));
+
+    let hm = |h: u16, m: u16| h * 60 + m;
+    let assert_near = |got: Option<u16>, expected_h: u16, expected_m: u16, tol_min: i32, label: &str| {
+        let v = got.unwrap_or_else(|| panic!("{label}: expected Some, got None"));
+        let diff = (v as i32 - hm(expected_h, expected_m) as i32).abs();
+        assert!(
+            diff <= tol_min,
+            "{label}: got {:02}:{:02}, expected {:02}:{:02} (±{}m)",
+            v / 60,
+            v % 60,
+            expected_h,
+            expected_m,
+            tol_min
+        );
+    };
+
+    // 1. Beijing (39.90°N, 116.40°E, UTC+8) — Summer solstice 2026-06-21 at 09:00 local (01:00 UTC)
+    // Exact solar noon ~12:16 CST; sunrise ~04:45, civil ~04:11, nautical ~03:32, astro ~02:43
+    let bj_am = compute_solar_panel(2026, 6, 21, 1, 0, 480, 39.90, 116.40).unwrap();
+    assert_eq!(bj_am.window, SolarWindowKind::TodayMorning);
+    assert_eq!(bj_am.phase, SolarPhase::Day);
+    assert_near(bj_am.sun_event_min, 4, 45, 4, "BJ summer sunrise");
+    assert_near(bj_am.civil_min, 4, 11, 4, "BJ summer civil dawn");
+    assert_near(bj_am.nautical_min, 3, 32, 4, "BJ summer nautical dawn");
+    assert_near(bj_am.astro_min, 2, 43, 4, "BJ summer astro dawn");
+    let (b_start, b_end) = bj_am.blue_hour.expect("BJ summer morning blue hour");
+    let (g_start, g_end) = bj_am.golden_hour.expect("BJ summer morning golden hour");
+    assert_eq!(b_start, bj_am.civil_min.unwrap());
+    assert_eq!(b_end, g_start);
+    assert!(b_start < b_end && g_start < g_end);
+    assert_near(Some(g_end), 5, 24, 4, "BJ summer golden end");
+
+    // Round-trip self-consistency: evaluating solar_elevation_deg at each returned morning crossing
+    // must match the target elevation within ±0.4° (one rounded minute of sun motion).
+    for (local_min, expected_elev) in [
+        (bj_am.sun_event_min.unwrap(), -0.833f32),
+        (bj_am.civil_min.unwrap(), -6.0f32),
+        (bj_am.nautical_min.unwrap(), -12.0f32),
+        (bj_am.astro_min.unwrap(), -18.0f32),
+        (b_end, -4.0f32),
+        (g_end, 6.0f32),
+    ] {
+        let utc_min = (local_min as i32) - 480;
+        let (uy, um, ud, um_day) = if utc_min < 0 {
+            let (y, m, d) = prev_calendar_day(2026, 6, 21);
+            (y, m, d, (utc_min + 1440) as u16)
+        } else {
+            (2026, 6, 21, utc_min as u16)
+        };
+        let got_elev = firmware_sim::display_brightness::solar_elevation_deg(
+            uy,
+            um,
+            ud,
+            (um_day / 60) as u8,
+            (um_day % 60) as u8,
+            39.90,
+            116.40,
+        );
+        assert!(
+            (got_elev - expected_elev).abs() <= 0.4,
+            "crossing at {:02}:{:02} gave elev {got_elev:.2}°, expected {expected_elev:.2}°",
+            local_min / 60,
+            local_min % 60
+        );
+    }
+
+    // 2. Beijing — Winter solstice 2026-12-21 at 15:00 local (07:00 UTC) -> TodayEvening
+    // Sunset ~16:53, golden ~16:14..17:13, blue ~17:13..17:24, civil dusk ~17:24, astro dusk ~18:31
+    let bj_pm = compute_solar_panel(2026, 12, 21, 7, 0, 480, 39.90, 116.40).unwrap();
+    assert_eq!(bj_pm.window, SolarWindowKind::TodayEvening);
+    assert_near(bj_pm.sun_event_min, 16, 53, 5, "BJ winter sunset");
+    assert_near(bj_pm.civil_min, 17, 24, 5, "BJ winter civil dusk");
+    assert_near(bj_pm.astro_min, 18, 31, 6, "BJ winter astro dusk");
+    let (eg_start, eg_end) = bj_pm.golden_hour.expect("BJ winter evening golden hour");
+    let (eb_start, eb_end) = bj_pm.blue_hour.expect("BJ winter evening blue hour");
+    assert_eq!(eg_end, eb_start);
+    assert_eq!(eb_end, bj_pm.civil_min.unwrap());
+    assert!(eg_start < eg_end && eb_start < eb_end);
+
+    // 3. Beijing — Winter solstice at 21:00 local (13:00 UTC), well past astro dusk (18:31)
+    // Should automatically roll forward to TomorrowMorning (AM+)!
+    let bj_late = compute_solar_panel(2026, 12, 21, 13, 0, 480, 39.90, 116.40).unwrap();
+    assert_eq!(bj_late.window, SolarWindowKind::TomorrowMorning);
+    assert_eq!(bj_late.phase, SolarPhase::Night);
+    assert_near(bj_late.sun_event_min, 7, 33, 5, "BJ winter tomorrow sunrise");
+
+    // 4. High-latitude polar summer (Tromsø 69.65°N, 18.96°E, UTC+2) on 2026-06-21: midnight sun -> no crossings
+    let polar = compute_solar_panel(2026, 6, 21, 10, 0, 120, 69.65, 18.96).unwrap();
+    assert!(polar.sun_event_min.is_none());
+    assert!(polar.civil_min.is_none());
+    assert!(polar.blue_hour.is_none());
+}

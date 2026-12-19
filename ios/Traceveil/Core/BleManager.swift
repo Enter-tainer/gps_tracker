@@ -88,6 +88,7 @@ final class BleManager: NSObject, ObservableObject {
     @Published private(set) var liveTrailSegments: [[PreviewCoord]] = []
     @Published private(set) var telemetryStatus: TelemetryStatus?
     @Published private(set) var trackProfile: TrackProfile?
+    @Published private(set) var displayBrightness: DisplayBrightnessMode?
 
     var liveTrailPointCount: Int {
         liveTrailSegments.reduce(0) { $0 + $1.count }
@@ -376,6 +377,7 @@ final class BleManager: NSObject, ObservableObject {
         helloInfo = nil
         telemetryStatus = nil
         trackProfile = nil
+        displayBrightness = nil
         agnssInfo = nil
         agnssAutoRenewing = false
         agnssStatusNote = nil
@@ -753,6 +755,25 @@ final class BleManager: NSObject, ObservableObject {
         let applied = rsp.first.flatMap(TrackProfile.init(rawValue:)) ?? profile
         trackProfile = applied
         log("已切换导航模式: \(applied.title)", level: .ok)
+        return applied
+    }
+
+    @discardableResult
+    func getDisplayBrightness() async throws -> DisplayBrightnessMode {
+        let rsp = try await rpc(.getBrightness)
+        guard let raw = rsp.first, let mode = DisplayBrightnessMode(rawValue: raw) else {
+            throw BleMuxError.malformedFrame("GET_BRIGHTNESS payload \(rsp.count)B")
+        }
+        displayBrightness = mode
+        return mode
+    }
+
+    @discardableResult
+    func setDisplayBrightness(_ mode: DisplayBrightnessMode) async throws -> DisplayBrightnessMode {
+        let rsp = try await rpc(.setBrightness, payload: Data([mode.rawValue]))
+        let applied = rsp.first.flatMap(DisplayBrightnessMode.init(rawValue:)) ?? mode
+        displayBrightness = applied
+        log("已切换屏幕亮度: \(applied.title)", level: .ok)
         return applied
     }
 
@@ -1618,6 +1639,11 @@ final class BleManager: NSObject, ObservableObject {
                 if info.capabilities.contains(.trackProfile) {
                     if let p = try? await self.getTrackProfile() {
                         self.log("当前导航模式: \(p.title)", level: .info)
+                    }
+                }
+                if info.capabilities.contains(.displayBrightness) {
+                    if let b = try? await self.getDisplayBrightness() {
+                        self.log("当前屏幕亮度: \(b.title)", level: .info)
                     }
                 }
                 if info.capabilities.contains(.lc76gEpo) {

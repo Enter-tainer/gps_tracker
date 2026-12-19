@@ -4,7 +4,12 @@
 
 import { CONSTANTS } from "../constants";
 import type { Logger } from "../hooks/useLogger";
-import { CAP_GPSL0_DL, CAP_NMEA_TAP, CAP_TRACK_PROFILE } from "./bleMux";
+import {
+  CAP_DISPLAY_BRIGHTNESS,
+  CAP_GPSL0_DL,
+  CAP_NMEA_TAP,
+  CAP_TRACK_PROFILE
+} from "./bleMux";
 import type { createBleService } from "./bleService";
 import type {
   AgnssInfo,
@@ -229,7 +234,12 @@ export function createMockBleService(
   }
 
   let mockProfile: 0 | 1 | 2 = 0;
-  const caps = CAP_GPSL0_DL | CAP_TRACK_PROFILE | (nmeaSupported ? CAP_NMEA_TAP : 0);
+  let mockBrightness: 0 | 1 | 2 | 3 = 0;
+  const caps =
+    CAP_GPSL0_DL |
+    CAP_TRACK_PROFILE |
+    CAP_DISPLAY_BRIGHTNESS |
+    (nmeaSupported ? CAP_NMEA_TAP : 0);
 
   return {
     async connect() {
@@ -315,6 +325,13 @@ export function createMockBleService(
     async setTrackProfile(profile: 0 | 1 | 2) {
       mockProfile = profile;
       return mockProfile;
+    },
+    async getDisplayBrightness() {
+      return mockBrightness;
+    },
+    async setDisplayBrightness(mode: 0 | 1 | 2 | 3) {
+      mockBrightness = mode;
+      return mockBrightness;
     },
     async writeFindMyKeys() {
       return { success: true };

@@ -85,6 +85,11 @@ pub struct DisplayTelemetry {
     pub epe_2d_m: Option<f32>,
     pub epe_3d_m: Option<f32>,
     pub sky: GnssDisplaySnapshot,
+    /// Last valid UTC timestamp anchor `(unix_secs, monotonic_ms)` retained across GNSS sleep
+    /// so auto-brightness still knows day/night when woken indoors during `S2IdleGpsOff`.
+    pub last_utc_anchor: Option<(u64, u64)>,
+    /// Last valid `(latitude_deg, longitude_deg)` retained across GNSS sleep for solar elevation.
+    pub last_coords: Option<(f64, f64)>,
 }
 
 impl DisplayTelemetry {
@@ -93,6 +98,8 @@ impl DisplayTelemetry {
             epe_2d_m: None,
             epe_3d_m: None,
             sky: GnssDisplaySnapshot::empty(),
+            last_utc_anchor: None,
+            last_coords: None,
         }
     }
 }

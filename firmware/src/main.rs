@@ -21,6 +21,7 @@ mod button;
 mod casic;
 mod diag;
 mod display;
+mod display_brightness;
 #[cfg(feature = "findmy")]
 mod findmy;
 mod gnss;
