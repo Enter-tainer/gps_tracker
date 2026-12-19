@@ -33,17 +33,25 @@ class OverlayTileServer(
     val port: Int get() = serverSocket.localPort
 
     private val acceptThread = Thread({ acceptLoop() }, "traceveil-tile-accept").apply { isDaemon = true }
-    private val workers: ExecutorService = Executors.newFixedThreadPool(4) { r ->
-        Thread(r, "traceveil-tile-worker").apply { isDaemon = true }
-    }
-    private val cache = Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(96, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 320
-    })
-    private val rawRegionCache = Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 512
-    })
+    private val workers: ExecutorService =
+        Executors.newFixedThreadPool(4) { r ->
+            Thread(r, "traceveil-tile-worker").apply { isDaemon = true }
+        }
+    private val cache =
+        Collections.synchronizedMap(
+            object : LinkedHashMap<String, ByteArray>(96, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 320
+            },
+        )
+    private val rawRegionCache =
+        Collections.synchronizedMap(
+            object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 512
+            },
+        )
 
     @Volatile private var snapshot: MapDataSnapshot? = null
+
     @Volatile private var generation: Long = 1L
 
     init {
@@ -58,8 +66,9 @@ class OverlayTileServer(
     /** Returns true when the overlay-affecting part changed and the raster source must be re-pointed. */
     fun updateSnapshot(next: MapDataSnapshot): Boolean {
         val old = snapshot
-        val changed = old == null || old.overlayKey != next.overlayKey ||
-            old.fogHandle !== next.fogHandle || old.regionHandle !== next.regionHandle
+        val changed =
+            old == null || old.overlayKey != next.overlayKey ||
+                old.fogHandle !== next.fogHandle || old.regionHandle !== next.regionHandle
         val regionsChanged = old == null || old.regionHandle !== next.regionHandle
         if (changed) {
             generation++
@@ -141,11 +150,18 @@ class OverlayTileServer(
             } catch (_: Exception) {
             }
         } finally {
-            try { socket.close() } catch (_: Exception) {}
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    private fun renderTile(z: Int, x: Int, y: Int): ByteArray? {
+    private fun renderTile(
+        z: Int,
+        x: Int,
+        y: Int,
+    ): ByteArray? {
         val snap = snapshot ?: return null
         if (snap.strategy == MapOverlayStrategy.NONE) return null
         val gen = generation
@@ -158,38 +174,46 @@ class OverlayTileServer(
         // changes. Fog-only tiles and non-empty region tiles keep their normal cache behavior.
         var cacheable = true
 
-        val rgba: ByteArray = try {
-            if (snap.strategy.shouldRenderRegion(z)) {
-                val handle = snap.regionHandle ?: return null
-                val layerId = snap.strategy.regionLayerId(z)
-                val mvtZ = minOf(10, z)
-                val shift = (z - mvtZ).coerceAtLeast(0)
-                val mvtX = x shr shift
-                val mvtY = y shr shift
-                val fetched: ByteArray? = runBlocking { withTimeoutOrNull(3_800L) { runCatching { mvtFetcher(mvtZ, mvtX, mvtY) }.getOrNull() } }
-                val mvt: ByteArray = fetched ?: ByteArray(0)
-                if (mvt.isEmpty()) cacheable = false
-                val shroudFactor = if (snap.strategy == MapOverlayStrategy.REGIONS_ONLY) 0.68 else 0.86
-                val shroudAlpha = (snap.fogOpacity * shroudFactor).roundToInt().coerceIn(50, 235)
-                handle.renderRegionTileRgba(
-                    mvtData = mvt,
-                    layerId = layerId,
-                    tileZ = z, tileX = x, tileY = y,
-                    mvtZ = mvtZ, mvtX = mvtX, mvtY = mvtY,
-                    shroudAlpha = shroudAlpha,
-                    selectedRid = snap.selectedRegionRid,
-                    outSize = 256,
-                )
-            } else {
-                snap.fogHandle?.renderTileRgba(
-                    z = z, x = x, y = y,
-                    style = snap.fogStyle.wire,
-                    opacity = snap.fogOpacity,
-                )
-            }
-        } catch (_: Throwable) {
-            null
-        } ?: return null
+        val rgba: ByteArray =
+            try {
+                if (snap.strategy.shouldRenderRegion(z)) {
+                    val handle = snap.regionHandle ?: return null
+                    val layerId = snap.strategy.regionLayerId(z)
+                    val mvtZ = minOf(10, z)
+                    val shift = (z - mvtZ).coerceAtLeast(0)
+                    val mvtX = x shr shift
+                    val mvtY = y shr shift
+                    val fetched: ByteArray? =
+                        runBlocking { withTimeoutOrNull(3_800L) { runCatching { mvtFetcher(mvtZ, mvtX, mvtY) }.getOrNull() } }
+                    val mvt: ByteArray = fetched ?: ByteArray(0)
+                    if (mvt.isEmpty()) cacheable = false
+                    val shroudFactor = if (snap.strategy == MapOverlayStrategy.REGIONS_ONLY) 0.68 else 0.86
+                    val shroudAlpha = (snap.fogOpacity * shroudFactor).roundToInt().coerceIn(50, 235)
+                    handle.renderRegionTileRgba(
+                        mvtData = mvt,
+                        layerId = layerId,
+                        tileZ = z,
+                        tileX = x,
+                        tileY = y,
+                        mvtZ = mvtZ,
+                        mvtX = mvtX,
+                        mvtY = mvtY,
+                        shroudAlpha = shroudAlpha,
+                        selectedRid = snap.selectedRegionRid,
+                        outSize = 256,
+                    )
+                } else {
+                    snap.fogHandle?.renderTileRgba(
+                        z = z,
+                        x = x,
+                        y = y,
+                        style = snap.fogStyle.wire,
+                        opacity = snap.fogOpacity,
+                    )
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return null
 
         val png = rgbaEncoder(rgba, 256) ?: return null
         if (cacheable && generation == gen) cache[key] = png
@@ -201,33 +225,45 @@ class OverlayTileServer(
      * tiles (ocean 204/404) and transient failures/timeouts stay uncached so the next request can
      * retry instead of permanently poisoning the vector region layer until the snapshot changes.
      */
-    private fun regionVectorTile(z: Int, x: Int, y: Int): ByteArray? {
+    private fun regionVectorTile(
+        z: Int,
+        x: Int,
+        y: Int,
+    ): ByteArray? {
         if (snapshot == null) return null
         val key = "$z/$x/$y"
         rawRegionCache[key]?.let { return it }
-        val fetched: ByteArray? = try {
-            runBlocking { withTimeoutOrNull(12_000L) { mvtFetcher(z, x, y) } }
-        } catch (_: Throwable) {
-            null
-        }
+        val fetched: ByteArray? =
+            try {
+                runBlocking { withTimeoutOrNull(12_000L) { mvtFetcher(z, x, y) } }
+            } catch (_: Throwable) {
+                null
+            }
         if (fetched == null || fetched.isEmpty()) return ByteArray(0)
         rawRegionCache[key] = fetched
         return fetched
     }
 
-    private fun respond(socket: Socket, status: Int, contentType: String, body: ByteArray) {
-        val reason = when (status) {
-            200 -> "OK"
-            204 -> "No Content"
-            404 -> "Not Found"
-            405 -> "Method Not Allowed"
-            else -> "Error"
-        }
-        val header = if (status == 204) {
-            "HTTP/1.1 $status $reason\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        } else {
-            "HTTP/1.1 $status $reason\r\nContent-Type: $contentType\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        }
+    private fun respond(
+        socket: Socket,
+        status: Int,
+        contentType: String,
+        body: ByteArray,
+    ) {
+        val reason =
+            when (status) {
+                200 -> "OK"
+                204 -> "No Content"
+                404 -> "Not Found"
+                405 -> "Method Not Allowed"
+                else -> "Error"
+            }
+        val header =
+            if (status == 204) {
+                "HTTP/1.1 $status $reason\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 $status $reason\r\nContent-Type: $contentType\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            }
         val out = BufferedOutputStream(socket.getOutputStream())
         out.write(header.toByteArray(StandardCharsets.ISO_8859_1))
         if (status != 204) out.write(body)
@@ -236,7 +272,10 @@ class OverlayTileServer(
 
     override fun close() {
         if (!running.compareAndSet(true, false)) return
-        try { serverSocket.close() } catch (_: Exception) {}
+        try {
+            serverSocket.close()
+        } catch (_: Exception) {
+        }
         workers.shutdownNow()
         cache.clear()
     }

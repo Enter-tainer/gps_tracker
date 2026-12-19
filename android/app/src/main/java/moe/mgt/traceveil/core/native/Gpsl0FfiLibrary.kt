@@ -18,6 +18,7 @@ import com.sun.jna.Pointer
  * - `void *` handles returned by `tv_fog_handle_new` / `tv_region_state_new` are raw
  *   [Pointer]s owned by the caller and released with `tv_fog_handle_free` / `tv_region_state_free`.
  */
+@Suppress("ktlint:standard:function-naming")
 public interface Gpsl0FfiLibrary : Library {
     fun gpsl0_free_result(ptr: Pointer?)
 
@@ -30,12 +31,21 @@ public interface Gpsl0FfiLibrary : Library {
         nPoints: Int,
     ): Pointer?
 
-    fun gpsl0_decode(bytesPtr: ByteArray?, bytesLen: Int): Pointer?
+    fun gpsl0_decode(
+        bytesPtr: ByteArray?,
+        bytesLen: Int,
+    ): Pointer?
 
-    fun gpsl0_inspect_header(bytesPtr: ByteArray?, bytesLen: Int): Pointer?
+    fun gpsl0_inspect_header(
+        bytesPtr: ByteArray?,
+        bytesLen: Int,
+    ): Pointer?
 
     // --- traceveil-etl: tracks, summary, fog ---
-    fun tv_decode_gpz(bytesPtr: ByteArray?, bytesLen: Int): Pointer?
+    fun tv_decode_gpz(
+        bytesPtr: ByteArray?,
+        bytesLen: Int,
+    ): Pointer?
 
     fun tv_encode_gpz_v2(
         tPtr: IntArray?,
@@ -91,7 +101,10 @@ public interface Gpsl0FfiLibrary : Library {
     ): Pointer?
 
     // --- Stateful fog renderer handle ---
-    fun tv_fog_handle_new(fogPtr: ByteArray?, fogLen: Int): Pointer?
+    fun tv_fog_handle_new(
+        fogPtr: ByteArray?,
+        fogLen: Int,
+    ): Pointer?
 
     fun tv_fog_handle_free(handle: Pointer?)
 
@@ -108,7 +121,11 @@ public interface Gpsl0FfiLibrary : Library {
     ): Pointer?
 
     // --- Stateful region choropleth renderer handle ---
-    fun tv_region_state_new(ridsPtr: IntArray?, heatsPtr: FloatArray?, count: Int): Pointer?
+    fun tv_region_state_new(
+        ridsPtr: IntArray?,
+        heatsPtr: FloatArray?,
+        count: Int,
+    ): Pointer?
 
     fun tv_region_state_free(handle: Pointer?)
 
@@ -173,20 +190,22 @@ object NativeFfi {
         }
 
     /** True when the platform FFI library has been (or can be) loaded. Never throws. */
-    fun isAvailable(): Boolean = try {
-        library
-        true
-    } catch (_: Throwable) {
-        false
-    }
+    fun isAvailable(): Boolean =
+        try {
+            library
+            true
+        } catch (_: Throwable) {
+            false
+        }
 
     /** Returns the resolution failure of a previous load attempt, if any. */
     fun loadFailureOrNull(): NativeLibraryException? = loadFailure
 
     private fun load(): Gpsl0FfiLibrary {
-        val spec = System.getProperty(LIBRARY_PROPERTY)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: System.getenv(LIBRARY_ENV)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: LIBRARY_NAME
+        val spec =
+            System.getProperty(LIBRARY_PROPERTY)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: System.getenv(LIBRARY_ENV)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: LIBRARY_NAME
         try {
             // Must run before JNA's Native class static initialiser looks up jnidispatch.
             if (System.getProperty("jna.boot.library.path").isNullOrBlank()) {

@@ -1,14 +1,19 @@
 package moe.mgt.traceveil.core.gnss
 
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-enum class ConstellationId(val raw: String, val shortName: String, val displayName: String, val colorHex: Long) {
+enum class ConstellationId(
+    val raw: String,
+    val shortName: String,
+    val displayName: String,
+    val colorHex: Long,
+) {
     GP("GP", "GPS", "GPS", 0xFF3B82F6),
     GB("GB", "BDS", "北斗", 0xFFF5405E),
     GA("GA", "GAL", "Galileo", 0xFFF59E0B),
@@ -76,7 +81,10 @@ data class PqtmEpe(
 )
 
 data class Cn0TrendSample(
-    val id: String = java.util.UUID.randomUUID().toString(),
+    val id: String =
+        java.util.UUID
+            .randomUUID()
+            .toString(),
     val timestamp: Long,
     val maxCn0: Int,
     val top4MeanCn0: Double,
@@ -85,9 +93,19 @@ data class Cn0TrendSample(
     val epe2dM: Double?,
 )
 
-data class PositionSample(val lat: Double, val lon: Double, val altM: Double?, val epe2dM: Double?, val time: Long)
+data class PositionSample(
+    val lat: Double,
+    val lon: Double,
+    val altM: Double?,
+    val epe2dM: Double?,
+    val time: Long,
+)
 
-data class DriftPoint(val eastM: Double, val northM: Double, val ageRatio: Double)
+data class DriftPoint(
+    val eastM: Double,
+    val northM: Double,
+    val ageRatio: Double,
+)
 
 data class DriftStats(
     val originLat: Double,
@@ -163,25 +181,43 @@ data class GnssSkyState(
 }
 
 sealed interface ParsedNmeaEvent {
-    data class Gsv(val sats: List<SatRecord>) : ParsedNmeaEvent
-    data class Gga(val fix: GgaFix) : ParsedNmeaEvent
-    data class Rmc(val fix: RmcFix) : ParsedNmeaEvent
-    data class Gsa(val dop: GsaDop) : ParsedNmeaEvent
-    data class PqtmEpeEvent(val epe: PqtmEpe) : ParsedNmeaEvent
+    data class Gsv(
+        val sats: List<SatRecord>,
+    ) : ParsedNmeaEvent
+
+    data class Gga(
+        val fix: GgaFix,
+    ) : ParsedNmeaEvent
+
+    data class Rmc(
+        val fix: RmcFix,
+    ) : ParsedNmeaEvent
+
+    data class Gsa(
+        val dop: GsaDop,
+    ) : ParsedNmeaEvent
+
+    data class PqtmEpeEvent(
+        val epe: PqtmEpe,
+    ) : ParsedNmeaEvent
 }
 
 object NmeaParser {
-    fun fixQualityLabel(quality: Int): String = when (quality) {
-        0 -> "无定位"
-        1 -> "SPS 定位"
-        2 -> "DGPS / SBAS"
-        4 -> "RTK 固定"
-        5 -> "RTK 浮点"
-        6 -> "航位推算"
-        else -> "Fix($quality)"
-    }
+    fun fixQualityLabel(quality: Int): String =
+        when (quality) {
+            0 -> "无定位"
+            1 -> "SPS 定位"
+            2 -> "DGPS / SBAS"
+            4 -> "RTK 固定"
+            5 -> "RTK 浮点"
+            6 -> "航位推算"
+            else -> "Fix($quality)"
+        }
 
-    fun constellationOf(talker: String, prn: Int): ConstellationId {
+    fun constellationOf(
+        talker: String,
+        prn: Int,
+    ): ConstellationId {
         val t = talker.uppercase()
         if (t == "BD" || t == "GB") return ConstellationId.GB
         if (t == "GA") return ConstellationId.GA
@@ -193,20 +229,68 @@ object NmeaParser {
         return ConstellationId.GP
     }
 
-    fun decodeSignalName(constellation: ConstellationId, signalId: String?): String? {
+    fun decodeSignalName(
+        constellation: ConstellationId,
+        signalId: String?,
+    ): String? {
         val raw = signalId?.trim()?.uppercase().orEmpty()
         if (raw.isEmpty() || raw == "0") return null
         return when (constellation) {
-            ConstellationId.GP -> when (raw) { "1" -> "L1 C/A"; "6" -> "L2C"; "7", "8" -> "L5"; else -> "S$raw" }
-            ConstellationId.GB -> when (raw) { "1" -> "B1I"; "3" -> "B1C"; "5" -> "B2a"; "B" -> "B2I"; else -> "S$raw" }
-            ConstellationId.GA -> when (raw) { "7" -> "E1"; "1" -> "E5a"; "2" -> "E5b"; else -> "S$raw" }
-            ConstellationId.GL -> when (raw) { "1" -> "L1OF"; "3" -> "L2OF"; else -> "S$raw" }
-            ConstellationId.GQ -> when (raw) { "1" -> "L1 C/A"; "4" -> "L1S"; "7", "8" -> "L5"; else -> "S$raw" }
-            ConstellationId.SB -> "L1"
+            ConstellationId.GP -> {
+                when (raw) {
+                    "1" -> "L1 C/A";
+                    "6" -> "L2C";
+                    "7", "8" -> "L5";
+                    else -> "S$raw"
+                }
+            }
+
+            ConstellationId.GB -> {
+                when (raw) {
+                    "1" -> "B1I";
+                    "3" -> "B1C";
+                    "5" -> "B2a";
+                    "B" -> "B2I";
+                    else -> "S$raw"
+                }
+            }
+
+            ConstellationId.GA -> {
+                when (raw) {
+                    "7" -> "E1";
+                    "1" -> "E5a";
+                    "2" -> "E5b";
+                    else -> "S$raw"
+                }
+            }
+
+            ConstellationId.GL -> {
+                when (raw) {
+                    "1" -> "L1OF";
+                    "3" -> "L2OF";
+                    else -> "S$raw"
+                }
+            }
+
+            ConstellationId.GQ -> {
+                when (raw) {
+                    "1" -> "L1 C/A";
+                    "4" -> "L1S";
+                    "7", "8" -> "L5";
+                    else -> "S$raw"
+                }
+            }
+
+            ConstellationId.SB -> {
+                "L1"
+            }
         }
     }
 
-    fun parseLine(line: String, now: Long = System.currentTimeMillis()): ParsedNmeaEvent? {
+    fun parseLine(
+        line: String,
+        now: Long = System.currentTimeMillis(),
+    ): ParsedNmeaEvent? {
         val trimmed = line.trim()
         if (!trimmed.startsWith("$")) return null
         val body = trimmed.drop(1).substringBefore("*")
@@ -224,7 +308,10 @@ object NmeaParser {
         }
     }
 
-    fun computeDriftStats(samples: List<PositionSample>, lockedOrigin: Pair<Double, Double>? = null): DriftStats? {
+    fun computeDriftStats(
+        samples: List<PositionSample>,
+        lockedOrigin: Pair<Double, Double>? = null,
+    ): DriftStats? {
         if (samples.isEmpty()) return null
         val n = samples.size
         val originLat = lockedOrigin?.first ?: (samples.sumOf { it.lat } / n)
@@ -241,6 +328,7 @@ object NmeaParser {
             points += DriftPoint(eastM, northM, if (n == 1) 1.0 else i.toDouble() / (n - 1))
         }
         val sorted = radii.sorted()
+
         fun pct(p: Double): Double = sorted[min(sorted.count() - 1, (sorted.count() * p).toInt())]
         val cep50 = pct(0.5)
         val cep95 = pct(0.95)
@@ -252,7 +340,10 @@ object NmeaParser {
         return DriftStats(originLat, originLon, points, cep50, cep95, maxM, lastRadius, scaleM)
     }
 
-    fun computeSectorSignals(sats: List<SatRecord>, sectorCount: Int = 12): List<SectorSignal> {
+    fun computeSectorSignals(
+        sats: List<SatRecord>,
+        sectorCount: Int = 12,
+    ): List<SectorSignal> {
         val step = 360.0 / sectorCount
         val sums = DoubleArray(sectorCount)
         val tracked = IntArray(sectorCount)
@@ -269,7 +360,14 @@ object NmeaParser {
             }
         }
         return (0 until sectorCount).map { idx ->
-            SectorSignal(idx, idx * step, (idx + 1) * step, if (tracked[idx] > 0) sums[idx] / tracked[idx] else null, tracked[idx], visible[idx])
+            SectorSignal(
+                idx,
+                idx * step,
+                (idx + 1) * step,
+                if (tracked[idx] > 0) sums[idx] / tracked[idx] else null,
+                tracked[idx],
+                visible[idx],
+            )
         }
     }
 
@@ -280,17 +378,27 @@ object NmeaParser {
         return if (v.isFinite()) v else null
     }
 
-    private fun parseCoord(raw: String?, hemi: String?): Double? {
+    private fun parseCoord(
+        raw: String?,
+        hemi: String?,
+    ): Double? {
         val value = parseDouble(raw) ?: return null
         val h = hemi?.trim()?.uppercase() ?: return null
         val deg = kotlin.math.floor(value / 100.0)
         val min = value - deg * 100.0
         var dec = deg + min / 60.0
-        if (h == "S" || h == "W") dec = -dec else if (h != "N" && h != "E") return null
+        if (h == "S" || h == "W") {
+            dec = -dec
+        } else if (h != "N" && h != "E") {
+            return null
+        }
         return if (dec.isFinite()) dec else null
     }
 
-    private fun parseGsv(fields: List<String>, now: Long): ParsedNmeaEvent? {
+    private fun parseGsv(
+        fields: List<String>,
+        now: Long,
+    ): ParsedNmeaEvent? {
         if (fields.size < 4) return null
         val talker = fields[0].take(2).uppercase()
         val satFieldCount = fields.size - 4
@@ -309,7 +417,7 @@ object NmeaParser {
                 val cn0 = if (rawCn0 != null && rawCn0 > 0) rawCn0.roundToInt() else null
                 val const = constellationOf(talker, prn)
                 val sigLabel = decodeSignalName(const, signalId)
-                val key = if (signalId != null) "${const.raw}${prn}#$signalId" else "${const.raw}$prn"
+                val key = if (signalId != null) "${const.raw}$prn#$signalId" else "${const.raw}$prn"
                 sats += SatRecord(key, const, prn, el, az, cn0, signalId, sigLabel, false, now)
             }
             i += 4
@@ -317,7 +425,10 @@ object NmeaParser {
         return ParsedNmeaEvent.Gsv(sats)
     }
 
-    private fun parseGga(fields: List<String>, now: Long): GgaFix? {
+    private fun parseGga(
+        fields: List<String>,
+        now: Long,
+    ): GgaFix? {
         if (fields.size < 13) return null
         return GgaFix(
             utcTime = fields[1],
@@ -331,7 +442,10 @@ object NmeaParser {
         )
     }
 
-    private fun parseRmc(fields: List<String>, now: Long): RmcFix? {
+    private fun parseRmc(
+        fields: List<String>,
+        now: Long,
+    ): RmcFix? {
         if (fields.size < 10) return null
         return RmcFix(
             utcTime = fields[1],
@@ -346,7 +460,10 @@ object NmeaParser {
         )
     }
 
-    private fun systemIdToConstellation(sysId: Int?, talker: String): ConstellationId? {
+    private fun systemIdToConstellation(
+        sysId: Int?,
+        talker: String,
+    ): ConstellationId? {
         when (sysId) {
             1 -> return ConstellationId.GP
             2 -> return ConstellationId.GL
@@ -364,7 +481,10 @@ object NmeaParser {
         }
     }
 
-    private fun parseGsa(fields: List<String>, now: Long): GsaDop? {
+    private fun parseGsa(
+        fields: List<String>,
+        now: Long,
+    ): GsaDop? {
         if (fields.size < 18) return null
         val talker = fields[0].take(2).uppercase()
         val fixType = (parseDouble(fields[2]) ?: 1.0).toInt()
@@ -385,7 +505,10 @@ object NmeaParser {
         )
     }
 
-    private fun parsePqtmEpe(fields: List<String>, now: Long): PqtmEpe? {
+    private fun parsePqtmEpe(
+        fields: List<String>,
+        now: Long,
+    ): PqtmEpe? {
         if (fields.size < 7) return null
         val ver = parseDouble(fields[1]) ?: return null
         val n = parseDouble(fields[2]) ?: return null

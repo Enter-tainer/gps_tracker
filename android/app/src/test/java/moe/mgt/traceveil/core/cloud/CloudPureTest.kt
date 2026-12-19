@@ -1,9 +1,5 @@
 package moe.mgt.traceveil.core.cloud
 
-import java.io.ByteArrayOutputStream
-import java.security.SecureRandom
-import java.time.ZoneId
-import java.time.ZoneOffset
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
@@ -16,9 +12,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.security.SecureRandom
+import java.time.ZoneId
+import java.time.ZoneOffset
 
 class CloudPureTest {
-
     // -----------------------------------------------------------------------
     // normalizeBaseUrl
     // -----------------------------------------------------------------------
@@ -82,6 +81,7 @@ class CloudPureTest {
     }
 
     @Test
+    @Suppress("ktlint:standard:max-line-length")
     fun jwtPayload_decodeAndClaims() {
         val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".toByteArray())
         val payloadJson = "{\"sub\":\"user-123\",\"email\":\"a@example.com\",\"exp\":1893456000,\"iss\":\"https://team.cloudflareaccess.com\"}"
@@ -102,15 +102,16 @@ class CloudPureTest {
 
     @Test
     fun encodeForm_percentEncodesUnreservedOnly() {
-        val encoded = encodeForm(
-            listOf(
-                "grant_type" to "authorization_code",
-                "redirect_uri" to "http://localhost:8400/callback",
-                "resource" to "https://host.example/base",
-                "code_verifier" to "abc-._~XYZ",
-                "scope" to "a b+c",
+        val encoded =
+            encodeForm(
+                listOf(
+                    "grant_type" to "authorization_code",
+                    "redirect_uri" to "http://localhost:8400/callback",
+                    "resource" to "https://host.example/base",
+                    "code_verifier" to "abc-._~XYZ",
+                    "scope" to "a b+c",
+                ),
             )
-        )
         assertEquals(
             "grant_type=authorization_code" +
                 "&redirect_uri=http%3A%2F%2Flocalhost%3A8400%2Fcallback" +
@@ -127,90 +128,94 @@ class CloudPureTest {
         val payload = base64Url("{\"exp\":2000,\"email\":\"jwt@example.com\",\"sub\":\"jwt-sub\"}".toByteArray())
         val token = "$header.$payload.sig"
 
-        val withJwtExp = buildCloudCredentials(
-            baseUrl = "https://host.example",
-            resource = "https://host.example",
-            issuer = "https://team.cloudflareaccess.com",
-            clientId = "cid",
-            clientSecret = null,
-            authorizationEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/authorize",
-            tokenEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/token",
-            registrationEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/register",
-            revocationEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/revoke",
-            redirectUri = "http://localhost:8400/callback",
-            accessToken = token,
-            refreshToken = "rt",
-            expiresIn = 3600,
-            identityEmail = null,
-            identitySub = null,
-            nowSec = 1000L,
-        )
+        val withJwtExp =
+            buildCloudCredentials(
+                baseUrl = "https://host.example",
+                resource = "https://host.example",
+                issuer = "https://team.cloudflareaccess.com",
+                clientId = "cid",
+                clientSecret = null,
+                authorizationEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/authorize",
+                tokenEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/token",
+                registrationEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/register",
+                revocationEndpoint = "https://team.cloudflareaccess.com/cdn-cgi/access/oauth/revoke",
+                redirectUri = "http://localhost:8400/callback",
+                accessToken = token,
+                refreshToken = "rt",
+                expiresIn = 3600,
+                identityEmail = null,
+                identitySub = null,
+                nowSec = 1000L,
+            )
         assertEquals(2000L, withJwtExp.expiresAt) // JWT exp wins over expires_in
         assertEquals("jwt@example.com", withJwtExp.email)
         assertEquals("jwt-sub", withJwtExp.sub)
         assertEquals(1000L, withJwtExp.updatedAt)
 
-        val identityWins = buildCloudCredentials(
-            baseUrl = "https://host.example",
-            resource = "https://host.example",
-            issuer = null,
-            clientId = "cid",
-            clientSecret = "secret",
-            authorizationEndpoint = "a",
-            tokenEndpoint = "t",
-            registrationEndpoint = null,
-            revocationEndpoint = null,
-            redirectUri = "http://localhost:8400/callback",
-            accessToken = token,
-            refreshToken = null,
-            expiresIn = null,
-            identityEmail = "idp@example.com",
-            identitySub = "idp-sub",
-            nowSec = 1000L,
-        )
+        val identityWins =
+            buildCloudCredentials(
+                baseUrl = "https://host.example",
+                resource = "https://host.example",
+                issuer = null,
+                clientId = "cid",
+                clientSecret = "secret",
+                authorizationEndpoint = "a",
+                tokenEndpoint = "t",
+                registrationEndpoint = null,
+                revocationEndpoint = null,
+                redirectUri = "http://localhost:8400/callback",
+                accessToken = token,
+                refreshToken = null,
+                expiresIn = null,
+                identityEmail = "idp@example.com",
+                identitySub = "idp-sub",
+                nowSec = 1000L,
+            )
         assertEquals("idp@example.com", identityWins.email)
         assertEquals("idp-sub", identityWins.sub)
         assertEquals("secret", identityWins.clientSecret)
 
-        val ttlFallback = buildCloudCredentials(
-            baseUrl = "https://host.example",
-            resource = "https://host.example",
-            issuer = null,
-            clientId = "cid",
-            clientSecret = null,
-            authorizationEndpoint = "a",
-            tokenEndpoint = "t",
-            registrationEndpoint = null,
-            revocationEndpoint = null,
-            redirectUri = "r",
-            accessToken = "not-a-jwt",
-            refreshToken = null,
-            expiresIn = null,
-            identityEmail = null,
-            identitySub = null,
-            nowSec = 1000L,
-        )
+        val ttlFallback =
+            buildCloudCredentials(
+                baseUrl = "https://host.example",
+                resource = "https://host.example",
+                issuer = null,
+                clientId = "cid",
+                clientSecret = null,
+                authorizationEndpoint = "a",
+                tokenEndpoint = "t",
+                registrationEndpoint = null,
+                revocationEndpoint = null,
+                redirectUri = "r",
+                accessToken = "not-a-jwt",
+                refreshToken = null,
+                expiresIn = null,
+                identityEmail = null,
+                identitySub = null,
+                nowSec = 1000L,
+            )
         assertEquals(1900L, ttlFallback.expiresAt) // now + 900 default
         assertNull(ttlFallback.email)
 
-        val expiresInWins = buildCloudCredentials(
-            baseUrl = "https://host.example",
-            resource = "https://host.example",
-            issuer = null,
-            clientId = "cid",
-            clientSecret = null,
-            authorizationEndpoint = "a",
-            tokenEndpoint = "t",
-            registrationEndpoint = null,
-            revocationEndpoint = null,
-            redirectUri = "r",
-            accessToken = "not-a-jwt",
-            refreshToken = null,
-            expiresIn = 3600,
-            identityEmail = null,
-            identitySub = null,
-            nowSec = 1000L,
-        )
+        val expiresInWins =
+            buildCloudCredentials(
+                baseUrl = "https://host.example",
+                resource = "https://host.example",
+                issuer = null,
+                clientId = "cid",
+                clientSecret = null,
+                authorizationEndpoint = "a",
+                tokenEndpoint = "t",
+                registrationEndpoint = null,
+                revocationEndpoint = null,
+                redirectUri = "r",
+                accessToken = "not-a-jwt",
+                refreshToken = null,
+                expiresIn = 3600,
+                identityEmail = null,
+                identitySub = null,
+                nowSec = 1000L,
+            )
         assertEquals(4600L, expiresInWins.expiresAt)
     }
 
@@ -270,7 +275,12 @@ class CloudPureTest {
     @Test
     fun inferTrackIdentity_usesNowWhenNoDateOrPointTimestamp() {
         val now = 1746288000000L // 2025-05-03T08:00:00Z? computed by Instant in test below
-        val expected = java.time.Instant.ofEpochMilli(now).atZone(ZoneId.of("Asia/Shanghai")).toLocalDate().toString()
+        val expected =
+            java.time.Instant
+                .ofEpochMilli(now)
+                .atZone(ZoneId.of("Asia/Shanghai"))
+                .toLocalDate()
+                .toString()
         val id = inferTrackIdentity("track.gpz", listOf(GpsPoint(0L, 0, 0, 0)), nowMillis = now, zone = ZoneId.of("Asia/Shanghai"))
         assertEquals(expected, id.date)
         assertEquals("track", id.title)
@@ -280,32 +290,36 @@ class CloudPureTest {
     // JSON models
     // -----------------------------------------------------------------------
 
-    private fun sampleRegion(parentRid: Int? = null) = CloudVisitedRegion(
-        rid = 123,
-        level = 3,
-        parentRid = parentRid,
-        country = "CN",
-        nameZh = "浦东新区",
-        nameEn = "Pudong",
-        directChildCount = 0,
-        leafChildCount = 0,
-        litDirectChildren = 0,
-        litLeafChildren = 0,
-        areaKm2 = 1210.4,
-        exploredCells = 100,
-        exploredAreaKm2 = 0.026,
-        visitDays = 2,
-        trackCount = 1,
-        heat = 0.35,
-        firstTs = 1746259200,
-        lastTs = 1746262800,
-        bbox = listOf(121.4, 31.0, 121.9, 31.4),
-    )
+    private fun sampleRegion(parentRid: Int? = null) =
+        CloudVisitedRegion(
+            rid = 123,
+            level = 3,
+            parentRid = parentRid,
+            country = "CN",
+            nameZh = "浦东新区",
+            nameEn = "Pudong",
+            directChildCount = 0,
+            leafChildCount = 0,
+            litDirectChildren = 0,
+            litLeafChildren = 0,
+            areaKm2 = 1210.4,
+            exploredCells = 100,
+            exploredAreaKm2 = 0.026,
+            visitDays = 2,
+            trackCount = 1,
+            heat = 0.35,
+            firstTs = 1746259200,
+            lastTs = 1746262800,
+            bbox = listOf(121.4, 31.0, 121.9, 31.4),
+        )
 
     @Test
     fun cloudVisitedRegion_encodesExplicitNullParentRid() {
         val json = CloudJson.encodeToString(CloudVisitedRegion.serializer(), sampleRegion(null))
-        val obj = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonObject
+        val obj =
+            kotlinx.serialization.json.Json
+                .parseToJsonElement(json)
+                .jsonObject
         assertTrue("parentRid key must be present explicitly", obj.containsKey("parentRid"))
         assertEquals(JsonNull, obj["parentRid"])
         assertFalse(json.contains("\"parentRid\":123"))
@@ -321,8 +335,10 @@ class CloudPureTest {
 
     @Test
     fun cloudVisitedRegion_decodeToleratesMissingParentRid() {
-        val json = CloudJson.encodeToString(CloudVisitedRegion.serializer(), sampleRegion(null))
-            .replace("\"parentRid\":null,", "")
+        val json =
+            CloudJson
+                .encodeToString(CloudVisitedRegion.serializer(), sampleRegion(null))
+                .replace("\"parentRid\":null,", "")
         assertFalse(json.contains("parentRid"))
         val decoded = CloudJson.decodeFromString(CloudVisitedRegion.serializer(), json)
         assertNull(decoded.parentRid)
@@ -330,34 +346,49 @@ class CloudPureTest {
 
     @Test
     fun uploadMetaBody_omitsOptionalNullFieldsAndKeepsRegionsWithNullParent() {
-        val track = CloudTrackMetadata(
-            id = "t1", date = "2025-05-03", title = "Ride", sourceFile = "Ride.gpz",
-            pointCount = 3, distanceM = 10.5, durationS = 20, elevGainM = 1.5,
-            minEle = 5.0, maxEle = 9.0, startTime = 100, endTime = 120,
-            minLat = 31.0, maxLat = 31.1, minLon = 121.0, maxLon = 121.2,
-            r2Key = "d1://track_blobs/t1",
-            overviewCoords = listOf(listOf(listOf(121.0, 31.0), listOf(121.2, 31.1))),
-            createdAt = 120,
-        )
-        val plain = CloudJson.encodeToString(
-            UploadTrackMetaBody.serializer(),
-            UploadTrackMetaBody(track = track, tiles = listOf(listOf(1L, 2L, 3L, 4L))),
-        )
+        val track =
+            CloudTrackMetadata(
+                id = "t1",
+                date = "2025-05-03",
+                title = "Ride",
+                sourceFile = "Ride.gpz",
+                pointCount = 3,
+                distanceM = 10.5,
+                durationS = 20,
+                elevGainM = 1.5,
+                minEle = 5.0,
+                maxEle = 9.0,
+                startTime = 100,
+                endTime = 120,
+                minLat = 31.0,
+                maxLat = 31.1,
+                minLon = 121.0,
+                maxLon = 121.2,
+                r2Key = "d1://track_blobs/t1",
+                overviewCoords = listOf(listOf(listOf(121.0, 31.0), listOf(121.2, 31.1))),
+                createdAt = 120,
+            )
+        val plain =
+            CloudJson.encodeToString(
+                UploadTrackMetaBody.serializer(),
+                UploadTrackMetaBody(track = track, tiles = listOf(listOf(1L, 2L, 3L, 4L))),
+            )
         assertTrue(plain.contains("\"tiles\":[[1,2,3,4]]"))
         assertFalse(plain.contains("trackRegions"))
         assertFalse(plain.contains("visitedRegions"))
         assertTrue(plain.contains("\"source_file\":\"Ride.gpz\""))
         assertTrue(plain.contains("\"overview_coords\":[[[121.0,31.0],[121.2,31.1]]]"))
 
-        val withRegions = CloudJson.encodeToString(
-            UploadTrackMetaBody.serializer(),
-            UploadTrackMetaBody(
-                track = track,
-                tiles = emptyList(),
-                trackRegions = listOf(listOf(123L, 4L, 100L, 120L)),
-                visitedRegions = listOf(sampleRegion(null)),
-            ),
-        )
+        val withRegions =
+            CloudJson.encodeToString(
+                UploadTrackMetaBody.serializer(),
+                UploadTrackMetaBody(
+                    track = track,
+                    tiles = emptyList(),
+                    trackRegions = listOf(listOf(123L, 4L, 100L, 120L)),
+                    visitedRegions = listOf(sampleRegion(null)),
+                ),
+            )
         assertTrue(withRegions.contains("\"trackRegions\":[[123,4,100,120]]"))
         assertTrue(withRegions.contains("\"visitedRegions\":["))
         assertTrue(withRegions.contains("\"parentRid\":null"))
@@ -365,7 +396,8 @@ class CloudPureTest {
 
     @Test
     fun bootstrapAndTrackJson_decodeFromWorkerShape() {
-        val json = """
+        val json =
+            """
             {
               "stats": {"trackCount":1,"totalPoints":120,"totalDistanceM":1234.0,"totalDurationS":240,
                         "totalElevGainM":15.0,"firstDate":"2025-05-03","lastDate":"2025-05-03",
@@ -386,27 +418,48 @@ class CloudPureTest {
               }],
               "unknown_top_level": true
             }
-        """.trimIndent()
+            """.trimIndent()
         val parsed = CloudJson.decodeFromString(CloudBootstrapResponse.serializer(), json)
         assertEquals(1, parsed.stats.trackCount)
-        assertEquals(120L, parsed.tracks.first().pointCount.toLong())
+        assertEquals(
+            120L,
+            parsed.tracks
+                .first()
+                .pointCount
+                .toLong(),
+        )
         assertEquals("Ride.gpz", parsed.tracks.first().sourceFile)
         assertEquals("d1://track_blobs/t1", parsed.tracks.first().r2Key)
         assertEquals(340L, parsed.tracks.first().createdAt)
         assertNull(parsed.regions.first().parentRid)
         assertEquals(listOf(121.4, 31.0, 121.9, 31.4), parsed.regions.first().bbox)
 
-        val noDates = CloudBootstrapStats(
-            trackCount = 0, totalPoints = 0, totalDistanceM = 0.0, totalDurationS = 0, totalElevGainM = 0.0,
-            firstDate = null, lastDate = null, visitedTilesZ15 = 0, exploredCellsZ21 = 0, exploredAreaKm2 = 0.0,
-        )
+        val noDates =
+            CloudBootstrapStats(
+                trackCount = 0,
+                totalPoints = 0,
+                totalDistanceM = 0.0,
+                totalDurationS = 0,
+                totalElevGainM = 0.0,
+                firstDate = null,
+                lastDate = null,
+                visitedTilesZ15 = 0,
+                exploredCellsZ21 = 0,
+                exploredAreaKm2 = 0.0,
+            )
         val noDatesJson = CloudJson.encodeToString(CloudBootstrapStats.serializer(), noDates)
         assertFalse(noDatesJson.contains("firstDate"))
-        val decodedStats = CloudJson.decodeFromString(CloudBootstrapStats.serializer(), """{"trackCount":0,"totalPoints":0,"totalDistanceM":0,"totalDurationS":0,"totalElevGainM":0,"firstDate":null,"lastDate":null,"visitedTilesZ15":0,"exploredCellsZ21":0,"exploredAreaKm2":0}""")
+        val decodedStats =
+            CloudJson
+                .decodeFromString(
+                    CloudBootstrapStats.serializer(),
+                    """{"trackCount":0,"totalPoints":0,"totalDistanceM":0,"totalDurationS":0,"totalElevGainM":0,"firstDate":null,"lastDate":null,"visitedTilesZ15":0,"exploredCellsZ21":0,"exploredAreaKm2":0}""",
+                )
         assertNull(decodedStats.firstDate)
     }
 
     @Test
+    @Suppress("ktlint:standard:max-line-length")
     fun spatialMatch_ignoresUnknownFieldsAndOrdersAsServerSends() {
         val json = """{"matches":[{"trackId":"a","matchedPoints":4,"firstTs":20,"lastTs":30,"minDistanceM":12.5,"closestTs":25},{"trackId":"b","matchedPoints":2,"firstTs":10,"lastTs":15}]}"""
         val parsed = CloudJson.decodeFromString(SpatialQueryResponse.serializer(), json)
@@ -417,6 +470,7 @@ class CloudPureTest {
     }
 
     @Test
+    @Suppress("ktlint:standard:max-line-length")
     fun rustDtos_decode() {
         val summaryJson = """{"pointCount":3,"distanceM":10.5,"durationS":10,"elevGainM":1.0,"minEle":5.0,"maxEle":9.0,"startTime":100,"endTime":110,"minLat":31.0,"maxLat":31.1,"minLon":121.0,"maxLon":121.2,"overviewCoords":[[[121.0,31.0],[121.2,31.1]]]}"""
         val summary = CloudJson.decodeFromString(RustTrackSummary.serializer(), summaryJson)
@@ -425,27 +479,31 @@ class CloudPureTest {
         assertEquals(10L, summary.durationS)
         assertEquals(1, summary.overviewCoords.size)
 
-        val fog = CloudJson.decodeFromString(FogStats.serializer(), """{"version":1,"tileCount":7,"totalCells":300,"exploredAreaKm2":0.078}""")
+        val fog =
+            CloudJson.decodeFromString(FogStats.serializer(), """{"version":1,"tileCount":7,"totalCells":300,"exploredAreaKm2":0.078}""")
         assertEquals(1L, fog.version)
         assertEquals(7L, fog.tileCount)
         assertEquals(300L, fog.totalCells)
         assertEquals(0.078, fog.exploredAreaKm2, 0.0)
 
-        val classification = CloudJson.decodeFromString(
-            TrackRegionClassificationResult.serializer(),
-            """{"trackRegions":[[123,4,100,120]],"visitedRegions":[{"rid":123,"level":3,"parentRid":null,"country":"CN","nameZh":"浦东新区","nameEn":"Pudong","directChildCount":0,"leafChildCount":0,"litDirectChildren":0,"litLeafChildren":0,"areaKm2":1210.4,"exploredCells":100,"exploredAreaKm2":0.026,"visitDays":2,"trackCount":1,"heat":0.35,"firstTs":100,"lastTs":340,"bbox":[121.4,31.0,121.9,31.4]}]}""",
-        )
+        val classification =
+            CloudJson.decodeFromString(
+                TrackRegionClassificationResult.serializer(),
+                """{"trackRegions":[[123,4,100,120]],"visitedRegions":[{"rid":123,"level":3,"parentRid":null,"country":"CN","nameZh":"浦东新区","nameEn":"Pudong","directChildCount":0,"leafChildCount":0,"litDirectChildren":0,"litLeafChildren":0,"areaKm2":1210.4,"exploredCells":100,"exploredAreaKm2":0.026,"visitDays":2,"trackCount":1,"heat":0.35,"firstTs":100,"lastTs":340,"bbox":[121.4,31.0,121.9,31.4]}]}""",
+            )
         assertEquals(listOf(123L, 4L, 100L, 120L), classification.trackRegions.first())
         assertEquals(123, classification.visitedRegions.first().rid)
         assertNull(classification.visitedRegions.first().parentRid)
 
-        val version = CloudJson.decodeFromString(RegionTileVersionResponse.serializer(), """{"version":"abc123","uploaded":"2025-05-03T00:00:00Z"}""")
+        val version =
+            CloudJson.decodeFromString(RegionTileVersionResponse.serializer(), """{"version":"abc123","uploaded":"2025-05-03T00:00:00Z"}""")
         assertEquals("abc123", version.version)
         // RegionTileVersionResponse ignores uploaded if absent / unknown
         assertEquals("v1", CloudJson.decodeFromString(RegionTileVersionResponse.serializer(), """{"version":"v1","extra":1}""").version)
     }
 
     @Test
+    @Suppress("ktlint:standard:max-line-length")
     fun uploadResponse_decodeWithAndWithoutTrack() {
         val trackJson = """{"id":"t1","date":"2025-05-03","title":"Ride","source_file":"Ride.gpz","point_count":3,"distance_m":10.5,"duration_s":20,"elev_gain_m":1.5,"min_ele":5.0,"max_ele":9.0,"start_time":100,"end_time":120,"min_lat":31.0,"max_lat":31.1,"min_lon":121.0,"max_lon":121.2,"r2_key":"d1://track_blobs/t1","overview_coords":[],"created_at":120}"""
         val ok = CloudJson.decodeFromString(UploadTrackResponse.serializer(), """{"ok":true,"track":$trackJson}""")
@@ -458,28 +516,32 @@ class CloudPureTest {
 
     @Test
     fun authDtos_decode() {
-        val pr = CloudJson.decodeFromString(
-            ProtectedResourceMetadata.serializer(),
-            """{"resource":"https://host.example/api","team_domain":"team.cloudflareaccess.com","authorization_servers":["https://team.cloudflareaccess.com/"],"extra":1}""",
-        )
+        val pr =
+            CloudJson.decodeFromString(
+                ProtectedResourceMetadata.serializer(),
+                """{"resource":"https://host.example/api","team_domain":"team.cloudflareaccess.com","authorization_servers":["https://team.cloudflareaccess.com/"],"extra":1}""",
+            )
         assertEquals("https://team.cloudflareaccess.com/", pr.authorizationServers?.first())
         assertEquals("team.cloudflareaccess.com", pr.teamDomain)
-        val asMeta = CloudJson.decodeFromString(
-            OAuthAsMetadata.serializer(),
-            """{"issuer":"https://team.cloudflareaccess.com","authorization_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/authorize","token_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/token","registration_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/register","revocation_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/revoke"}""",
-        )
+        val asMeta =
+            CloudJson.decodeFromString(
+                OAuthAsMetadata.serializer(),
+                """{"issuer":"https://team.cloudflareaccess.com","authorization_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/authorize","token_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/token","registration_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/register","revocation_endpoint":"https://team.cloudflareaccess.com/cdn-cgi/access/oauth/revoke"}""",
+            )
         assertEquals("https://team.cloudflareaccess.com/cdn-cgi/access/oauth/token", asMeta.tokenEndpoint)
-        val token = CloudJson.decodeFromString(
-            TokenEndpointResponse.serializer(),
-            """{"access_token":"at","refresh_token":"rt","expires_in":3600,"token_type":"Bearer","scope":"x"}""",
-        )
+        val token =
+            CloudJson.decodeFromString(
+                TokenEndpointResponse.serializer(),
+                """{"access_token":"at","refresh_token":"rt","expires_in":3600,"token_type":"Bearer","scope":"x"}""",
+            )
         assertEquals("at", token.accessToken)
         assertEquals(3600, token.expiresIn)
         assertNull(token.error)
-        val me = CloudJson.decodeFromString(
-            AgentMeResponse.serializer(),
-            """{"local_dev":true,"email":"local@dev","user":{"email":"u@example.com","sub":"u1"}}""",
-        )
+        val me =
+            CloudJson.decodeFromString(
+                AgentMeResponse.serializer(),
+                """{"local_dev":true,"email":"local@dev","user":{"email":"u@example.com","sub":"u1"}}""",
+            )
         assertEquals(true, me.localDev)
         assertEquals("u@example.com", me.user?.email)
     }
@@ -510,7 +572,16 @@ class CloudPureTest {
         assertEquals(listOf(0x1F123456L, 3L, 100L, 200L), parsed[0].compactTuple())
 
         // high-bit u32 keys remain positive Longs
-        val high = ByteArrayOutputStream().also { b -> writeU32Le(b, 1); writeU32Le(b, 0xF0000001L); writeU32Le(b, 1); writeU32Le(b, 0); writeU32Le(b, 0); b.write(ByteArray(512)) }.toByteArray()
+        val high =
+            ByteArrayOutputStream()
+                .also { b ->
+                    writeU32Le(b, 1)
+                    writeU32Le(b, 0xF0000001L)
+                    writeU32Le(b, 1)
+                    writeU32Le(b, 0)
+                    writeU32Le(b, 0)
+                    b.write(ByteArray(512))
+                }.toByteArray()
         assertEquals(0xF0000001L, CloudTrackTiles.parseHeaders(high).first().tileKey)
 
         assertTrue(CloudTrackTiles.parseHeaders(ByteArray(0)).isEmpty())
@@ -521,12 +592,14 @@ class CloudPureTest {
 
     @Test
     fun fogHeaderStats_parseAndFallback() {
-        val header = ByteArrayOutputStream().apply {
-            write("FGP1".toByteArray())
-            writeU32Le(this, 1)
-            writeU32Le(this, 7)
-            writeU32Le(this, 300)
-        }.toByteArray()
+        val header =
+            ByteArrayOutputStream()
+                .apply {
+                    write("FGP1".toByteArray())
+                    writeU32Le(this, 1)
+                    writeU32Le(this, 7)
+                    writeU32Le(this, 300)
+                }.toByteArray()
         val stats = parseFogHeaderStats(header)
         assertEquals(1L, stats.version)
         assertEquals(7L, stats.tileCount)
@@ -561,25 +634,36 @@ class CloudPureTest {
         val gpsl0 = byteArrayOf(1, 2, 3)
         val meta = "{\"a\":1}".toByteArray()
         val body = CloudMultipart.buildUploadBody("BOUND", gpsl0, "t1.gpsl0", meta, null)
-        val expected = (
-            "--BOUND\r\n" +
-                "Content-Disposition: form-data; name=\"gpsl0\"; filename=\"t1.gpsl0\"\r\n" +
-                "Content-Type: application/octet-stream\r\n" +
-                "\r\n" +
-                "\u0001\u0002\u0003\r\n" +
+        val expected =
+            (
                 "--BOUND\r\n" +
-                "Content-Disposition: form-data; name=\"meta\"\r\n" +
-                "\r\n" +
-                "{\"a\":1}\r\n" +
-                "--BOUND--\r\n"
+                    "Content-Disposition: form-data; name=\"gpsl0\"; filename=\"t1.gpsl0\"\r\n" +
+                    "Content-Type: application/octet-stream\r\n" +
+                    "\r\n" +
+                    "\u0001\u0002\u0003\r\n" +
+                    "--BOUND\r\n" +
+                    "Content-Disposition: form-data; name=\"meta\"\r\n" +
+                    "\r\n" +
+                    "{\"a\":1}\r\n" +
+                    "--BOUND--\r\n"
             ).toByteArray(Charsets.ISO_8859_1)
         assertArrayEquals(expected, body)
 
         val fog = ByteArray(16) { 0x46 }
         val withFog = CloudMultipart.buildUploadBody("B2", gpsl0, "id.gpsl0", meta, fog)
         val text = String(withFog, Charsets.ISO_8859_1)
-        assertTrue(text.contains("name=\"gpsl0\"; filename=\"id.gpsl0\"\r\nContent-Type: application/octet-stream\r\n\r\n\u0001\u0002\u0003\r\n--B2\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{\"a\":1}\r\n--B2\r\n"))
-        assertTrue(text.contains("Content-Disposition: form-data; name=\"fog\"; filename=\"global-fog.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"))
+        assertTrue(
+            text
+                .contains(
+                    "name=\"gpsl0\"; filename=\"id.gpsl0\"\r\nContent-Type: application/octet-stream\r\n\r\n\u0001\u0002\u0003\r\n--B2\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{\"a\":1}\r\n--B2\r\n",
+                ),
+        )
+        assertTrue(
+            text
+                .contains(
+                    "Content-Disposition: form-data; name=\"fog\"; filename=\"global-fog.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                ),
+        )
         assertTrue(text.endsWith("--B2--\r\n"))
         // meta part must NOT carry a Content-Type line
         val metaPartStart = text.indexOf("name=\"meta\"")
@@ -589,25 +673,30 @@ class CloudPureTest {
     }
 
     @Test
+    @Suppress("ktlint:standard:max-line-length")
     fun classifyRequestJson_embedsMetaAndExplicitNullParent() {
         val meta = "{\"rows\":[[123,3,null,0,0,1210.4,1,\"CN\",\"浦东新区\",\"Pudong\",121.4,31.0,121.9,31.4]]}".toByteArray()
-        val req = buildClassifyTrackRegionsRequest(
-            trackStartTime = 1746259200,
-            trackEndTime = 1746262800,
-            tileKeyToRid = linkedMapOf(1798255692L to 123L),
-            metaFileData = meta,
-            existingVisited = listOf(sampleRegion(null)),
-        )
+        val req =
+            buildClassifyTrackRegionsRequest(
+                trackStartTime = 1746259200,
+                trackEndTime = 1746262800,
+                tileKeyToRid = linkedMapOf(1798255692L to 123L),
+                metaFileData = meta,
+                existingVisited = listOf(sampleRegion(null)),
+            )
         val text = String(req, Charsets.UTF_8)
-        val expectedVisited = CloudJson.encodeToString(kotlinx.serialization.builtins.ListSerializer(CloudVisitedRegion.serializer()), listOf(sampleRegion(null)))
+        val expectedVisited =
+            CloudJson
+                .encodeToString(kotlinx.serialization.builtins.ListSerializer(CloudVisitedRegion.serializer()), listOf(sampleRegion(null)))
         val expected = "{\"trackStartTime\":1746259200,\"trackEndTime\":1746262800,\"tileKeyToRid\":[[1798255692,123]],\"metaFile\":{\"rows\":[[123,3,null,0,0,1210.4,1,\"CN\",\"浦东新区\",\"Pudong\",121.4,31.0,121.9,31.4]]},\"existingVisited\":$expectedVisited}"
         assertEquals(expected, text)
         assertTrue(text.contains("\"parentRid\":null"))
         // empty existingVisited -> []
-        val empty = String(
-            buildClassifyTrackRegionsRequest(1, 2, emptyMap(), "{}".toByteArray(), emptyList()),
-            Charsets.UTF_8,
-        )
+        val empty =
+            String(
+                buildClassifyTrackRegionsRequest(1, 2, emptyMap(), "{}".toByteArray(), emptyList()),
+                Charsets.UTF_8,
+            )
         assertEquals("{\"trackStartTime\":1,\"trackEndTime\":2,\"tileKeyToRid\":[],\"metaFile\":{},\"existingVisited\":[]}", empty)
     }
 

@@ -15,18 +15,21 @@ import java.util.Locale
 
 /** Pure-JVM tests for [TrackCodec]; they pass with or without the native library loaded. */
 class TrackCodecPureTest {
-
-    private fun samplePoints(n: Int, t0: Long = 1_710_000_000L): List<GpsPoint> = (0 until n).map { i ->
-        val lat = 31.2304 + i * 0.00008
-        val lon = 121.4737 + i * 0.00006
-        val alt = 15.0 + (i / 4)
-        GpsPoint(
-            timestamp = t0 + i * 2L,
-            lat1e7 = Math.round(lat * 1e7).toInt(),
-            lon1e7 = Math.round(lon * 1e7).toInt(),
-            alt1e1 = Math.round(alt * 10.0).toInt(),
-        )
-    }
+    private fun samplePoints(
+        n: Int,
+        t0: Long = 1_710_000_000L,
+    ): List<GpsPoint> =
+        (0 until n).map { i ->
+            val lat = 31.2304 + i * 0.00008
+            val lon = 121.4737 + i * 0.00006
+            val alt = 15.0 + (i / 4)
+            GpsPoint(
+                timestamp = t0 + i * 2L,
+                lat1e7 = Math.round(lat * 1e7).toInt(),
+                lon1e7 = Math.round(lon * 1e7).toInt(),
+                alt1e1 = Math.round(alt * 10.0).toInt(),
+            )
+        }
 
     // ---- GPZ fixtures ------------------------------------------------------------------------
 
@@ -36,10 +39,13 @@ class TrackCodecPureTest {
         return out.toByteArray()
     }
 
-    private fun u32le(v: Long): ByteArray = byteArrayOf(
-        (v and 0xFF).toByte(), ((v ushr 8) and 0xFF).toByte(),
-        ((v ushr 16) and 0xFF).toByte(), ((v ushr 24) and 0xFF).toByte(),
-    )
+    private fun u32le(v: Long): ByteArray =
+        byteArrayOf(
+            (v and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 24) and 0xFF).toByte(),
+        )
 
     private fun i32le(v: Int): ByteArray = u32le(v.toLong() and 0xFFFFFFFFL)
 
@@ -54,11 +60,19 @@ class TrackCodecPureTest {
         return out.toByteArray()
     }
 
-    private fun v1Full(ts: Long, lat1e5: Int, lon1e5: Int, alt: Int): ByteArray =
-        concat(byteArrayOf(0xFF.toByte()), u32le(ts), i32le(lat1e5), i32le(lon1e5), i32le(alt))
+    private fun v1Full(
+        ts: Long,
+        lat1e5: Int,
+        lon1e5: Int,
+        alt: Int,
+    ): ByteArray = concat(byteArrayOf(0xFF.toByte()), u32le(ts), i32le(lat1e5), i32le(lon1e5), i32le(alt))
 
-    private fun v2Full(ts: Long, lat1e7: Int, lon1e7: Int, alt: Int): ByteArray =
-        concat(byteArrayOf(0xFE.toByte()), u32le(ts), i32le(lat1e7), i32le(lon1e7), i32le(alt))
+    private fun v2Full(
+        ts: Long,
+        lat1e7: Int,
+        lon1e7: Int,
+        alt: Int,
+    ): ByteArray = concat(byteArrayOf(0xFE.toByte()), u32le(ts), i32le(lat1e7), i32le(lon1e7), i32le(alt))
 
     /** Independent test-side GPZ V2 encoder mirroring the Rust algorithm (full block every 65th point). */
     private fun encodeGpzV2(points: List<GpsPoint>): ByteArray {
@@ -114,13 +128,14 @@ class TrackCodecPureTest {
     fun decodesV1FullBlockAndDeltas() {
         // V1 stores lat/lon at 1e5: 31.2304 deg -> 3_123_040; decoder widens to 1e7 (x100).
         val v1 = v1Full(1_000L, 3_123_040, 12_147_370, 150)
-        val delta = concat(
-            byteArrayOf(0x0F), // ts, lat, lon, alt present
-            varintS32(1), // ts +1
-            varintS32(1), // lat +1 (x100 in V1)
-            varintS32(-1), // lon -1 (x100)
-            varintS32(5), // alt +5
-        )
+        val delta =
+            concat(
+                byteArrayOf(0x0F), // ts, lat, lon, alt present
+                varintS32(1), // ts +1
+                varintS32(1), // lat +1 (x100 in V1)
+                varintS32(-1), // lon -1 (x100)
+                varintS32(5), // alt +5
+            )
         val repeatDelta = byteArrayOf(0x00) // no fields: duplicate previous point
         val data = concat(v1, delta, repeatDelta)
         val pts = TrackCodec.decodeGpz(data)
@@ -147,15 +162,16 @@ class TrackCodecPureTest {
     fun decodesV2DeltaWithMultiByteVarintsAndMixedV1V2FullBlocks() {
         val ts0 = 2_000L
         // Delta headers are 0x10 | flags: 0x16 = lat+lon, 0x1C = ts+lat.
-        val header = concat(
-            v2Full(ts0, 312_304_000, 1_214_737_000, 150),
-            byteArrayOf(0x16), // lat + lon only
-            varintS32(64), // 2-byte zigzag: 128 -> 0x80 0x01
-            varintS32(-300), // multi-byte negative
-            byteArrayOf(0x1C), // ts + lat
-            varintS32(10),
-            varintS32(200),
-        )
+        val header =
+            concat(
+                v2Full(ts0, 312_304_000, 1_214_737_000, 150),
+                byteArrayOf(0x16), // lat + lon only
+                varintS32(64), // 2-byte zigzag: 128 -> 0x80 0x01
+                varintS32(-300), // multi-byte negative
+                byteArrayOf(0x1C), // ts + lat
+                varintS32(10),
+                varintS32(200),
+            )
         val pts = TrackCodec.decodeGpz(header)
         assertEquals(3, pts.size)
         assertEquals(GpsPoint(2_000L, 312_304_000, 1_214_737_000, 150), pts[0])
@@ -163,13 +179,14 @@ class TrackCodecPureTest {
         assertEquals(GpsPoint(2_010L, 312_304_264, 1_214_736_700, 150), pts[2])
 
         // V1 full block followed by V2 full block switches cur_ver and uses prev_v2 for deltas.
-        val mixed = concat(
-            v1Full(100L, 3_123_040, 12_147_370, 150),
-            v2Full(200L, 312_304_000, 1_214_737_000, 160),
-            byteArrayOf(0x19), // 0x10 | (ts + alt)
-            varintS32(5),
-            varintS32(-10),
-        )
+        val mixed =
+            concat(
+                v1Full(100L, 3_123_040, 12_147_370, 150),
+                v2Full(200L, 312_304_000, 1_214_737_000, 160),
+                byteArrayOf(0x19), // 0x10 | (ts + alt)
+                varintS32(5),
+                varintS32(-10),
+            )
         val mixedPts = TrackCodec.decodeGpz(mixed)
         assertEquals(3, mixedPts.size)
         assertEquals(GpsPoint(100L, 312_304_000, 1_214_737_000, 150), mixedPts[0])
@@ -203,9 +220,10 @@ class TrackCodecPureTest {
         // Truncated varint delta after a valid point -> prefix of 1.
         assertEquals(1, TrackCodec.decodeGpz(concat(valid, byteArrayOf(0x18, 0x80.toByte()))).size)
         // First block truncated -> zero points -> explicit error.
-        val ex = assertThrows(TrackCodecException::class.java) {
-            TrackCodec.decodeGpz(byteArrayOf(0xFE.toByte(), 1, 2, 3))
-        }
+        val ex =
+            assertThrows(TrackCodecException::class.java) {
+                TrackCodec.decodeGpz(byteArrayOf(0xFE.toByte(), 1, 2, 3))
+            }
         assertTrue(ex.message!!.contains("GPZ 解码失败"))
         // Non-empty garbage -> error from decodeGpz, [] from decodeGpzOrEmpty.
         val garbage = byteArrayOf(0x01, 0x02, 0x03, 0x04)
@@ -261,10 +279,11 @@ class TrackCodecPureTest {
         val empty = TrackCodec.computeStats(emptyList())
         assertEquals(TrackStats(0, 0.0, 0L, 0.0, null, null), empty)
 
-        val pts = listOf(
-            GpsPoint(1_700_000_000L, 312_304_000, 1_214_737_000, 150),
-            GpsPoint(1_700_000_010L, 312_304_800, 1_214_737_600, 160),
-        )
+        val pts =
+            listOf(
+                GpsPoint(1_700_000_000L, 312_304_000, 1_214_737_000, 150),
+                GpsPoint(1_700_000_010L, 312_304_800, 1_214_737_600, 160),
+            )
         val stats = TrackCodec.computeStats(pts)
         assertEquals(2, stats.pointCount)
         assertEquals(10L, stats.durationSeconds)
@@ -273,7 +292,9 @@ class TrackCodecPureTest {
         if (NativeFfi.isAvailable()) {
             // Native present: real Rust summary (distance > 0).
             assertTrue("distance=${stats.distanceMeters}", stats.distanceMeters > 0.0)
-            val summary = moe.mgt.traceveil.core.native.RustEtlBridge.computeSummary(pts)
+            val summary =
+                moe.mgt.traceveil.core.native.RustEtlBridge
+                    .computeSummary(pts)
             assertEquals(summary.distanceM, stats.distanceMeters, 0.0)
             assertEquals(summary.elevGainM, stats.elevationGainMeters, 0.0)
         } else {
@@ -285,10 +306,11 @@ class TrackCodecPureTest {
         // Out-of-order timestamps: Rust summary uses min/max timestamps (start=100, end=200,
         // duration=100). Without native, the Swift fallback uses first/last (start=200, end=100,
         // duration=0 because last < first).
-        val backwards = listOf(
-            GpsPoint(200L, 312_304_000, 1_214_737_000, 0),
-            GpsPoint(100L, 312_304_000, 1_214_737_000, 0),
-        )
+        val backwards =
+            listOf(
+                GpsPoint(200L, 312_304_000, 1_214_737_000, 0),
+                GpsPoint(100L, 312_304_000, 1_214_737_000, 0),
+            )
         val backStats = TrackCodec.computeStats(backwards)
         assertEquals(2, backStats.pointCount)
         if (NativeFfi.isAvailable()) {
@@ -306,11 +328,13 @@ class TrackCodecPureTest {
 
     @Test
     fun gpxMatchesIosTemplateWithAndroidCreator() {
-        val pts = listOf(
-            GpsPoint(1_714_723_200L, 312_304_000, 1_214_737_000, 150),
-            GpsPoint(1_714_723_202L, 312_304_800, 1_214_737_600, -5),
-        )
-        val expected = """
+        val pts =
+            listOf(
+                GpsPoint(1_714_723_200L, 312_304_000, 1_214_737_000, 150),
+                GpsPoint(1_714_723_202L, 312_304_800, 1_214_737_600, -5),
+            )
+        val expected =
+            """
             <?xml version="1.0" encoding="UTF-8" standalone="no" ?>
             <gpx xmlns="http://www.topografix.com/GPX/1/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd"
@@ -333,7 +357,7 @@ class TrackCodecPureTest {
                 </trkseg>
               </trk>
             </gpx>
-        """.trimIndent() + "\n"
+            """.trimIndent() + "\n"
         val actual = TrackCodec.toGpxString(pts, "A & <B> \"Q\"")
         assertEquals(expected, actual)
         // Creator override mirrors iOS exactly.
@@ -369,14 +393,15 @@ class TrackCodecPureTest {
 
     @Test
     fun gpxSkipsOutOfRangePointsButKeepsBoundariesAndMetadataFromFirstPoint() {
-        val pts = listOf(
-            GpsPoint(1_714_723_200L, 900_000_001, 1_214_737_000, 0), // lat > 90 -> skip
-            GpsPoint(1_714_723_201L, -900_000_001, 1_214_737_000, 0), // lat < -90 -> skip
-            GpsPoint(1_714_723_202L, 312_304_000, 1_800_000_001, 0), // lon > 180 -> skip
-            GpsPoint(1_714_723_203L, 312_304_000, -1_800_000_001, 0), // lon < -180 -> skip
-            GpsPoint(1_714_723_204L, 312_304_000, 1_214_737_000, 150), // valid
-            GpsPoint(1_714_723_205L, 900_000_000, -1_800_000_000, 0), // boundary valid (90, -180)
-        )
+        val pts =
+            listOf(
+                GpsPoint(1_714_723_200L, 900_000_001, 1_214_737_000, 0), // lat > 90 -> skip
+                GpsPoint(1_714_723_201L, -900_000_001, 1_214_737_000, 0), // lat < -90 -> skip
+                GpsPoint(1_714_723_202L, 312_304_000, 1_800_000_001, 0), // lon > 180 -> skip
+                GpsPoint(1_714_723_203L, 312_304_000, -1_800_000_001, 0), // lon < -180 -> skip
+                GpsPoint(1_714_723_204L, 312_304_000, 1_214_737_000, 150), // valid
+                GpsPoint(1_714_723_205L, 900_000_000, -1_800_000_000, 0), // boundary valid (90, -180)
+            )
         val gpx = TrackCodec.toGpxString(pts, "bounds")
         assertEquals(2, Regex("<trkpt ").findAll(gpx).count())
         assertTrue(gpx.contains("<trkpt lat=\"31.2304000\" lon=\"121.4737000\">"))
@@ -392,10 +417,11 @@ class TrackCodecPureTest {
         val previous = Locale.getDefault()
         try {
             Locale.setDefault(Locale.GERMANY)
-            val gpx = TrackCodec.toGpxString(
-                listOf(GpsPoint(1_714_723_200L, -312_304_000, 1_214_737_000, 155)),
-                "locale",
-            )
+            val gpx =
+                TrackCodec.toGpxString(
+                    listOf(GpsPoint(1_714_723_200L, -312_304_000, 1_214_737_000, 155)),
+                    "locale",
+                )
             assertTrue(gpx.contains("<trkpt lat=\"-31.2304000\" lon=\"121.4737000\">"))
             assertTrue(gpx.contains("<ele>15.5</ele>"))
             assertFalse(gpx.contains("31,2304000"))

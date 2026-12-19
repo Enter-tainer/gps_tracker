@@ -19,7 +19,10 @@ object EtlTileConverter {
      * Unpremultiplies one channel: `a == 0 -> 0`; `a == 255 -> c`; otherwise
      * `min(255, round(c * 255 / a))` (half-up integer rounding).
      */
-    fun unpremultiplyChannel(channel: Int, alpha: Int): Int {
+    fun unpremultiplyChannel(
+        channel: Int,
+        alpha: Int,
+    ): Int {
         val c = channel and 0xFF
         val a = alpha and 0xFF
         if (a == 0) return 0
@@ -68,7 +71,7 @@ object EtlTileConverter {
         premultiplied: Boolean = true,
     ): IntArray {
         require(width >= 0 && height >= 0 && rgba.size == width * height * 4) {
-            "RGBA 缓冲区长度 ${rgba.size} 与尺寸 ${width}x${height} 不匹配"
+            "RGBA 缓冲区长度 ${rgba.size} 与尺寸 ${width}x$height 不匹配"
         }
         val pixels = width * height
         val out = IntArray(pixels)

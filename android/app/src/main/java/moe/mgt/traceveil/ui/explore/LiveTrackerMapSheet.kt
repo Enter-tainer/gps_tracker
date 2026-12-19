@@ -62,16 +62,22 @@ import java.util.Locale
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
+fun LiveTrackerMapSheet(
+    container: AppContainer,
+    onDismiss: () -> Unit,
+) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val sysInfo by container.ble.sysInfo.collectAsStateWithLifecycle()
     val liveTrail by container.ble.liveTrailSegments.collectAsStateWithLifecycle()
     val lastAt by container.ble.lastSysInfoAt.collectAsStateWithLifecycle()
-    val sky by container.ble.skyModel.state.collectAsStateWithLifecycle()
+    val sky by container.ble.skyModel.state
+        .collectAsStateWithLifecycle()
     val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
     val blePhase by container.ble.phase.collectAsStateWithLifecycle()
-    val liveCoord = sysInfo?.takeIf { it.locationValid && it.latitude != 0.0 && it.longitude != 0.0 }
-        ?.let { PreviewCoord(it.latitude, it.longitude) } ?: container.ble.lastLiveTrailCoord
+    val liveCoord =
+        sysInfo
+            ?.takeIf { it.locationValid && it.latitude != 0.0 && it.longitude != 0.0 }
+            ?.let { PreviewCoord(it.latitude, it.longitude) } ?: container.ble.lastLiveTrailCoord
 
     var cameraRequest by remember { mutableStateOf<MapCameraRequest?>(null) }
     LaunchedEffect(liveCoord != null) {
@@ -80,12 +86,13 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
         }
     }
 
-    val snapshot = MapDataSnapshot(
-        strategy = MapOverlayStrategy.NONE,
-        liveCoord = liveCoord,
-        liveEpeMeters = sky.lastEpe?.epe2dM,
-        liveTrailSegments = liveTrail,
-    )
+    val snapshot =
+        MapDataSnapshot(
+            strategy = MapOverlayStrategy.NONE,
+            liveCoord = liveCoord,
+            liveEpeMeters = sky.lastEpe?.epe2dM,
+            liveTrailSegments = liveTrail,
+        )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -133,9 +140,13 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
                     Text("等待追踪器定位", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        if (blePhase.isConnected) "正在等待设备回传有效定位。可在「GNSS 信号」查看搜星状态，或唤醒 GPS。"
-                        else "尚未连接追踪器。请返回首页连接设备。",
-                        style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant,
+                        if (blePhase.isConnected) {
+                            "正在等待设备回传有效定位。可在「GNSS 信号」查看搜星状态，或唤醒 GPS。"
+                        } else {
+                            "尚未连接追踪器。请返回首页连接设备。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurfaceVariant,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     )
                 }
@@ -155,7 +166,8 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
                             Text("实时追踪", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
                             Text(
                                 if (blePhase.isConnected) sysInfo?.gpsState?.label ?: "等待遥测" else "未连接设备",
-                                style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = cs.onSurfaceVariant,
                             )
                         }
                     }
@@ -163,11 +175,29 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
                 Spacer(Modifier.weight(1f))
                 val epe = sky.lastEpe?.epe2dM
                 if (epe != null) {
-                    Surface(shape = CircleShape, color = extra.glass, border = BorderStroke(1.dp, extra.glassBorder), shadowElevation = 6.dp) {
-                        Text(String.format(Locale.US, "±%.1f m", epe), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold), color = extra.emerald, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = extra.glass,
+                        border = BorderStroke(1.dp, extra.glassBorder),
+                        shadowElevation = 6.dp,
+                    ) {
+                        Text(
+                            String.format(Locale.US, "±%.1f m", epe),
+                            style =
+                                MaterialTheme.typography.labelMedium
+                                    .copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold),
+                            color = extra.emerald,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
                     }
                 }
-                Surface(onClick = onDismiss, shape = CircleShape, color = extra.glass, border = BorderStroke(1.dp, extra.glassBorder), shadowElevation = 6.dp) {
+                Surface(
+                    onClick = onDismiss,
+                    shape = CircleShape,
+                    color = extra.glass,
+                    border = BorderStroke(1.dp, extra.glassBorder),
+                    shadowElevation = 6.dp,
+                ) {
                     Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
                         Icon(Icons.Rounded.Close, contentDescription = "关闭实时地图", tint = cs.onSurface, modifier = Modifier.size(20.dp))
                     }
@@ -209,35 +239,58 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
                                     info?.locationValid == true -> String.format(Locale.US, "%.6f°, %.6f°", info.latitude, info.longitude)
                                     else -> "尚无有效坐标"
                                 },
-                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold),
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style =
+                                    MaterialTheme.typography.titleMedium
+                                        .copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                if (lastAt != null) "更新于 ${Formatters.timeOnly(lastAt!!)} · ${info?.satellites ?: 0} 颗卫星 · ${if (info?.isStationary == true) "静止" else "运动中"}"
-                                else "等待设备发送 SysInfo",
-                                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
+                                if (lastAt != null) {
+                                    "更新于 ${Formatters.timeOnly(lastAt!!)} · ${info?.satellites ?: 0} 颗卫星 · ${if (info?.isStationary == true) "静止" else "运动中"}"
+                                } else {
+                                    "等待设备发送 SysInfo"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
                             )
                         }
                         if (info?.keepAliveRemainingS ?: 0 > 0) {
-                            DotPill(Formatters.countdown(info!!.keepAliveRemainingS), extra.amber, container = extra.amber.copy(alpha = 0.14f))
+                            DotPill(
+                                Formatters.countdown(info!!.keepAliveRemainingS),
+                                extra.amber,
+                                container = extra.amber.copy(alpha = 0.14f),
+                            )
                         }
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         LiveStat(
-                            Icons.Rounded.Speed, "速度",
+                            Icons.Rounded.Speed,
+                            "速度",
                             if (info?.locationValid == true) String.format(Locale.US, "%.1f km/h", maxOf(0f, info.speed)) else "--",
-                            extra.sky, Modifier.weight(1f),
+                            extra.sky,
+                            Modifier.weight(1f),
                         )
                         LiveStat(
-                            Icons.Rounded.Explore, "航向",
-                            if (info?.locationValid == true) "${Formatters.compassDirection(info.course)} ${info.course.toInt()}°" else "--",
-                            extra.emerald, Modifier.weight(1f),
+                            Icons.Rounded.Explore,
+                            "航向",
+                            if (info?.locationValid ==
+                                true
+                            ) {
+                                "${Formatters.compassDirection(info.course)} ${info.course.toInt()}°"
+                            } else {
+                                "--"
+                            },
+                            extra.emerald,
+                            Modifier.weight(1f),
                         )
                         LiveStat(
-                            Icons.Rounded.Terrain, "海拔",
+                            Icons.Rounded.Terrain,
+                            "海拔",
                             if (info?.locationValid == true) String.format(Locale.US, "%.0f m", info.altitude) else "--",
-                            extra.indigo, Modifier.weight(1f),
+                            extra.indigo,
+                            Modifier.weight(1f),
                         )
                     }
                 }
@@ -247,7 +300,13 @@ fun LiveTrackerMapSheet(container: AppContainer, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun LiveStat(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, value: String, color: Color, modifier: Modifier = Modifier) {
+private fun LiveStat(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    value: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
     Surface(modifier = modifier, shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -256,7 +315,12 @@ private fun LiveStat(icon: androidx.compose.ui.graphics.vector.ImageVector, labe
                 Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.height(3.dp))
-            Text(value, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                value,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

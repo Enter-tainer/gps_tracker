@@ -6,12 +6,27 @@ import kotlin.math.min
 /**
  * EPO 错误。文案与 iOS `EpoError.errorDescription` 逐字一致。
  */
-sealed class EpoError(message: String) : Exception(message) {
-    class InvalidLength(val length: Int) : EpoError("EPO 数据长度无效 ($length B)")
-    class ChecksumMismatch(val offset: Int) : EpoError("EPO 记录校验失败 (offset $offset)")
-    class UnknownSvid(val svid: Int) : EpoError("未知 EPO SVID: $svid")
+sealed class EpoError(
+    message: String,
+) : Exception(message) {
+    class InvalidLength(
+        val length: Int,
+    ) : EpoError("EPO 数据长度无效 ($length B)")
+
+    class ChecksumMismatch(
+        val offset: Int,
+    ) : EpoError("EPO 记录校验失败 (offset $offset)")
+
+    class UnknownSvid(
+        val svid: Int,
+    ) : EpoError("未知 EPO SVID: $svid")
+
     data object EmptySelection : EpoError("没有筛选出有效的 EPO 星历记录")
-    class NetworkError(val detail: String) : EpoError("星历下载失败: $detail")
+
+    class NetworkError(
+        val detail: String,
+    ) : EpoError("星历下载失败: $detail")
+
     data object NoCachedBundle : EpoError("本机尚无离线星历缓存，请先在有网时更新")
 }
 
@@ -30,7 +45,10 @@ enum class EpocDecodeError {
     INCOMPLETE_STREAM,
 }
 
-class EpocDecodeException(val error: EpocDecodeError, message: String) : Exception(message)
+class EpocDecodeException(
+    val error: EpocDecodeError,
+    message: String,
+) : Exception(message)
 
 /** 一条已通过校验的 72 字节 EPO 记录头信息。 */
 data class EpoRecordInfo(
@@ -60,13 +78,14 @@ object EpoCodec {
     /** 固件 `MAX_EPO_BUNDLE_BYTES`（5120 条记录）。仅解码器用于头校验。 */
     private const val MAX_EPO_BUNDLE_BYTES = 368_640
 
-    private val CRC32_TABLE: IntArray = IntArray(256) { i ->
-        var c = i
-        repeat(8) {
-            c = if ((c and 1) != 0) 0xEDB88320.toInt() xor (c ushr 1) else c ushr 1
+    private val CRC32_TABLE: IntArray =
+        IntArray(256) { i ->
+            var c = i
+            repeat(8) {
+                c = if ((c and 1) != 0) 0xEDB88320.toInt() xor (c ushr 1) else c ushr 1
+            }
+            c
         }
-        c
-    }
 
     // ---------------------------------------------------------------- CRC32
 
@@ -75,7 +94,10 @@ object EpoCodec {
      * 因此 `crc32Update(0u, bytes)` 即标准 IEEE 802.3 CRC-32，
      * `crc32Update(crc32Update(0u, a), b)` 等价于对 `a + b` 一次计算。
      */
-    fun crc32Update(crc: UInt, data: ByteArray): UInt {
+    fun crc32Update(
+        crc: UInt,
+        data: ByteArray,
+    ): UInt {
         var c = crc.toInt() xor -1
         for (b in data) {
             c = CRC32_TABLE[(c xor b.toInt()) and 0xFF] xor (c ushr 8)
@@ -83,11 +105,19 @@ object EpoCodec {
         return (c xor -1).toUInt()
     }
 
-    fun crc32Update(crc: Int, data: ByteArray): Int = crc32Update(crc.toUInt(), data).toInt()
+    fun crc32Update(
+        crc: Int,
+        data: ByteArray,
+    ): Int = crc32Update(crc.toUInt(), data).toInt()
 
     fun crc32(data: ByteArray): UInt = crc32Update(0u, data)
 
-    private fun crc32UpdateRange(crc: UInt, data: ByteArray, offset: Int, length: Int): UInt {
+    private fun crc32UpdateRange(
+        crc: UInt,
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+    ): UInt {
         var c = crc.toInt() xor -1
         val end = offset + length
         var i = offset
@@ -112,28 +142,36 @@ object EpoCodec {
         throw EpoError.UnknownSvid(svid and 0xFF)
     }
 
-    fun sysId(code: String): Int = when (code) {
-        "G" -> 0
-        "R" -> 1
-        "E" -> 2
-        else -> 3
-    }
+    fun sysId(code: String): Int =
+        when (code) {
+            "G" -> 0
+            "R" -> 1
+            "E" -> 2
+            else -> 3
+        }
 
     /** `(sysId, svid)` → 0..63 预测器槽位；不合法抛 [EpoError.UnknownSvid]。 */
-    fun slotOf(sysId: Int, svid: Int): Int = when (sysId) {
-        0 -> if (svid in 1..32) svid - 1 else throw EpoError.UnknownSvid(svid)
-        1 -> if (svid in 65..88) svid - 65 else throw EpoError.UnknownSvid(svid)
-        2 -> if (svid in 101..136) svid - 101 else throw EpoError.UnknownSvid(svid)
-        3 -> if (svid in 190..253) svid - 190 else throw EpoError.UnknownSvid(svid)
-        else -> throw EpoError.UnknownSvid(svid)
-    }
+    fun slotOf(
+        sysId: Int,
+        svid: Int,
+    ): Int =
+        when (sysId) {
+            0 -> if (svid in 1..32) svid - 1 else throw EpoError.UnknownSvid(svid)
+            1 -> if (svid in 65..88) svid - 65 else throw EpoError.UnknownSvid(svid)
+            2 -> if (svid in 101..136) svid - 101 else throw EpoError.UnknownSvid(svid)
+            3 -> if (svid in 190..253) svid - 190 else throw EpoError.UnknownSvid(svid)
+            else -> throw EpoError.UnknownSvid(svid)
+        }
 
     // ---------------------------------------------------------- 记录校验/选星
 
     /**
      * 校验 `offset` 处 72 字节记录：W0..W16 异或 == W17（LE u32）。返回 SVID / gps_hour / 星座。
      */
-    fun validateRecord(data: ByteArray, offset: Int): EpoRecordInfo {
+    fun validateRecord(
+        data: ByteArray,
+        offset: Int,
+    ): EpoRecordInfo {
         var xor = 0
         for (w in 0 until 17) {
             xor = xor xor readU32LE(data, offset + w * 4)
@@ -191,7 +229,11 @@ object EpoCodec {
      *   GR(不限 hour) → GAL(12 个不同 hour) → BDS(不限 hour) 顺序取各自区间；
      *   否则回退为全量、每个星座最多 12 个不同 hour。
      */
-    fun selectProfile(rawData: ByteArray, manifest: EpoManifest, profile: EpoProfile): EpoSelection {
+    fun selectProfile(
+        rawData: ByteArray,
+        manifest: EpoManifest,
+        profile: EpoProfile,
+    ): EpoSelection {
         if (rawData.isEmpty() || rawData.size % RECORD_BYTES != 0) {
             throw EpoError.InvalidLength(rawData.size)
         }
@@ -217,12 +259,13 @@ object EpoCodec {
         if (selected.isEmpty()) throw EpoError.EmptySelection
 
         val payload = ByteArray(selected.size * RECORD_BYTES)
-        val hourSets = LinkedHashMap<String, MutableSet<Int>>().apply {
-            put("G", HashSet())
-            put("R", HashSet())
-            put("E", HashSet())
-            put("C", HashSet())
-        }
+        val hourSets =
+            LinkedHashMap<String, MutableSet<Int>>().apply {
+                put("G", HashSet())
+                put("R", HashSet())
+                put("E", HashSet())
+                put("C", HashSet())
+            }
         var cursor = 0
         for (slice in selected) {
             slice.copyInto(payload, cursor)
@@ -271,10 +314,11 @@ object EpoCodec {
         val golden = 0x9E3779B1.toInt() // 2_654_435_761 (wrapping u32)
 
         fun hash4(idx: Int): Int {
-            val v = (src[idx].toInt() and 0xFF) or
-                ((src[idx + 1].toInt() and 0xFF) shl 8) or
-                ((src[idx + 2].toInt() and 0xFF) shl 16) or
-                ((src[idx + 3].toInt() and 0xFF) shl 24)
+            val v =
+                (src[idx].toInt() and 0xFF) or
+                    ((src[idx + 1].toInt() and 0xFF) shl 8) or
+                    ((src[idx + 2].toInt() and 0xFF) shl 16) or
+                    ((src[idx + 3].toInt() and 0xFF) shl 24)
             return ((v * golden) ushr (32 - hashBits)) and (hashSize - 1)
         }
 
@@ -354,8 +398,16 @@ object EpoCodec {
 
     // ----------------------------------------------------------- EPOC v1 编码
 
-    private class RecItem(val svid: Int, val body: ByteArray, val raw72: ByteArray)
-    private class SetGroup(val hour: Int, val items: MutableList<RecItem>)
+    private class RecItem(
+        val svid: Int,
+        val body: ByteArray,
+        val raw72: ByteArray,
+    )
+
+    private class SetGroup(
+        val hour: Int,
+        val items: MutableList<RecItem>,
+    )
 
     /**
      * 将 72 字节对齐的原始 EPO 记录压缩为 EPOC v1 流。
@@ -566,11 +618,12 @@ object EpoCodec {
                 activeConstellation = constellation
             }
 
-            val plain: ByteArray = if ((flags and BLOCK_FLAG_LZ4) != 0) {
-                lz4DecompressBlock(payload, plainLen)
-            } else {
-                payload
-            }
+            val plain: ByteArray =
+                if ((flags and BLOCK_FLAG_LZ4) != 0) {
+                    lz4DecompressBlock(payload, plainLen)
+                } else {
+                    payload
+                }
 
             val numSets = plain[0].toInt() and 0xFF
             if (numSets == 0) {
@@ -651,23 +704,34 @@ object EpoCodec {
         return out
     }
 
-    private fun isValidSlot(constellation: Int, svid: Int): Boolean = when (constellation) {
-        0 -> svid in 1..32
-        1 -> svid in 65..88
-        2 -> svid in 101..136
-        3 -> svid in 190..253
-        else -> false
-    }
+    private fun isValidSlot(
+        constellation: Int,
+        svid: Int,
+    ): Boolean =
+        when (constellation) {
+            0 -> svid in 1..32
+            1 -> svid in 65..88
+            2 -> svid in 101..136
+            3 -> svid in 190..253
+            else -> false
+        }
 
-    private fun slotFor(constellation: Int, svid: Int): Int = when (constellation) {
-        0 -> svid - 1
-        1 -> svid - 65
-        2 -> svid - 101
-        else -> svid - 190
-    }
+    private fun slotFor(
+        constellation: Int,
+        svid: Int,
+    ): Int =
+        when (constellation) {
+            0 -> svid - 1
+            1 -> svid - 65
+            2 -> svid - 101
+            else -> svid - 190
+        }
 
     /** 标准 raw LZ4 block 解码（端口自固件 `lz4_decompress_block`）。 */
-    private fun lz4DecompressBlock(src: ByteArray, dstLen: Int): ByteArray {
+    private fun lz4DecompressBlock(
+        src: ByteArray,
+        dstLen: Int,
+    ): ByteArray {
         val dst = ByteArray(dstLen)
         var sp = 0
         var dp = 0
@@ -728,42 +792,68 @@ object EpoCodec {
 
     // ------------------------------------------------------------- 字节工具
 
-    internal fun readU16LE(data: ByteArray, off: Int): Int =
-        (data[off].toInt() and 0xFF) or ((data[off + 1].toInt() and 0xFF) shl 8)
+    internal fun readU16LE(
+        data: ByteArray,
+        off: Int,
+    ): Int = (data[off].toInt() and 0xFF) or ((data[off + 1].toInt() and 0xFF) shl 8)
 
-    internal fun readU32LE(data: ByteArray, off: Int): Int =
+    internal fun readU32LE(
+        data: ByteArray,
+        off: Int,
+    ): Int =
         (data[off].toInt() and 0xFF) or
             ((data[off + 1].toInt() and 0xFF) shl 8) or
             ((data[off + 2].toInt() and 0xFF) shl 16) or
             ((data[off + 3].toInt() and 0xFF) shl 24)
 
-    internal fun readU64LE(data: ByteArray, off: Int): Long =
+    internal fun readU64LE(
+        data: ByteArray,
+        off: Int,
+    ): Long =
         (readU32LE(data, off).toLong() and 0xFFFF_FFFFL) or
             (readU32LE(data, off + 4).toLong() shl 32)
 
-    internal fun writeU16LE(data: ByteArray, off: Int, v: Int) {
+    internal fun writeU16LE(
+        data: ByteArray,
+        off: Int,
+        v: Int,
+    ) {
         data[off] = (v and 0xFF).toByte()
         data[off + 1] = ((v ushr 8) and 0xFF).toByte()
     }
 
-    internal fun writeU32LE(data: ByteArray, off: Int, v: Int) {
+    internal fun writeU32LE(
+        data: ByteArray,
+        off: Int,
+        v: Int,
+    ) {
         data[off] = (v and 0xFF).toByte()
         data[off + 1] = ((v ushr 8) and 0xFF).toByte()
         data[off + 2] = ((v ushr 16) and 0xFF).toByte()
         data[off + 3] = ((v ushr 24) and 0xFF).toByte()
     }
 
-    internal fun writeU64LE(data: ByteArray, off: Int, v: Long) {
+    internal fun writeU64LE(
+        data: ByteArray,
+        off: Int,
+        v: Long,
+    ) {
         writeU32LE(data, off, v.toInt())
         writeU32LE(data, off + 4, (v ushr 32).toInt())
     }
 
-    private fun writeU16LE(out: ByteArrayOutputStream, v: Int) {
+    private fun writeU16LE(
+        out: ByteArrayOutputStream,
+        v: Int,
+    ) {
         out.write(v and 0xFF)
         out.write((v ushr 8) and 0xFF)
     }
 
-    private fun writeU32LE(out: ByteArrayOutputStream, v: Int) {
+    private fun writeU32LE(
+        out: ByteArrayOutputStream,
+        v: Int,
+    ) {
         out.write(v and 0xFF)
         out.write((v ushr 8) and 0xFF)
         out.write((v ushr 16) and 0xFF)

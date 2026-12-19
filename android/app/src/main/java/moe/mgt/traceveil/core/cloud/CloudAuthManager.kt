@@ -7,24 +7,7 @@ import android.content.SharedPreferences
 import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Base64 as AndroidBase64
 import androidx.browser.customtabs.CustomTabsIntent
-import java.io.IOException
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.net.SocketException
-import java.net.SocketTimeoutException
-import java.security.KeyStore
-import java.security.SecureRandom
-import java.util.concurrent.TimeUnit
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -52,21 +35,60 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import android.util.Base64 as AndroidBase64
 
 // ---------------------------------------------------------------------------
 // Errors (CloudAuthManager.swift:30-54) — messages match iOS verbatim
 // ---------------------------------------------------------------------------
 
-sealed class CloudAuthError(message: String) : Exception(message) {
+sealed class CloudAuthError(
+    message: String,
+) : Exception(message) {
     object InvalidServerUrl : CloudAuthError("请输入有效的服务器地址（例如 https://your-domain.com）")
+
     object NotSignedIn : CloudAuthError("尚未登录云端账号")
+
     object Cancelled : CloudAuthError("已取消登录")
-    class DiscoveryFailed(detail: String) : CloudAuthError("OAuth 发现失败：$detail")
-    class RegistrationFailed(detail: String) : CloudAuthError("客户端动态注册失败：$detail")
-    class CallbackFailed(detail: String) : CloudAuthError("登录回调失败：$detail")
-    class TokenExchangeFailed(detail: String) : CloudAuthError("换取 Token 失败：$detail")
-    class RefreshFailed(detail: String) : CloudAuthError("刷新 Token 失败：$detail")
-    class NetworkError(detail: String) : CloudAuthError("网络错误：$detail")
+
+    class DiscoveryFailed(
+        detail: String,
+    ) : CloudAuthError("OAuth 发现失败：$detail")
+
+    class RegistrationFailed(
+        detail: String,
+    ) : CloudAuthError("客户端动态注册失败：$detail")
+
+    class CallbackFailed(
+        detail: String,
+    ) : CloudAuthError("登录回调失败：$detail")
+
+    class TokenExchangeFailed(
+        detail: String,
+    ) : CloudAuthError("换取 Token 失败：$detail")
+
+    class RefreshFailed(
+        detail: String,
+    ) : CloudAuthError("刷新 Token 失败：$detail")
+
+    class NetworkError(
+        detail: String,
+    ) : CloudAuthError("网络错误：$detail")
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +107,10 @@ data class CloudAuthState(
 }
 
 /** Result of [CloudAuthManager.validAccessToken] (iOS `(baseUrl, token?)`). */
-data class AccessToken(val baseUrl: String, val token: String?)
+data class AccessToken(
+    val baseUrl: String,
+    val token: String?,
+)
 
 // ---------------------------------------------------------------------------
 // Pluggable Android boundaries (kept small so the OAuth logic is unit-testable)
@@ -93,12 +118,15 @@ data class AccessToken(val baseUrl: String, val token: String?)
 
 interface CloudCredentialStore {
     fun load(): CloudCredentials?
+
     fun save(credentials: CloudCredentials)
+
     fun clear()
 }
 
 interface CloudServerUrlStore {
     fun get(): String?
+
     fun set(value: String)
 }
 
@@ -113,42 +141,57 @@ interface CloudHttpEngine {
     suspend fun executeNoRedirect(request: Request): Response = execute(request)
 }
 
-fun defaultCloudHttpClient(): OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(20, TimeUnit.SECONDS)
-    .readTimeout(120, TimeUnit.SECONDS)
-    .writeTimeout(120, TimeUnit.SECONDS)
-    .followRedirects(true)
-    .build()
+fun defaultCloudHttpClient(): OkHttpClient =
+    OkHttpClient
+        .Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
 
-private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
-    cont.invokeOnCancellation { runCatching { cancel() } }
-    enqueue(object : Callback {
-        override fun onFailure(call: Call, e: IOException) {
-            if (cont.isActive) cont.resumeWithException(e)
-        }
-
-        override fun onResponse(call: Call, response: Response) {
-            if (cont.isActive) {
-                try {
-                    cont.resume(response)
-                } catch (_: Throwable) {
-                    response.close()
+private suspend fun Call.awaitResponse(): Response =
+    suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(
+            object : Callback {
+                override fun onFailure(
+                    call: Call,
+                    e: IOException,
+                ) {
+                    if (cont.isActive) cont.resumeWithException(e)
                 }
-            } else {
-                response.close()
-            }
-        }
-    })
-}
 
-class OkHttpCloudEngine(private val client: OkHttpClient) : CloudHttpEngine {
+                override fun onResponse(
+                    call: Call,
+                    response: Response,
+                ) {
+                    if (cont.isActive) {
+                        try {
+                            cont.resume(response)
+                        } catch (_: Throwable) {
+                            response.close()
+                        }
+                    } else {
+                        response.close()
+                    }
+                }
+            },
+        )
+    }
+
+class OkHttpCloudEngine(
+    private val client: OkHttpClient,
+) : CloudHttpEngine {
     override suspend fun execute(request: Request): Response = client.newCall(request).awaitResponse()
 
     override suspend fun executeNoRedirect(request: Request): Response {
-        val noRedirect = client.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        val noRedirect =
+            client
+                .newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
         return noRedirect.newCall(request).awaitResponse()
     }
 }
@@ -164,7 +207,9 @@ private const val KEYSTORE_ALIAS = "traceveil_cloud_credentials_v1"
 private const val GCM_TAG_BITS = 128
 
 /** Stores the server URL in SharedPreferences under the same key as iOS UserDefaults. */
-class AndroidServerUrlStore(context: Context) : CloudServerUrlStore {
+class AndroidServerUrlStore(
+    context: Context,
+) : CloudServerUrlStore {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(CLOUD_PREFS, Context.MODE_PRIVATE)
 
@@ -181,7 +226,9 @@ class AndroidServerUrlStore(context: Context) : CloudServerUrlStore {
  * Base64 in private SharedPreferences. Mirrors the iOS Keychain entry
  * service `moe.mgt.traceveil.cloud` / account `cf_access_oauth_credentials_v1`.
  */
-class AndroidKeystoreCredentialStore(context: Context) : CloudCredentialStore {
+class AndroidKeystoreCredentialStore(
+    context: Context,
+) : CloudCredentialStore {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(CLOUD_PREFS, Context.MODE_PRIVATE)
 
@@ -207,7 +254,8 @@ class AndroidKeystoreCredentialStore(context: Context) : CloudCredentialStore {
         val json = CloudJson.encodeToString(CloudCredentials.serializer(), credentials).toByteArray(Charsets.UTF_8)
         try {
             val payload = encrypt(json, getOrCreateKey())
-            prefs.edit()
+            prefs
+                .edit()
                 .putString(KEY_CREDENTIALS, AndroidBase64.encodeToString(payload, AndroidBase64.NO_WRAP))
                 .apply()
         } catch (_: Throwable) {
@@ -216,7 +264,8 @@ class AndroidKeystoreCredentialStore(context: Context) : CloudCredentialStore {
                 val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                 runCatching { ks.deleteEntry(KEYSTORE_ALIAS) }
                 val payload = encrypt(json, getOrCreateKey())
-                prefs.edit()
+                prefs
+                    .edit()
                     .putString(KEY_CREDENTIALS, AndroidBase64.encodeToString(payload, AndroidBase64.NO_WRAP))
                     .apply()
             } catch (_: Throwable) {
@@ -229,7 +278,10 @@ class AndroidKeystoreCredentialStore(context: Context) : CloudCredentialStore {
         prefs.edit().remove(KEY_CREDENTIALS).apply()
     }
 
-    private fun encrypt(plain: ByteArray, key: SecretKey): ByteArray {
+    private fun encrypt(
+        plain: ByteArray,
+        key: SecretKey,
+    ): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -243,30 +295,33 @@ class AndroidKeystoreCredentialStore(context: Context) : CloudCredentialStore {
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = try {
-            keyStore.getKey(KEYSTORE_ALIAS, null) as? SecretKey
-        } catch (_: Throwable) {
-            null
-        }
+        val existing =
+            try {
+                keyStore.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+            } catch (_: Throwable) {
+                null
+            }
         if (existing != null) return existing
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(
-            KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            KeyGenParameterSpec
+                .Builder(
+                    KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
                 .setRandomizedEncryptionRequired(true)
-                .build()
+                .build(),
         )
         return generator.generateKey()
     }
 }
 
 /** Opens the authorization URL in Chrome Custom Tabs (SFSafariViewController equivalent). */
-class AndroidCustomTabsLauncher(private val context: Context) : CloudBrowserLauncher {
+class AndroidCustomTabsLauncher(
+    private val context: Context,
+) : CloudBrowserLauncher {
     override fun open(url: String) {
         val customTabs = CustomTabsIntent.Builder().build()
         customTabs.intent.data = Uri.parse(url)
@@ -331,7 +386,10 @@ internal class LoopbackOAuthServer {
         }
     }
 
-    suspend fun waitForCode(expectedState: String, timeoutMs: Long = 300_000L): String =
+    suspend fun waitForCode(
+        expectedState: String,
+        timeoutMs: Long = 300_000L,
+    ): String =
         withContext(Dispatchers.IO) {
             val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
             try {
@@ -365,16 +423,20 @@ internal class LoopbackOAuthServer {
             }
         }
 
-    private fun handleClient(client: Socket, expectedState: String): String? {
+    private fun handleClient(
+        client: Socket,
+        expectedState: String,
+    ): String? {
         try {
             client.soTimeout = 2000
             val input = client.getInputStream()
             val buf = ByteArray(8192)
-            val n = try {
-                input.read(buf)
-            } catch (_: Exception) {
-                return null
-            }
+            val n =
+                try {
+                    input.read(buf)
+                } catch (_: Exception) {
+                    return null
+                }
             if (n <= 0) return null
             val reqText = String(buf, 0, n, Charsets.UTF_8)
             val firstLine = reqText.split("\r\n", limit = 2).firstOrNull() ?: return null
@@ -413,12 +475,17 @@ internal class LoopbackOAuthServer {
         }
     }
 
-    private fun writeHttp(client: Socket, status: String, html: String) {
+    private fun writeHttp(
+        client: Socket,
+        status: String,
+        html: String,
+    ) {
         val body = html.toByteArray(Charsets.UTF_8)
-        val header = "HTTP/1.1 $status\r\n" +
-            "Content-Type: text/html; charset=utf-8\r\n" +
-            "Content-Length: ${body.size}\r\n" +
-            "Connection: close\r\n\r\n"
+        val header =
+            "HTTP/1.1 $status\r\n" +
+                "Content-Type: text/html; charset=utf-8\r\n" +
+                "Content-Length: ${body.size}\r\n" +
+                "Connection: close\r\n\r\n"
         runCatching {
             val out = client.getOutputStream()
             out.write(header.toByteArray(Charsets.UTF_8))
@@ -528,11 +595,12 @@ class CloudAuthManager internal constructor(
             _state.update {
                 it.copy(
                     credentials = creds,
-                    authStatusMessage = if (creds.localDev) {
-                        "已连接本地开发服务器"
-                    } else {
-                        "已登录 ${creds.email ?: baseUrl}"
-                    },
+                    authStatusMessage =
+                        if (creds.localDev) {
+                            "已连接本地开发服务器"
+                        } else {
+                            "已登录 ${creds.email ?: baseUrl}"
+                        },
                 )
             }
             return creds
@@ -557,31 +625,38 @@ class CloudAuthManager internal constructor(
         activeLoopback?.cancel()
     }
 
-    private suspend fun runLoginFlow(baseUrl: String, context: Context?): CloudCredentials {
+    private suspend fun runLoginFlow(
+        baseUrl: String,
+        context: Context?,
+    ): CloudCredentials {
         // 1. Probe /api/agent/me without following redirects.
-        val probeRequest = Request.Builder()
-            .url("$baseUrl/api/agent/me")
-            .header("Accept", "application/json")
-            .get()
-            .build()
+        val probeRequest =
+            Request
+                .Builder()
+                .url("$baseUrl/api/agent/me")
+                .header("Accept", "application/json")
+                .get()
+                .build()
         val probeCode: Int
         val probeBody: ByteArray
         val wwwAuthenticate: String?
-        val probeResponse = try {
-            withTimeout(probeTimeoutMs) { engine.executeNoRedirect(probeRequest) }
-        } catch (e: TimeoutCancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            throw CloudAuthError.DiscoveryFailed("探测 /api/agent/me 超时")
-        }
+        val probeResponse =
+            try {
+                withTimeout(probeTimeoutMs) { engine.executeNoRedirect(probeRequest) }
+            } catch (e: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                throw CloudAuthError.DiscoveryFailed("探测 /api/agent/me 超时")
+            }
         probeResponse.use { resp ->
             probeCode = resp.code
             wwwAuthenticate = resp.header("WWW-Authenticate")
             probeBody = resp.body?.bytes() ?: ByteArray(0)
         }
         if (probeCode == 200) {
-            val me = runCatching {
-                CloudJson.decodeFromString(AgentMeResponse.serializer(), probeBody.utf8Text())
-            }.getOrNull()
+            val me =
+                runCatching {
+                    CloudJson.decodeFromString(AgentMeResponse.serializer(), probeBody.utf8Text())
+                }.getOrNull()
             if (me?.localDev == true) {
                 val nowSec = clock() / 1000L
                 return CloudCredentials(
@@ -614,27 +689,30 @@ class CloudAuthManager internal constructor(
             if (match != null) prMetaUrl = match.groupValues[1]
         } else if (probeCode in 300..399) {
             throw CloudAuthError.DiscoveryFailed(
-                "收到 $probeCode 重定向但缺少 OAuth 元数据，请确认 Cloudflare Access 已开启 Managed OAuth"
+                "收到 $probeCode 重定向但缺少 OAuth 元数据，请确认 Cloudflare Access 已开启 Managed OAuth",
             )
         }
         val prUrl = prMetaUrl.toHttpUrlOrNull() ?: throw CloudAuthError.DiscoveryFailed("无效的 resource_metadata URL")
         val prMeta = fetchJson(prUrl.toString(), ProtectedResourceMetadata.serializer(), "获取 protected-resource 元数据失败")
-        val rawAuthServer = prMeta.authorizationServers?.firstOrNull()
-            ?: prMeta.teamDomain?.let { "https://$it" }
-            ?: ""
+        val rawAuthServer =
+            prMeta.authorizationServers?.firstOrNull()
+                ?: prMeta.teamDomain?.let { "https://$it" }
+                ?: ""
         if (rawAuthServer.isEmpty()) {
             throw CloudAuthError.DiscoveryFailed("protected-resource 缺少 authorization_servers")
         }
         val authServer = rawAuthServer.trimEnd('/')
 
         // 3. Authorization server metadata.
-        val asUrl = "$authServer/.well-known/oauth-authorization-server".toHttpUrlOrNull()
-            ?: throw CloudAuthError.DiscoveryFailed("无效的 authorization server 地址")
-        val asMeta = fetchJson(
-            asUrl.toString(),
-            OAuthAsMetadata.serializer(),
-            "获取 oauth-authorization-server 失败",
-        )
+        val asUrl =
+            "$authServer/.well-known/oauth-authorization-server".toHttpUrlOrNull()
+                ?: throw CloudAuthError.DiscoveryFailed("无效的 authorization server 地址")
+        val asMeta =
+            fetchJson(
+                asUrl.toString(),
+                OAuthAsMetadata.serializer(),
+                "获取 oauth-authorization-server 失败",
+            )
         val regEndpoint = asMeta.registrationEndpoint
         if (regEndpoint.isNullOrEmpty()) {
             throw CloudAuthError.RegistrationFailed("认证服务器未提供 registration_endpoint")
@@ -654,22 +732,26 @@ class CloudAuthManager internal constructor(
         // 6. PKCE + authorization URL.
         val pkce = generatePkcePair(random)
         val state = generateState(random)
-        val endpointUrl = asMeta.authorizationEndpoint.toHttpUrlOrNull()
-            ?: throw CloudAuthError.DiscoveryFailed("无效的 authorization_endpoint")
-        val authUrl = endpointUrl.newBuilder()
-            .addQueryParameter("client_id", registration.first)
-            .addQueryParameter("redirect_uri", redirectUri)
-            .addQueryParameter("response_type", "code")
-            .addQueryParameter("code_challenge", pkce.challenge)
-            .addQueryParameter("code_challenge_method", "S256")
-            .addQueryParameter("resource", resource)
-            .addQueryParameter("state", state)
-            .build()
-            .toString()
+        val endpointUrl =
+            asMeta.authorizationEndpoint.toHttpUrlOrNull()
+                ?: throw CloudAuthError.DiscoveryFailed("无效的 authorization_endpoint")
+        val authUrl =
+            endpointUrl
+                .newBuilder()
+                .addQueryParameter("client_id", registration.first)
+                .addQueryParameter("redirect_uri", redirectUri)
+                .addQueryParameter("response_type", "code")
+                .addQueryParameter("code_challenge", pkce.challenge)
+                .addQueryParameter("code_challenge_method", "S256")
+                .addQueryParameter("resource", resource)
+                .addQueryParameter("state", state)
+                .build()
+                .toString()
 
         _state.update { it.copy(authStatusMessage = "请在弹出的页面完成 Cloudflare Access 登录…") }
-        val launcher = browserLauncher ?: context?.let { AndroidCustomTabsLauncher(it) }
-            ?: throw CloudAuthError.CallbackFailed("无法打开系统浏览器完成登录")
+        val launcher =
+            browserLauncher ?: context?.let { AndroidCustomTabsLauncher(it) }
+                ?: throw CloudAuthError.CallbackFailed("无法打开系统浏览器完成登录")
         try {
             launcher.open(authUrl)
         } catch (e: Exception) {
@@ -680,15 +762,16 @@ class CloudAuthManager internal constructor(
 
         // 7. Exchange authorization code for tokens.
         _state.update { it.copy(authStatusMessage = "正在换取访问凭证…") }
-        val tokens = exchangeCode(
-            tokenEndpoint = asMeta.tokenEndpoint,
-            clientId = registration.first,
-            clientSecret = registration.second,
-            code = code,
-            redirectUri = redirectUri,
-            codeVerifier = pkce.verifier,
-            resource = resource,
-        )
+        val tokens =
+            exchangeCode(
+                tokenEndpoint = asMeta.tokenEndpoint,
+                clientId = registration.first,
+                clientSecret = registration.second,
+                code = code,
+                redirectUri = redirectUri,
+                codeVerifier = pkce.verifier,
+                resource = resource,
+            )
         val accessToken = tokens.accessToken
         if (accessToken.isNullOrEmpty()) {
             throw CloudAuthError.TokenExchangeFailed("响应缺少 access_token")
@@ -720,10 +803,17 @@ class CloudAuthManager internal constructor(
         serializer: kotlinx.serialization.KSerializer<T>,
         failureMessage: String,
     ): T {
-        val request = Request.Builder().url(url).header("Accept", "application/json").get().build()
-        val (code, body) = withTimeoutOrNull(30_000L) {
-            engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
-        } ?: throw CloudAuthError.DiscoveryFailed(failureMessage)
+        val request =
+            Request
+                .Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+        val (code, body) =
+            withTimeoutOrNull(30_000L) {
+                engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
+            } ?: throw CloudAuthError.DiscoveryFailed(failureMessage)
         if (code !in 200..299) throw CloudAuthError.DiscoveryFailed(failureMessage)
         return try {
             CloudJson.decodeFromString(serializer, body.utf8Text())
@@ -752,56 +842,66 @@ class CloudAuthManager internal constructor(
         redirectUri: String,
         resource: String,
     ): Pair<String, String?> {
-        val url = endpoint.toHttpUrlOrNull()
-            ?: throw CloudAuthError.RegistrationFailed("无效的 registration_endpoint")
-        val attempt1 = buildJsonObject {
-            put("redirect_uris", buildJsonArray { add(JsonPrimitive(redirectUri)) })
-            put("token_endpoint_auth_method", "none")
-            put("grant_types", buildJsonArray {
-                add(JsonPrimitive("authorization_code"))
-                add(JsonPrimitive("refresh_token"))
-            })
-            put("response_types", buildJsonArray { add(JsonPrimitive("code")) })
-            put("client_name", "Traceveil Android")
-            put("resource", resource)
-        }.toString()
-        val attempt2 = buildJsonObject {
-            put("redirect_uris", buildJsonArray { add(JsonPrimitive(redirectUri)) })
-            put("token_endpoint_auth_method", "none")
-            put("grant_types", buildJsonArray { add(JsonPrimitive("authorization_code")) })
-            put("response_types", buildJsonArray { add(JsonPrimitive("code")) })
-            put("client_name", "Traceveil Android")
-        }.toString()
+        val url =
+            endpoint.toHttpUrlOrNull()
+                ?: throw CloudAuthError.RegistrationFailed("无效的 registration_endpoint")
+        val attempt1 =
+            buildJsonObject {
+                put("redirect_uris", buildJsonArray { add(JsonPrimitive(redirectUri)) })
+                put("token_endpoint_auth_method", "none")
+                put(
+                    "grant_types",
+                    buildJsonArray {
+                        add(JsonPrimitive("authorization_code"))
+                        add(JsonPrimitive("refresh_token"))
+                    },
+                )
+                put("response_types", buildJsonArray { add(JsonPrimitive("code")) })
+                put("client_name", "Traceveil Android")
+                put("resource", resource)
+            }.toString()
+        val attempt2 =
+            buildJsonObject {
+                put("redirect_uris", buildJsonArray { add(JsonPrimitive(redirectUri)) })
+                put("token_endpoint_auth_method", "none")
+                put("grant_types", buildJsonArray { add(JsonPrimitive("authorization_code")) })
+                put("response_types", buildJsonArray { add(JsonPrimitive("code")) })
+                put("client_name", "Traceveil Android")
+            }.toString()
 
         var lastErr = ""
         for (bodyJson in listOf(attempt1, attempt2)) {
-            val request = Request.Builder()
-                .url(url)
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .post(bodyJson.toRequestBody("application/json".toMediaType()))
-                .build()
-            val (code, body) = try {
-                withTimeout(dcrTimeoutMs) {
-                    engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
+            val request =
+                Request
+                    .Builder()
+                    .url(url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                    .build()
+            val (code, body) =
+                try {
+                    withTimeout(dcrTimeoutMs) {
+                        engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
+                    }
+                } catch (e: TimeoutCancellationException) {
+                    if (!currentCoroutineContext().isActive) throw e
+                    lastErr = "请求超时"
+                    continue
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastErr = e.message ?: e.toString()
+                    continue
                 }
-            } catch (e: TimeoutCancellationException) {
-                if (!currentCoroutineContext().isActive) throw e
-                lastErr = "请求超时"
-                continue
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastErr = e.message ?: e.toString()
-                continue
-            }
-            val parsed = if (code in 200..299) {
-                runCatching {
-                    CloudJson.decodeFromString(DynamicClientResponse.serializer(), body.utf8Text())
-                }.getOrNull()
-            } else {
-                null
-            }
+            val parsed =
+                if (code in 200..299) {
+                    runCatching {
+                        CloudJson.decodeFromString(DynamicClientResponse.serializer(), body.utf8Text())
+                    }.getOrNull()
+                } else {
+                    null
+                }
             val clientId = parsed?.clientId
             if (code in 200..299 && !clientId.isNullOrEmpty()) {
                 return clientId to parsed.clientSecret
@@ -831,16 +931,17 @@ class CloudAuthManager internal constructor(
      * Keeps the previous refresh token when the response omits `refresh_token`.
      */
     suspend fun refreshCredentials(): CloudCredentials {
-        val (deferred, mine) = synchronized(refreshLock) {
-            val existing = inFlightRefresh
-            if (existing != null) {
-                existing to false
-            } else {
-                val created = CompletableDeferred<CloudCredentials>()
-                inFlightRefresh = created
-                created to true
+        val (deferred, mine) =
+            synchronized(refreshLock) {
+                val existing = inFlightRefresh
+                if (existing != null) {
+                    existing to false
+                } else {
+                    val created = CompletableDeferred<CloudCredentials>()
+                    inFlightRefresh = created
+                    created to true
+                }
             }
-        }
         if (!mine) return deferred.await()
         return try {
             val updated = performRefresh()
@@ -865,18 +966,20 @@ class CloudAuthManager internal constructor(
         if (refreshToken.isNullOrEmpty()) {
             throw CloudAuthError.RefreshFailed("无 refresh_token，请重新登录")
         }
-        val pairs = mutableListOf(
-            "grant_type" to "refresh_token",
-            "refresh_token" to refreshToken,
-            "client_id" to creds.clientId,
-            "resource" to creds.resource,
-        )
+        val pairs =
+            mutableListOf(
+                "grant_type" to "refresh_token",
+                "refresh_token" to refreshToken,
+                "client_id" to creds.clientId,
+                "resource" to creds.resource,
+            )
         if (!creds.clientSecret.isNullOrEmpty()) {
             pairs.add("client_secret" to creds.clientSecret)
         }
-        val tokens = postFormToken(creds.tokenEndpoint, pairs) { detail ->
-            CloudAuthError.RefreshFailed(detail)
-        }
+        val tokens =
+            postFormToken(creds.tokenEndpoint, pairs) { detail ->
+                CloudAuthError.RefreshFailed(detail)
+            }
         val newAccess = tokens.accessToken
         if (newAccess.isNullOrEmpty()) {
             throw CloudAuthError.RefreshFailed(tokens.errorDescription ?: tokens.error ?: "刷新失败")
@@ -909,16 +1012,22 @@ class CloudAuthManager internal constructor(
      */
     suspend fun authorizedData(request: Request): Response {
         val auth = validAccessToken(forceRefresh = false)
-        val first = request.newBuilder().apply {
-            if (auth.token != null) header("Authorization", "Bearer ${auth.token}")
-        }.build()
+        val first =
+            request
+                .newBuilder()
+                .apply {
+                    if (auth.token != null) header("Authorization", "Bearer ${auth.token}")
+                }.build()
         val response = engine.execute(first)
         if (response.code == 401 && credentials?.refreshToken != null) {
             response.close()
             val refreshed = validAccessToken(forceRefresh = true)
-            val retry = request.newBuilder().apply {
-                if (refreshed.token != null) header("Authorization", "Bearer ${refreshed.token}")
-            }.build()
+            val retry =
+                request
+                    .newBuilder()
+                    .apply {
+                        if (refreshed.token != null) header("Authorization", "Bearer ${refreshed.token}")
+                    }.build()
             return engine.execute(retry)
         }
         return response
@@ -928,21 +1037,27 @@ class CloudAuthManager internal constructor(
     // HTTP helpers
     // -----------------------------------------------------------------------
 
-    private suspend fun fetchIdentity(baseUrl: String, accessToken: String): Pair<String?, String?> {
-        val request = try {
-            Request.Builder()
-                .url("$baseUrl/api/agent/me")
-                .header("Authorization", "Bearer $accessToken")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-        } catch (_: Exception) {
-            return null to null
-        }
+    private suspend fun fetchIdentity(
+        baseUrl: String,
+        accessToken: String,
+    ): Pair<String?, String?> {
+        val request =
+            try {
+                Request
+                    .Builder()
+                    .url("$baseUrl/api/agent/me")
+                    .header("Authorization", "Bearer $accessToken")
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+            } catch (_: Exception) {
+                return null to null
+            }
         return try {
-            val pair = withTimeoutOrNull(10_000L) {
-                engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
-            } ?: return null to null
+            val pair =
+                withTimeoutOrNull(10_000L) {
+                    engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
+                } ?: return null to null
             if (pair.first !in 200..299) return null to null
             val me = CloudJson.decodeFromString(AgentMeResponse.serializer(), pair.second.utf8Text())
             (me.email ?: me.user?.email) to (me.sub ?: me.user?.sub)
@@ -962,14 +1077,15 @@ class CloudAuthManager internal constructor(
         codeVerifier: String,
         resource: String,
     ): TokenEndpointResponse {
-        val pairs = mutableListOf(
-            "grant_type" to "authorization_code",
-            "code" to code,
-            "client_id" to clientId,
-            "redirect_uri" to redirectUri,
-            "code_verifier" to codeVerifier,
-            "resource" to resource,
-        )
+        val pairs =
+            mutableListOf(
+                "grant_type" to "authorization_code",
+                "code" to code,
+                "client_id" to clientId,
+                "redirect_uri" to redirectUri,
+                "code_verifier" to codeVerifier,
+                "resource" to resource,
+            )
         if (!clientSecret.isNullOrEmpty()) pairs.add("client_secret" to clientSecret)
         return postFormToken(tokenEndpoint, pairs) { detail ->
             CloudAuthError.TokenExchangeFailed(detail)
@@ -983,32 +1099,37 @@ class CloudAuthManager internal constructor(
             CloudAuthError.NetworkError(detail)
         },
     ): TokenEndpointResponse {
-        val url = endpoint.toHttpUrlOrNull()
-            ?: throw CloudAuthError.TokenExchangeFailed("无效的 token_endpoint")
-        val request = Request.Builder()
-            .url(url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("Accept", "application/json")
-            .post(encodeForm(pairs).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-            .build()
-        val (code, body) = try {
-            withTimeout(tokenTimeoutMs) {
-                engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
+        val url =
+            endpoint.toHttpUrlOrNull()
+                ?: throw CloudAuthError.TokenExchangeFailed("无效的 token_endpoint")
+        val request =
+            Request
+                .Builder()
+                .url(url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json")
+                .post(encodeForm(pairs).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                .build()
+        val (code, body) =
+            try {
+                withTimeout(tokenTimeoutMs) {
+                    engine.execute(request).use { resp -> resp.code to (resp.body?.bytes() ?: ByteArray(0)) }
+                }
+            } catch (e: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                throw timeoutError("请求超时")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw CloudAuthError.NetworkError(e.message ?: e.toString())
             }
-        } catch (e: TimeoutCancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            throw timeoutError("请求超时")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw CloudAuthError.NetworkError(e.message ?: e.toString())
-        }
         val text = body.utf8Text()
-        val parsed = try {
-            CloudJson.decodeFromString(TokenEndpointResponse.serializer(), text)
-        } catch (_: Exception) {
-            throw CloudAuthError.TokenExchangeFailed("HTTP $code: ${text.take(200)}")
-        }
+        val parsed =
+            try {
+                CloudJson.decodeFromString(TokenEndpointResponse.serializer(), text)
+            } catch (_: Exception) {
+                throw CloudAuthError.TokenExchangeFailed("HTTP $code: ${text.take(200)}")
+            }
         if (code !in 200..299 || parsed.error != null) {
             throw CloudAuthError.TokenExchangeFailed(parsed.errorDescription ?: parsed.error ?: "HTTP $code")
         }
@@ -1030,11 +1151,13 @@ class CloudAuthManager internal constructor(
                 try {
                     val pairs = mutableListOf("token" to token, "client_id" to old.clientId)
                     if (!old.clientSecret.isNullOrEmpty()) pairs.add("client_secret" to old.clientSecret)
-                    val request = Request.Builder()
-                        .url(revokeEndpoint)
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .post(encodeForm(pairs).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-                        .build()
+                    val request =
+                        Request
+                            .Builder()
+                            .url(revokeEndpoint)
+                            .header("Content-Type", "application/x-www-form-urlencoded")
+                            .post(encodeForm(pairs).toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                            .build()
                     withTimeoutOrNull(10_000L) {
                         engine.execute(request).use { /* ignore body */ }
                     }

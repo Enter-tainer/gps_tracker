@@ -1,15 +1,6 @@
 package moe.mgt.traceveil.core.epo
 
 import android.content.Context
-import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.time.Instant
-import java.time.OffsetDateTime
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -28,17 +19,31 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 @Serializable
-private data class EpoCacheMeta(val fetchedAt: Long)
+private data class EpoCacheMeta(
+    val fetchedAt: Long,
+)
 
 /**
  * 以可取消方式执行一次 OkHttp 调用（OkHttp 线程池异步执行，不占用调用方线程）。
  * 取消协程时同时取消底层 Call；响应关闭由调用方 `use` 负责。
  */
-internal suspend fun awaitHttpResponse(client: OkHttpClient, request: Request): Response =
+internal suspend fun awaitHttpResponse(
+    client: OkHttpClient,
+    request: Request,
+): Response =
     suspendCancellableCoroutine { cont ->
         val call = client.newCall(request)
         cont.invokeOnCancellation {
@@ -47,22 +52,30 @@ internal suspend fun awaitHttpResponse(client: OkHttpClient, request: Request): 
             } catch (_: Throwable) {
             }
         }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (cont.isActive) cont.resumeWithException(e)
-            }
+        call.enqueue(
+            object : Callback {
+                override fun onFailure(
+                    call: Call,
+                    e: IOException,
+                ) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
 
-            override fun onResponse(call: Call, response: Response) {
-                if (cont.isActive) {
-                    cont.resume(response)
-                } else {
-                    try {
-                        response.close()
-                    } catch (_: Throwable) {
+                override fun onResponse(
+                    call: Call,
+                    response: Response,
+                ) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        try {
+                            response.close()
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
-            }
-        })
+            },
+        )
     }
 
 /**
@@ -93,10 +106,21 @@ class EpoCacheManager(
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "epo"))
 
     sealed class RefreshOutcome {
-        data class Downloaded(val bundle: CachedEpoBundle) : RefreshOutcome()
-        data class AlreadyUpToDate(val bundle: CachedEpoBundle) : RefreshOutcome()
-        data class SkippedCooldown(val bundle: CachedEpoBundle?) : RefreshOutcome()
-        data class Failed(val message: String) : RefreshOutcome()
+        data class Downloaded(
+            val bundle: CachedEpoBundle,
+        ) : RefreshOutcome()
+
+        data class AlreadyUpToDate(
+            val bundle: CachedEpoBundle,
+        ) : RefreshOutcome()
+
+        data class SkippedCooldown(
+            val bundle: CachedEpoBundle?,
+        ) : RefreshOutcome()
+
+        data class Failed(
+            val message: String,
+        ) : RefreshOutcome()
     }
 
     private val dataFile: File get() = File(cacheDir, DATA_FILE_NAME)
@@ -116,11 +140,12 @@ class EpoCacheManager(
     val cache: StateFlow<CachedEpoBundle?> get() = cached
 
     init {
-        _cached.value = try {
-            loadCached()
-        } catch (_: Throwable) {
-            null
-        }
+        _cached.value =
+            try {
+                loadCached()
+            } catch (_: Throwable) {
+                null
+            }
     }
 
     // ------------------------------------------------------------- 读取缓存
@@ -130,21 +155,24 @@ class EpoCacheManager(
      * `fetchedAt` 取 `epo_meta.json`，缺失或损坏时回退为 manifest.generatedAt 的解析值，再失败为 0（对应 `.distantPast`）。
      */
     fun loadCached(): CachedEpoBundle? {
-        val data = try {
-            dataFile.readBytes()
-        } catch (_: Throwable) {
-            return null
-        }
-        val manifestText = try {
-            manifestFile.readText(Charsets.UTF_8)
-        } catch (_: Throwable) {
-            return null
-        }
-        val manifest = try {
-            EpoJson.decodeFromString(EpoManifest.serializer(), manifestText)
-        } catch (_: Throwable) {
-            return null
-        }
+        val data =
+            try {
+                dataFile.readBytes()
+            } catch (_: Throwable) {
+                return null
+            }
+        val manifestText =
+            try {
+                manifestFile.readText(Charsets.UTF_8)
+            } catch (_: Throwable) {
+                return null
+            }
+        val manifest =
+            try {
+                EpoJson.decodeFromString(EpoManifest.serializer(), manifestText)
+            } catch (_: Throwable) {
+                return null
+            }
         val fetchedAt = readMetaFetchedAt() ?: parseIsoToEpochMs(manifest.generatedAt) ?: 0L
         return CachedEpoBundle(data = data, manifest = manifest, fetchedAt = fetchedAt)
     }
@@ -173,23 +201,24 @@ class EpoCacheManager(
         forceCheck: Boolean = false,
     ): RefreshOutcome {
         val existing = withContext(ioDispatcher) { loadCached() }
-        val acquired = synchronized(lock) {
-            if (isRefreshing) {
-                false
-            } else {
-                val last = lastCheckAttemptAtMs
-                if (!forceCheck &&
-                    existing != null &&
-                    last != null &&
-                    clockMs() - last < checkCooldownSeconds * 1000L
-                ) {
+        val acquired =
+            synchronized(lock) {
+                if (isRefreshing) {
                     false
                 } else {
-                    isRefreshing = true
-                    true
+                    val last = lastCheckAttemptAtMs
+                    if (!forceCheck &&
+                        existing != null &&
+                        last != null &&
+                        clockMs() - last < checkCooldownSeconds * 1000L
+                    ) {
+                        false
+                    } else {
+                        isRefreshing = true
+                        true
+                    }
                 }
             }
-        }
         if (!acquired) return RefreshOutcome.SkippedCooldown(existing)
         try {
             val (mData, remoteManifest) = fetchRemoteManifest()
@@ -206,7 +235,8 @@ class EpoCacheManager(
                     try {
                         writeAtomically(
                             metaFile,
-                            EpoJson.encodeToString(EpoCacheMeta.serializer(), EpoCacheMeta(now))
+                            EpoJson
+                                .encodeToString(EpoCacheMeta.serializer(), EpoCacheMeta(now))
                                 .toByteArray(Charsets.UTF_8),
                         )
                     } catch (_: Throwable) {
@@ -243,40 +273,46 @@ class EpoCacheManager(
     // ------------------------------------------------------------- 网络/落盘
 
     private suspend fun fetchRemoteManifest(): Pair<ByteArray, EpoManifest> {
-        val request = Request.Builder()
-            .url(manifestUrl)
-            .header("Cache-Control", "no-cache")
-            .build()
+        val request =
+            Request
+                .Builder()
+                .url(manifestUrl)
+                .header("Cache-Control", "no-cache")
+                .build()
         val callClient = client.newBuilder().callTimeout(MANIFEST_TIMEOUT_SEC, TimeUnit.SECONDS).build()
-        val mData: ByteArray = try {
-            awaitHttpResponse(callClient, request).use { resp ->
-                if (resp.code !in 200..299) {
-                    throw EpoError.NetworkError("manifest HTTP ${resp.code}")
+        val mData: ByteArray =
+            try {
+                awaitHttpResponse(callClient, request).use { resp ->
+                    if (resp.code !in 200..299) {
+                        throw EpoError.NetworkError("manifest HTTP ${resp.code}")
+                    }
+                    resp.body?.bytes() ?: ByteArray(0)
                 }
-                resp.body?.bytes() ?: ByteArray(0)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: EpoError) {
+                throw e
+            } catch (e: IOException) {
+                throw EpoError.NetworkError(e.message ?: e.javaClass.simpleName)
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: EpoError) {
-            throw e
-        } catch (e: IOException) {
-            throw EpoError.NetworkError(e.message ?: e.javaClass.simpleName)
-        }
-        val manifest = try {
-            EpoJson.decodeFromString(EpoManifest.serializer(), mData.toString(Charsets.UTF_8))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            throw EpoError.NetworkError("manifest JSON 解析失败: ${e.message ?: e.javaClass.simpleName}")
-        }
+        val manifest =
+            try {
+                EpoJson.decodeFromString(EpoManifest.serializer(), mData.toString(Charsets.UTF_8))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                throw EpoError.NetworkError("manifest JSON 解析失败: ${e.message ?: e.javaClass.simpleName}")
+            }
         return mData to manifest
     }
 
     private suspend fun fetchEpoData(): ByteArray {
-        val request = Request.Builder()
-            .url(dataUrl)
-            .header("Cache-Control", "no-cache")
-            .build()
+        val request =
+            Request
+                .Builder()
+                .url(dataUrl)
+                .header("Cache-Control", "no-cache")
+                .build()
         val callClient = client.newBuilder().callTimeout(DATA_TIMEOUT_SEC, TimeUnit.SECONDS).build()
         return try {
             awaitHttpResponse(callClient, request).use { resp ->
@@ -294,7 +330,10 @@ class EpoCacheManager(
         }
     }
 
-    private suspend fun downloadAndStore(manifestData: ByteArray, manifest: EpoManifest): CachedEpoBundle {
+    private suspend fun downloadAndStore(
+        manifestData: ByteArray,
+        manifest: EpoManifest,
+    ): CachedEpoBundle {
         val eData = fetchEpoData()
         if (eData.isEmpty() || eData.size % EpoCodec.RECORD_BYTES != 0) {
             throw EpoError.InvalidLength(eData.size)
@@ -310,7 +349,11 @@ class EpoCacheManager(
         return persistCache(eData, manifestData, manifest)
     }
 
-    private suspend fun persistCache(eData: ByteArray, mData: ByteArray, manifest: EpoManifest): CachedEpoBundle {
+    private suspend fun persistCache(
+        eData: ByteArray,
+        mData: ByteArray,
+        manifest: EpoManifest,
+    ): CachedEpoBundle {
         val now = clockMs()
         val bundle = CachedEpoBundle(data = eData, manifest = manifest, fetchedAt = now)
         withContext(ioDispatcher) {
@@ -326,30 +369,38 @@ class EpoCacheManager(
     }
 
     private fun readMetaFetchedAt(): Long? {
-        val text = try {
-            metaFile.readText(Charsets.UTF_8)
-        } catch (_: Throwable) {
-            return null
-        }
+        val text =
+            try {
+                metaFile.readText(Charsets.UTF_8)
+            } catch (_: Throwable) {
+                return null
+            }
         return parseMetaFetchedAt(text)
     }
 
     private fun parseMetaFetchedAt(text: String): Long? {
-        val obj = try {
-            EpoJson.parseToJsonElement(text).jsonObject
-        } catch (_: Throwable) {
-            return null
-        }
+        val obj =
+            try {
+                EpoJson.parseToJsonElement(text).jsonObject
+            } catch (_: Throwable) {
+                return null
+            }
         val prim = obj["fetchedAt"] as? JsonPrimitive ?: return null
         if (prim.isString) return null
         val long = prim.longOrNull
         if (long != null) {
-            return if (long >= EPOCH_MS_THRESHOLD) long
-            else ((long + SWIFT_REFERENCE_DATE_UNIX_SEC) * 1000L)
+            return if (long >= EPOCH_MS_THRESHOLD) {
+                long
+            } else {
+                ((long + SWIFT_REFERENCE_DATE_UNIX_SEC) * 1000L)
+            }
         }
         val dbl = prim.doubleOrNull ?: return null
-        return if (dbl >= EPOCH_MS_THRESHOLD.toDouble()) dbl.toLong()
-        else ((dbl + SWIFT_REFERENCE_DATE_UNIX_SEC) * 1000.0).toLong()
+        return if (dbl >= EPOCH_MS_THRESHOLD.toDouble()) {
+            dbl.toLong()
+        } else {
+            ((dbl + SWIFT_REFERENCE_DATE_UNIX_SEC) * 1000.0).toLong()
+        }
     }
 
     private fun parseIsoToEpochMs(text: String): Long? {
@@ -365,7 +416,10 @@ class EpoCacheManager(
         return null
     }
 
-    private fun writeAtomically(target: File, bytes: ByteArray) {
+    private fun writeAtomically(
+        target: File,
+        bytes: ByteArray,
+    ) {
         val dir = target.parentFile ?: cacheDir
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
             throw IOException("无法创建星历缓存目录: ${dir.path}")

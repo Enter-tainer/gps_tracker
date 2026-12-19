@@ -47,9 +47,13 @@ internal object MapPreviewSnapshotter {
 
     private val renderMutex = Mutex()
     private val lastTrimAt = AtomicLong(0L)
-    private val memory = object : LruCache<String, Bitmap>(MEMORY_CACHE_BYTES) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
-    }
+    private val memory =
+        object : LruCache<String, Bitmap>(MEMORY_CACHE_BYTES) {
+            override fun sizeOf(
+                key: String,
+                value: Bitmap,
+            ): Int = value.byteCount
+        }
 
     suspend fun load(
         context: Context,
@@ -87,73 +91,82 @@ internal object MapPreviewSnapshotter {
         app: Context,
         request: MapPreviewRequest,
         timeoutMs: Long,
-    ): Bitmap? = withContext(Dispatchers.Main.immediate) {
-        withTimeoutOrNull(timeoutMs.coerceAtLeast(500L)) {
-        val styleJson = if (request.style.url == null) {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    app.assets.open("map_style_satellite.json").bufferedReader().use { it.readText() }
-                }.getOrNull()
-            }
-        } else {
-            null
-        }
-        suspendCancellableCoroutine { cont ->
-            var snapshotter: MapSnapshotter? = null
-            val mainHandler = Handler(Looper.getMainLooper())
-            try {
-                MapLibre.getInstance(app)
-                val dpW = snapshotDpSize(request.widthPx, request.density)
-                val dpH = snapshotDpSize(request.heightPx, request.density)
-                val options = MapSnapshotter.Options(dpW, dpH)
-                    .withPixelRatio(request.density)
-                    .withCameraPosition(
-                        CameraPosition.Builder()
-                            .target(LatLng(request.camera.latitude, request.camera.longitude))
-                            .zoom(request.camera.zoom)
-                            .bearing(0.0)
-                            .tilt(0.0)
-                            .build(),
-                    )
-                    .withLogo(false)
-                    .withAttribution(false)
-                if (request.style.url != null) {
-                    options.withStyle(request.style.url)
-                } else if (styleJson != null) {
-                    options.withStyleJson(styleJson)
-                } else {
-                    if (cont.isActive) cont.resume(null)
-                    return@suspendCancellableCoroutine
-                }
-                val created = MapSnapshotter(app, options)
-                snapshotter = created
-                cont.invokeOnCancellation {
-                    mainHandler.post { runCatching { created.cancel() } }
-                }
-                created.start(
-                    { snapshot ->
-                        val bitmap = snapshot.bitmap
-                        if (cont.isActive) {
-                            cont.resume(bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 })
+    ): Bitmap? =
+        withContext(Dispatchers.Main.immediate) {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(500L)) {
+                val styleJson =
+                    if (request.style.url == null) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                app.assets
+                                    .open("map_style_satellite.json")
+                                    .bufferedReader()
+                                    .use { it.readText() }
+                            }.getOrNull()
                         }
-                    },
-                    { reason ->
-                        Log.w(TAG, "snapshot failed for ${mapPreviewCacheKey(request)}: $reason")
+                    } else {
+                        null
+                    }
+                suspendCancellableCoroutine { cont ->
+                    var snapshotter: MapSnapshotter? = null
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    try {
+                        MapLibre.getInstance(app)
+                        val dpW = snapshotDpSize(request.widthPx, request.density)
+                        val dpH = snapshotDpSize(request.heightPx, request.density)
+                        val options =
+                            MapSnapshotter
+                                .Options(dpW, dpH)
+                                .withPixelRatio(request.density)
+                                .withCameraPosition(
+                                    CameraPosition
+                                        .Builder()
+                                        .target(LatLng(request.camera.latitude, request.camera.longitude))
+                                        .zoom(request.camera.zoom)
+                                        .bearing(0.0)
+                                        .tilt(0.0)
+                                        .build(),
+                                ).withLogo(false)
+                                .withAttribution(false)
+                        if (request.style.url != null) {
+                            options.withStyle(request.style.url)
+                        } else if (styleJson != null) {
+                            options.withStyleJson(styleJson)
+                        } else {
+                            if (cont.isActive) cont.resume(null)
+                            return@suspendCancellableCoroutine
+                        }
+                        val created = MapSnapshotter(app, options)
+                        snapshotter = created
+                        cont.invokeOnCancellation {
+                            mainHandler.post { runCatching { created.cancel() } }
+                        }
+                        created.start(
+                            { snapshot ->
+                                val bitmap = snapshot.bitmap
+                                if (cont.isActive) {
+                                    cont.resume(bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 })
+                                }
+                            },
+                            { reason ->
+                                Log.w(TAG, "snapshot failed for ${mapPreviewCacheKey(request)}: $reason")
+                                if (cont.isActive) cont.resume(null)
+                            },
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "snapshot threw: ${e.message}")
                         if (cont.isActive) cont.resume(null)
-                    },
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "snapshot threw: ${e.message}")
-                if (cont.isActive) cont.resume(null)
+                    }
+                }
             }
         }
-        }
-    }
 
-    private fun diskDir(app: Context): File =
-        File(app.cacheDir, CACHE_DIR_NAME).apply { if (!exists()) mkdirs() }
+    private fun diskDir(app: Context): File = File(app.cacheDir, CACHE_DIR_NAME).apply { if (!exists()) mkdirs() }
 
-    private fun diskFile(app: Context, key: String): File {
+    private fun diskFile(
+        app: Context,
+        key: String,
+    ): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
         val name = digest.joinToString("") { String.format(Locale.US, "%02x", it) }.take(32)
         return File(diskDir(app), "$name.png")
@@ -173,7 +186,11 @@ internal object MapPreviewSnapshotter {
         }
     }
 
-    private fun writeDisk(app: Context, target: File, bitmap: Bitmap) {
+    private fun writeDisk(
+        app: Context,
+        target: File,
+        bitmap: Bitmap,
+    ) {
         val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
         try {
             FileOutputStream(tmp).use { out ->

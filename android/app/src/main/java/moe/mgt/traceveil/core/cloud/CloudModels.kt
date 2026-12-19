@@ -16,13 +16,14 @@ import kotlinx.serialization.json.Json
  *   `"parentRid": null` in the payload, which the Cloudflare Worker D1 binding requires.
  */
 @OptIn(ExperimentalSerializationApi::class)
-val CloudJson: Json = Json {
-    ignoreUnknownKeys = true
-    encodeDefaults = false
-    explicitNulls = true
-    isLenient = false
-    allowStructuredMapKeys = false
-}
+val CloudJson: Json =
+    Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = false
+        explicitNulls = true
+        isLenient = false
+        allowStructuredMapKeys = false
+    }
 
 // ---------------------------------------------------------------------------
 // Auth / OAuth DTOs (mirror CloudAuthManager.swift:324-361)
@@ -224,12 +225,13 @@ data class CloudVisitedRegion(
         get() = nameZh.trim().ifEmpty { nameEn }
 
     val levelLabel: String
-        get() = when (level) {
-            0 -> "国家/地区"
-            1 -> "省/州"
-            2 -> "城市"
-            else -> "区/县"
-        }
+        get() =
+            when (level) {
+                0 -> "国家/地区"
+                1 -> "省/州"
+                2 -> "城市"
+                else -> "区/县"
+            }
 }
 
 @Serializable
@@ -282,9 +284,13 @@ data class SpatialQueryRequest(
 // Cloud sync errors (mirror CloudSyncStore.swift:4-16)
 // ---------------------------------------------------------------------------
 
-sealed class CloudSyncError(message: String) : Exception(message) {
-    class HttpError(val code: Int, val detail: String) :
-        CloudSyncError("云端请求失败 (HTTP $code): $detail")
+sealed class CloudSyncError(
+    message: String,
+) : Exception(message) {
+    class HttpError(
+        val code: Int,
+        val detail: String,
+    ) : CloudSyncError("云端请求失败 (HTTP $code): $detail")
 
     object EmptyTrack : CloudSyncError("轨迹中无有效坐标点")
 

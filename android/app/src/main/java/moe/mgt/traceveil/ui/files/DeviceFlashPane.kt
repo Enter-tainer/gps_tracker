@@ -199,16 +199,18 @@ private fun DirectoryPathCard(
     ) {
         Column(Modifier.fillMaxWidth()) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(extra.sky.copy(alpha = 0.13f)),
+                    modifier =
+                        Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(extra.sky.copy(alpha = 0.13f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -229,13 +231,14 @@ private fun DirectoryPathCard(
                     Spacer(Modifier.height(1.dp))
                     Text(
                         text = currentPath,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
-                            letterSpacing = 0.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                letterSpacing = 0.sp,
+                            ),
                         color = cs.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
@@ -272,9 +275,10 @@ private fun DirectoryPathCard(
                 exit = fadeOut(tween(durationMillis = 200)),
             ) {
                 LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .height(3.dp),
                     color = extra.sky,
                     trackColor = extra.sky.copy(alpha = 0.12f),
                 )
@@ -295,24 +299,27 @@ private fun FolderRow(
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier
-            .fillMaxWidth()
-            .alpha(if (enabled) 1f else 0.55f),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .alpha(if (enabled) 1f else 0.55f),
         shape = filesCardShape(),
         color = cs.surfaceContainerLow,
         border = BorderStroke(1.dp, filesCardBorder()),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(extra.amber.copy(alpha = 0.15f)),
+                modifier =
+                    Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(extra.amber.copy(alpha = 0.15f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -363,16 +370,18 @@ private fun DeviceFileRow(
         border = BorderStroke(1.dp, filesCardBorder()),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 5.dp, top = 10.dp, bottom = 10.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 5.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(extra.sky.copy(alpha = 0.13f)),
+                modifier =
+                    Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(extra.sky.copy(alpha = 0.13f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -386,13 +395,14 @@ private fun DeviceFileRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = entry.name,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        lineHeight = 17.sp,
-                        letterSpacing = 0.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            lineHeight = 17.sp,
+                            letterSpacing = 0.sp,
+                        ),
                     color = cs.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.MiddleEllipsis,
@@ -402,13 +412,14 @@ private fun DeviceFileRow(
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = Formatters.bytes(size.toLong() and 0xFFFF_FFFFL),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 11.sp,
-                            lineHeight = 14.sp,
-                            letterSpacing = 0.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                letterSpacing = 0.sp,
+                            ),
                         color = cs.onSurfaceVariant,
                         maxLines = 1,
                     )
@@ -449,17 +460,19 @@ private fun DirectoryLoadingPlaceholder(modifier: Modifier = Modifier) {
     val pulse by transition.animateFloat(
         initialValue = 0.32f,
         targetValue = 0.82f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 720, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
+        animationSpec =
+            infiniteRepeatable(
+                animation = tween(durationMillis = 720, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
         label = "directoryLoadingPulse",
     )
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 6.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CircularProgressIndicator(
@@ -482,24 +495,27 @@ private fun DirectoryLoadingPlaceholder(modifier: Modifier = Modifier) {
                 border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.3f)),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 13.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(cs.onSurface.copy(alpha = pulse * 0.08f)),
+                        modifier =
+                            Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(cs.onSurface.copy(alpha = pulse * 0.08f)),
                     )
                     Spacer(Modifier.width(12.dp))
                     Box(
-                        modifier = Modifier
-                            .weight(if (index == 1) 0.5f else 0.62f)
-                            .height(11.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(cs.onSurface.copy(alpha = pulse * 0.10f)),
+                        modifier =
+                            Modifier
+                                .weight(if (index == 1) 0.5f else 0.62f)
+                                .height(11.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(cs.onSurface.copy(alpha = pulse * 0.10f)),
                     )
                 }
             }
@@ -516,17 +532,19 @@ private fun DirectoryEmptyState(
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 26.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 26.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
-            modifier = Modifier
-                .size(68.dp)
-                .clip(CircleShape)
-                .background(extra.amber.copy(alpha = 0.11f))
-                .border(1.dp, extra.amber.copy(alpha = 0.22f), CircleShape),
+            modifier =
+                Modifier
+                    .size(68.dp)
+                    .clip(CircleShape)
+                    .background(extra.amber.copy(alpha = 0.11f))
+                    .border(1.dp, extra.amber.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -571,17 +589,19 @@ private fun DirectoryLoadFailedState(
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 26.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 26.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
-            modifier = Modifier
-                .size(68.dp)
-                .clip(CircleShape)
-                .background(extra.rose.copy(alpha = 0.11f))
-                .border(1.dp, extra.rose.copy(alpha = 0.22f), CircleShape),
+            modifier =
+                Modifier
+                    .size(68.dp)
+                    .clip(CircleShape)
+                    .background(extra.rose.copy(alpha = 0.11f))
+                    .border(1.dp, extra.rose.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(

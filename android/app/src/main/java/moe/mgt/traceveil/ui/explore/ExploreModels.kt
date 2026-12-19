@@ -6,16 +6,25 @@ import moe.mgt.traceveil.core.cloud.CloudVisitedRegion
 import moe.mgt.traceveil.core.native.FogRenderStyle
 import moe.mgt.traceveil.core.track.GpsPoint
 import moe.mgt.traceveil.core.track.PreviewCoord
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.ceil
-import java.util.UUID
 
-enum class ExploreMode(val label: String) {
-    FOG("迷雾"), REGIONS("足迹"), TRACKS("轨迹")
+enum class ExploreMode(
+    val label: String,
+) {
+    FOG("迷雾"),
+    REGIONS("足迹"),
+    TRACKS("轨迹"),
 }
 
-enum class FogLodPreference(val raw: String, val label: String) {
-    HYBRID("hybrid", "智能混合"), FINE("fine", "全程精细");
+enum class FogLodPreference(
+    val raw: String,
+    val label: String,
+) {
+    HYBRID("hybrid", "智能混合"),
+    FINE("fine", "全程精细"),
+    ;
 
     companion object {
         fun fromRaw(raw: String?): FogLodPreference = entries.firstOrNull { it.raw == raw } ?: HYBRID
@@ -33,28 +42,37 @@ enum class MapStyleChoice(
     BRIGHT("bright", "Bright · 明亮", "https://tiles.openfreemap.org/styles/bright", "OpenFreeMap · OpenMapTiles · OpenStreetMap"),
     DARK("dark", "Dark · 暗夜", "https://tiles.openfreemap.org/styles/dark", "OpenFreeMap · OpenMapTiles · OpenStreetMap"),
     FIORD("fiord", "Fiord · 峡湾", "https://tiles.openfreemap.org/styles/fiord", "OpenFreeMap · OpenMapTiles · OpenStreetMap"),
-    SATELLITE("satellite", "卫星影像", null, "Esri World Imagery · OpenFreeMap · OpenStreetMap");
+    SATELLITE("satellite", "卫星影像", null, "Esri World Imagery · OpenFreeMap · OpenStreetMap"),
+    ;
 
     companion object {
         fun fromRaw(raw: String?): MapStyleChoice = entries.firstOrNull { it.raw == raw } ?: BRIGHT
     }
 }
 
-enum class MapOverlayStrategy(val raw: String) {
-    HYBRID("hybrid"), FINE_ONLY("fineOnly"), REGIONS_ONLY("regionsOnly"), NONE("none");
+enum class MapOverlayStrategy(
+    val raw: String,
+) {
+    HYBRID("hybrid"),
+    FINE_ONLY("fineOnly"),
+    REGIONS_ONLY("regionsOnly"),
+    NONE("none"),
+    ;
 
-    fun shouldRenderRegion(z: Int): Boolean = when (this) {
-        NONE, FINE_ONLY -> false
-        REGIONS_ONLY -> true
-        HYBRID -> z <= 10
-    }
+    fun shouldRenderRegion(z: Int): Boolean =
+        when (this) {
+            NONE, FINE_ONLY -> false
+            REGIONS_ONLY -> true
+            HYBRID -> z <= 10
+        }
 
-    fun regionLayerId(z: Int): Int = when {
-        z <= 3 -> 0
-        z <= 5 -> 1
-        z <= 7 -> 2
-        else -> 3
-    }
+    fun regionLayerId(z: Int): Int =
+        when {
+            z <= 3 -> 0
+            z <= 5 -> 1
+            z <= 7 -> 2
+            else -> 3
+        }
 }
 
 sealed interface MapCameraRequest {
@@ -106,9 +124,13 @@ data class MapDataSnapshot(
     val liveColorHex: String = "#FF3B82F6",
 ) {
     val overlayKey: String
-        get() = listOf(
-            strategy.raw, fogStyle.wire, fogOpacity, selectedRegionRid,
-        ).joinToString("_")
+        get() =
+            listOf(
+                strategy.raw,
+                fogStyle.wire,
+                fogOpacity,
+                selectedRegionRid,
+            ).joinToString("_")
 
     /**
      * Administrative regions are drawn as native MapLibre vector tiles (crisp outlines and
@@ -116,12 +138,18 @@ data class MapDataSnapshot(
      * the Rust-rendered raster overlay remains for fine fog and older handles without vector state.
      */
     val usesNativeRegionVectors: Boolean
-        get() = regionHandle != null &&
-            (strategy == MapOverlayStrategy.REGIONS_ONLY || strategy == MapOverlayStrategy.HYBRID)
+        get() =
+            regionHandle != null &&
+                (strategy == MapOverlayStrategy.REGIONS_ONLY || strategy == MapOverlayStrategy.HYBRID)
 }
 
 /** A WGS-84 bounding box or track segment. */
-data class MapBounds(val minLat: Double, val maxLat: Double, val minLon: Double, val maxLon: Double)
+data class MapBounds(
+    val minLat: Double,
+    val maxLat: Double,
+    val minLon: Double,
+    val maxLon: Double,
+)
 
 /** Same break threshold as Web `FogMapView.selectedTracksGeoJson` (haversine metres between fixes). */
 const val TRACK_CONTINUITY_BREAK_METERS: Double = 2000.0
@@ -145,8 +173,9 @@ fun buildTrackSegments(
     val runs = ArrayList<ArrayList<GpsPoint>>()
     var run: ArrayList<GpsPoint>? = null
     for (p in points) {
-        val valid = p.latitude.isFinite() && p.longitude.isFinite() &&
-            abs(p.latitude) <= 90.0 && abs(p.longitude) <= 180.0
+        val valid =
+            p.latitude.isFinite() && p.longitude.isFinite() &&
+                abs(p.latitude) <= 90.0 && abs(p.longitude) <= 180.0
         if (!valid) {
             run?.let { runs += it }
             run = null
@@ -169,9 +198,12 @@ fun buildTrackSegments(
     }
     run?.let { runs += it }
 
-    val stride = if (points.size <= maxFullDetailPoints) 1 else {
-        ceil(points.size.toDouble() / maxFullDetailPoints.toDouble()).toInt().coerceAtLeast(1)
-    }
+    val stride =
+        if (points.size <= maxFullDetailPoints) {
+            1
+        } else {
+            ceil(points.size.toDouble() / maxFullDetailPoints.toDouble()).toInt().coerceAtLeast(1)
+        }
     val out = ArrayList<List<PreviewCoord>>(runs.size)
     for (r in runs) {
         if (r.size < 2) continue

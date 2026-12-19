@@ -22,8 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,12 +67,18 @@ import kotlin.math.roundToInt
 /** Formatting helpers mirroring ios/Traceveil/Views/Components/Theme.swift. */
 object Formatters {
     fun distance(meters: Double): String =
-        if (meters >= 1000) String.format(Locale.US, "%.2f km", meters / 1000.0)
-        else String.format(Locale.US, "%.0f m", meters)
+        if (meters >= 1000) {
+            String.format(Locale.US, "%.2f km", meters / 1000.0)
+        } else {
+            String.format(Locale.US, "%.0f m", meters)
+        }
 
     fun distanceShort(meters: Double): String =
-        if (meters >= 1000) String.format(Locale.US, "%.1f km", meters / 1000.0)
-        else String.format(Locale.US, "%.0f m", meters)
+        if (meters >= 1000) {
+            String.format(Locale.US, "%.1f km", meters / 1000.0)
+        } else {
+            String.format(Locale.US, "%.0f m", meters)
+        }
 
     fun duration(secs: Long): String {
         val h = secs / 3600
@@ -89,8 +95,11 @@ object Formatters {
         val h = secs / 3600
         val m = (secs % 3600) / 60
         val s = secs % 60
-        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
-        else String.format(Locale.US, "%02d:%02d", m, s)
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
     }
 
     fun bytes(bytes: Long): String {
@@ -104,8 +113,11 @@ object Formatters {
     }
 
     fun speedRate(bps: Double): String =
-        if (bps >= 1024) String.format(Locale.US, "%.1f KB/s", bps / 1024.0)
-        else String.format(Locale.US, "%.0f B/s", bps)
+        if (bps >= 1024) {
+            String.format(Locale.US, "%.1f KB/s", bps / 1024.0)
+        } else {
+            String.format(Locale.US, "%.0f B/s", bps)
+        }
 
     fun compassDirection(deg: Float): String {
         val dirs = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
@@ -113,9 +125,13 @@ object Formatters {
         return dirs[idx.coerceIn(0, 7)]
     }
 
-    fun timeOnly(epochMs: Long, withSeconds: Boolean = true): String =
+    fun timeOnly(
+        epochMs: Long,
+        withSeconds: Boolean = true,
+    ): String =
         SimpleDateFormat(if (withSeconds) "HH:mm:ss" else "HH:mm", Locale.US)
-            .apply { timeZone = TimeZone.getDefault() }.format(Date(epochMs))
+            .apply { timeZone = TimeZone.getDefault() }
+            .format(Date(epochMs))
 
     fun dateTime(epochMs: Long): String =
         SimpleDateFormat("MM月dd日 HH:mm", Locale.CHINA).apply { timeZone = TimeZone.getDefault() }.format(Date(epochMs))
@@ -123,11 +139,12 @@ object Formatters {
     fun dateOnly(epochMs: Long): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getDefault() }.format(Date(epochMs))
 
-    fun minutesLabel(minutes: Int): String = when {
-        minutes >= 60 && minutes % 60 == 0 -> "${minutes / 60} 小时"
-        minutes > 60 -> "${minutes / 60}h ${minutes % 60}m"
-        else -> "$minutes 分钟"
-    }
+    fun minutesLabel(minutes: Int): String =
+        when {
+            minutes >= 60 && minutes % 60 == 0 -> "${minutes / 60} 小时"
+            minutes > 60 -> "${minutes / 60}h ${minutes % 60}m"
+            else -> "$minutes 分钟"
+        }
 
     fun percent(fraction: Double): String = "${(fraction.coerceIn(0.0, 1.0) * 100).roundToInt()}%"
 }
@@ -136,17 +153,21 @@ object Formatters {
 fun traceColors() = LocalTraceExtra.current
 
 @Composable
-fun AppBackdrop(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+fun AppBackdrop(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
     val extra = LocalTraceExtra.current
     Box(
-        modifier = modifier.background(
-            Brush.verticalGradient(
-                0f to cs.background,
-                0.30f to cs.background,
-                1f to cs.surfaceContainerLow,
+        modifier =
+            modifier.background(
+                Brush.verticalGradient(
+                    0f to cs.background,
+                    0.30f to cs.background,
+                    1f to cs.surfaceContainerLow,
+                ),
             ),
-        ),
     ) {
         // Subtle aurora glow at the top of every screen.
         Box(
@@ -171,9 +192,10 @@ fun ScreenHeader(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -207,9 +229,10 @@ fun SectionCard(
 ) {
     val shape = RoundedCornerShape(24.dp)
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .then(if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier),
         shape = shape,
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
@@ -248,8 +271,9 @@ fun MetricTile(
 ) {
     val shape = RoundedCornerShape(22.dp)
     Surface(
-        modifier = modifier
-            .then(if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier),
+        modifier =
+            modifier
+                .then(if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier),
         shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)),
@@ -318,7 +342,13 @@ fun StatusPill(
 }
 
 @Composable
-fun DotPill(text: String, dotColor: Color, color: Color = dotColor, modifier: Modifier = Modifier, container: Color = dotColor.copy(alpha = 0.14f)) {
+fun DotPill(
+    text: String,
+    dotColor: Color,
+    color: Color = dotColor,
+    modifier: Modifier = Modifier,
+    container: Color = dotColor.copy(alpha = 0.14f),
+) {
     Surface(modifier = modifier, shape = CircleShape, color = container) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
@@ -338,18 +368,20 @@ fun ConnectionPill(
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     val connected = phase.isConnected
-    val dot = when {
-        connected -> extra.emerald
-        phase == ConnectionPhase.Disconnected -> cs.outline
-        else -> extra.amber
-    }
-    val short = when (phase) {
-        ConnectionPhase.Disconnected -> "未连接"
-        ConnectionPhase.Scanning -> "扫描中"
-        is ConnectionPhase.Connecting -> "连接中"
-        is ConnectionPhase.Handshaking -> "握手中"
-        is ConnectionPhase.Connected -> phase.name
-    }
+    val dot =
+        when {
+            connected -> extra.emerald
+            phase == ConnectionPhase.Disconnected -> cs.outline
+            else -> extra.amber
+        }
+    val short =
+        when (phase) {
+            ConnectionPhase.Disconnected -> "未连接"
+            ConnectionPhase.Scanning -> "扫描中"
+            is ConnectionPhase.Connecting -> "连接中"
+            is ConnectionPhase.Handshaking -> "握手中"
+            is ConnectionPhase.Connected -> phase.name
+        }
     Surface(
         onClick = onClick,
         modifier = modifier,
@@ -393,12 +425,13 @@ fun PrimaryActionButton(
         enabled = enabled && !loading,
         modifier = modifier.height(height.dp),
         shape = RoundedCornerShape(18.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = containerColor,
-            contentColor = contentColor,
-            disabledContainerColor = containerColor.copy(alpha = 0.28f),
-            disabledContentColor = contentColor.copy(alpha = 0.6f),
-        ),
+        colors =
+            ButtonDefaults.buttonColors(
+                containerColor = containerColor,
+                contentColor = contentColor,
+                disabledContainerColor = containerColor.copy(alpha = 0.28f),
+                disabledContentColor = contentColor.copy(alpha = 0.6f),
+            ),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
     ) {
         if (loading) {
@@ -471,22 +504,47 @@ fun OutlineActionButton(
 }
 
 @Composable
-fun PlainTextButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, color: Color = MaterialTheme.colorScheme.primary) {
-    TextButton(onClick = onClick, enabled = enabled, modifier = modifier, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+fun PlainTextButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    color: Color = MaterialTheme.colorScheme.primary,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+    ) {
         Text(text, style = MaterialTheme.typography.labelLarge, color = if (enabled) color else color.copy(alpha = 0.4f))
     }
 }
 
 @Composable
-fun TransferProgressBanner(progress: TransferProgress, onAbort: () -> Unit, modifier: Modifier = Modifier) {
+fun TransferProgressBanner(
+    progress: TransferProgress,
+    onAbort: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val extra = LocalTraceExtra.current
-    SectionCard(modifier = modifier, contentPadding = PaddingValues(14.dp), containerColor = extra.skySoft.copy(alpha = 0.7f), borderColor = extra.sky.copy(alpha = 0.25f)) {
+    SectionCard(
+        modifier = modifier,
+        contentPadding = PaddingValues(14.dp),
+        containerColor = extra.skySoft.copy(alpha = 0.7f),
+        borderColor = extra.sky.copy(alpha = 0.25f),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("正在下载 ${progress.label}", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    "${Formatters.bytes(progress.bytesDone.toLong())} / ${if (progress.bytesTotal > 0) Formatters.bytes(progress.bytesTotal.toLong()) else "…"} · ${Formatters.speedRate(progress.bytesPerSec)}",
+                    "${Formatters.bytes(progress.bytesDone.toLong())} / ${if (progress.bytesTotal > 0) {
+                        Formatters
+                            .bytes(progress.bytesTotal.toLong())
+                    } else {
+                        "…"
+                    }} · ${Formatters.speedRate(progress.bytesPerSec)}",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -516,24 +574,39 @@ fun BannerMessage(
 ) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
-    val color = when { isError -> extra.rose; isSuccess -> extra.emerald; else -> extra.sky }
+    val color =
+        when {
+            isError -> extra.rose;
+            isSuccess -> extra.emerald;
+            else -> extra.sky
+        }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = color.copy(alpha = 0.11f),
         border = BorderStroke(1.dp, color.copy(alpha = 0.22f)),
     ) {
-        Row(Modifier.padding(start = 12.dp, end = if (onDismiss != null) 4.dp else 12.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.padding(start = 12.dp, end = if (onDismiss != null) 4.dp else 12.dp, top = 9.dp, bottom = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(
                 when {
                     isError -> Icons.Rounded.ErrorOutline
                     isSuccess -> Icons.Rounded.CheckCircle
                     else -> Icons.Rounded.CloudOff
                 },
-                contentDescription = null, tint = color, modifier = Modifier.size(17.dp),
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(17.dp),
             )
             Spacer(Modifier.width(7.dp))
-            Text(text, style = MaterialTheme.typography.bodySmall, color = if (isError || isSuccess) color else cs.onSurface, modifier = Modifier.weight(1f))
+            Text(
+                text,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isError || isSuccess) color else cs.onSurface,
+                modifier = Modifier.weight(1f),
+            )
             if (onDismiss != null) {
                 IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
@@ -558,7 +631,11 @@ fun EmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
-            Modifier.size(82.dp).clip(CircleShape).background(extra.sky.copy(alpha = 0.12f)).border(1.5.dp, extra.sky.copy(alpha = 0.25f), CircleShape),
+            Modifier
+                .size(82.dp)
+                .clip(CircleShape)
+                .background(extra.sky.copy(alpha = 0.12f))
+                .border(1.5.dp, extra.sky.copy(alpha = 0.25f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(icon, contentDescription = null, tint = extra.sky, modifier = Modifier.size(36.dp))
@@ -566,7 +643,12 @@ fun EmptyState(
         Spacer(Modifier.height(18.dp))
         Text(title, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface, textAlign = TextAlign.Center)
         Spacer(Modifier.height(6.dp))
-        Text(description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Text(
+            description,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
         if (actionText != null && onAction != null) {
             Spacer(Modifier.height(18.dp))
             // Use the paired container/content roles so both light and dark themes keep AA contrast.
@@ -591,12 +673,13 @@ fun TraceSegmentedControl(
                 onClick = { onSelect(index) },
                 enabled = enabled,
                 shape = SegmentedButtonDefaults.itemShape(index, options.size),
-                colors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                    activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    inactiveContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                ),
+                colors =
+                    SegmentedButtonDefaults.colors(
+                        activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        inactiveContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
                 icon = {},
                 label = { Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             )
@@ -605,9 +688,19 @@ fun TraceSegmentedControl(
 }
 
 @Composable
-fun LabelValueRow(label: String, value: String, modifier: Modifier = Modifier, valueColor: Color = MaterialTheme.colorScheme.onSurface) {
+fun LabelValueRow(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
         Text(value, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold), color = valueColor)
     }
 }

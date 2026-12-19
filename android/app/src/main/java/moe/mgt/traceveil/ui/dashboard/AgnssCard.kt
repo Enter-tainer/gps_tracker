@@ -131,10 +131,11 @@ fun AgnssCard(
             } catch (e: Exception) {
                 if (userInitiated) {
                     haptics.hapticError()
-                    message = DashboardMessage(
-                        "查询设备星历状态失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
-                        isError = true,
-                    )
+                    message =
+                        DashboardMessage(
+                            "查询设备星历状态失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
+                            isError = true,
+                        )
                 }
             } finally {
                 refreshingStatus = false
@@ -160,10 +161,11 @@ fun AgnssCard(
                 throw ce
             } catch (e: Exception) {
                 haptics.hapticError()
-                message = DashboardMessage(
-                    "下载失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
-                    isError = true,
-                )
+                message =
+                    DashboardMessage(
+                        "下载失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
+                        isError = true,
+                    )
             } finally {
                 fetchingCache = false
             }
@@ -180,9 +182,10 @@ fun AgnssCard(
         scope.launch {
             try {
                 // Once the push starts it must not be torn down by leaving the overview sub-tab.
-                val (_, settled) = withContext(NonCancellable) {
-                    container.prepareAndPushEpo(selected)
-                }
+                val (_, settled) =
+                    withContext(NonCancellable) {
+                        container.prepareAndPushEpo(selected)
+                    }
                 val outcome = epoPushOutcome(settled)
                 if (outcome.isError) haptics.hapticError() else haptics.hapticSuccess()
                 message = outcome
@@ -192,10 +195,11 @@ fun AgnssCard(
             } catch (e: Exception) {
                 ble.clearAgnssTransferPhase()
                 haptics.hapticError()
-                message = DashboardMessage(
-                    "推送失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
-                    isError = true,
-                )
+                message =
+                    DashboardMessage(
+                        "推送失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
+                        isError = true,
+                    )
             } finally {
                 pushingEpo = false
             }
@@ -210,9 +214,10 @@ fun AgnssCard(
         ble.setAgnssPreparing("正在拉取 CASIC 实时星历与手机定位…")
         scope.launch {
             try {
-                val (count, hadLocation) = withContext(NonCancellable) {
-                    container.fetchAndPushCasic()
-                }
+                val (count, hadLocation) =
+                    withContext(NonCancellable) {
+                        container.fetchAndPushCasic()
+                    }
                 haptics.hapticSuccess()
                 message = DashboardMessage(casicPushSuccessMessage(count, hadLocation))
             } catch (ce: CancellationException) {
@@ -221,10 +226,11 @@ fun AgnssCard(
             } catch (e: Exception) {
                 ble.clearAgnssTransferPhase()
                 haptics.hapticError()
-                message = DashboardMessage(
-                    "CASIC 注入失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
-                    isError = true,
-                )
+                message =
+                    DashboardMessage(
+                        "CASIC 注入失败: ${e.message?.takeIf { it.isNotBlank() } ?: "未知错误"}",
+                        isError = true,
+                    )
             } finally {
                 pushingEpo = false
             }
@@ -248,29 +254,35 @@ fun AgnssCard(
         message = null
     }
 
-    val cardPill: Pair<String, Color>? = when {
-        transferPhase.isActive || autoRenewing ->
-            (if (autoRenewing) "自动续期中" else "推送中") to extra.indigo
+    val cardPill: Pair<String, Color>? =
+        when {
+            transferPhase.isActive || autoRenewing -> {
+                (if (autoRenewing) "自动续期中" else "推送中") to extra.indigo
+            }
 
-        isConnectedCasicV1 -> {
-            val injecting = currentInfo?.state == AgnssStateKind.INJECTING ||
-                currentInfo?.state == AgnssStateKind.UPLOADING
-            (if (injecting) "注入中" else "实时按需") to (if (injecting) extra.indigo else extra.sky)
-        }
+            isConnectedCasicV1 -> {
+                val injecting =
+                    currentInfo?.state == AgnssStateKind.INJECTING ||
+                        currentInfo?.state == AgnssStateKind.UPLOADING
+                (if (injecting) "注入中" else "实时按需") to (if (injecting) extra.indigo else extra.sky)
+            }
 
-        currentInfo != null -> {
-            val status = currentInfo.validityStatus()
-            agnssStatusPillText(currentInfo) to when (status) {
-                AgnssValidityStatus.Injecting -> extra.indigo
-                AgnssValidityStatus.Failed, AgnssValidityStatus.Expired -> extra.rose
-                AgnssValidityStatus.Empty -> cs.onSurfaceVariant
-                is AgnssValidityStatus.PartialExpired, is AgnssValidityStatus.ExpiringSoon -> extra.amber
-                is AgnssValidityStatus.Valid, AgnssValidityStatus.VerifiedNoTimestamp -> extra.emerald
+            currentInfo != null -> {
+                val status = currentInfo.validityStatus()
+                agnssStatusPillText(currentInfo) to
+                    when (status) {
+                        AgnssValidityStatus.Injecting -> extra.indigo
+                        AgnssValidityStatus.Failed, AgnssValidityStatus.Expired -> extra.rose
+                        AgnssValidityStatus.Empty -> cs.onSurfaceVariant
+                        is AgnssValidityStatus.PartialExpired, is AgnssValidityStatus.ExpiringSoon -> extra.amber
+                        is AgnssValidityStatus.Valid, AgnssValidityStatus.VerifiedNoTimestamp -> extra.emerald
+                    }
+            }
+
+            else -> {
+                null
             }
         }
-
-        else -> null
-    }
 
     SectionCard(
         modifier = modifier,
@@ -288,10 +300,11 @@ fun AgnssCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(extra.indigo.copy(alpha = 0.14f)),
+                    modifier =
+                        Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(extra.indigo.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -305,10 +318,11 @@ fun AgnssCard(
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = "A-GNSS 星历加速",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
+                        style =
+                            MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
                         color = extra.indigo,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -374,30 +388,33 @@ fun AgnssCard(
                 // ----- EPO / LC76G (or disconnected: controls disabled) -----
                 // Auto-renew toggle
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cs.onSurface.copy(alpha = 0.04f))
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(cs.onSurface.copy(alpha = 0.04f))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = "自动续期星历",
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
+                            style =
+                                MaterialTheme.typography.titleSmall.copy(
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
                             color = cs.onSurface,
                             maxLines = 1,
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = "连上设备且任一星座剩余不足 24 小时、电量 ≥ 20% 时静默推送",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 11.5.sp,
-                                lineHeight = 15.5.sp,
-                            ),
+                            style =
+                                MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 15.5.sp,
+                                ),
                             color = cs.onSurfaceVariant,
                         )
                     }
@@ -405,29 +422,32 @@ fun AgnssCard(
                     Switch(
                         checked = autoRenew,
                         onCheckedChange = { ble.setAutoRenewAgnss(it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = contentOnIndigo(),
-                            checkedTrackColor = extra.indigo,
-                            checkedBorderColor = extra.indigo,
-                            checkedIconColor = extra.indigo,
-                        ),
+                        colors =
+                            SwitchDefaults.colors(
+                                checkedThumbColor = contentOnIndigo(),
+                                checkedTrackColor = extra.indigo,
+                                checkedBorderColor = extra.indigo,
+                                checkedIconColor = extra.indigo,
+                            ),
                     )
                 }
 
                 // Local offline EPO cache row
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cs.onSurface.copy(alpha = 0.04f))
-                        .padding(11.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(cs.onSurface.copy(alpha = 0.04f))
+                            .padding(11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background((if (cachedBundle != null) extra.emerald else cs.onSurfaceVariant).copy(alpha = 0.12f)),
+                        modifier =
+                            Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background((if (cachedBundle != null) extra.emerald else cs.onSurfaceVariant).copy(alpha = 0.12f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -450,10 +470,11 @@ fun AgnssCard(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = epoCacheTimestampLine(cachedBundle),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.5.sp,
-                                    fontFeatureSettings = "tnum",
-                                ),
+                                style =
+                                    MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
                                 color = cs.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -469,10 +490,11 @@ fun AgnssCard(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = "有网时自动或手动更新到本地，断网也能推给设备",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.5.sp,
-                                    lineHeight = 14.sp,
-                                ),
+                                style =
+                                    MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 14.sp,
+                                    ),
                                 color = cs.onSurfaceVariant,
                             )
                         }
@@ -515,10 +537,11 @@ fun AgnssCard(
                     )
                     Text(
                         text = profile.subtitle,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.5.sp,
-                            lineHeight = 15.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                lineHeight = 15.sp,
+                            ),
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 2.dp),
                     )
@@ -531,10 +554,11 @@ fun AgnssCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FilledActionButton(
-                        text = when {
-                            isPushing -> if (autoRenewing) "自动续期中…" else "星历推送中…"
-                            else -> "推送星历到设备"
-                        },
+                        text =
+                            when {
+                                isPushing -> if (autoRenewing) "自动续期中…" else "星历推送中…"
+                                else -> "推送星历到设备"
+                            },
                         onClick = { pushEpoToDevice() },
                         containerColor = extra.indigo,
                         contentColor = contentOnIndigo(),
@@ -562,11 +586,12 @@ fun AgnssCard(
                 Text(
                     text = footerNote.text,
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 17.sp),
-                    color = when {
-                        footerNote.isError -> extra.rose
-                        footerNote.isSuccess -> extra.emerald
-                        else -> cs.onSurfaceVariant
-                    },
+                    color =
+                        when {
+                            footerNote.isError -> extra.rose
+                            footerNote.isSuccess -> extra.emerald
+                            else -> cs.onSurfaceVariant
+                        },
                 )
             }
         }
@@ -585,16 +610,19 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
     val shape = RoundedCornerShape(14.dp)
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(indigo.copy(alpha = 0.08f))
-            .border(1.dp, indigo.copy(alpha = 0.24f), shape)
-            .padding(12.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(indigo.copy(alpha = 0.08f))
+                .border(1.dp, indigo.copy(alpha = 0.24f), shape)
+                .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         when (phase) {
-            AgnssTransferPhase.Idle -> Unit
+            AgnssTransferPhase.Idle -> {
+                Unit
+            }
 
             is AgnssTransferPhase.Preparing -> {
                 Row(
@@ -604,11 +632,12 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
                     CircularProgressIndicator(Modifier.size(16.dp), color = indigo, strokeWidth = 2.dp)
                     Text(
                         text = phase.note,
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 18.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 18.sp,
+                            ),
                         color = cs.onSurface,
                         modifier = Modifier.weight(1f),
                     )
@@ -617,27 +646,30 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
             }
 
             is AgnssTransferPhase.UploadingBle -> {
-                val frac = if (phase.bytesTotal > 0) {
-                    (phase.bytesDone.toDouble() / phase.bytesTotal.toDouble()).coerceIn(0.0, 1.0)
-                } else {
-                    0.0
-                }
+                val frac =
+                    if (phase.bytesTotal > 0) {
+                        (phase.bytesDone.toDouble() / phase.bytesTotal.toDouble()).coerceIn(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "阶段 1/2 · 蓝牙传输",
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
+                        style =
+                            MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
                         color = indigo,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
                         text = Formatters.percent(frac),
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum",
-                        ),
+                        style =
+                            MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                            ),
                         color = indigo,
                     )
                 }
@@ -645,20 +677,22 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "${Formatters.bytes(phase.bytesDone.toLong())} / ${Formatters.bytes(phase.bytesTotal.toLong())}",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.5.sp,
-                            fontFeatureSettings = "tnum",
-                        ),
+                        style =
+                            MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                fontFeatureSettings = "tnum",
+                            ),
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
                     if (phase.bytesPerSec > 0) {
                         Text(
                             text = Formatters.speedRate(phase.bytesPerSec),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.5.sp,
-                                fontFeatureSettings = "tnum",
-                            ),
+                            style =
+                                MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.5.sp,
+                                    fontFeatureSettings = "tnum",
+                                ),
                             color = cs.onSurfaceVariant,
                         )
                     }
@@ -667,11 +701,12 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
 
             is AgnssTransferPhase.WritingFlash -> {
                 val hasProgress = phase.totalRecords > 0 && phase.sentRecords > 0
-                val frac = if (hasProgress) {
-                    (phase.sentRecords.toDouble() / phase.totalRecords.toDouble()).coerceIn(0.0, 1.0)
-                } else {
-                    0.0
-                }
+                val frac =
+                    if (hasProgress) {
+                        (phase.sentRecords.toDouble() / phase.totalRecords.toDouble()).coerceIn(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 StageHeaderRow(
                     title = "阶段 2/2 · 写入芯片 Flash",
                     hasProgress = hasProgress,
@@ -684,26 +719,29 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
                     IndeterminateProgressBar(color = indigo)
                 }
                 Text(
-                    text = if (hasProgress) {
-                        "已写入 ${phase.sentRecords} / ${phase.totalRecords} 条星历记录"
-                    } else {
-                        "正在擦除旧星历并准备写入…"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.5.sp,
-                        fontFeatureSettings = "tnum",
-                    ),
+                    text =
+                        if (hasProgress) {
+                            "已写入 ${phase.sentRecords} / ${phase.totalRecords} 条星历记录"
+                        } else {
+                            "正在擦除旧星历并准备写入…"
+                        },
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
                     color = cs.onSurfaceVariant,
                 )
             }
 
             is AgnssTransferPhase.InjectingCasic -> {
                 val hasProgress = phase.totalRecords > 0 && phase.sentRecords > 0
-                val frac = if (hasProgress) {
-                    (phase.sentRecords.toDouble() / phase.totalRecords.toDouble()).coerceIn(0.0, 1.0)
-                } else {
-                    0.0
-                }
+                val frac =
+                    if (hasProgress) {
+                        (phase.sentRecords.toDouble() / phase.totalRecords.toDouble()).coerceIn(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 StageHeaderRow(
                     title = "阶段 2/2 · 注入 L76K 模块",
                     hasProgress = hasProgress,
@@ -716,15 +754,17 @@ private fun AgnssTransferProgressPanel(phase: AgnssTransferPhase) {
                     IndeterminateProgressBar(color = indigo)
                 }
                 Text(
-                    text = if (hasProgress) {
-                        "已发送 ${phase.sentRecords} / ${phase.totalRecords} 条 CASIC 报文"
-                    } else {
-                        "正在唤醒 L76K 并注入星历…"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.5.sp,
-                        fontFeatureSettings = "tnum",
-                    ),
+                    text =
+                        if (hasProgress) {
+                            "已发送 ${phase.sentRecords} / ${phase.totalRecords} 条 CASIC 报文"
+                        } else {
+                            "正在唤醒 L76K 并注入星历…"
+                        },
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
                     color = cs.onSurfaceVariant,
                 )
             }
@@ -745,20 +785,22 @@ private fun StageHeaderRow(
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleSmall.copy(
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.SemiBold,
-            ),
+            style =
+                MaterialTheme.typography.titleSmall.copy(
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
             color = color,
             modifier = Modifier.weight(1f),
         )
         if (hasProgress) {
             Text(
                 text = percentText,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontFeatureSettings = "tnum",
-                ),
+                style =
+                    MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum",
+                    ),
                 color = color,
             )
         } else {
@@ -770,10 +812,11 @@ private fun StageHeaderRow(
 @Composable
 private fun IndeterminateProgressBar(color: Color) {
     LinearProgressIndicator(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(6.dp)
-            .clip(CircleShape),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(CircleShape),
         color = color,
         trackColor = color.copy(alpha = 0.16f),
         strokeCap = StrokeCap.Round,
@@ -781,13 +824,17 @@ private fun IndeterminateProgressBar(color: Color) {
 }
 
 @Composable
-private fun DeterminateProgressBar(fraction: Float, color: Color) {
+private fun DeterminateProgressBar(
+    fraction: Float,
+    color: Color,
+) {
     LinearProgressIndicator(
         progress = { fraction.coerceIn(0f, 1f) },
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(6.dp)
-            .clip(CircleShape),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(CircleShape),
         color = color,
         trackColor = color.copy(alpha = 0.16f),
         strokeCap = StrokeCap.Round,
@@ -807,12 +854,13 @@ private fun CasicStatusBanner(info: AgnssInfo?) {
     val shape = RoundedCornerShape(14.dp)
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(accent.copy(alpha = 0.08f))
-            .border(1.dp, accent.copy(alpha = 0.20f), shape)
-            .padding(12.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(accent.copy(alpha = 0.08f))
+                .border(1.dp, accent.copy(alpha = 0.20f), shape)
+                .padding(12.dp),
         verticalAlignment = Alignment.Top,
     ) {
         Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
@@ -830,23 +878,26 @@ private fun CasicStatusBanner(info: AgnssInfo?) {
         Spacer(Modifier.width(7.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                text = if (injecting && info.totalRecords > 0) {
-                    "正在注入 L76K (${info.sentRecords}/${info.totalRecords})"
-                } else {
-                    "V1 (L76K) 使用实时 CASIC 广播星历"
-                },
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                ),
+                text =
+                    if (injecting && info.totalRecords > 0) {
+                        "正在注入 L76K (${info.sentRecords}/${info.totalRecords})"
+                    } else {
+                        "V1 (L76K) 使用实时 CASIC 广播星历"
+                    },
+                style =
+                    MaterialTheme.typography.titleSmall.copy(
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                 color = cs.onSurface,
             )
             Text(
                 text = "写入模块 RAM（有效约 2–4 小时，不支持 Flash 持久存储或余量查询），出发前联网一键注入即可加速冷启动",
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                ),
+                style =
+                    MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    ),
                 color = cs.onSurfaceVariant,
             )
         }
@@ -863,22 +914,24 @@ private fun AgnssValidityBanner(info: AgnssInfo) {
     val cs = MaterialTheme.colorScheme
     val status = info.validityStatus()
     val isEmpty = status == AgnssValidityStatus.Empty
-    val accent = when (status) {
-        is AgnssValidityStatus.Valid, AgnssValidityStatus.VerifiedNoTimestamp -> extra.emerald
-        is AgnssValidityStatus.ExpiringSoon, is AgnssValidityStatus.PartialExpired -> extra.amber
-        AgnssValidityStatus.Expired, AgnssValidityStatus.Failed -> extra.rose
-        AgnssValidityStatus.Injecting -> extra.indigo
-        AgnssValidityStatus.Empty -> cs.onSurfaceVariant
-    }
+    val accent =
+        when (status) {
+            is AgnssValidityStatus.Valid, AgnssValidityStatus.VerifiedNoTimestamp -> extra.emerald
+            is AgnssValidityStatus.ExpiringSoon, is AgnssValidityStatus.PartialExpired -> extra.amber
+            AgnssValidityStatus.Expired, AgnssValidityStatus.Failed -> extra.rose
+            AgnssValidityStatus.Injecting -> extra.indigo
+            AgnssValidityStatus.Empty -> cs.onSurfaceVariant
+        }
     val shape = RoundedCornerShape(14.dp)
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(accent.copy(alpha = if (isEmpty) 0.05f else 0.09f))
-            .border(1.dp, accent.copy(alpha = if (isEmpty) 0.12f else 0.22f), shape)
-            .padding(12.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(accent.copy(alpha = if (isEmpty) 0.05f else 0.09f))
+                .border(1.dp, accent.copy(alpha = if (isEmpty) 0.12f else 0.22f), shape)
+                .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
@@ -887,58 +940,70 @@ private fun AgnssValidityBanner(info: AgnssInfo) {
         ) {
             Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
                 when (status) {
-                    AgnssValidityStatus.Injecting -> CircularProgressIndicator(
-                        Modifier.size(15.dp),
-                        color = accent,
-                        strokeWidth = 2.dp,
-                    )
+                    AgnssValidityStatus.Injecting -> {
+                        CircularProgressIndicator(
+                            Modifier.size(15.dp),
+                            color = accent,
+                            strokeWidth = 2.dp,
+                        )
+                    }
 
-                    is AgnssValidityStatus.Valid, AgnssValidityStatus.VerifiedNoTimestamp -> Icon(
-                        Icons.Rounded.Verified,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    is AgnssValidityStatus.Valid, AgnssValidityStatus.VerifiedNoTimestamp -> {
+                        Icon(
+                            Icons.Rounded.Verified,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
 
-                    is AgnssValidityStatus.ExpiringSoon, is AgnssValidityStatus.PartialExpired -> Icon(
-                        Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    is AgnssValidityStatus.ExpiringSoon, is AgnssValidityStatus.PartialExpired -> {
+                        Icon(
+                            Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
 
-                    AgnssValidityStatus.Expired, AgnssValidityStatus.Failed -> Icon(
-                        Icons.Rounded.Warning,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    AgnssValidityStatus.Expired, AgnssValidityStatus.Failed -> {
+                        Icon(
+                            Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
 
-                    AgnssValidityStatus.Empty -> Icon(
-                        Icons.Rounded.Bedtime,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    AgnssValidityStatus.Empty -> {
+                        Icon(
+                            Icons.Rounded.Bedtime,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = info.headlineSummary(),
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = 18.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 18.sp,
+                        ),
                     color = if (isEmpty) cs.onSurfaceVariant else cs.onSurface,
                 )
                 info.sublineSummary()?.let { subline ->
                     Text(
                         text = subline,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                        ),
+                        style =
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                            ),
                         color = cs.onSurfaceVariant,
                     )
                 }
@@ -959,52 +1024,61 @@ private fun AgnssValidityBanner(info: AgnssInfo) {
 }
 
 @Composable
-private fun ConstellationBadge(item: ConstellationValidity, modifier: Modifier = Modifier) {
+private fun ConstellationBadge(
+    item: ConstellationValidity,
+    modifier: Modifier = Modifier,
+) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
-    val baseColor = when (item.label) {
-        "GPS" -> if (extra.isDark) Color(0xFF7FAEFF) else Color(0xFF2F6FE0)
-        "BDS" -> if (extra.isDark) Color(0xFFFF7E93) else Color(0xFFD92D4D)
-        "GAL" -> if (extra.isDark) Color(0xFFFFC14D) else Color(0xFFB86E00)
-        else -> if (extra.isDark) Color(0xFF4FE0B0) else Color(0xFF0A8F6A)
-    }
-    val tint = when {
-        item.isExpired -> extra.rose
-        item.isExpiringSoon -> extra.amber
-        item.sets <= 0 -> cs.onSurfaceVariant
-        else -> baseColor
-    }
-    val valueColor = when {
-        item.isExpired -> extra.rose
-        item.sets <= 0 -> cs.onSurfaceVariant
-        else -> cs.onSurface
-    }
+    val baseColor =
+        when (item.label) {
+            "GPS" -> if (extra.isDark) Color(0xFF7FAEFF) else Color(0xFF2F6FE0)
+            "BDS" -> if (extra.isDark) Color(0xFFFF7E93) else Color(0xFFD92D4D)
+            "GAL" -> if (extra.isDark) Color(0xFFFFC14D) else Color(0xFFB86E00)
+            else -> if (extra.isDark) Color(0xFF4FE0B0) else Color(0xFF0A8F6A)
+        }
+    val tint =
+        when {
+            item.isExpired -> extra.rose
+            item.isExpiringSoon -> extra.amber
+            item.sets <= 0 -> cs.onSurfaceVariant
+            else -> baseColor
+        }
+    val valueColor =
+        when {
+            item.isExpired -> extra.rose
+            item.sets <= 0 -> cs.onSurfaceVariant
+            else -> cs.onSurface
+        }
     val shape = RoundedCornerShape(10.dp)
     Column(
-        modifier = modifier
-            .clip(shape)
-            .background(tint.copy(alpha = if (item.sets <= 0) 0.07f else 0.12f))
-            .padding(horizontal = 2.dp, vertical = 6.dp),
+        modifier =
+            modifier
+                .clip(shape)
+                .background(tint.copy(alpha = if (item.sets <= 0) 0.07f else 0.12f))
+                .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(
             text = item.label,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.3.sp,
-            ),
+            style =
+                MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.3.sp,
+                ),
             color = tint,
             maxLines = 1,
         )
         Text(
             text = item.displayText,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                fontFeatureSettings = "tnum",
-            ),
+            style =
+                MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
             color = valueColor,
             maxLines = 1,
             softWrap = false,

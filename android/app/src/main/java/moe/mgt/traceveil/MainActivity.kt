@@ -93,15 +93,17 @@ class MainActivity : ComponentActivity() {
                 var requestedOnce by rememberSaveable { mutableStateOf(false) }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) granted = hasCorePermissions(this@MainActivity)
-                    }
+                    val observer =
+                        LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_RESUME) granted = hasCorePermissions(this@MainActivity)
+                        }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
-                val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-                    granted = hasCorePermissions(this@MainActivity)
-                }
+                val launcher =
+                    rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                        granted = hasCorePermissions(this@MainActivity)
+                    }
                 if (granted) {
                     TraceveilRoot(app.container)
                 } else {
@@ -123,29 +125,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hasCorePermissions(context: Context): Boolean {
-        val bluetoothGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        } else {
-            true
-        }
+        val bluetoothGranted =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
         // Android 12+ offers "approximate" location: COARSE alone is a valid grant for the phone
         // location helper and must let the user into the app. FINE and COARSE are always requested
         // together so the precise option is actually offered.
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         return bluetoothGranted && (fine || coarse)
     }
 
-    private fun runtimePermissions(): Array<String> = buildList {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            add(Manifest.permission.BLUETOOTH_SCAN)
-            add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        add(Manifest.permission.ACCESS_FINE_LOCATION)
-        add(Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
-    }.toTypedArray()
+    private fun runtimePermissions(): Array<String> =
+        buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.toTypedArray()
 }
 
 @Composable
@@ -179,24 +184,43 @@ private fun PermissionOnboarding(
             Spacer(Modifier.height(26.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(26.dp).clip(CircleShape).background(extra.emerald), contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(14.dp).clip(CircleShape).background(if (extra.isDark) Color(0xFF071C1A) else Color.White), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier.size(14.dp).clip(CircleShape).background(if (extra.isDark) Color(0xFF071C1A) else Color.White),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Box(Modifier.size(5.dp).clip(CircleShape).background(extra.emerald))
                     }
                 }
                 Spacer(Modifier.width(9.dp))
-                Text("TRACEVEIL", style = MaterialTheme.typography.titleMedium.copy(letterSpacing = 4.sp, fontWeight = FontWeight.Bold), color = extra.emerald)
+                Text(
+                    "TRACEVEIL",
+                    style = MaterialTheme.typography.titleMedium.copy(letterSpacing = 4.sp, fontWeight = FontWeight.Bold),
+                    color = extra.emerald,
+                )
             }
             Spacer(Modifier.height(26.dp))
             RadarArtwork()
             Spacer(Modifier.height(22.dp))
-            Text("发现信号，留下足迹。", style = MaterialTheme.typography.headlineLarge.copy(fontSize = 30.sp), textAlign = TextAlign.Center, color = cs.onBackground)
+            Text(
+                "发现信号，留下足迹。",
+                style = MaterialTheme.typography.headlineLarge.copy(fontSize = 30.sp),
+                textAlign = TextAlign.Center,
+                color = cs.onBackground,
+            )
             Spacer(Modifier.height(10.dp))
             Text(
                 "直接通过低功耗蓝牙连接你的 Traceveil GPS 追踪器。\n无需账号，离线查看状态、诊断 GNSS 信号、管理轨迹并同步星历。",
-                style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyLarge,
+                color = cs.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(24.dp))
-            SectionCard(modifier = Modifier.fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
+            SectionCard(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding =
+                    androidx.compose.foundation.layout
+                        .PaddingValues(16.dp),
+            ) {
                 PermissionRow(Icons.Rounded.BluetoothSearching, "附近设备", "扫描并连接附近的 Traceveil 追踪器", extra.sky)
                 Spacer(Modifier.height(12.dp))
                 PermissionRow(Icons.Rounded.SatelliteAlt, "位置信息", "读取手机参考位置，辅助 A-GNSS 星历注入", extra.indigo)
@@ -207,7 +231,9 @@ private fun PermissionOnboarding(
             if (deniedOnce) {
                 Text(
                     "权限尚未完整授予。你可以再次授权，或前往系统设置为 Traceveil 开启「附近设备」与「位置信息」。",
-                    style = MaterialTheme.typography.bodySmall, color = extra.amber, textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extra.amber,
+                    textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(10.dp))
             }
@@ -234,16 +260,28 @@ private fun PermissionOnboarding(
                 }
             }
             Spacer(Modifier.height(18.dp))
-            Text("Traceveil · 本地优先 · Material 3 Expressive", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant.copy(alpha = 0.8f))
+            Text(
+                "Traceveil · 本地优先 · Material 3 Expressive",
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurfaceVariant.copy(alpha = 0.8f),
+            )
             Spacer(Modifier.height(18.dp))
         }
     }
 }
 
 @Composable
-private fun PermissionRow(icon: ImageVector, title: String, description: String, tint: Color) {
+private fun PermissionRow(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    tint: Color,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
             Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
         }
         Spacer(Modifier.width(12.dp))
@@ -266,25 +304,39 @@ private fun RadarArtwork() {
             val maxR = size.minDimension / 2f - 4.dp.toPx()
             // Soft halo
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(extra.emerald.copy(alpha = 0.22f), extra.sky.copy(alpha = 0.08f), Color.Transparent),
-                    center = c, radius = maxR,
-                ),
-                radius = maxR, center = c,
+                brush =
+                    Brush.radialGradient(
+                        colors = listOf(extra.emerald.copy(alpha = 0.22f), extra.sky.copy(alpha = 0.08f), Color.Transparent),
+                        center = c,
+                        radius = maxR,
+                    ),
+                radius = maxR,
+                center = c,
             )
             // Concentric rings
             for (i in 1..3) {
-                drawCircle(extra.sky.copy(alpha = 0.22f - i * 0.035f), radius = maxR * i / 3f, center = c, style = Stroke(width = 1.2.dp.toPx()))
+                drawCircle(
+                    extra.sky.copy(alpha = 0.22f - i * 0.035f),
+                    radius = maxR * i / 3f,
+                    center = c,
+                    style = Stroke(width = 1.2.dp.toPx()),
+                )
             }
             // Rotating sweep
             rotate(sweep, pivot = c) {
                 drawArc(
-                    brush = Brush.sweepGradient(
-                        colors = listOf(Color.Transparent, extra.emerald.copy(alpha = 0.05f), extra.emerald.copy(alpha = 0.45f)),
-                        center = c,
-                    ),
-                    startAngle = -70f, sweepAngle = 70f, useCenter = true,
-                    topLeft = Offset(c.x - maxR, c.y - maxR), size = androidx.compose.ui.geometry.Size(maxR * 2, maxR * 2),
+                    brush =
+                        Brush.sweepGradient(
+                            colors = listOf(Color.Transparent, extra.emerald.copy(alpha = 0.05f), extra.emerald.copy(alpha = 0.45f)),
+                            center = c,
+                        ),
+                    startAngle = -70f,
+                    sweepAngle = 70f,
+                    useCenter = true,
+                    topLeft = Offset(c.x - maxR, c.y - maxR),
+                    size =
+                        androidx.compose.ui.geometry
+                            .Size(maxR * 2, maxR * 2),
                 )
                 drawLine(extra.emerald.copy(alpha = 0.75f), c, Offset(c.x + maxR, c.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
             }
@@ -293,7 +345,11 @@ private fun RadarArtwork() {
             drawLine(extra.sky.copy(alpha = 0.18f), Offset(c.x, c.y - maxR), Offset(c.x, c.y + maxR), 1.dp.toPx())
             // Device dots
             drawCircle(extra.amber, radius = 4.dp.toPx(), center = Offset(c.x + maxR * 0.46f, c.y - maxR * 0.34f))
-            drawCircle(extra.amber.copy(alpha = 0.25f), radius = 8.dp.toPx() * pulse, center = Offset(c.x + maxR * 0.46f, c.y - maxR * 0.34f))
+            drawCircle(
+                extra.amber.copy(alpha = 0.25f),
+                radius = 8.dp.toPx() * pulse,
+                center = Offset(c.x + maxR * 0.46f, c.y - maxR * 0.34f),
+            )
             drawCircle(extra.sky, radius = 3.dp.toPx(), center = Offset(c.x - maxR * 0.52f, c.y + maxR * 0.3f))
             // Centre roundel
             drawCircle(extra.emerald.copy(alpha = 0.2f), radius = 24.dp.toPx(), center = c)

@@ -15,56 +15,64 @@ class GnssSkyModel {
     private var lastTrendAt: Long = 0L
     private val staleIntervalMs = 6_500L
 
-    fun reset() = synchronized(lock) {
-        satMap.clear()
-        activePrnsByConst.clear()
-        lastTrendAt = 0L
-        _state.value = GnssSkyState()
-    }
-
-    fun resetDrift() = synchronized(lock) {
-        _state.update { it.copy(positionHistory = emptyList(), lockedOrigin = null) }
-    }
-
-    fun toggleLockOrigin() = synchronized(lock) {
-        val cur = _state.value
-        if (cur.lockedOrigin != null) {
-            _state.update { it.copy(lockedOrigin = null) }
-        } else {
-            val lat = cur.lastGga?.latitude
-            val lon = cur.lastGga?.longitude
-            if (lat != null && lon != null) _state.update { it.copy(lockedOrigin = lat to lon) }
+    fun reset() =
+        synchronized(lock) {
+            satMap.clear()
+            activePrnsByConst.clear()
+            lastTrendAt = 0L
+            _state.value = GnssSkyState()
         }
-    }
 
-    fun startTtffIfUnfixed(now: Long = System.currentTimeMillis()) = synchronized(lock) {
-        if ((_state.value.lastGga?.fixQuality ?: 0) == 0) {
-            _state.update { it.copy(ttffStartAt = now, ttffCompletedS = null) }
+    fun resetDrift() =
+        synchronized(lock) {
+            _state.update { it.copy(positionHistory = emptyList(), lockedOrigin = null) }
         }
-    }
 
-    fun toggleBaseline(now: Long = System.currentTimeMillis()) = synchronized(lock) {
-        val cur = _state.value
-        if (cur.baseline != null) {
-            _state.update { it.copy(baseline = null) }
-            return@synchronized
-        }
-        val top4 = cur.top4MeanCn0
-        val mean = cur.meanCn0
-        if (top4 != null && mean != null) {
-            _state.update {
-                it.copy(
-                    baseline = BaselineSnapshot(now, top4, mean, cur.trackedCount, cur.lastEpe?.epe2dM),
-                )
+    fun toggleLockOrigin() =
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.lockedOrigin != null) {
+                _state.update { it.copy(lockedOrigin = null) }
+            } else {
+                val lat = cur.lastGga?.latitude
+                val lon = cur.lastGga?.longitude
+                if (lat != null && lon != null) _state.update { it.copy(lockedOrigin = lat to lon) }
             }
         }
-    }
+
+    fun startTtffIfUnfixed(now: Long = System.currentTimeMillis()) =
+        synchronized(lock) {
+            if ((_state.value.lastGga?.fixQuality ?: 0) == 0) {
+                _state.update { it.copy(ttffStartAt = now, ttffCompletedS = null) }
+            }
+        }
+
+    fun toggleBaseline(now: Long = System.currentTimeMillis()) =
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.baseline != null) {
+                _state.update { it.copy(baseline = null) }
+                return@synchronized
+            }
+            val top4 = cur.top4MeanCn0
+            val mean = cur.meanCn0
+            if (top4 != null && mean != null) {
+                _state.update {
+                    it.copy(
+                        baseline = BaselineSnapshot(now, top4, mean, cur.trackedCount, cur.lastEpe?.epe2dM),
+                    )
+                }
+            }
+        }
 
     fun setPaused(paused: Boolean) {
         _state.update { it.copy(isPaused = paused) }
     }
 
-    fun feed(line: String, now: Long = System.currentTimeMillis()) = synchronized(lock) {
+    fun feed(
+        line: String,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
         val cur = _state.value
         if (cur.isPaused) return@synchronized
         val lines = (cur.rawNmeaLines + line).let { if (it.size > 120) it.takeLast(120) else it }
@@ -78,6 +86,7 @@ class GnssSkyModel {
                 }
                 pruneAndPublish(now)
             }
+
             is ParsedNmeaEvent.Gga -> {
                 val gga = event.fix
                 _state.update { s ->
@@ -98,7 +107,11 @@ class GnssSkyModel {
                 }
                 maybeAppendTrend(now)
             }
-            is ParsedNmeaEvent.Rmc -> _state.update { it.copy(lastRmc = event.fix) }
+
+            is ParsedNmeaEvent.Rmc -> {
+                _state.update { it.copy(lastRmc = event.fix) }
+            }
+
             is ParsedNmeaEvent.Gsa -> {
                 val gsa = event.dop
                 gsa.constellation?.let { activePrnsByConst[it] = gsa.activePrns.toSet() }
@@ -117,18 +130,25 @@ class GnssSkyModel {
                 }
                 pruneAndPublish(now)
             }
-            is ParsedNmeaEvent.PqtmEpeEvent -> _state.update { it.copy(lastEpe = event.epe) }
-            null -> Unit
+
+            is ParsedNmeaEvent.PqtmEpeEvent -> {
+                _state.update { it.copy(lastEpe = event.epe) }
+            }
+
+            null -> {
+                Unit
+            }
         }
     }
 
     private fun pruneAndPublish(now: Long) {
         satMap.entries.removeAll { now - it.value.seenAt > staleIntervalMs }
-        val list = satMap.values.sortedWith(
-            compareByDescending<SatRecord> { it.cn0 ?: -1 }
-                .thenBy { it.constellation.ordinal }
-                .thenBy { it.prn },
-        )
+        val list =
+            satMap.values.sortedWith(
+                compareByDescending<SatRecord> { it.cn0 ?: -1 }
+                    .thenBy { it.constellation.ordinal }
+                    .thenBy { it.prn },
+            )
         _state.update { it.copy(satellites = list) }
         maybeAppendTrend(now)
     }
@@ -143,10 +163,16 @@ class GnssSkyModel {
         val top4 = vals.sortedDescending().take(4)
         val top4Mean = top4.sum().toDouble() / top4.size
         _state.update { s ->
-            val next = s.trend + Cn0TrendSample(
-                timestamp = now, maxCn0 = maxC, top4MeanCn0 = top4Mean, meanCn0 = meanC,
-                trackedCount = vals.size, epe2dM = s.lastEpe?.epe2dM,
-            )
+            val next =
+                s.trend +
+                    Cn0TrendSample(
+                        timestamp = now,
+                        maxCn0 = maxC,
+                        top4MeanCn0 = top4Mean,
+                        meanCn0 = meanC,
+                        trackedCount = vals.size,
+                        epe2dM = s.lastEpe?.epe2dM,
+                    )
             s.copy(trend = if (next.size > 90) next.takeLast(90) else next)
         }
     }

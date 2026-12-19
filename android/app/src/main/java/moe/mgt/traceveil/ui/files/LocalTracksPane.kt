@@ -161,22 +161,25 @@ private fun CloudBatchBar(
         modifier = modifier.fillMaxWidth(),
         shape = filesCardShape(),
         color = cs.surfaceContainerLow,
-        border = BorderStroke(
-            1.dp,
-            if (isSignedIn) extra.sky.copy(alpha = 0.30f) else filesCardBorder(),
-        ),
+        border =
+            BorderStroke(
+                1.dp,
+                if (isSignedIn) extra.sky.copy(alpha = 0.30f) else filesCardBorder(),
+            ),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 13.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(tint.copy(alpha = 0.13f)),
+                modifier =
+                    Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(tint.copy(alpha = 0.13f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -197,11 +200,12 @@ private fun CloudBatchBar(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = if (isSignedIn) {
-                        "本机 Rust 自动完成 GPSL0 压缩、迷雾合并与行政区匹配"
-                    } else {
-                        "请前往「工具」页使用 Cloudflare Access 登录"
-                    },
+                    text =
+                        if (isSignedIn) {
+                            "本机 Rust 自动完成 GPSL0 压缩、迷雾合并与行政区匹配"
+                        } else {
+                            "请前往「工具」页使用 Cloudflare Access 登录"
+                        },
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
                     color = cs.onSurfaceVariant,
                     maxLines = 3,
@@ -262,13 +266,14 @@ private fun TrackCard(
                     ) {
                         Text(
                             text = rec.displayTitle,
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                lineHeight = 20.sp,
-                                letterSpacing = (-0.2).sp,
-                            ),
+                            style =
+                                MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    lineHeight = 20.sp,
+                                    letterSpacing = (-0.2).sp,
+                                ),
                             color = cs.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.MiddleEllipsis,
@@ -333,10 +338,11 @@ private fun TrackCard(
                             leadingIcon = {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(19.dp))
                             },
-                            colors = MenuDefaults.itemColors(
-                                textColor = extra.rose,
-                                leadingIconColor = extra.rose,
-                            ),
+                            colors =
+                                MenuDefaults.itemColors(
+                                    textColor = extra.rose,
+                                    leadingIconColor = extra.rose,
+                                ),
                             onClick = {
                                 menuExpanded = false
                                 onDeleteRequest()
@@ -353,9 +359,10 @@ private fun TrackCard(
                     coords = rec.previewCoords,
                     styleChoice = styleChoice,
                     onClick = onPreviewInExplore,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(122.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .height(122.dp),
                 )
             }
 
@@ -369,11 +376,12 @@ private fun TrackCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 PrimaryActionButton(
-                    text = when {
-                        isIngesting -> "入库中"
-                        rec.isUploaded -> "重新入库"
-                        else -> "云端入库"
-                    },
+                    text =
+                        when {
+                            isIngesting -> "入库中"
+                            rec.isUploaded -> "重新入库"
+                            else -> "云端入库"
+                        },
                     onClick = onIngest,
                     modifier = Modifier.weight(1f),
                     icon = if (rec.isUploaded) Icons.Rounded.CloudSync else Icons.Rounded.CloudUpload,
@@ -410,14 +418,25 @@ private fun GpxExportButton(
         enabled = enabled && !loading,
         modifier = modifier.height(44.dp),
         shape = RoundedCornerShape(18.dp),
-        color = extra.emerald.copy(alpha = if (dimmed) 0.06f else if (extra.isDark) 0.11f else 0.08f),
+        color =
+            extra.emerald.copy(
+                alpha =
+                    if (dimmed) {
+                        0.06f
+                    } else if (extra.isDark) {
+                        0.11f
+                    } else {
+                        0.08f
+                    },
+            ),
         contentColor = contentColor,
         border = BorderStroke(1.dp, extra.emerald.copy(alpha = if (active) 0.48f else 0.24f)),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 8.dp),
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -456,11 +475,12 @@ private fun TrackStatsStrip(
     val cs = MaterialTheme.colorScheme
     val background = cs.onSurface.copy(alpha = if (extra.isDark) 0.065f else 0.045f)
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(background)
-            .padding(horizontal = 6.dp, vertical = 8.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(background)
+                .padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatCell(icon = Icons.Rounded.Timeline, text = "${stats.pointCount} 点", modifier = Modifier.weight(1f))
@@ -498,12 +518,13 @@ private fun StatCell(
         Spacer(Modifier.width(4.dp))
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 11.sp,
-                letterSpacing = 0.sp,
-            ),
+            style =
+                MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                    letterSpacing = 0.sp,
+                ),
             color = cs.onSurfaceVariant,
             maxLines = 1,
             softWrap = false,

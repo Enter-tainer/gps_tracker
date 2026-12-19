@@ -7,12 +7,17 @@ import org.junit.Test
 import kotlin.math.roundToInt
 
 class TrackLineSegmentsTest {
-    private fun fix(lat: Double, lon: Double, timestampMs: Long = 0L): GpsPoint = GpsPoint(
-        timestamp = timestampMs,
-        lat1e7 = (lat * 1e7).roundToInt(),
-        lon1e7 = (lon * 1e7).roundToInt(),
-        alt1e1 = 0,
-    )
+    private fun fix(
+        lat: Double,
+        lon: Double,
+        timestampMs: Long = 0L,
+    ): GpsPoint =
+        GpsPoint(
+            timestamp = timestampMs,
+            lat1e7 = (lat * 1e7).roundToInt(),
+            lon1e7 = (lon * 1e7).roundToInt(),
+            alt1e1 = 0,
+        )
 
     @Test
     fun highSpeedContinuousRunStaysOneSegmentWithEveryFix() {

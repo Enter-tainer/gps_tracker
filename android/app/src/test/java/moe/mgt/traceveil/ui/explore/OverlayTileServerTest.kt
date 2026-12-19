@@ -1,7 +1,5 @@
 package moe.mgt.traceveil.ui.explore
 
-import java.net.HttpURLConnection
-import java.net.URL
 import moe.mgt.traceveil.core.cloud.CloudRegionHandle
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -9,9 +7,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.URL
 
 class OverlayTileServerTest {
-    private fun get(port: Int, path: String): HttpURLConnection =
+    private fun get(
+        port: Int,
+        path: String,
+    ): HttpURLConnection =
         (URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection).apply {
             connectTimeout = 3_000
             readTimeout = 3_000
@@ -21,7 +24,9 @@ class OverlayTileServerTest {
     @Test
     fun regionVectorRouteServesRawMvtBytesAndEmptyTilesAs204() {
         val payload = byteArrayOf(0x1a, 0x05, 0x0a, 0x01, 0x41, 0x12, 0x00)
-        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val calls =
+            java.util.concurrent.atomic
+                .AtomicInteger(0)
         OverlayTileServer { z, x, y ->
             calls.incrementAndGet()
             if (z == 5 && x == 26 && y == 13) payload else ByteArray(0)
@@ -51,7 +56,9 @@ class OverlayTileServerTest {
     @Test
     fun regionVectorTransientFailureIsNotCachedAndLaterSuccessIsCached() {
         val payload = byteArrayOf(0x1a, 0x02, 0x0a, 0x00)
-        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val calls =
+            java.util.concurrent.atomic
+                .AtomicInteger(0)
         OverlayTileServer { _, _, _ ->
             if (calls.incrementAndGet() == 1) throw IllegalStateException("transient network failure")
             payload
@@ -82,7 +89,9 @@ class OverlayTileServerTest {
     @Test
     fun regionVectorExplicitEmptyTileRemains204ButIsNotPermanentlyCached() {
         val payload = byteArrayOf(0x1a, 0x02, 0x12, 0x00)
-        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val calls =
+            java.util.concurrent.atomic
+                .AtomicInteger(0)
         OverlayTileServer { _, _, _ ->
             if (calls.incrementAndGet() == 1) ByteArray(0) else payload
         }.use { server ->
@@ -113,7 +122,9 @@ class OverlayTileServerTest {
 
     @Test
     fun regionRasterEmptyMvtIsNotCachedAndRetriesUntilNonEmpty() {
-        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val calls =
+            java.util.concurrent.atomic
+                .AtomicInteger(0)
         OverlayTileServer { _, _, _ ->
             if (calls.incrementAndGet() == 1) ByteArray(0) else byteArrayOf(0x1a, 0x02, 0x0a, 0x00)
         }.use { server ->
@@ -151,24 +162,25 @@ class OverlayTileServerTest {
         }
     }
 
-    private fun rasterRegionHandle(): CloudRegionHandle = object : CloudRegionHandle {
-        override fun renderRegionTileRgba(
-            mvtData: ByteArray,
-            layerId: Int,
-            tileZ: Int,
-            tileX: Int,
-            tileY: Int,
-            mvtZ: Int,
-            mvtX: Int,
-            mvtY: Int,
-            shroudAlpha: Int,
-            selectedRid: Int,
-            outSize: Int,
-        ): ByteArray {
-            val fill = if (mvtData.isNotEmpty()) 0xE0.toByte() else 0x30
-            return ByteArray(outSize * outSize * 4) { fill }
-        }
+    private fun rasterRegionHandle(): CloudRegionHandle =
+        object : CloudRegionHandle {
+            override fun renderRegionTileRgba(
+                mvtData: ByteArray,
+                layerId: Int,
+                tileZ: Int,
+                tileX: Int,
+                tileY: Int,
+                mvtZ: Int,
+                mvtX: Int,
+                mvtY: Int,
+                shroudAlpha: Int,
+                selectedRid: Int,
+                outSize: Int,
+            ): ByteArray {
+                val fill = if (mvtData.isNotEmpty()) 0xE0.toByte() else 0x30
+                return ByteArray(outSize * outSize * 4) { fill }
+            }
 
-        override fun close() = Unit
-    }
+            override fun close() = Unit
+        }
 }

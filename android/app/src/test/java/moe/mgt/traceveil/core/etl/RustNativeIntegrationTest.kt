@@ -42,7 +42,6 @@ import java.nio.ByteOrder
  * `-Djna.boot.library.path=<dir with jnidispatch.dll>` (or env `TRACEVEIL_JNA_BOOT_PATH`).
  */
 class RustNativeIntegrationTest {
-
     @Before
     fun requireNative() {
         assumeTrue(
@@ -68,35 +67,40 @@ class RustNativeIntegrationTest {
         }
     }
 
-    private fun hexBytes(hex: String): ByteArray =
-        ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    private fun hexBytes(hex: String): ByteArray = ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
 
-    private fun canonicalGpsl0(): ByteArray = hexBytes(
-        "4750534c300000000200120064000000060000000080000000000a163543f1014ee15f38" +
-            "00f1536506199761aef4" +
-            "00f15365207c2f00645ab9001e02020200004e1a437f640000",
-    )
+    private fun canonicalGpsl0(): ByteArray =
+        hexBytes(
+            "4750534c300000000200120064000000060000000080000000000a163543f1014ee15f38" +
+                "00f1536506199761aef4" +
+                "00f15365207c2f00645ab9001e02020200004e1a437f640000",
+        )
 
-    private fun canonicalPoints(): List<GpsPoint> = listOf(
-        GpsPoint(1_700_000_000L, 311_196_800, 1_214_730_000, 150),
-        GpsPoint(1_700_000_001L, 311_196_900, 1_214_730_100, 150),
-        GpsPoint(1_700_000_002L, 311_197_000, 1_214_730_200, 150),
-        GpsPoint(1_700_000_003L, 311_197_000, 1_214_730_200, 150),
-        GpsPoint(1_700_000_004L, 311_197_100, 1_214_730_300, 160),
-        GpsPoint(1_700_000_006L, 311_197_300, 1_214_730_500, 170),
-    )
+    private fun canonicalPoints(): List<GpsPoint> =
+        listOf(
+            GpsPoint(1_700_000_000L, 311_196_800, 1_214_730_000, 150),
+            GpsPoint(1_700_000_001L, 311_196_900, 1_214_730_100, 150),
+            GpsPoint(1_700_000_002L, 311_197_000, 1_214_730_200, 150),
+            GpsPoint(1_700_000_003L, 311_197_000, 1_214_730_200, 150),
+            GpsPoint(1_700_000_004L, 311_197_100, 1_214_730_300, 160),
+            GpsPoint(1_700_000_006L, 311_197_300, 1_214_730_500, 170),
+        )
 
-    private fun u32le(bytes: ByteArray, off: Int): Long =
+    private fun u32le(
+        bytes: ByteArray,
+        off: Int,
+    ): Long =
         (bytes[off].toLong() and 0xFF) or
             ((bytes[off + 1].toLong() and 0xFF) shl 8) or
             ((bytes[off + 2].toLong() and 0xFF) shl 16) or
             ((bytes[off + 3].toLong() and 0xFF) shl 24)
 
-    private fun regionMetaFile(): ByteArray = (
-        """{"rows":[""" +
-            """[100,2,null,1,1,100.0,0,"CN","测试市","TestCity",121.4,31.2,121.5,31.3],""" +
-            """[200,3,100,0,0,10.0,1,"CN","测试区","TestDistrict",121.4,31.2,121.5,31.3]""" +
-            """]}"""
+    private fun regionMetaFile(): ByteArray =
+        (
+            """{"rows":[""" +
+                """[100,2,null,1,1,100.0,0,"CN","测试市","TestCity",121.4,31.2,121.5,31.3],""" +
+                """[200,3,100,0,0,10.0,1,"CN","测试区","TestDistrict",121.4,31.2,121.5,31.3]""" +
+                """]}"""
         ).toByteArray(Charsets.UTF_8)
 
     private fun leafVisited(
@@ -107,49 +111,54 @@ class RustNativeIntegrationTest {
         firstTs: Long = 1_700_000_000,
         lastTs: Long = 1_700_000_100,
         heat: Double = 0.55,
-    ): VisitedRegion = VisitedRegion(
-        rid = 200,
-        level = 3,
-        parentRid = 100,
-        country = "CN",
-        nameZh = "测试区",
-        nameEn = "TestDistrict",
-        directChildCount = 0,
-        leafChildCount = 0,
-        litDirectChildren = 0,
-        litLeafChildren = 0,
-        areaKm2 = 10.0,
-        exploredCells = exploredCells,
-        exploredAreaKm2 = exploredAreaKm2,
-        visitDays = visitDays,
-        trackCount = trackCount,
-        heat = heat,
-        firstTs = firstTs,
-        lastTs = lastTs,
-        bbox = listOf(121.4, 31.2, 121.5, 31.3),
-    )
+    ): VisitedRegion =
+        VisitedRegion(
+            rid = 200,
+            level = 3,
+            parentRid = 100,
+            country = "CN",
+            nameZh = "测试区",
+            nameEn = "TestDistrict",
+            directChildCount = 0,
+            leafChildCount = 0,
+            litDirectChildren = 0,
+            litLeafChildren = 0,
+            areaKm2 = 10.0,
+            exploredCells = exploredCells,
+            exploredAreaKm2 = exploredAreaKm2,
+            visitDays = visitDays,
+            trackCount = trackCount,
+            heat = heat,
+            firstTs = firstTs,
+            lastTs = lastTs,
+            bbox = listOf(121.4, 31.2, 121.5, 31.3),
+        )
 
-    private fun cloudRegion(rid: Int, heat: Double): CloudVisitedRegion = CloudVisitedRegion(
-        rid = rid,
-        level = 3,
-        parentRid = 100,
-        country = "CN",
-        nameZh = "测试区",
-        nameEn = "TestDistrict",
-        directChildCount = 0,
-        leafChildCount = 0,
-        litDirectChildren = 0,
-        litLeafChildren = 0,
-        areaKm2 = 10.0,
-        exploredCells = 12,
-        exploredAreaKm2 = 0.003,
-        visitDays = 1,
-        trackCount = 1,
-        heat = heat,
-        firstTs = 1_700_000_000,
-        lastTs = 1_700_000_100,
-        bbox = listOf(121.4, 31.2, 121.5, 31.3),
-    )
+    private fun cloudRegion(
+        rid: Int,
+        heat: Double,
+    ): CloudVisitedRegion =
+        CloudVisitedRegion(
+            rid = rid,
+            level = 3,
+            parentRid = 100,
+            country = "CN",
+            nameZh = "测试区",
+            nameEn = "TestDistrict",
+            directChildCount = 0,
+            leafChildCount = 0,
+            litDirectChildren = 0,
+            litLeafChildren = 0,
+            areaKm2 = 10.0,
+            exploredCells = 12,
+            exploredAreaKm2 = 0.003,
+            visitDays = 1,
+            trackCount = 1,
+            heat = heat,
+            firstTs = 1_700_000_000,
+            lastTs = 1_700_000_100,
+            bbox = listOf(121.4, 31.2, 121.5, 31.3),
+        )
 
     // ---- 1. GPZ --------------------------------------------------------------------------------
 
@@ -594,20 +603,23 @@ class RustNativeIntegrationTest {
         FogRendererHandle(emptyFog).use { assertEquals(0L, it.stats.tileCount) }
 
         // Invalid base FGP1 header -> Rust error.
-        val badBase = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.mergeFogPack(ByteArray(16), tiles, true)
-        }
+        val badBase =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.mergeFogPack(ByteArray(16), tiles, true)
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, badBase.kind)
         assertTrue(badBase.message!!.contains("FGP1") || badBase.rustMessage!!.contains("FGP1"))
         // Truncated TrackTiles -> Rust error.
-        val badTiles = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.mergeFogPack(ByteArray(0), byteArrayOf(1, 0, 0, 0, 0), true)
-        }
+        val badTiles =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.mergeFogPack(ByteArray(0), byteArrayOf(1, 0, 0, 0, 0), true)
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, badTiles.kind)
         // Empty TrackTiles (len 0) is invalid for merge (Rust decode rejects it).
-        val zeroLen = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.mergeFogPack(ByteArray(0), ByteArray(0), true)
-        }
+        val zeroLen =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.mergeFogPack(ByteArray(0), ByteArray(0), true)
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, zeroLen.kind)
         // Truncated base FGP1 (magic + count but no data) -> Rust error.
         assertThrows(RustEtlException::class.java) {
@@ -621,10 +633,20 @@ class RustNativeIntegrationTest {
     fun regionHandleRendersShroudAndValidatesInputs() {
         val empty = RegionRendererHandle()
         // Ocean / empty MVT tile -> uniform shroud; any out_size is clamped to 64..512.
-        val small = empty.renderRegionTileRgba(
-            ByteArray(0), layerId = 1, tileZ = 4, tileX = 13, tileY = 6,
-            mvtZ = 4, mvtX = 13, mvtY = 6, shroudAlpha = 180, selectedRid = 0L, outSize = 256,
-        )
+        val small =
+            empty.renderRegionTileRgba(
+                ByteArray(0),
+                layerId = 1,
+                tileZ = 4,
+                tileX = 13,
+                tileY = 6,
+                mvtZ = 4,
+                mvtX = 13,
+                mvtY = 6,
+                shroudAlpha = 180,
+                selectedRid = 0L,
+                outSize = 256,
+            )
         try {
             assertEquals(256 * 256 * 4, small.size)
             assertTrue("empty MVT should be uniform shroud", isUniform(small))
@@ -632,15 +654,37 @@ class RustNativeIntegrationTest {
 
             // CloudRegionHandle contract (Int selectedRid + nullable return)
             val cloud: CloudRegionHandle = empty
-            val cloudRgba = cloud.renderRegionTileRgba(
-                ByteArray(0), 1, 4, 13, 6, 4, 13, 6, 180, 0, 256,
-            )
+            val cloudRgba =
+                cloud.renderRegionTileRgba(
+                    ByteArray(0),
+                    1,
+                    4,
+                    13,
+                    6,
+                    4,
+                    13,
+                    6,
+                    180,
+                    0,
+                    256,
+                )
             assertNotNull(cloudRgba)
             assertArrayEquals(small, cloudRgba)
 
-            val big = empty.renderRegionTileRgba(
-                ByteArray(0), 3, 4, 13, 6, 4, 13, 6, 90, 0L, outSize = 512,
-            )
+            val big =
+                empty.renderRegionTileRgba(
+                    ByteArray(0),
+                    3,
+                    4,
+                    13,
+                    6,
+                    4,
+                    13,
+                    6,
+                    90,
+                    0L,
+                    outSize = 512,
+                )
             assertEquals(512 * 512 * 4, big.size)
             // Clamping: 32 -> 64, 1000 -> 512
             assertEquals(64 * 64 * 4, empty.renderRegionTileRgba(ByteArray(0), 0, 0, 0, 0, 0, 0, 0, 0, 0L, 32).size)
@@ -680,9 +724,20 @@ class RustNativeIntegrationTest {
         RegionRendererHandle.fromArrays(longArrayOf(-5L), floatArrayOf(1f)).use { /* negative rid clamps to 0 */ }
         for (h in listOf(fromCloud, fromEtl, fromHeats, fromArrays)) {
             try {
-                val rgba = h.renderRegionTileRgba(
-                    ByteArray(0), 0, 4, 13, 6, 4, 13, 6, 180, 0L, 256,
-                )
+                val rgba =
+                    h.renderRegionTileRgba(
+                        ByteArray(0),
+                        0,
+                        4,
+                        13,
+                        6,
+                        4,
+                        13,
+                        6,
+                        180,
+                        0L,
+                        256,
+                    )
                 assertEquals(256 * 256 * 4, rgba.size)
                 // No MVT -> same uniform shroud regardless of heat table.
                 assertArrayEquals(small, rgba)
@@ -739,14 +794,15 @@ class RustNativeIntegrationTest {
         val minFirst = headers.minOf { it.firstTs }
         val maxLast = headers.maxOf { it.lastTs }
 
-        val result = RustEtlBridge.classifyTrackRegions(
-            trackStartTime = 1_710_000_000L,
-            trackEndTime = 1_710_000_238L,
-            trackTilesBin = tiles,
-            tileKeyToRid = tileMap,
-            metaFileData = metaFile,
-            existingVisited = emptyList(),
-        )
+        val result =
+            RustEtlBridge.classifyTrackRegions(
+                trackStartTime = 1_710_000_000L,
+                trackEndTime = 1_710_000_238L,
+                trackTilesBin = tiles,
+                tileKeyToRid = tileMap,
+                metaFileData = metaFile,
+                existingVisited = emptyList(),
+            )
 
         // trackRegions: rows sorted by rid, leaf 200 + parent 100 both aggregate the tile point counts.
         assertEquals(2, result.trackRegions.size)
@@ -805,23 +861,25 @@ class RustNativeIntegrationTest {
         assertEquals(maxLast, parent.lastTs)
 
         // Existing leaf state merge (iOS classifyUploadedTrackRegions previous-state branch).
-        val previous = leafVisited(
-            exploredCells = 50,
-            exploredAreaKm2 = 1.0,
-            visitDays = 2,
-            trackCount = 3,
-            firstTs = 1_600_000_000,
-            lastTs = 1_650_000_000,
-            heat = 0.4,
-        )
-        val merged = RustEtlBridge.classifyTrackRegions(
-            trackStartTime = 1_710_000_000L,
-            trackEndTime = 1_710_000_238L,
-            trackTilesBin = tiles,
-            tileKeyToRid = tileMap,
-            metaFileData = metaFile,
-            existingVisited = listOf(previous),
-        )
+        val previous =
+            leafVisited(
+                exploredCells = 50,
+                exploredAreaKm2 = 1.0,
+                visitDays = 2,
+                trackCount = 3,
+                firstTs = 1_600_000_000,
+                lastTs = 1_650_000_000,
+                heat = 0.4,
+            )
+        val merged =
+            RustEtlBridge.classifyTrackRegions(
+                trackStartTime = 1_710_000_000L,
+                trackEndTime = 1_710_000_238L,
+                trackTilesBin = tiles,
+                tileKeyToRid = tileMap,
+                metaFileData = metaFile,
+                existingVisited = listOf(previous),
+            )
         val mergedLeaf = merged.visitedRegions.first { it.rid == 200L }
         assertEquals(50L + leaf.exploredCells, mergedLeaf.exploredCells)
         assertEquals(Math.round((1.0 + leaf.exploredAreaKm2) * 1000.0) / 1000.0, mergedLeaf.exploredAreaKm2, 1e-9)
@@ -834,20 +892,37 @@ class RustNativeIntegrationTest {
         assertEquals(mergedLeaf.exploredAreaKm2, mergedParent.exploredAreaKm2, 1e-9)
 
         // Request builder contains verbatim meta JSON, u32 pair arrays and explicit parentRid null.
-        val req = RustEtlBridge.buildClassifyTrackRegionsRequest(
-            trackStartTime = 1_710_000_000L,
-            trackEndTime = 1_710_000_238L,
-            tileKeyToRid = tileMap,
-            metaFileData = metaFile,
-            existingVisited = listOf(
-                VisitedRegion(
-                    rid = 1, level = 0, parentRid = null, country = "CN", nameZh = "中国", nameEn = "China",
-                    directChildCount = 34, leafChildCount = 2800, litDirectChildren = 0, litLeafChildren = 0,
-                    areaKm2 = 100.0, exploredCells = 0, exploredAreaKm2 = 0.0, visitDays = 0, trackCount = 0,
-                    heat = 0.2, firstTs = 0, lastTs = 0, bbox = listOf(73.0, 18.0, 135.0, 53.0),
-                ),
-            ),
-        )
+        val req =
+            RustEtlBridge.buildClassifyTrackRegionsRequest(
+                trackStartTime = 1_710_000_000L,
+                trackEndTime = 1_710_000_238L,
+                tileKeyToRid = tileMap,
+                metaFileData = metaFile,
+                existingVisited =
+                    listOf(
+                        VisitedRegion(
+                            rid = 1,
+                            level = 0,
+                            parentRid = null,
+                            country = "CN",
+                            nameZh = "中国",
+                            nameEn = "China",
+                            directChildCount = 34,
+                            leafChildCount = 2800,
+                            litDirectChildren = 0,
+                            litLeafChildren = 0,
+                            areaKm2 = 100.0,
+                            exploredCells = 0,
+                            exploredAreaKm2 = 0.0,
+                            visitDays = 0,
+                            trackCount = 0,
+                            heat = 0.2,
+                            firstTs = 0,
+                            lastTs = 0,
+                            bbox = listOf(73.0, 18.0, 135.0, 53.0),
+                        ),
+                    ),
+            )
         val reqText = req.toString(Charsets.UTF_8)
         assertTrue(reqText.startsWith("{\"trackStartTime\":1710000000,\"trackEndTime\":1710000238,\"tileKeyToRid\":[["))
         assertTrue(reqText.contains("\"metaFile\":{\"rows\":["))
@@ -855,13 +930,15 @@ class RustNativeIntegrationTest {
         assertTrue(reqText.contains("\"parentRid\":null"))
         assertTrue(reqText.endsWith("}]}"))
         // Invalid request JSON and bad TrackTiles surface as Rust errors.
-        val badReq = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.classifyTrackRegionsRaw("{not-json".toByteArray(), tiles)
-        }
+        val badReq =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.classifyTrackRegionsRaw("{not-json".toByteArray(), tiles)
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, badReq.kind)
-        val badTiles = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.classifyTrackRegionsRaw(req, byteArrayOf(1, 2, 3))
-        }
+        val badTiles =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.classifyTrackRegionsRaw(req, byteArrayOf(1, 2, 3))
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, badTiles.kind)
 
         // CloudEtl adapter: raw req -> cloud DTOs, plus the other interface methods.
@@ -876,12 +953,17 @@ class RustNativeIntegrationTest {
             assertEquals(200, cloud.visitedRegions[1].rid)
             assertEquals(100, cloud.visitedRegions[1].parentRid)
 
-            val cloudFull = adapter.classifyTrackRegions(
-                RustEtlBridge.buildClassifyTrackRegionsRequest(
-                    1_710_000_000L, 1_710_000_238L, tileMap, metaFile, emptyList(),
-                ),
-                tiles,
-            )
+            val cloudFull =
+                adapter.classifyTrackRegions(
+                    RustEtlBridge.buildClassifyTrackRegionsRequest(
+                        1_710_000_000L,
+                        1_710_000_238L,
+                        tileMap,
+                        metaFile,
+                        emptyList(),
+                    ),
+                    tiles,
+                )
             assertEquals(2, cloudFull.visitedRegions.size)
             assertEquals(100, cloudFull.visitedRegions[0].rid)
             assertNull(cloudFull.visitedRegions[0].parentRid)
@@ -899,12 +981,13 @@ class RustNativeIntegrationTest {
             assertEquals(pts, adapter.decodeTrack(gpz))
             assertTrue(adapter.decodeTrack(ByteArray(0)).isEmpty())
             assertTrue(adapter.decodeTrack(byteArrayOf(0x01, 0x02)).isEmpty())
-            val cloudErr = try {
-                adapter.decodeTrack("GPSL0\u0000\u0000\u0000bad".toByteArray(Charsets.ISO_8859_1))
-                null
-            } catch (e: CloudEtlException) {
-                e
-            }
+            val cloudErr =
+                try {
+                    adapter.decodeTrack("GPSL0\u0000\u0000\u0000bad".toByteArray(Charsets.ISO_8859_1))
+                    null
+                } catch (e: CloudEtlException) {
+                    e
+                }
             assertNotNull("bad GPSL0 must raise CloudEtlException", cloudErr)
             assertTrue(cloudErr!!.message!!.contains("GPSL0"))
 
@@ -926,8 +1009,8 @@ class RustNativeIntegrationTest {
     }
 
     private fun summaryFor(pts: List<GpsPoint>) = RustEtlBridge.computeSummary(pts)
-    private fun fogSize(tiles: ByteArray): Int =
-        RustEtlBridge.mergeFogPack(ByteArray(0), tiles, true).size
+
+    private fun fogSize(tiles: ByteArray): Int = RustEtlBridge.mergeFogPack(ByteArray(0), tiles, true).size
 
     @Test
     fun rebuildVisitedRegionsRoundTrip() {
@@ -979,15 +1062,17 @@ class RustNativeIntegrationTest {
         assertEquals(headers.maxOf { it.lastTs }, leafRow.lastTs)
 
         // Raw request error paths
-        val badReq = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.rebuildVisitedRegionsRaw("{bad".toByteArray(), fog)
-        }
+        val badReq =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.rebuildVisitedRegionsRaw("{bad".toByteArray(), fog)
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, badReq.kind)
         // Rust `decode_fog_pack` treats <16 bytes as an empty pack, so a >=16-byte bad magic is
         // the error path (Invalid FGP1 fog pack header).
-        val badFog = assertThrows(RustEtlException::class.java) {
-            RustEtlBridge.rebuildVisitedRegions(tracks, tileMap, metaFile, ByteArray(16) { 1 })
-        }
+        val badFog =
+            assertThrows(RustEtlException::class.java) {
+                RustEtlBridge.rebuildVisitedRegions(tracks, tileMap, metaFile, ByteArray(16) { 1 })
+            }
         assertEquals(RustEtlErrorKind.RUST_ERROR, badFog.kind)
     }
 
@@ -997,16 +1082,26 @@ class RustNativeIntegrationTest {
     fun parseTrackTileHeadersReadsLittleEndianFields() {
         // Hand-built TrackTiles: count=2, each 528 B; only first 16 B of each record are headers.
         val out = ByteArrayOutputStream()
-        fun le32(v: Long) = byteArrayOf(
-            (v and 0xFF).toByte(), ((v ushr 8) and 0xFF).toByte(),
-            ((v ushr 16) and 0xFF).toByte(), ((v ushr 24) and 0xFF).toByte(),
-        )
+
+        fun le32(v: Long) =
+            byteArrayOf(
+                (v and 0xFF).toByte(),
+                ((v ushr 8) and 0xFF).toByte(),
+                ((v ushr 16) and 0xFF).toByte(),
+                ((v ushr 24) and 0xFF).toByte(),
+            )
         out.write(le32(2))
         // record 1
-        out.write(le32(0x8001_2345L)); out.write(le32(10)); out.write(le32(100)); out.write(le32(200))
+        out.write(le32(0x8001_2345L))
+        out.write(le32(10))
+        out.write(le32(100))
+        out.write(le32(200))
         out.write(ByteArray(512) { 0xAB.toByte() })
         // record 2
-        out.write(le32(0xFFFF_FFFFL)); out.write(le32(0x8000_0000L)); out.write(le32(0xFFFF_FFFFL)); out.write(le32(42))
+        out.write(le32(0xFFFF_FFFFL))
+        out.write(le32(0x8000_0000L))
+        out.write(le32(0xFFFF_FFFFL))
+        out.write(le32(42))
         out.write(ByteArray(512) { 7 })
         val bin = out.toByteArray()
         val parsed = RustEtlBridge.parseTrackTileHeaders(bin)

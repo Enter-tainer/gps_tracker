@@ -3,7 +3,10 @@ package moe.mgt.traceveil.core.track
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class PreviewCoord(val lat: Double, val lon: Double)
+data class PreviewCoord(
+    val lat: Double,
+    val lon: Double,
+)
 
 @Serializable
 data class GpsPoint(

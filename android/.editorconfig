@@ -1,0 +1,3 @@
+[*.{kt,kts}]
+# Compose 约定可组合函数用 PascalCase；ktlint 默认要求 camelCase，这里按注解豁免。
+ktlint_function_naming_ignore_when_annotated_with = Composable

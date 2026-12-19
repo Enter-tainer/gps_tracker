@@ -52,16 +52,16 @@ internal fun FilesPillButton(
     val bg = if (dimmed) containerColor.copy(alpha = containerColor.alpha * 0.42f) else containerColor
     val fg = if (dimmed) contentColor.copy(alpha = contentColor.alpha * 0.55f) else contentColor
     Box(
-        modifier = modifier
-            .height(height)
-            .clip(CircleShape)
-            .background(bg)
-            .clickable(
-                enabled = enabled && !loading,
-                role = Role.Button,
-                onClick = onClick,
-            )
-            .padding(horizontal = horizontalPadding),
+        modifier =
+            modifier
+                .height(height)
+                .clip(CircleShape)
+                .background(bg)
+                .clickable(
+                    enabled = enabled && !loading,
+                    role = Role.Button,
+                    onClick = onClick,
+                ).padding(horizontal = horizontalPadding),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -106,11 +106,12 @@ internal fun FilesIconButton(
 ) {
     val active = enabled && !loading
     Box(
-        modifier = modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(containerColor)
-            .clickable(enabled = active, role = Role.Button, onClick = onClick),
+        modifier =
+            modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(containerColor)
+                .clickable(enabled = active, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (loading) {
@@ -141,10 +142,11 @@ internal fun FilesTag(
     fontWeight: FontWeight = FontWeight.SemiBold,
 ) {
     Box(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(color.copy(alpha = 0.16f))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+        modifier =
+            modifier
+                .clip(CircleShape)
+                .background(color.copy(alpha = 0.16f))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
@@ -154,12 +156,13 @@ internal fun FilesTag(
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 10.sp,
-                    lineHeight = 12.sp,
-                    fontWeight = fontWeight,
-                    letterSpacing = 0.2.sp,
-                ),
+                style =
+                    MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
+                        fontWeight = fontWeight,
+                        letterSpacing = 0.2.sp,
+                    ),
                 color = color,
                 maxLines = 1,
                 softWrap = false,
@@ -180,9 +183,10 @@ internal fun filesCardBorder(): Color {
 internal fun filesCardShape(): RoundedCornerShape = RoundedCornerShape(22.dp)
 
 /** Common outer content padding of the Files lists. */
-internal val FilesListPadding = androidx.compose.foundation.layout.PaddingValues(
-    start = 16.dp,
-    end = 16.dp,
-    top = 4.dp,
-    bottom = 24.dp,
-)
+internal val FilesListPadding =
+    androidx.compose.foundation.layout.PaddingValues(
+        start = 16.dp,
+        end = 16.dp,
+        top = 4.dp,
+        bottom = 24.dp,
+    )

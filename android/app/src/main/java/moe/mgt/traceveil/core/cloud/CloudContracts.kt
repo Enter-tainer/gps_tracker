@@ -38,12 +38,21 @@ interface CloudEtl {
         incrementVisitCount: Boolean,
     ): ByteArray
 
-    suspend fun classifyMvtTile(mvtData: ByteArray, z15Keys: LongArray): List<Pair<Long, Long>>
+    suspend fun classifyMvtTile(
+        mvtData: ByteArray,
+        z15Keys: LongArray,
+    ): List<Pair<Long, Long>>
 
-    suspend fun classifyTrackRegions(reqJson: ByteArray, trackTilesBin: ByteArray): TrackRegionClassificationResult
+    suspend fun classifyTrackRegions(
+        reqJson: ByteArray,
+        trackTilesBin: ByteArray,
+    ): TrackRegionClassificationResult
 }
 
-class CloudEtlException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class CloudEtlException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)
 
 /**
  * Read/update contract for the local offline track store (implemented by the
@@ -52,8 +61,10 @@ class CloudEtlException(message: String, cause: Throwable? = null) : Exception(m
 interface CloudStoredRecord {
     /** Stable local record id (iOS `StoredTrackRecord.id.uuidString`). */
     val id: String
+
     /** Original device file name (iOS `sourceName`). */
     val sourceName: String
+
     /** Cloud track id once uploaded (iOS `uploadedTrackId`). */
     val uploadedTrackId: String?
     val isUploaded: Boolean get() = uploadedTrackId != null
@@ -66,7 +77,10 @@ interface CloudTrackStore {
     fun readRawTrack(record: CloudStoredRecord): ByteArray
 
     /** Mark a record as uploaded with the id returned by the server (iOS `markUploaded(recordId:cloudTrackId:)`). */
-    fun markUploaded(recordId: String, cloudTrackId: String)
+    fun markUploaded(
+        recordId: String,
+        cloudTrackId: String,
+    )
 
     /** Reconcile local records against cloud metadata (iOS `reconcileWithCloudTracks(_:)`). */
     fun reconcileWithCloudTracks(cloudTracks: List<CloudTrackMetadata>)
@@ -83,8 +97,14 @@ class CallbackCloudTrackStore(
     private val reconcileHandler: (List<CloudTrackMetadata>) -> Unit,
 ) : CloudTrackStore {
     override val tracks: List<CloudStoredRecord> get() = tracksProvider()
+
     override fun readRawTrack(record: CloudStoredRecord): ByteArray = rawReader(record)
-    override fun markUploaded(recordId: String, cloudTrackId: String) = markUploadedHandler(recordId, cloudTrackId)
+
+    override fun markUploaded(
+        recordId: String,
+        cloudTrackId: String,
+    ) = markUploadedHandler(recordId, cloudTrackId)
+
     override fun reconcileWithCloudTracks(cloudTracks: List<CloudTrackMetadata>) = reconcileHandler(cloudTracks)
 }
 

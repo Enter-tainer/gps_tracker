@@ -14,8 +14,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,8 +27,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothDisabled
@@ -125,16 +125,21 @@ fun DevicePickerSheet(
     // Lifecycle-aware Bluetooth on/off gate: listen to adapter state broadcasts while STARTED
     // (re-reading the adapter on ON_START so changes made while backgrounded are picked up).
     DisposableEffect(lifecycleOwner, context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
-                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                    bluetoothEnabled = bluetoothEnabledFromState(state)
+        val receiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(
+                    ctx: Context?,
+                    intent: Intent?,
+                ) {
+                    if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                        val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                        bluetoothEnabled = bluetoothEnabledFromState(state)
+                    }
                 }
             }
-        }
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         var registered = false
+
         fun register() {
             if (registered) return
             try {
@@ -144,6 +149,7 @@ fun DevicePickerSheet(
                 registered = false
             }
         }
+
         fun unregister() {
             if (!registered) return
             try {
@@ -153,16 +159,23 @@ fun DevicePickerSheet(
             }
             registered = false
         }
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> {
-                    bluetoothEnabled = readBluetoothEnabled(context)
-                    register()
+        val observer =
+            LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> {
+                        bluetoothEnabled = readBluetoothEnabled(context)
+                        register()
+                    }
+
+                    Lifecycle.Event.ON_STOP -> {
+                        unregister()
+                    }
+
+                    else -> {
+                        Unit
+                    }
                 }
-                Lifecycle.Event.ON_STOP -> unregister()
-                else -> Unit
             }
-        }
         lifecycleOwner.lifecycle.addObserver(observer)
         if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             bluetoothEnabled = readBluetoothEnabled(context)
@@ -209,7 +222,13 @@ fun DevicePickerSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         tonalElevation = 0.dp,
         dragHandle = {
-            Box(Modifier.padding(top = 10.dp, bottom = 6.dp).size(width = 38.dp, height = 4.dp).clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant))
+            Box(
+                Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.outlineVariant),
+            )
         },
     ) {
         val extra = traceColors()
@@ -253,13 +272,18 @@ fun DevicePickerSheet(
                     Text("连接追踪器", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                     Text(
                         when {
-                            !bluetoothEnabled -> "系统蓝牙已关闭，请先打开蓝牙"
-                            else -> when (val p = phase) {
-                                is ConnectionPhase.Connected -> "已连接 ${p.name}"
-                                is ConnectionPhase.Connecting -> "正在连接 ${p.name}…"
-                                is ConnectionPhase.Handshaking -> "正在握手 ${p.name}…"
-                                ConnectionPhase.Scanning -> "正在搜索附近的低功耗蓝牙设备"
-                                ConnectionPhase.Disconnected -> "附近设备 · BLE 直连"
+                            !bluetoothEnabled -> {
+                                "系统蓝牙已关闭，请先打开蓝牙"
+                            }
+
+                            else -> {
+                                when (val p = phase) {
+                                    is ConnectionPhase.Connected -> "已连接 ${p.name}"
+                                    is ConnectionPhase.Connecting -> "正在连接 ${p.name}…"
+                                    is ConnectionPhase.Handshaking -> "正在握手 ${p.name}…"
+                                    ConnectionPhase.Scanning -> "正在搜索附近的低功耗蓝牙设备"
+                                    ConnectionPhase.Disconnected -> "附近设备 · BLE 直连"
+                                }
                             }
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -278,15 +302,28 @@ fun DevicePickerSheet(
                     borderColor = extra.emerald.copy(alpha = 0.28f),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(40.dp).clip(CircleShape).background(extra.emerald.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape).background(extra.emerald.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Icon(Icons.Rounded.Bluetooth, contentDescription = null, tint = extra.emerald)
                         }
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            Text((phase as ConnectionPhase.Connected).name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                (phase as ConnectionPhase.Connected).name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                             Text("Mux v2 · 安全直连 · 无需网络", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                         }
-                        OutlineActionButton("断开", onClick = { ble.disconnect() }, icon = Icons.Rounded.LinkOff, contentColor = extra.rose, height = 40)
+                        OutlineActionButton(
+                            "断开",
+                            onClick = { ble.disconnect() },
+                            icon = Icons.Rounded.LinkOff,
+                            contentColor = extra.rose,
+                            height = 40,
+                        )
                     }
                 }
                 Spacer(Modifier.height(10.dp))
@@ -304,7 +341,10 @@ fun DevicePickerSheet(
                     },
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(40.dp).clip(CircleShape).background(extra.sky.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape).background(extra.sky.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Icon(Icons.Rounded.Bolt, contentDescription = null, tint = extra.sky)
                         }
                         Spacer(Modifier.width(10.dp))
@@ -407,29 +447,34 @@ fun DevicePickerSheet(
 
             val connecting = bluetoothEnabled && (phase is ConnectionPhase.Connecting || phase is ConnectionPhase.Handshaking)
             if (connecting) {
-                val name = when (phase) {
-                    is ConnectionPhase.Connecting -> (phase as ConnectionPhase.Connecting).name
-                    is ConnectionPhase.Handshaking -> (phase as ConnectionPhase.Handshaking).name
-                    else -> ""
-                }
+                val name =
+                    when (phase) {
+                        is ConnectionPhase.Connecting -> (phase as ConnectionPhase.Connecting).name
+                        is ConnectionPhase.Handshaking -> (phase as ConnectionPhase.Handshaking).name
+                        else -> ""
+                    }
                 BannerMessage("正在建立安全连接：$name…", isSuccess = false)
                 Spacer(Modifier.height(10.dp))
             }
 
             when {
-                !bluetoothEnabled -> BluetoothOffNotice(Modifier.fillMaxWidth())
+                !bluetoothEnabled -> {
+                    BluetoothOffNotice(Modifier.fillMaxWidth())
+                }
 
                 visibleDevices.isEmpty() -> {
-                    val emptyTitle = when {
-                        !waited -> "正在搜索附近的追踪器…"
-                        showAllNus -> "未发现附近的 NUS 设备"
-                        else -> "没有发现 MGT 追踪器"
-                    }
-                    val emptyHint = when {
-                        waited && showAllNus -> "请确认追踪器已开机并靠近手机。\n也可以关闭「显示其他 NUS 设备」只看 MGT 追踪器。"
-                        waited && hiddenOtherCount > 0 -> "已发现 $hiddenOtherCount 台其他 NUS 蓝牙设备。\n可打开上方「显示其他 NUS 设备」查看并连接。"
-                        else -> "请确认追踪器已开机并靠近手机。\n设备名称通常以 MGT 或 Traceveil 开头。"
-                    }
+                    val emptyTitle =
+                        when {
+                            !waited -> "正在搜索附近的追踪器…"
+                            showAllNus -> "未发现附近的 NUS 设备"
+                            else -> "没有发现 MGT 追踪器"
+                        }
+                    val emptyHint =
+                        when {
+                            waited && showAllNus -> "请确认追踪器已开机并靠近手机。\n也可以关闭「显示其他 NUS 设备」只看 MGT 追踪器。"
+                            waited && hiddenOtherCount > 0 -> "已发现 $hiddenOtherCount 台其他 NUS 蓝牙设备。\n可打开上方「显示其他 NUS 设备」查看并连接。"
+                            else -> "请确认追踪器已开机并靠近手机。\n设备名称通常以 MGT 或 Traceveil 开头。"
+                        }
                     Box(
                         Modifier
                             .fillMaxWidth()
@@ -439,8 +484,10 @@ fun DevicePickerSheet(
                     ) {
                         val transition = rememberInfiniteTransition(label = "radar")
                         val pulse by transition.animateFloat(
-                            initialValue = 0.86f, targetValue = 1.12f,
-                            animationSpec = infiniteRepeatable(tween(1300), RepeatMode.Reverse), label = "pulse",
+                            initialValue = 0.86f,
+                            targetValue = 1.12f,
+                            animationSpec = infiniteRepeatable(tween(1300), RepeatMode.Reverse),
+                            label = "pulse",
                         )
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(contentAlignment = Alignment.Center) {
@@ -460,7 +507,12 @@ fun DevicePickerSheet(
                                 Icon(Icons.Rounded.Radar, contentDescription = null, tint = extra.sky, modifier = Modifier.size(36.dp))
                             }
                             Spacer(Modifier.height(14.dp))
-                            Text(emptyTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                            Text(
+                                emptyTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                            )
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 emptyHint,
@@ -508,7 +560,12 @@ fun DevicePickerSheet(
                             "查看日志",
                             style = MaterialTheme.typography.labelSmall,
                             color = extra.sky,
-                            modifier = Modifier.clickable { onDismiss(); onShowLogs() }.padding(4.dp),
+                            modifier =
+                                Modifier
+                                    .clickable {
+                                        onDismiss()
+                                        onShowLogs()
+                                    }.padding(4.dp),
                         )
                     }
                 }
@@ -526,25 +583,30 @@ internal fun visiblePickerDevices(
 internal fun hiddenNonMgtCount(devices: List<DiscoveredTracker>): Int = devices.count { !it.isMgtTracker }
 
 /** Subtitle for the "显示其他 NUS 设备" switch: makes the hidden count explicit. */
-internal fun pickerNusFilterSubtitle(showAllNus: Boolean, hiddenCount: Int): String = when {
-    showAllNus && hiddenCount > 0 -> "正在显示全部 NUS 设备（含 $hiddenCount 台非 MGT）"
-    showAllNus -> "正在显示全部 NUS 设备"
-    hiddenCount > 0 -> "已隐藏 $hiddenCount 台非 MGT / 未命名设备"
-    else -> "未发现其他 NUS 设备"
-}
+internal fun pickerNusFilterSubtitle(
+    showAllNus: Boolean,
+    hiddenCount: Int,
+): String =
+    when {
+        showAllNus && hiddenCount > 0 -> "正在显示全部 NUS 设备（含 $hiddenCount 台非 MGT）"
+        showAllNus -> "正在显示全部 NUS 设备"
+        hiddenCount > 0 -> "已隐藏 $hiddenCount 台非 MGT / 未命名设备"
+        else -> "未发现其他 NUS 设备"
+    }
 
 /**
  * Current adapter on/off state without throwing when the BLE permission is missing
  * (API 31+ `BluetoothAdapter.isEnabled` needs BLUETOOTH_CONNECT) or there is no adapter.
  */
-internal fun readBluetoothEnabled(context: Context): Boolean = try {
-    val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-    manager?.adapter?.isEnabled == true
-} catch (_: SecurityException) {
-    false
-} catch (_: Exception) {
-    false
-}
+internal fun readBluetoothEnabled(context: Context): Boolean =
+    try {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        manager?.adapter?.isEnabled == true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: Exception) {
+        false
+    }
 
 /** Maps a BluetoothAdapter ACTION_STATE_CHANGED `EXTRA_STATE` value to "usable for scanning". */
 internal fun bluetoothEnabledFromState(state: Int): Boolean = state == BluetoothAdapter.STATE_ON
@@ -554,8 +616,10 @@ internal fun bluetoothEnabledFromState(state: Int): Boolean = state == Bluetooth
  * A null [previous] is the sheet's initial observation, so opening the picker while already
  * connected returns false and keeps the sheet on screen.
  */
-internal fun shouldDismissPickerOnConnect(previous: ConnectionPhase?, current: ConnectionPhase): Boolean =
-    current is ConnectionPhase.Connected && previous != null && previous !is ConnectionPhase.Connected
+internal fun shouldDismissPickerOnConnect(
+    previous: ConnectionPhase?,
+    current: ConnectionPhase,
+): Boolean = current is ConnectionPhase.Connected && previous != null && previous !is ConnectionPhase.Connected
 
 @Composable
 private fun BluetoothOffNotice(modifier: Modifier = Modifier) {
@@ -607,11 +671,12 @@ private fun DeviceRow(
 ) {
     val extra = traceColors()
     val cs = MaterialTheme.colorScheme
-    val hardwareTag = when {
-        tracker.name.contains("V2-") || tracker.name.contains("V2 ") -> "V2"
-        tracker.name.contains("V1-") || tracker.name.contains("V1 ") -> "V1"
-        else -> null
-    }
+    val hardwareTag =
+        when {
+            tracker.name.contains("V2-") || tracker.name.contains("V2 ") -> "V2"
+            tracker.name.contains("V1-") || tracker.name.contains("V1 ") -> "V1"
+            else -> null
+        }
     SectionCard(
         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
         onClick = if (enabled) onConnect else null,
@@ -662,7 +727,11 @@ private fun DeviceRow(
             Spacer(Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
                 RssiBars(rssi = tracker.rssi)
-                Text("${tracker.rssi} dBm", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = cs.onSurfaceVariant)
+                Text(
+                    "${tracker.rssi} dBm",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = cs.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(4.dp))
                 Surface(shape = CircleShape, color = if (enabled) extra.emerald else cs.outlineVariant) {
                     Text(
@@ -681,13 +750,19 @@ private fun DeviceRow(
 private fun RssiBars(rssi: Int) {
     val extra = traceColors()
     val cs = MaterialTheme.colorScheme
-    val level = when {
-        rssi >= -60 -> 4
-        rssi >= -72 -> 3
-        rssi >= -84 -> 2
-        else -> 1
-    }
-    val color = when (level) { 4 -> extra.emerald; 3 -> extra.sky; else -> extra.amber }
+    val level =
+        when {
+            rssi >= -60 -> 4
+            rssi >= -72 -> 3
+            rssi >= -84 -> 2
+            else -> 1
+        }
+    val color =
+        when (level) {
+            4 -> extra.emerald;
+            3 -> extra.sky;
+            else -> extra.amber
+        }
     Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         for (i in 1..4) {
             Box(

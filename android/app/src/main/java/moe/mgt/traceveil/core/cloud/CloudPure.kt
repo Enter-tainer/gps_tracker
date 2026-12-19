@@ -1,5 +1,12 @@
 package moe.mgt.traceveil.core.cloud
 
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import moe.mgt.traceveil.core.track.GpsPoint
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.security.MessageDigest
@@ -15,13 +22,6 @@ import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.tan
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.longOrNull
-import moe.mgt.traceveil.core.track.GpsPoint
 
 // ---------------------------------------------------------------------------
 // Base URL normalization (CloudAuthManager.swift:431-449)
@@ -37,11 +37,12 @@ fun normalizeBaseUrl(raw: String?): String? {
     var trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
     if (!trimmed.contains("://")) trimmed = "https://$trimmed"
-    val uri = try {
-        URI(trimmed)
-    } catch (_: Exception) {
-        return null
-    }
+    val uri =
+        try {
+            URI(trimmed)
+        } catch (_: Exception) {
+            return null
+        }
     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
     if (scheme != "https" && scheme != "http") return null
     val host = uri.host
@@ -56,8 +57,7 @@ fun normalizeBaseUrl(raw: String?): String? {
 // Base64URL / PKCE / JWT (CloudAuthManager.swift:453-488, 466-476, 617)
 // ---------------------------------------------------------------------------
 
-fun base64Url(bytes: ByteArray): String =
-    Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+fun base64Url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
 fun base64UrlDecode(value: String): ByteArray? {
     val normalized = value.replace('-', '+').replace('_', '/')
@@ -71,7 +71,10 @@ fun base64UrlDecode(value: String): ByteArray? {
 
 fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
-data class PkcePair(val verifier: String, val challenge: String)
+data class PkcePair(
+    val verifier: String,
+    val challenge: String,
+)
 
 /**
  * Cloudflare Access Managed OAuth requires the `code_challenge` to start with
@@ -108,13 +111,19 @@ fun decodeJwtPayload(token: String): JsonObject? {
     }
 }
 
-fun jwtString(payload: JsonObject?, key: String): String? {
+fun jwtString(
+    payload: JsonObject?,
+    key: String,
+): String? {
     val primitive = payload?.get(key) as? JsonPrimitive ?: return null
     if (!primitive.isString) return null
     return primitive.contentOrNull
 }
 
-fun jwtLong(payload: JsonObject?, key: String): Long? {
+fun jwtLong(
+    payload: JsonObject?,
+    key: String,
+): Long? {
     val primitive = payload?.get(key) as? JsonPrimitive ?: return null
     if (primitive.isString) return null
     return primitive.longOrNull
@@ -209,7 +218,10 @@ private val TRACK_ID_PATH_INVALID_RE = Regex("[^a-zA-Z0-9_.-]")
 private val MVT_VERSION_INVALID_RE = Regex("[^a-zA-Z0-9._-]")
 
 /** iOS regex `[^a-z0-9_-]+` replacement with "-", trim "-", fallback `track-<epochSeconds>`. */
-fun sanitizeTrackId(raw: String, fallbackNowSeconds: Long = System.currentTimeMillis() / 1000): String {
+fun sanitizeTrackId(
+    raw: String,
+    fallbackNowSeconds: Long = System.currentTimeMillis() / 1000,
+): String {
     val stripped = TRACK_EXTENSION_RE.replace(raw, "")
     val lower = stripped.lowercase(Locale.ROOT)
     val cleaned = TRACK_ID_INVALID_RE.replace(lower, "-").trim('-')
@@ -222,7 +234,11 @@ fun sanitizeTrackIdForPath(raw: String): String = TRACK_ID_PATH_INVALID_RE.repla
 /** MVT version prefix sanitized to `[a-zA-Z0-9._-]` with `_` (CloudSyncStore.swift:541, 552). */
 fun sanitizeMvtVersion(raw: String): String = MVT_VERSION_INVALID_RE.replace(raw, "_")
 
-data class TrackIdentity(val id: String, val date: String, val title: String)
+data class TrackIdentity(
+    val id: String,
+    val date: String,
+    val title: String,
+)
 
 /**
  * Mirrors `CloudSyncStore.inferTrackIdentity`:
@@ -247,14 +263,21 @@ fun inferTrackIdentity(
     if (date.isEmpty()) {
         val firstTs = points.firstOrNull()?.timestamp ?: 0L
         if (firstTs > 0L) {
-            date = Instant.ofEpochSecond(firstTs + 8L * 3600L)
-                .atOffset(ZoneOffset.UTC)
-                .toLocalDate()
-                .toString()
+            date =
+                Instant
+                    .ofEpochSecond(firstTs + 8L * 3600L)
+                    .atOffset(ZoneOffset.UTC)
+                    .toLocalDate()
+                    .toString()
         }
     }
     if (date.isEmpty()) {
-        date = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate().toString()
+        date =
+            Instant
+                .ofEpochMilli(nowMillis)
+                .atZone(zone)
+                .toLocalDate()
+                .toString()
     }
     val title = if (date.isNotEmpty() && base.contains(date.replace("-", ""))) date else base
     return TrackIdentity(sanitizeTrackId(base, fallbackNowSeconds), date, title)
@@ -265,15 +288,24 @@ fun inferTrackIdentity(
 // ---------------------------------------------------------------------------
 
 object CloudBytes {
-    fun readU32Le(bytes: ByteArray, offset: Int): Long =
+    fun readU32Le(
+        bytes: ByteArray,
+        offset: Int,
+    ): Long =
         (bytes[offset].toLong() and 0xFFL) or
             ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
             ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
             ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
 
-    fun readI32Le(bytes: ByteArray, offset: Int): Int = readU32Le(bytes, offset).toInt()
+    fun readI32Le(
+        bytes: ByteArray,
+        offset: Int,
+    ): Int = readU32Le(bytes, offset).toInt()
 
-    fun writeU32Le(out: ByteArrayOutputStream, value: Long) {
+    fun writeU32Le(
+        out: ByteArrayOutputStream,
+        value: Long,
+    ) {
         out.write((value and 0xFFL).toInt())
         out.write(((value ushr 8) and 0xFFL).toInt())
         out.write(((value ushr 16) and 0xFFL).toInt())
@@ -310,7 +342,7 @@ object CloudTrackTiles {
                     pointCount = CloudBytes.readU32Le(trackTilesBin, off + 4),
                     firstTs = CloudBytes.readU32Le(trackTilesBin, off + 8),
                     lastTs = CloudBytes.readU32Le(trackTilesBin, off + 12),
-                )
+                ),
             )
             off += STRIDE
         }
@@ -346,7 +378,11 @@ object CloudTileMath {
      * 3x3 (radius 1) Z15 tile keys around a WGS-84 point, with X wrap-around,
      * no Y wrap-around, radius clamped to 0..4 and latitude clamped to Web Mercator bounds.
      */
-    fun z15TileKeysAround(lat: Double, lon: Double, radiusTiles: Int = 1): LongArray {
+    fun z15TileKeysAround(
+        lat: Double,
+        lon: Double,
+        radiusTiles: Int = 1,
+    ): LongArray {
         val clampedLat = lat.coerceIn(-85.05112878, 85.05112878)
         val n = 32768.0 // 1 shl 15
         val fx = ((lon + 180.0) / 360.0) * n
@@ -390,12 +426,19 @@ object CloudMultipart {
         fog: ByteArray?,
     ): ByteArray {
         val out = ByteArrayOutputStream(gpsl0.size + metaJson.size + (fog?.size ?: 0) + 512)
-        fun field(name: String, filename: String?, contentType: String?, data: ByteArray) {
+
+        fun field(
+            name: String,
+            filename: String?,
+            contentType: String?,
+            data: ByteArray,
+        ) {
             out.write("--$boundary\r\n".toByteArray(Charsets.UTF_8))
-            val disposition = buildString {
-                append("Content-Disposition: form-data; name=\"").append(name).append('"')
-                if (filename != null) append("; filename=\"").append(filename).append('"')
-            }
+            val disposition =
+                buildString {
+                    append("Content-Disposition: form-data; name=\"").append(name).append('"')
+                    if (filename != null) append("; filename=\"").append(filename).append('"')
+                }
             out.write(disposition.toByteArray(Charsets.UTF_8))
             out.write("\r\n".toByteArray(Charsets.UTF_8))
             if (contentType != null) {
@@ -430,9 +473,10 @@ fun buildClassifyTrackRegionsRequest(
     metaFileData: ByteArray,
     existingVisited: List<CloudVisitedRegion>,
 ): ByteArray {
-    val pairsJson = tileKeyToRid.entries.joinToString(prefix = "[", postfix = "]") { (key, rid) ->
-        "[$key,$rid]"
-    }
+    val pairsJson =
+        tileKeyToRid.entries.joinToString(prefix = "[", postfix = "]") { (key, rid) ->
+            "[$key,$rid]"
+        }
     val visitedJson = CloudJson.encodeToString(CLOUD_VISITED_LIST_SERIALIZER, existingVisited)
     val out = ByteArrayOutputStream(metaFileData.size + visitedJson.length + pairsJson.length + 128)
     out.write("{\"trackStartTime\":$trackStartTime,\"trackEndTime\":$trackEndTime,\"tileKeyToRid\":".toByteArray(Charsets.UTF_8))

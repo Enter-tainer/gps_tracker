@@ -1,6 +1,5 @@
 package moe.mgt.traceveil.ui.tools
 
-import java.util.TimeZone
 import moe.mgt.traceveil.core.ble.BleLogEntry
 import moe.mgt.traceveil.core.ble.BleLogLevel
 import moe.mgt.traceveil.core.cloud.CloudBootstrapStats
@@ -10,18 +9,20 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.TimeZone
 
 class ToolsScreenTest {
     @Test
     fun recentLogsShowsNewestFirstAndCapsAtThirty() {
-        val logs = (1..35).map { index ->
-            BleLogEntry(
-                id = "log-$index",
-                time = index.toLong() * 1000L,
-                level = BleLogLevel.INFO,
-                message = "message-$index",
-            )
-        }
+        val logs =
+            (1..35).map { index ->
+                BleLogEntry(
+                    id = "log-$index",
+                    time = index.toLong() * 1000L,
+                    level = BleLogLevel.INFO,
+                    message = "message-$index",
+                )
+            }
 
         val visible = recentLogs(logs)
 
@@ -35,9 +36,10 @@ class ToolsScreenTest {
     fun recentLogsHandlesEmptyShortAndNonPositiveLimits() {
         assertTrue(recentLogs(emptyList()).isEmpty())
 
-        val logs = (1..3).map { index ->
-            BleLogEntry(id = "log-$index", time = index.toLong(), message = "m$index")
-        }
+        val logs =
+            (1..3).map { index ->
+                BleLogEntry(id = "log-$index", time = index.toLong(), message = "m$index")
+            }
         assertEquals(listOf("log-3", "log-2", "log-1"), recentLogs(logs).map { it.id })
         assertEquals(listOf("log-3", "log-2"), recentLogs(logs, limit = 2).map { it.id })
         assertTrue(recentLogs(logs, limit = 0).isEmpty())
@@ -81,16 +83,17 @@ class ToolsScreenTest {
 
     @Test
     fun cloudStatsLabelsUseUsDecimalAndVisitedRegionCount() {
-        val stats = CloudBootstrapStats(
-            trackCount = 3,
-            totalPoints = 120,
-            totalDistanceM = 1234.5,
-            totalDurationS = 3600,
-            totalElevGainM = 20.0,
-            visitedTilesZ15 = 4,
-            exploredCellsZ21 = 9,
-            exploredAreaKm2 = 12.34,
-        )
+        val stats =
+            CloudBootstrapStats(
+                trackCount = 3,
+                totalPoints = 120,
+                totalDistanceM = 1234.5,
+                totalDurationS = 3600,
+                totalElevGainM = 20.0,
+                visitedTilesZ15 = 4,
+                exploredCellsZ21 = 9,
+                exploredAreaKm2 = 12.34,
+            )
         assertEquals(
             listOf("3 条轨迹", "12.3 km² 迷雾", "7 区域"),
             cloudStatsLabels(stats, visitedRegionCount = 7),
@@ -122,7 +125,10 @@ class ToolsScreenTest {
         assertEquals("[错误]", logLevelPrefix(BleLogLevel.ERROR))
     }
 
-    private fun credentials(email: String?, localDev: Boolean = false): CloudCredentials =
+    private fun credentials(
+        email: String?,
+        localDev: Boolean = false,
+    ): CloudCredentials =
         CloudCredentials(
             url = "https://trace.example.com",
             localDev = localDev,

@@ -1,12 +1,12 @@
 package moe.mgt.traceveil.core.ble
 
-import java.io.File
-import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * Static manifest checks for BLE scanning on Android 12+:
@@ -18,12 +18,14 @@ class BleScanManifestTest {
     private val androidNs = "http://schemas.android.com/apk/res/android"
 
     private fun manifestRoot(): Element {
-        val candidates = listOf(
-            File("src/main/AndroidManifest.xml"),
-            File("android/app/src/main/AndroidManifest.xml"),
-        )
-        val file = candidates.firstOrNull { it.isFile }
-            ?: error("AndroidManifest.xml not found from ${File(".").absolutePath}")
+        val candidates =
+            listOf(
+                File("src/main/AndroidManifest.xml"),
+                File("android/app/src/main/AndroidManifest.xml"),
+            )
+        val file =
+            candidates.firstOrNull { it.isFile }
+                ?: error("AndroidManifest.xml not found from ${File(".").absolutePath}")
         val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
         return factory.newDocumentBuilder().parse(file).documentElement
     }

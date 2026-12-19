@@ -27,8 +27,8 @@ import java.util.Locale
 class RegionRendererHandle private constructor(
     rids: IntArray,
     heats: FloatArray,
-) : CloudRegionHandle, Closeable {
-
+) : CloudRegionHandle,
+    Closeable {
     constructor() : this(IntArray(0), FloatArray(0))
 
     /**
@@ -41,11 +41,12 @@ class RegionRendererHandle private constructor(
     )
 
     private val lock = Any()
-    private val handle: Pointer? = NativeFfi.library.tv_region_state_new(
-        rids.takeIf { it.isNotEmpty() },
-        heats.takeIf { it.isNotEmpty() },
-        rids.size,
-    )
+    private val handle: Pointer? =
+        NativeFfi.library.tv_region_state_new(
+            rids.takeIf { it.isNotEmpty() },
+            heats.takeIf { it.isNotEmpty() },
+            rids.size,
+        )
 
     @Volatile
     private var closed: Boolean = false
@@ -69,14 +70,24 @@ class RegionRendererHandle private constructor(
         shroudAlpha: Int,
         selectedRid: Int,
         outSize: Int,
-    ): ByteArray? = try {
-        renderInternal(
-            mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-            shroudAlpha, selectedRid, outSize,
-        )
-    } catch (_: Throwable) {
-        null
-    }
+    ): ByteArray? =
+        try {
+            renderInternal(
+                mvtData,
+                layerId,
+                tileZ,
+                tileX,
+                tileY,
+                mvtZ,
+                mvtX,
+                mvtY,
+                shroudAlpha,
+                selectedRid,
+                outSize,
+            )
+        } catch (_: Throwable) {
+            null
+        }
 
     /**
      * Typed overload with unsigned [selectedRid] in [Long] (`0` selects nothing). Throws
@@ -98,8 +109,17 @@ class RegionRendererHandle private constructor(
     ): ByteArray {
         require(selectedRid in 0L..0xFFFFFFFFL) { "selectedRid 超出 u32 范围: $selectedRid" }
         return renderInternal(
-            mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-            shroudAlpha, selectedRid.toInt(), outSize,
+            mvtData,
+            layerId,
+            tileZ,
+            tileX,
+            tileY,
+            mvtZ,
+            mvtX,
+            mvtY,
+            shroudAlpha,
+            selectedRid.toInt(),
+            outSize,
         )
     }
 
@@ -116,15 +136,25 @@ class RegionRendererHandle private constructor(
         shroudAlpha: Int,
         selectedRid: Long,
         outSize: Int = 512,
-    ): ByteArray? = try {
-        require(selectedRid in 0L..0xFFFFFFFFL) { "selectedRid 超出 u32 范围: $selectedRid" }
-        renderInternal(
-            mvtData, layerId, tileZ, tileX, tileY, mvtZ, mvtX, mvtY,
-            shroudAlpha, selectedRid.toInt(), outSize,
-        )
-    } catch (_: Throwable) {
-        null
-    }
+    ): ByteArray? =
+        try {
+            require(selectedRid in 0L..0xFFFFFFFFL) { "selectedRid 超出 u32 范围: $selectedRid" }
+            renderInternal(
+                mvtData,
+                layerId,
+                tileZ,
+                tileX,
+                tileY,
+                mvtZ,
+                mvtX,
+                mvtY,
+                shroudAlpha,
+                selectedRid.toInt(),
+                outSize,
+            )
+        } catch (_: Throwable) {
+            null
+        }
 
     private fun renderInternal(
         mvtData: ByteArray,
@@ -148,26 +178,28 @@ class RegionRendererHandle private constructor(
         val dim = outSize.coerceIn(RustEtlBridge.REGION_TILE_MIN_SIZE, RustEtlBridge.REGION_TILE_MAX_SIZE)
         synchronized(lock) {
             check(!closed) { "RegionRendererHandle 已关闭" }
-            val h = handle ?: throw RustEtlException(
-                "Rust FFI 返回空指针",
-                RustEtlErrorKind.NULL_RESULT,
-            )
-            val ptr = NativeFfi.library.tv_render_region_mvt_tile(
-                h,
-                mvtData.takeIf { it.isNotEmpty() },
-                mvtData.size,
-                layerId,
-                tileZ,
-                tileX,
-                tileY,
-                mvtZ,
-                mvtX,
-                mvtY,
-                0, // legacy shared-FFI coordinate flag slot; Android always renders raw WGS-84
-                shroudAlpha.coerceIn(0, 255),
-                selectedRidBits,
-                dim,
-            )
+            val h =
+                handle ?: throw RustEtlException(
+                    "Rust FFI 返回空指针",
+                    RustEtlErrorKind.NULL_RESULT,
+                )
+            val ptr =
+                NativeFfi.library.tv_render_region_mvt_tile(
+                    h,
+                    mvtData.takeIf { it.isNotEmpty() },
+                    mvtData.size,
+                    layerId,
+                    tileZ,
+                    tileX,
+                    tileY,
+                    mvtZ,
+                    mvtX,
+                    mvtY,
+                    0, // legacy shared-FFI coordinate flag slot; Android always renders raw WGS-84
+                    shroudAlpha.coerceIn(0, 255),
+                    selectedRidBits,
+                    dim,
+                )
             val rgba = RustEtlBridge.consumeBytesResult(ptr)
             val expected = dim * dim * 4
             if (rgba.size != expected) {
@@ -202,9 +234,10 @@ class RegionRendererHandle private constructor(
     companion object {
         /** Builds a handle from ETL model regions (unsigned rid in [Long], heat [Double]). */
         @JvmStatic
-        fun fromVisitedRegions(regions: List<VisitedRegion>): RegionRendererHandle = fromRegionHeats(
-            regions.map { RegionHeat(rid = it.rid.coerceIn(0L, 0xFFFFFFFFL), heat = it.heat.toFloat()) },
-        )
+        fun fromVisitedRegions(regions: List<VisitedRegion>): RegionRendererHandle =
+            fromRegionHeats(
+                regions.map { RegionHeat(rid = it.rid.coerceIn(0L, 0xFFFFFFFFL), heat = it.heat.toFloat()) },
+            )
 
         /** Builds a handle from explicit `(rid, heat)` pairs; negative rids clamp to 0 (iOS parity). */
         @JvmStatic
@@ -216,7 +249,10 @@ class RegionRendererHandle private constructor(
 
         /** Builds a handle from unsigned 32-bit rid/heat arrays keyed by [rids] == [heats]. */
         @JvmStatic
-        fun fromArrays(rids: LongArray, heats: FloatArray): RegionRendererHandle {
+        fun fromArrays(
+            rids: LongArray,
+            heats: FloatArray,
+        ): RegionRendererHandle {
             require(rids.size == heats.size) { "rids 与 heats 长度必须一致" }
             return RegionRendererHandle(
                 IntArray(rids.size) { i -> rids[i].coerceIn(0L, 0xFFFFFFFFL).toInt() },

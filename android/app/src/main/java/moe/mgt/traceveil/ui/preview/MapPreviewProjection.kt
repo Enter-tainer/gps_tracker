@@ -34,7 +34,10 @@ internal data class MapPreviewCamera(
     val zoom: Double,
 )
 
-internal data class MapPreviewPoint(val x: Float, val y: Float)
+internal data class MapPreviewPoint(
+    val x: Float,
+    val y: Float,
+)
 
 internal data class MapPreviewRequest(
     val style: MapStyleChoice,
@@ -45,7 +48,11 @@ internal data class MapPreviewRequest(
 )
 
 /** Normalises a camera to the precision used for both rendering and cache keys. */
-internal fun normalizePreviewCamera(latitude: Double, longitude: Double, zoom: Double): MapPreviewCamera =
+internal fun normalizePreviewCamera(
+    latitude: Double,
+    longitude: Double,
+    zoom: Double,
+): MapPreviewCamera =
     MapPreviewCamera(
         latitude = round(latitude * 10_000.0) / 10_000.0,
         longitude = round(longitude * 10_000.0) / 10_000.0,
@@ -96,9 +103,16 @@ internal class MapPreviewProjection(
     private val centerX: Double = previewMercatorX(camera.longitude)
     private val centerY: Double = previewMercatorY(camera.latitude)
 
-    fun project(lat: Double, lon: Double): MapPreviewPoint {
+    fun project(
+        lat: Double,
+        lon: Double,
+    ): MapPreviewPoint {
         var dx = previewMercatorX(lon) - centerX
-        if (dx > 0.5) dx -= 1.0 else if (dx < -0.5) dx += 1.0
+        if (dx > 0.5) {
+            dx -= 1.0
+        } else if (dx < -0.5) {
+            dx += 1.0
+        }
         val dy = previewMercatorY(lat) - centerY
         return MapPreviewPoint(
             x = (widthPx / 2.0 + dx * worldPx).toFloat(),
@@ -107,7 +121,11 @@ internal class MapPreviewProjection(
     }
 
     /** Pixel radius for a real EPE distance in metres at the fix; null outside the shared range. */
-    fun epeRadiusPx(lat: Double, lon: Double, epeMeters: Double?): Float? {
+    fun epeRadiusPx(
+        lat: Double,
+        lon: Double,
+        epeMeters: Double?,
+    ): Float? {
         if (epeMeters == null || !epeMeters.isFinite() || epeMeters <= 1.0 || epeMeters >= 1000.0) return null
         if (!lat.isFinite() || !lon.isFinite() || abs(lat) > 85.0) return null
         val center = project(lat, lon)
@@ -125,9 +143,10 @@ internal fun fitPreviewCamera(
     density: Float,
 ): MapPreviewCamera? {
     if (widthPx <= 0 || heightPx <= 0 || !density.isFinite() || density <= 0f) return null
-    val valid = coords.filter {
-        it.lat.isFinite() && it.lon.isFinite() && abs(it.lat) <= MAP_PREVIEW_MERCATOR_MAX_LAT && abs(it.lon) <= 180.0
-    }
+    val valid =
+        coords.filter {
+            it.lat.isFinite() && it.lon.isFinite() && abs(it.lat) <= MAP_PREVIEW_MERCATOR_MAX_LAT && abs(it.lon) <= 180.0
+        }
     if (valid.isEmpty()) return null
     var minLat = valid.first().lat
     var maxLat = minLat
@@ -141,29 +160,37 @@ internal fun fitPreviewCamera(
     }
     val centerLat = (minLat + maxLat) / 2.0
     val centerLon = (minLon + maxLon) / 2.0
-    val latSpan = min(
-        max((maxLat - minLat) * MAP_PREVIEW_PADDING_FACTOR, MAP_PREVIEW_MIN_SPAN_DEGREES),
-        140.0,
-    )
-    val lonSpan = min(
-        max((maxLon - minLon) * MAP_PREVIEW_PADDING_FACTOR, MAP_PREVIEW_MIN_SPAN_DEGREES),
-        MAP_PREVIEW_MAX_SPAN_DEGREES,
-    )
+    val latSpan =
+        min(
+            max((maxLat - minLat) * MAP_PREVIEW_PADDING_FACTOR, MAP_PREVIEW_MIN_SPAN_DEGREES),
+            140.0,
+        )
+    val lonSpan =
+        min(
+            max((maxLon - minLon) * MAP_PREVIEW_PADDING_FACTOR, MAP_PREVIEW_MIN_SPAN_DEGREES),
+            MAP_PREVIEW_MAX_SPAN_DEGREES,
+        )
     val xReq = max(lonSpan / 360.0, 1e-12)
-    val yReq = max(
-        abs(
-            previewMercatorY(centerLat + latSpan / 2.0) - previewMercatorY(centerLat - latSpan / 2.0),
-        ),
-        1e-12,
-    )
+    val yReq =
+        max(
+            abs(
+                previewMercatorY(centerLat + latSpan / 2.0) - previewMercatorY(centerLat - latSpan / 2.0),
+            ),
+            1e-12,
+        )
     val fitCssPx = min(widthPx / (density * xReq), heightPx / (density * yReq))
-    val zoom = (ln(fitCssPx / MAP_PREVIEW_TILE_SIZE) / ln(2.0))
-        .coerceIn(MAP_PREVIEW_MIN_ZOOM, MAP_PREVIEW_MAX_ZOOM)
+    val zoom =
+        (ln(fitCssPx / MAP_PREVIEW_TILE_SIZE) / ln(2.0))
+            .coerceIn(MAP_PREVIEW_MIN_ZOOM, MAP_PREVIEW_MAX_ZOOM)
     return normalizePreviewCamera(centerLat, centerLon, zoom)
 }
 
 /** Camera for a live fix at a fixed MapLibre zoom (Dashboard mirrors its detail map). */
-internal fun livePreviewCamera(latitude: Double, longitude: Double, zoom: Double): MapPreviewCamera? {
+internal fun livePreviewCamera(
+    latitude: Double,
+    longitude: Double,
+    zoom: Double,
+): MapPreviewCamera? {
     if (!latitude.isFinite() || !longitude.isFinite() || !zoom.isFinite()) return null
     if (abs(latitude) > MAP_PREVIEW_MERCATOR_MAX_LAT || abs(longitude) > 180.0) return null
     return normalizePreviewCamera(latitude, longitude, zoom.coerceIn(MAP_PREVIEW_MIN_ZOOM, MAP_PREVIEW_MAX_ZOOM))
@@ -196,8 +223,10 @@ internal fun updatedLivePreviewCamera(
 }
 
 /** Requests that round a physical pixel size to a positive dp size for MapSnapshotter. */
-internal fun snapshotDpSize(px: Int, density: Float): Int =
-    max(1, kotlin.math.round(px / density).toInt())
+internal fun snapshotDpSize(
+    px: Int,
+    density: Float,
+): Int = max(1, kotlin.math.round(px / density).toInt())
 
 /** Number of physical pixels MapLibre will allocate for the request's bitmap. */
 internal fun snapshotBitmapSize(request: MapPreviewRequest): Pair<Int, Int> {

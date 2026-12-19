@@ -1,14 +1,6 @@
 package moe.mgt.traceveil.core.cloud
 
 import android.content.Context
-import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -28,13 +20,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import moe.mgt.traceveil.core.etl.RustCloudEtlAdapter
 import moe.mgt.traceveil.core.native.FogRendererHandle
 import moe.mgt.traceveil.core.native.RegionRendererHandle
 import moe.mgt.traceveil.core.track.GpsPoint
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /** Observable state of the cloud sync store (mirrors `@Published` properties of CloudSyncStore.swift:61-73). */
 data class CloudSyncState(
@@ -163,15 +163,19 @@ class CloudSyncStore(
         get() = fogHandle?.stats ?: parseFogHeaderStats(fogBytes)
 
     private val refreshMutex = Mutex()
+
     /** Serializes refresh vs ingest read-modify-write of cloud state, fog and bootstrap caches. */
     private val cloudStateMutex = Mutex()
+
     /**
      * Monotonic generation bumped at the start of [clearOfflineCache]. Async cache writers capture
      * it when they start and re-check it after every suspension / before committing, so work that
      * was in flight across a cache clear cannot resurrect old state or files.
      */
     private val cacheEpoch = AtomicLong(0L)
+
     private fun currentCacheEpoch(): Long = cacheEpoch.get()
+
     private fun isCacheEpochCurrent(epoch: Long): Boolean = cacheEpoch.get() == epoch
 
     private class CacheInvalidatedException : IOException("缓存已清除")
@@ -179,10 +183,10 @@ class CloudSyncStore(
     private val ingestLock = Any()
     private val mvtScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mvtMemLock = Any()
-    private val mvtMemCache = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
-            size > MVT_MEMORY_CACHE_LIMIT
-    }
+    private val mvtMemCache =
+        object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > MVT_MEMORY_CACHE_LIMIT
+        }
     private val inFlightLock = Any()
     private val inFlightMvtTasks = HashMap<String, Deferred<ByteArray>>()
 
@@ -223,12 +227,13 @@ class CloudSyncStore(
     fun loadOfflineCache() {
         var lastSynced: Long? = _state.value.lastSyncedAtMillis
         if (bootstrapFile.exists()) {
-            val decoded = runCatching {
-                CloudJson.decodeFromString(
-                    CloudBootstrapResponse.serializer(),
-                    bootstrapFile.readBytes().utf8Text(),
-                )
-            }.getOrNull()
+            val decoded =
+                runCatching {
+                    CloudJson.decodeFromString(
+                        CloudBootstrapResponse.serializer(),
+                        bootstrapFile.readBytes().utf8Text(),
+                    )
+                }.getOrNull()
             if (decoded != null) {
                 _state.update {
                     it.copy(
@@ -293,16 +298,25 @@ class CloudSyncStore(
         rebuildRegionHandle(emptyList())
     }
 
-    private fun saveBootstrapCache(bootstrap: CloudBootstrapResponse, epoch: Long? = null) {
+    private fun saveBootstrapCache(
+        bootstrap: CloudBootstrapResponse,
+        epoch: Long? = null,
+    ) {
         if (epoch != null && !isCacheEpochCurrent(epoch)) return
         runCatching {
-            val data = CloudJson.encodeToString(CloudBootstrapResponse.serializer(), bootstrap)
-                .toByteArray(Charsets.UTF_8)
+            val data =
+                CloudJson
+                    .encodeToString(CloudBootstrapResponse.serializer(), bootstrap)
+                    .toByteArray(Charsets.UTF_8)
             writeBytesAtomically(bootstrapFile, data, epoch)
         }
     }
 
-    private fun saveFogCache(data: ByteArray, etag: String?, epoch: Long? = null) {
+    private fun saveFogCache(
+        data: ByteArray,
+        etag: String?,
+        epoch: Long? = null,
+    ) {
         if (epoch != null && !isCacheEpochCurrent(epoch)) return
         fogBytes = data
         runCatching {
@@ -324,7 +338,10 @@ class CloudSyncStore(
         }
     }
 
-    private fun replaceFogHandle(data: ByteArray, epoch: Long? = null) {
+    private fun replaceFogHandle(
+        data: ByteArray,
+        epoch: Long? = null,
+    ) {
         if (epoch != null && !isCacheEpochCurrent(epoch)) return
         val old = fogHandle
         fogHandle = null
@@ -333,7 +350,10 @@ class CloudSyncStore(
         fogHandle = fogHandleFactory?.let { factory -> runCatching { factory(data) }.getOrNull() }
     }
 
-    private fun rebuildRegionHandle(regions: List<CloudVisitedRegion>, epoch: Long? = null): Boolean {
+    private fun rebuildRegionHandle(
+        regions: List<CloudVisitedRegion>,
+        epoch: Long? = null,
+    ): Boolean {
         if (epoch != null && !isCacheEpochCurrent(epoch)) return false
         val old = regionHandle
         regionHandle = null
@@ -357,12 +377,14 @@ class CloudSyncStore(
 
     private fun loadPersistedMvtState() {
         val root = mvtCacheDirRaw
-        val version = runCatching {
-            File(root, MVT_VERSION_FILE).takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()
-        }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { sanitizeMvtVersion(it) }
-        val server = runCatching {
-            File(root, MVT_SERVER_FILE).takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()
-        }.getOrNull()?.takeIf { it.isNotEmpty() }?.trimEnd('/')
+        val version =
+            runCatching {
+                File(root, MVT_VERSION_FILE).takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()
+            }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { sanitizeMvtVersion(it) }
+        val server =
+            runCatching {
+                File(root, MVT_SERVER_FILE).takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()
+            }.getOrNull()?.takeIf { it.isNotEmpty() }?.trimEnd('/')
         synchronized(mvtStateLock) {
             persistedMvtVersion = version
             persistedMvtServerUrl = server
@@ -381,7 +403,10 @@ class CloudSyncStore(
         synchronized(mvtMemLock) { mvtMemCache.clear() }
     }
 
-    private fun ensureMvtCacheServer(baseUrl: String?, epoch: Long? = null) {
+    private fun ensureMvtCacheServer(
+        baseUrl: String?,
+        epoch: Long? = null,
+    ) {
         if (epoch != null && !isCacheEpochCurrent(epoch)) return
         val expected = baseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return
         synchronized(mvtStateLock) {
@@ -440,18 +465,20 @@ class CloudSyncStore(
         allowVersionFallback: Boolean,
     ): ByteArray? {
         val root = mvtCacheDirRaw
-        val suffix = "_${clampedZ}_${x}_${y}.mvt"
+        val suffix = "_${clampedZ}_${x}_$y.mvt"
         val preferred = File(root, "${sanitizeMvtVersion(prefix)}$suffix")
-        val preferredBytes = runCatching {
-            if (preferred.isFile) preferred.readBytes() else null
-        }.getOrNull()
+        val preferredBytes =
+            runCatching {
+                if (preferred.isFile) preferred.readBytes() else null
+            }.getOrNull()
         if (preferredBytes != null) return preferredBytes
         // Only legacy/unknown-version caches may locate a tile under an arbitrary old prefix.
         // Once a version is known, a miss for that exact prefix must go to the version/network
         // path instead of resurrecting stale bytes from another version.
         if (!allowVersionFallback) return null
         return runCatching {
-            root.listFiles { f -> f.isFile && f.name.endsWith(suffix) }
+            root
+                .listFiles { f -> f.isFile && f.name.endsWith(suffix) }
                 ?.sortedByDescending { it.lastModified() }
                 ?.firstOrNull()
                 ?.let { file -> if (file.isFile) file.readBytes() else null }
@@ -484,21 +511,24 @@ class CloudSyncStore(
                 if (!isCacheEpochCurrent(epoch)) return@withLock
 
                 // 1. /api/bootstrap
-                val bootRequest = Request.Builder()
-                    .url("$baseUrl/api/bootstrap")
-                    .header("Accept", "application/json")
-                    .get()
-                    .build()
+                val bootRequest =
+                    Request
+                        .Builder()
+                        .url("$baseUrl/api/bootstrap")
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
                 val bootRes = executeAuthorized(bootRequest, timeouts.bootstrapMs)
                 if (!isCacheEpochCurrent(epoch)) return@withLock
                 if (bootRes.code !in 200..299) {
                     throw CloudSyncError.HttpError(bootRes.code, bootRes.body.utf8Text().take(200))
                 }
-                val decoded = try {
-                    CloudJson.decodeFromString(CloudBootstrapResponse.serializer(), bootRes.body.utf8Text())
-                } catch (e: Exception) {
-                    throw CloudSyncError.InvalidResponse
-                }
+                val decoded =
+                    try {
+                        CloudJson.decodeFromString(CloudBootstrapResponse.serializer(), bootRes.body.utf8Text())
+                    } catch (e: Exception) {
+                        throw CloudSyncError.InvalidResponse
+                    }
                 if (!isCacheEpochCurrent(epoch)) return@withLock
                 _state.update {
                     if (isCacheEpochCurrent(epoch)) {
@@ -564,7 +594,10 @@ class CloudSyncStore(
      * best-effort region classification), POSTs `/api/tracks/upload`, updates caches/state
      * and marks the record uploaded. Throws on any fatal failure (matching iOS).
      */
-    suspend fun ingestLocalTrack(record: CloudStoredRecord, trackStore: CloudTrackStore): CloudTrackMetadata {
+    suspend fun ingestLocalTrack(
+        record: CloudStoredRecord,
+        trackStore: CloudTrackStore,
+    ): CloudTrackMetadata {
         if (!auth.isSignedIn) throw CloudAuthError.NotSignedIn
         val epoch = currentCacheEpoch()
         if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
@@ -573,27 +606,28 @@ class CloudSyncStore(
             if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
             // Step 1: Rust decode + GPSL0 v3 encode + summary + Z15/Z21 fog rasterization (off main thread).
             setStage("Rust 正在解析、压缩并光栅化轨迹…", epoch)
-            val etlOutput: EtlOutput = withContext(Dispatchers.Default) {
-                val rawData = trackStore.readRawTrack(record)
-                val fileName = record.sourceName
-                val isGpsl0 = isGpsl0Bytes(rawData)
-                val points: List<GpsPoint> = etl.decodeTrack(rawData)
-                if (points.isEmpty()) throw CloudSyncError.EmptyTrack
-                val gpsl0Bytes = if (isGpsl0) rawData else etl.encodeGpsl0V3(points)
-                val summary = etl.computeSummary(points)
-                val trackTilesBin = etl.rasterizeTrackFogBin(points)
-                val tileHeaders = CloudTrackTiles.parseHeaders(trackTilesBin)
-                val inferred = inferTrackIdentity(fileName, points, nowMillis = clock())
-                EtlOutput(
-                    gpsl0Bytes = gpsl0Bytes,
-                    summary = summary,
-                    trackTilesBin = trackTilesBin,
-                    tileHeaders = tileHeaders,
-                    trackId = inferred.id,
-                    date = inferred.date,
-                    title = inferred.title,
-                )
-            }
+            val etlOutput: EtlOutput =
+                withContext(Dispatchers.Default) {
+                    val rawData = trackStore.readRawTrack(record)
+                    val fileName = record.sourceName
+                    val isGpsl0 = isGpsl0Bytes(rawData)
+                    val points: List<GpsPoint> = etl.decodeTrack(rawData)
+                    if (points.isEmpty()) throw CloudSyncError.EmptyTrack
+                    val gpsl0Bytes = if (isGpsl0) rawData else etl.encodeGpsl0V3(points)
+                    val summary = etl.computeSummary(points)
+                    val trackTilesBin = etl.rasterizeTrackFogBin(points)
+                    val tileHeaders = CloudTrackTiles.parseHeaders(trackTilesBin)
+                    val inferred = inferTrackIdentity(fileName, points, nowMillis = clock())
+                    EtlOutput(
+                        gpsl0Bytes = gpsl0Bytes,
+                        summary = summary,
+                        trackTilesBin = trackTilesBin,
+                        tileHeaders = tileHeaders,
+                        trackId = inferred.id,
+                        date = inferred.date,
+                        title = inferred.title,
+                    )
+                }
             if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
 
             // Steps 2-6 read-modify-write the shared fog/bootstrap/region state and are serialized
@@ -613,13 +647,14 @@ class CloudSyncStore(
 
                 // Step 3: merge Z15/Z21 fog (increment visit_count only for new tracks).
                 setStage("正在合并 Z15/Z21 全局迷雾…", epoch)
-                val mergedFog: ByteArray = withContext(Dispatchers.Default) {
-                    etl.mergeFogPack(
-                        baseFog = freshFog,
-                        trackTilesBin = etlOutput.trackTilesBin,
-                        incrementVisitCount = !alreadyExistsInCloud,
-                    )
-                }
+                val mergedFog: ByteArray =
+                    withContext(Dispatchers.Default) {
+                        etl.mergeFogPack(
+                            baseFog = freshFog,
+                            trackTilesBin = etlOutput.trackTilesBin,
+                            incrementVisitCount = !alreadyExistsInCloud,
+                        )
+                    }
                 if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
 
                 // Step 4: best-effort administrative region classification (MVT v2 + Rust PiP).
@@ -627,15 +662,16 @@ class CloudSyncStore(
                 var visitedRegionsOut: List<CloudVisitedRegion>? = null
                 if (etlOutput.tileHeaders.isNotEmpty()) {
                     setStage("正在匹配全球行政区划…", epoch)
-                    val classified = bestEffortClassifyRegions(
-                        baseUrl = baseUrl,
-                        trackStartTime = etlOutput.summary.startTime,
-                        trackEndTime = etlOutput.summary.endTime,
-                        trackTilesBin = etlOutput.trackTilesBin,
-                        tileHeaders = etlOutput.tileHeaders,
-                        existingVisited = _state.value.visitedRegions,
-                        epoch = epoch,
-                    )
+                    val classified =
+                        bestEffortClassifyRegions(
+                            baseUrl = baseUrl,
+                            trackStartTime = etlOutput.summary.startTime,
+                            trackEndTime = etlOutput.summary.endTime,
+                            trackTilesBin = etlOutput.trackTilesBin,
+                            tileHeaders = etlOutput.tileHeaders,
+                            existingVisited = _state.value.visitedRegions,
+                            epoch = epoch,
+                        )
                     if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
                     if (classified != null) {
                         trackRegionsOut = classified.trackRegions
@@ -647,58 +683,66 @@ class CloudSyncStore(
                 setStage("正在上传至云端…", epoch)
                 val nowSec = clock() / 1000L
                 val summary = etlOutput.summary
-                val trackMeta = CloudTrackMetadata(
-                    id = etlOutput.trackId,
-                    date = etlOutput.date,
-                    title = etlOutput.title,
-                    sourceFile = record.sourceName,
-                    pointCount = summary.pointCount,
-                    distanceM = summary.distanceM,
-                    durationS = summary.durationS,
-                    elevGainM = summary.elevGainM,
-                    minEle = summary.minEle,
-                    maxEle = summary.maxEle,
-                    startTime = summary.startTime,
-                    endTime = summary.endTime,
-                    minLat = summary.minLat,
-                    maxLat = summary.maxLat,
-                    minLon = summary.minLon,
-                    maxLon = summary.maxLon,
-                    r2Key = "d1://track_blobs/${etlOutput.trackId}",
-                    overviewCoords = summary.overviewCoords,
-                    createdAt = nowSec,
-                )
-                val metaBody = UploadTrackMetaBody(
-                    track = trackMeta,
-                    tiles = etlOutput.tileHeaders.map { it.compactTuple() },
-                    trackRegions = trackRegionsOut,
-                    visitedRegions = visitedRegionsOut,
-                )
-                val metaJson = CloudJson.encodeToString(UploadTrackMetaBody.serializer(), metaBody)
-                    .toByteArray(Charsets.UTF_8)
+                val trackMeta =
+                    CloudTrackMetadata(
+                        id = etlOutput.trackId,
+                        date = etlOutput.date,
+                        title = etlOutput.title,
+                        sourceFile = record.sourceName,
+                        pointCount = summary.pointCount,
+                        distanceM = summary.distanceM,
+                        durationS = summary.durationS,
+                        elevGainM = summary.elevGainM,
+                        minEle = summary.minEle,
+                        maxEle = summary.maxEle,
+                        startTime = summary.startTime,
+                        endTime = summary.endTime,
+                        minLat = summary.minLat,
+                        maxLat = summary.maxLat,
+                        minLon = summary.minLon,
+                        maxLon = summary.maxLon,
+                        r2Key = "d1://track_blobs/${etlOutput.trackId}",
+                        overviewCoords = summary.overviewCoords,
+                        createdAt = nowSec,
+                    )
+                val metaBody =
+                    UploadTrackMetaBody(
+                        track = trackMeta,
+                        tiles = etlOutput.tileHeaders.map { it.compactTuple() },
+                        trackRegions = trackRegionsOut,
+                        visitedRegions = visitedRegionsOut,
+                    )
+                val metaJson =
+                    CloudJson
+                        .encodeToString(UploadTrackMetaBody.serializer(), metaBody)
+                        .toByteArray(Charsets.UTF_8)
                 val boundary = CloudMultipart.newBoundary()
-                val multipart = CloudMultipart.buildUploadBody(
-                    boundary = boundary,
-                    gpsl0 = etlOutput.gpsl0Bytes,
-                    gpsl0Filename = "${etlOutput.trackId}.gpsl0",
-                    metaJson = metaJson,
-                    fog = mergedFog.takeIf { it.size >= 16 },
-                )
-                val uploadRequest = Request.Builder()
-                    .url("$baseUrl/api/tracks/upload")
-                    .header("Accept", "application/json")
-                    .post(multipart.toRequestBody("multipart/form-data; boundary=$boundary".toMediaType()))
-                    .build()
+                val multipart =
+                    CloudMultipart.buildUploadBody(
+                        boundary = boundary,
+                        gpsl0 = etlOutput.gpsl0Bytes,
+                        gpsl0Filename = "${etlOutput.trackId}.gpsl0",
+                        metaJson = metaJson,
+                        fog = mergedFog.takeIf { it.size >= 16 },
+                    )
+                val uploadRequest =
+                    Request
+                        .Builder()
+                        .url("$baseUrl/api/tracks/upload")
+                        .header("Accept", "application/json")
+                        .post(multipart.toRequestBody("multipart/form-data; boundary=$boundary".toMediaType()))
+                        .build()
                 val uploadRes = executeAuthorized(uploadRequest, timeouts.uploadMs)
                 if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
                 if (uploadRes.code !in 200..299) {
                     throw CloudSyncError.HttpError(uploadRes.code, uploadRes.body.utf8Text().take(240))
                 }
-                val parsed = try {
-                    CloudJson.decodeFromString(UploadTrackResponse.serializer(), uploadRes.body.utf8Text())
-                } catch (e: Exception) {
-                    throw CloudSyncError.InvalidResponse
-                }
+                val parsed =
+                    try {
+                        CloudJson.decodeFromString(UploadTrackResponse.serializer(), uploadRes.body.utf8Text())
+                    } catch (e: Exception) {
+                        throw CloudSyncError.InvalidResponse
+                    }
                 val finalTrack = parsed.track ?: trackMeta
 
                 // Step 6: update local caches immediately so the map reflects the new track at once.
@@ -747,7 +791,10 @@ class CloudSyncStore(
         return IngestAllResult(succeeded, failed, lastError)
     }
 
-    private fun addIngesting(recordId: String, epoch: Long) {
+    private fun addIngesting(
+        recordId: String,
+        epoch: Long,
+    ) {
         if (!isCacheEpochCurrent(epoch)) return
         synchronized(ingestLock) {
             if (!isCacheEpochCurrent(epoch)) return
@@ -761,7 +808,10 @@ class CloudSyncStore(
         }
     }
 
-    private fun removeIngesting(recordId: String, epoch: Long) {
+    private fun removeIngesting(
+        recordId: String,
+        epoch: Long,
+    ) {
         if (!isCacheEpochCurrent(epoch)) return
         synchronized(ingestLock) {
             if (!isCacheEpochCurrent(epoch)) return
@@ -776,7 +826,10 @@ class CloudSyncStore(
         }
     }
 
-    private fun setStage(stage: String, epoch: Long) {
+    private fun setStage(
+        stage: String,
+        epoch: Long,
+    ) {
         _state.update { if (isCacheEpochCurrent(epoch)) it.copy(activeIngestStage = stage) else it }
     }
 
@@ -787,34 +840,37 @@ class CloudSyncStore(
     ): Boolean {
         if (!isCacheEpochCurrent(epoch)) return false
         val current = _state.value
-        val nextTracks = (current.tracks.filter { it.id != track.id } + track).sortedWith(
-            compareByDescending<CloudTrackMetadata> { it.date }.thenByDescending { it.startTime }
-        )
+        val nextTracks =
+            (current.tracks.filter { it.id != track.id } + track).sortedWith(
+                compareByDescending<CloudTrackMetadata> { it.date }.thenByDescending { it.startTime },
+            )
         var nextRegions = current.visitedRegions
         if (!updatedRegions.isNullOrEmpty()) {
             val regMap = LinkedHashMap<Int, CloudVisitedRegion>()
             current.visitedRegions.forEach { regMap[it.rid] = it }
             updatedRegions.forEach { regMap[it.rid] = it }
-            nextRegions = regMap.values.sortedWith(
-                compareBy<CloudVisitedRegion> { it.level }
-                    .thenByDescending { it.heat }
-                    .thenByDescending { it.exploredAreaKm2 }
-            )
+            nextRegions =
+                regMap.values.sortedWith(
+                    compareBy<CloudVisitedRegion> { it.level }
+                        .thenByDescending { it.heat }
+                        .thenByDescending { it.exploredAreaKm2 },
+                )
         }
         val fogStats = fogStats
         val dates = nextTracks.map { it.date }.sorted()
-        val nextStats = CloudBootstrapStats(
-            trackCount = nextTracks.size,
-            totalPoints = nextTracks.sumOf { it.pointCount.toLong() },
-            totalDistanceM = Math.round(nextTracks.sumOf { it.distanceM }).toDouble(),
-            totalDurationS = nextTracks.sumOf { it.durationS },
-            totalElevGainM = Math.round(nextTracks.sumOf { it.elevGainM }).toDouble(),
-            firstDate = dates.firstOrNull(),
-            lastDate = dates.lastOrNull(),
-            visitedTilesZ15 = fogStats.tileCount.toInt(),
-            exploredCellsZ21 = fogStats.totalCells.toInt(),
-            exploredAreaKm2 = fogStats.exploredAreaKm2,
-        )
+        val nextStats =
+            CloudBootstrapStats(
+                trackCount = nextTracks.size,
+                totalPoints = nextTracks.sumOf { it.pointCount.toLong() },
+                totalDistanceM = Math.round(nextTracks.sumOf { it.distanceM }).toDouble(),
+                totalDurationS = nextTracks.sumOf { it.durationS },
+                totalElevGainM = Math.round(nextTracks.sumOf { it.elevGainM }).toDouble(),
+                firstDate = dates.firstOrNull(),
+                lastDate = dates.lastOrNull(),
+                visitedTilesZ15 = fogStats.tileCount.toInt(),
+                exploredCellsZ21 = fogStats.totalCells.toInt(),
+                exploredAreaKm2 = fogStats.exploredAreaKm2,
+            )
         if (!isCacheEpochCurrent(epoch)) return false
         _state.update {
             if (isCacheEpochCurrent(epoch)) {
@@ -853,10 +909,12 @@ class CloudSyncStore(
         if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
         val token = auth.validAccessToken(forceRefresh = false)
         if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
-        val request = Request.Builder()
-            .url("${token.baseUrl}/api/tracks/$safeId/gpsl0")
-            .get()
-            .build()
+        val request =
+            Request
+                .Builder()
+                .url("${token.baseUrl}/api/tracks/$safeId/gpsl0")
+                .get()
+                .build()
         val res = executeAuthorized(request, timeouts.trackPointsMs)
         if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
         if (res.code !in 200..299) {
@@ -870,27 +928,36 @@ class CloudSyncStore(
     }
 
     /** `POST /api/query-spatial` with the Z15 keys surrounding a WGS-84 coordinate. */
-    suspend fun querySpatial(wgsLat: Double, wgsLon: Double, radiusTiles: Int = 1): List<SpatialQueryMatch> {
+    suspend fun querySpatial(
+        wgsLat: Double,
+        wgsLon: Double,
+        radiusTiles: Int = 1,
+    ): List<SpatialQueryMatch> {
         val keys = CloudTileMath.z15TileKeysAround(wgsLat, wgsLon, radiusTiles)
         if (keys.isEmpty()) return emptyList()
         val token = auth.validAccessToken(forceRefresh = false)
-        val body = CloudJson.encodeToString(SpatialQueryRequest.serializer(), SpatialQueryRequest(keys.toList()))
-            .toByteArray(Charsets.UTF_8)
-        val request = Request.Builder()
-            .url("${token.baseUrl}/api/query-spatial")
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .post(body.toRequestBody("application/json".toMediaType()))
-            .build()
+        val body =
+            CloudJson
+                .encodeToString(SpatialQueryRequest.serializer(), SpatialQueryRequest(keys.toList()))
+                .toByteArray(Charsets.UTF_8)
+        val request =
+            Request
+                .Builder()
+                .url("${token.baseUrl}/api/query-spatial")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
         val res = executeAuthorized(request, timeouts.spatialMs)
         if (res.code !in 200..299) {
             throw CloudSyncError.HttpError(res.code, "空间查询失败")
         }
-        val parsed = try {
-            CloudJson.decodeFromString(SpatialQueryResponse.serializer(), res.body.utf8Text())
-        } catch (e: Exception) {
-            throw CloudSyncError.InvalidResponse
-        }
+        val parsed =
+            try {
+                CloudJson.decodeFromString(SpatialQueryResponse.serializer(), res.body.utf8Text())
+            } catch (e: Exception) {
+                throw CloudSyncError.InvalidResponse
+            }
         return parsed.matches
     }
 
@@ -898,9 +965,16 @@ class CloudSyncStore(
     // Private helpers (CloudSyncStore.swift:471-675)
     // -----------------------------------------------------------------------
 
-    private data class HttpResult(val code: Int, val etag: String?, val body: ByteArray)
+    private data class HttpResult(
+        val code: Int,
+        val etag: String?,
+        val body: ByteArray,
+    )
 
-    private suspend fun executeAuthorized(request: Request, timeoutMs: Long): HttpResult =
+    private suspend fun executeAuthorized(
+        request: Request,
+        timeoutMs: Long,
+    ): HttpResult =
         withContext(Dispatchers.IO) {
             try {
                 withTimeout(timeoutMs) {
@@ -921,7 +995,12 @@ class CloudSyncStore(
         }
 
     private suspend fun fetchFreshFogBytes(baseUrl: String): ByteArray {
-        val request = Request.Builder().url("$baseUrl/api/fog").get().build()
+        val request =
+            Request
+                .Builder()
+                .url("$baseUrl/api/fog")
+                .get()
+                .build()
         val res = executeAuthorized(request, timeouts.ingestFogMs)
         if (res.code !in 200..299) {
             throw CloudSyncError.HttpError(res.code, "拉取最新迷雾失败")
@@ -939,14 +1018,20 @@ class CloudSyncStore(
             if (cached != null && cached.size > 64 && isCacheEpochCurrent(epoch)) return cached
         }
         if (!isCacheEpochCurrent(epoch)) return null
-        val request = Request.Builder().url("$baseUrl/api/regions/meta").get().build()
-        val res = try {
-            executeAuthorized(request, timeouts.regionsMetaMs)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return null
-        }
+        val request =
+            Request
+                .Builder()
+                .url("$baseUrl/api/regions/meta")
+                .get()
+                .build()
+        val res =
+            try {
+                executeAuthorized(request, timeouts.regionsMetaMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return null
+            }
         if (!isCacheEpochCurrent(epoch)) return null
         if (res.code !in 200..299 || res.body.size <= 64) return null
         runCatching { writeBytesAtomically(regionsMetaFile, res.body, epoch) }
@@ -959,13 +1044,19 @@ class CloudSyncStore(
     ): String {
         cachedMvtVersion?.let { return it }
         return try {
-            val request = Request.Builder().url("$baseUrl/api/regions/tiles/version").get().build()
+            val request =
+                Request
+                    .Builder()
+                    .url("$baseUrl/api/regions/tiles/version")
+                    .get()
+                    .build()
             val res = executeAuthorized(request, timeouts.mvtVersionMs)
             if (!isCacheEpochCurrent(epoch)) return persistedMvtVersion ?: "v1"
             if (res.code in 200..299) {
-                val parsed = runCatching {
-                    CloudJson.decodeFromString(RegionTileVersionResponse.serializer(), res.body.utf8Text())
-                }.getOrNull()
+                val parsed =
+                    runCatching {
+                        CloudJson.decodeFromString(RegionTileVersionResponse.serializer(), res.body.utf8Text())
+                    }.getOrNull()
                 val version = parsed?.version
                 if (!version.isNullOrEmpty()) {
                     persistMvtVersionLocked(version, baseUrl, epoch)
@@ -987,11 +1078,15 @@ class CloudSyncStore(
      * Synchronous memory-cache lookup for administrative MVT tiles (safe for render threads).
      * Returns `null` on a miss and an empty array for out-of-range or known-empty tiles.
      */
-    fun cachedRegionMvtTileSync(z: Int, x: Int, y: Int): ByteArray? {
+    fun cachedRegionMvtTileSync(
+        z: Int,
+        x: Int,
+        y: Int,
+    ): ByteArray? {
         val clampedZ = z.coerceIn(0, 10)
         val maxIdx = (1 shl clampedZ) - 1
         if (x < 0 || x > maxIdx || y < 0 || y > maxIdx) return ByteArray(0)
-        val key = "${clampedZ}_${x}_${y}"
+        val key = "${clampedZ}_${x}_$y"
         return synchronized(mvtMemLock) { mvtMemCache[key] }
     }
 
@@ -1000,7 +1095,11 @@ class CloudSyncStore(
      * disk cache, in-flight de-duplication and network fallback. Empty `ByteArray` means
      * ocean/empty tile or offline without cache.
      */
-    suspend fun fetchRegionMvtTile(z: Int, x: Int, y: Int): ByteArray {
+    suspend fun fetchRegionMvtTile(
+        z: Int,
+        x: Int,
+        y: Int,
+    ): ByteArray {
         val epoch = currentCacheEpoch()
         val clampedZ = z.coerceIn(0, 10)
         val maxIdx = (1 shl clampedZ) - 1
@@ -1008,10 +1107,11 @@ class CloudSyncStore(
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
         ensureMvtCacheServer(auth.credentials?.url, epoch)
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
-        val key = "${clampedZ}_${x}_${y}"
-        val memHit = synchronized(mvtMemLock) {
-            if (isCacheEpochCurrent(epoch)) mvtMemCache[key] else null
-        }
+        val key = "${clampedZ}_${x}_$y"
+        val memHit =
+            synchronized(mvtMemLock) {
+                if (isCacheEpochCurrent(epoch)) mvtMemCache[key] else null
+            }
         if (memHit != null) return if (isCacheEpochCurrent(epoch)) memHit else ByteArray(0)
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
 
@@ -1034,19 +1134,20 @@ class CloudSyncStore(
         }
         if (stale) return ByteArray(0)
         val target = toAwait ?: mine ?: return ByteArray(0)
-        val result = try {
-            target.await()
-        } catch (e: CancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            ByteArray(0)
-        } finally {
-            val created = mine
-            if (created != null) {
-                synchronized(inFlightLock) {
-                    if (inFlightMvtTasks[key] === created) inFlightMvtTasks.remove(key)
+        val result =
+            try {
+                target.await()
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                ByteArray(0)
+            } finally {
+                val created = mine
+                if (created != null) {
+                    synchronized(inFlightLock) {
+                        if (inFlightMvtTasks[key] === created) inFlightMvtTasks.remove(key)
+                    }
                 }
             }
-        }
         return if (isCacheEpochCurrent(epoch)) result else ByteArray(0)
     }
 
@@ -1071,18 +1172,19 @@ class CloudSyncStore(
             return if (isCacheEpochCurrent(epoch)) cached else ByteArray(0)
         }
         if (!auth.isSignedIn) return ByteArray(0)
-        val token = try {
-            auth.validAccessToken(forceRefresh = false)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return ByteArray(0)
-        }
+        val token =
+            try {
+                auth.validAccessToken(forceRefresh = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return ByteArray(0)
+            }
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
         val version = fetchMvtVersion(token.baseUrl, epoch)
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
         val safeVer = sanitizeMvtVersion(version)
-        val verDiskFile = File(mvtCacheDir, "${safeVer}_${clampedZ}_${x}_${y}.mvt")
+        val verDiskFile = File(mvtCacheDir, "${safeVer}_${clampedZ}_${x}_$y.mvt")
         val cached2 = runCatching { if (verDiskFile.exists()) verDiskFile.readBytes() else null }.getOrNull()
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
         if (cached2 != null) {
@@ -1091,19 +1193,25 @@ class CloudSyncStore(
             }
             return if (isCacheEpochCurrent(epoch)) cached2 else ByteArray(0)
         }
-        val request = try {
-            Request.Builder().url("${token.baseUrl}/api/regions/tiles/$clampedZ/$x/$y.mvt").get().build()
-        } catch (_: Exception) {
-            return ByteArray(0)
-        }
+        val request =
+            try {
+                Request
+                    .Builder()
+                    .url("${token.baseUrl}/api/regions/tiles/$clampedZ/$x/$y.mvt")
+                    .get()
+                    .build()
+            } catch (_: Exception) {
+                return ByteArray(0)
+            }
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
-        val res = try {
-            executeAuthorized(request, timeouts.regionTileMs)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return ByteArray(0)
-        }
+        val res =
+            try {
+                executeAuthorized(request, timeouts.regionTileMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return ByteArray(0)
+            }
         if (!isCacheEpochCurrent(epoch)) return ByteArray(0)
         currentCoroutineContext().ensureActive()
         if (res.code == 204 || res.code == 404) {
@@ -1157,29 +1265,32 @@ class CloudSyncStore(
             val mvtData = fetchRegionMvtTile(10, x10, y10)
             if (!isCacheEpochCurrent(epoch)) return null
             if (mvtData.isEmpty()) continue
-            val pairs = try {
-                etl.classifyMvtTile(mvtData, z15Keys.toLongArray())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                emptyList()
-            }
+            val pairs =
+                try {
+                    etl.classifyMvtTile(mvtData, z15Keys.toLongArray())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
             for ((tileKey, rid) in pairs) {
                 tileKeyToRid[tileKey] = rid
             }
         }
         if (tileKeyToRid.isEmpty()) return null
-        val requestJson = buildClassifyTrackRegionsRequest(
-            trackStartTime = trackStartTime,
-            trackEndTime = trackEndTime,
-            tileKeyToRid = tileKeyToRid,
-            metaFileData = metaData,
-            existingVisited = existingVisited,
-        )
+        val requestJson =
+            buildClassifyTrackRegionsRequest(
+                trackStartTime = trackStartTime,
+                trackEndTime = trackEndTime,
+                tileKeyToRid = tileKeyToRid,
+                metaFileData = metaData,
+                existingVisited = existingVisited,
+            )
         return try {
-            val result = withContext(Dispatchers.Default) {
-                etl.classifyTrackRegions(requestJson, trackTilesBin)
-            }
+            val result =
+                withContext(Dispatchers.Default) {
+                    etl.classifyTrackRegions(requestJson, trackTilesBin)
+                }
             if (isCacheEpochCurrent(epoch)) result else null
         } catch (e: CancellationException) {
             throw e
@@ -1188,7 +1299,11 @@ class CloudSyncStore(
         }
     }
 
-    private fun writeBytesAtomically(file: File, bytes: ByteArray, epoch: Long? = null): Boolean {
+    private fun writeBytesAtomically(
+        file: File,
+        bytes: ByteArray,
+        epoch: Long? = null,
+    ): Boolean {
         if (epoch != null && !isCacheEpochCurrent(epoch)) return false
         val parent = file.absoluteFile.parentFile ?: throw IOException("缓存文件缺少父目录: ${file.path}")
         if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {

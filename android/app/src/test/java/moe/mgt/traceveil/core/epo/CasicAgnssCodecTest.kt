@@ -1,9 +1,6 @@
 package moe.mgt.traceveil.core.epo
 
 import com.sun.net.httpserver.HttpServer
-import java.io.ByteArrayOutputStream
-import java.net.InetSocketAddress
-import java.util.concurrent.Executors
 import kotlinx.coroutines.runBlocking
 import moe.mgt.traceveil.core.location.PhoneLocationFix
 import org.junit.Assert.assertArrayEquals
@@ -12,13 +9,15 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
+import java.util.concurrent.Executors
 
 /**
  * L76K CASIC A-GNSS 编解码与拉取测试。
  * 参考 `ios/TraceveilTests/ProtocolTests.swift:234-263` 与 `EpoCodec.swift:716-876`。
  */
 class CasicAgnssCodecTest {
-
     private fun concat(vararg arrays: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(arrays.sumOf { it.size })
         for (a in arrays) out.write(a)
@@ -31,12 +30,13 @@ class CasicAgnssCodecTest {
 
     @Test
     fun aidIniPacketMatchesSwiftFixedTimeVector() {
-        val pkt = CasicAgnssCodec.createAidIniPacket(
-            latitude = 31.2304,
-            longitude = 121.4737,
-            altitude = 15.0,
-            nowEpochSec = 1_760_000_000.0,
-        )
+        val pkt =
+            CasicAgnssCodec.createAidIniPacket(
+                latitude = 31.2304,
+                longitude = 121.4737,
+                altitude = 15.0,
+                nowEpochSec = 1_760_000_000.0,
+            )
         assertEquals(66, pkt.size)
         assertEquals(0xBA.toByte(), pkt[0])
         assertEquals(0xCE.toByte(), pkt[1])
@@ -86,12 +86,13 @@ class CasicAgnssCodecTest {
     @Test
     fun aidIniPartialPositionFollowsSwiftNilRules() {
         // 仅提供 lat/lon（alt=null）：hasPos=true，alt 用默认 10.0
-        val noAlt = CasicAgnssCodec.createAidIniPacket(
-            latitude = -33.8688,
-            longitude = 151.2093,
-            altitude = null,
-            nowEpochSec = 1_760_000_000.0,
-        )
+        val noAlt =
+            CasicAgnssCodec.createAidIniPacket(
+                latitude = -33.8688,
+                longitude = 151.2093,
+                altitude = null,
+                nowEpochSec = 1_760_000_000.0,
+            )
         assertEquals((-33.8688).toRawBits(), EpoCodec.readU64LE(noAlt, 6))
         assertEquals(151.2093.toRawBits(), EpoCodec.readU64LE(noAlt, 14))
         assertEquals(10.0.toRawBits(), EpoCodec.readU64LE(noAlt, 22))
@@ -99,12 +100,13 @@ class CasicAgnssCodecTest {
         assertEquals(0x63, noAlt[61].toInt() and 0xFF)
 
         // 仅提供 alt（lat/lon=null）：hasPos=false，lat/lon 回退默认值，alt 使用传入值
-        val altOnly = CasicAgnssCodec.createAidIniPacket(
-            latitude = null,
-            longitude = null,
-            altitude = 88.5,
-            nowEpochSec = 1_760_000_000.0,
-        )
+        val altOnly =
+            CasicAgnssCodec.createAidIniPacket(
+                latitude = null,
+                longitude = null,
+                altitude = 88.5,
+                nowEpochSec = 1_760_000_000.0,
+            )
         assertEquals(31.2304.toRawBits(), EpoCodec.readU64LE(altOnly, 6))
         assertEquals(121.4737.toRawBits(), EpoCodec.readU64LE(altOnly, 14))
         assertEquals(88.5.toRawBits(), EpoCodec.readU64LE(altOnly, 22))
@@ -112,12 +114,13 @@ class CasicAgnssCodecTest {
         assertEquals(0x62, altOnly[61].toInt() and 0xFF)
 
         // 仅有 latitude（longitude=null）：hasPos=false，longitude 用默认值，latitude 用传入值
-        val latOnly = CasicAgnssCodec.createAidIniPacket(
-            latitude = 10.0,
-            longitude = null,
-            altitude = null,
-            nowEpochSec = 1_760_000_000.0,
-        )
+        val latOnly =
+            CasicAgnssCodec.createAidIniPacket(
+                latitude = 10.0,
+                longitude = null,
+                altitude = null,
+                nowEpochSec = 1_760_000_000.0,
+            )
         assertEquals(10.0.toRawBits(), EpoCodec.readU64LE(latOnly, 6))
         assertEquals(121.4737.toRawBits(), EpoCodec.readU64LE(latOnly, 14))
         assertEquals(10.0.toRawBits(), EpoCodec.readU64LE(latOnly, 22))
@@ -195,7 +198,9 @@ class CasicAgnssCodecTest {
         assertEquals(0x07.toByte(), pkt[5])
         assertArrayEquals(payload, pkt.copyOfRange(6, 6 + 72))
         val stored = EpoCodec.readU32LE(pkt, 6 + 72).toUInt()
-        val expected = ((0x07L shl 24) + (0x08L shl 16) + 72L + (0..17).sumOf { EpoCodec.readU32LE(payload, it * 4).toLong() and 0xFFFFFFFFL }).toUInt()
+        val expected =
+            ((0x07L shl 24) + (0x08L shl 16) + 72L + (0..17).sumOf { EpoCodec.readU32LE(payload, it * 4).toLong() and 0xFFFFFFFFL })
+                .toUInt()
         assertEquals(expected, stored)
 
         // 空 payload
@@ -209,12 +214,13 @@ class CasicAgnssCodecTest {
 
     @Test
     fun parsePacketsMirrorsSwiftProtocolTest() {
-        val aidIni = CasicAgnssCodec.createAidIniPacket(
-            latitude = 31.2304,
-            longitude = 121.4737,
-            altitude = 15.0,
-            nowEpochSec = 1_760_000_000.0,
-        )
+        val aidIni =
+            CasicAgnssCodec.createAidIniPacket(
+                latitude = 31.2304,
+                longitude = 121.4737,
+                altitude = 15.0,
+                nowEpochSec = 1_760_000_000.0,
+            )
         val ephPayload = ByteArray(72) { 0x5A }
         val ephPkt = CasicAgnssCodec.buildPacket(0x08, 0x07, ephPayload)
         val badPkt = ephPkt.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 0xFF).toByte() }
@@ -292,7 +298,9 @@ class CasicAgnssCodecTest {
 
     private class Capture {
         @Volatile var hits: Int = 0
+
         @Volatile var method: String? = null
+
         @Volatile var path: String? = null
         val headers = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -345,24 +353,27 @@ class CasicAgnssCodecTest {
 
     @Test
     fun fetchAndPreparePrependsAidIniAndCapsAt70Packets() {
-        val packets = (0 until 80).map { i ->
-            CasicAgnssCodec.buildPacket(0x08, 0x07, ByteArray(72) { ((i + it) and 0xFF).toByte() })
-        }
+        val packets =
+            (0 until 80).map { i ->
+                CasicAgnssCodec.buildPacket(0x08, 0x07, ByteArray(72) { ((i + it) and 0xFF).toByte() })
+            }
         val body = concat(*packets.toTypedArray())
         withHttpServer(200, body) { base, capture ->
             val loc = PhoneLocationFix(latitude = 31.2304, longitude = 121.4737, altitude = 15.0, timeMs = 1L)
-            val result = CasicAgnssCodec.fetchAndPrepare(
-                location = loc,
-                nowEpochSec = 1_760_000_000.0,
-                endpointUrl = "$base/api/cached",
-            )
+            val result =
+                CasicAgnssCodec.fetchAndPrepare(
+                    location = loc,
+                    nowEpochSec = 1_760_000_000.0,
+                    endpointUrl = "$base/api/cached",
+                )
             assertEquals(70, result.size)
-            val expectedAid = CasicAgnssCodec.createAidIniPacket(
-                latitude = 31.2304,
-                longitude = 121.4737,
-                altitude = 15.0,
-                nowEpochSec = 1_760_000_000.0,
-            )
+            val expectedAid =
+                CasicAgnssCodec.createAidIniPacket(
+                    latitude = 31.2304,
+                    longitude = 121.4737,
+                    altitude = 15.0,
+                    nowEpochSec = 1_760_000_000.0,
+                )
             assertArrayEquals(expectedAid, result[0])
             assertEquals(0x63, result[0][61].toInt() and 0xFF)
             for (i in 1 until 70) {
@@ -379,15 +390,17 @@ class CasicAgnssCodecTest {
 
     @Test
     fun fetchAndPrepareNullLocationUsesDefaultAidIniAndKeepsFewPackets() {
-        val packets = (0 until 3).map { i ->
-            CasicAgnssCodec.buildPacket(0x08, 0x07, ByteArray(72) { (i + it).toByte() })
-        }
+        val packets =
+            (0 until 3).map { i ->
+                CasicAgnssCodec.buildPacket(0x08, 0x07, ByteArray(72) { (i + it).toByte() })
+            }
         withHttpServer(200, concat(*packets.toTypedArray())) { base, _ ->
-            val result = CasicAgnssCodec.fetchAndPrepare(
-                location = null,
-                nowEpochSec = 1_760_000_000.0,
-                endpointUrl = "$base/api/cached",
-            )
+            val result =
+                CasicAgnssCodec.fetchAndPrepare(
+                    location = null,
+                    nowEpochSec = 1_760_000_000.0,
+                    endpointUrl = "$base/api/cached",
+                )
             assertEquals(4, result.size)
             val expectedAid = CasicAgnssCodec.createAidIniPacket(nowEpochSec = 1_760_000_000.0)
             assertArrayEquals(expectedAid, result[0])
@@ -404,11 +417,12 @@ class CasicAgnssCodecTest {
         val good2 = CasicAgnssCodec.buildPacket(0x08, 0x06, ByteArray(40) { 0x21 })
         val body = concat(byteArrayOf(0x00, 0xFF.toByte(), 0xBA.toByte()), bad, good1, good2)
         withHttpServer(200, body) { base, _ ->
-            val result = CasicAgnssCodec.fetchAndPrepare(
-                location = null,
-                nowEpochSec = 1_760_000_000.0,
-                endpointUrl = "$base/api/cached",
-            )
+            val result =
+                CasicAgnssCodec.fetchAndPrepare(
+                    location = null,
+                    nowEpochSec = 1_760_000_000.0,
+                    endpointUrl = "$base/api/cached",
+                )
             assertEquals(3, result.size)
             assertArrayEquals(good1, result[1])
             assertArrayEquals(good2, result[2])
@@ -419,9 +433,10 @@ class CasicAgnssCodecTest {
     fun fetchAndPrepareHttpAndPayloadErrorsMatchSwiftMessages() {
         // HTTP 非 2xx
         withHttpServer(503, "busy".toByteArray()) { base, _ ->
-            val e = expectCasicError {
-                CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
-            }
+            val e =
+                expectCasicError {
+                    CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
+                }
             assertTrue(e is CasicAgnssError.HttpError)
             assertEquals(503, (e as CasicAgnssError.HttpError).statusCode)
             assertEquals("CASIC 星历服务器返回 HTTP 503", e.message)
@@ -429,25 +444,28 @@ class CasicAgnssCodecTest {
         // HTTP 404 即使 body 是合法 CASIC 也先报 HTTP 错
         val good = CasicAgnssCodec.buildPacket(0x08, 0x07, ByteArray(16))
         withHttpServer(404, good) { base, _ ->
-            val e = expectCasicError {
-                CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
-            }
+            val e =
+                expectCasicError {
+                    CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
+                }
             assertTrue(e is CasicAgnssError.HttpError)
             assertEquals(404, (e as CasicAgnssError.HttpError).statusCode)
         }
         // 200 空 body
         withHttpServer(200, ByteArray(0)) { base, _ ->
-            val e = expectCasicError {
-                CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
-            }
+            val e =
+                expectCasicError {
+                    CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
+                }
             assertEquals(CasicAgnssError.EmptyPayload, e)
             assertEquals("未获取到 CASIC 星历数据", e.message)
         }
         // 200 但无有效 CASIC 报文
         withHttpServer(200, byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)) { base, _ ->
-            val e = expectCasicError {
-                CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
-            }
+            val e =
+                expectCasicError {
+                    CasicAgnssCodec.fetchAndPrepare(endpointUrl = "$base/api/cached")
+                }
             assertEquals(CasicAgnssError.NoValidPackets, e)
             assertEquals("星历数据包校验失败，未解析到有效 CASIC 报文", e.message)
         }
@@ -459,9 +477,10 @@ class CasicAgnssCodecTest {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val port = server.address.port
         server.stop(0)
-        val e = expectCasicError {
-            CasicAgnssCodec.fetchAndPrepare(endpointUrl = "http://127.0.0.1:$port/api/cached")
-        }
+        val e =
+            expectCasicError {
+                CasicAgnssCodec.fetchAndPrepare(endpointUrl = "http://127.0.0.1:$port/api/cached")
+            }
         assertTrue("expected NetworkError, got $e", e is CasicAgnssError.NetworkError)
         assertNotNull(e.message)
         assertTrue(e.message!!.startsWith("CASIC 星历下载失败:"))

@@ -14,7 +14,10 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /** A WGS-84 latitude/longitude pair in degrees. */
-data class LatLon(val lat: Double, val lon: Double)
+data class LatLon(
+    val lat: Double,
+    val lon: Double,
+)
 
 /**
  * Region description matching the fields of iOS `MKCoordinateRegion` returned by
@@ -49,7 +52,12 @@ object CoordTransform {
 
     /** Great-circle distance in metres (haversine, mean earth radius 6,371,000 m). */
     @JvmStatic
-    fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    fun haversineMeters(
+        lat1: Double,
+        lon1: Double,
+        lat2: Double,
+        lon2: Double,
+    ): Double {
         val r = EARTH_RADIUS_M
         val dLat = (lat2 - lat1) * PI / 180.0
         val dLon = (lon2 - lon1) * PI / 180.0
@@ -65,7 +73,10 @@ object CoordTransform {
      */
     @JvmStatic
     @JvmOverloads
-    fun boundingRegion(coordinates: List<LatLon>, paddingFactor: Double = DEFAULT_BOUNDING_PADDING): MapRegion? {
+    fun boundingRegion(
+        coordinates: List<LatLon>,
+        paddingFactor: Double = DEFAULT_BOUNDING_PADDING,
+    ): MapRegion? {
         val first = coordinates.firstOrNull() ?: return null
         var minLat = first.lat
         var maxLat = first.lat
@@ -96,7 +107,11 @@ object CoordTransform {
 
     /** Fractional Web Mercator tile coordinates `(fx, fy)` at [zoom] (unclamped in x). */
     @JvmStatic
-    fun latLonToTileFractional(lat: Double, lon: Double, zoom: Int): Pair<Double, Double> {
+    fun latLonToTileFractional(
+        lat: Double,
+        lon: Double,
+        zoom: Int,
+    ): Pair<Double, Double> {
         val n = 2.0.pow(zoom.toDouble())
         val clamped = clampMercatorLat(lat)
         val latRad = (clamped * PI) / 180.0
@@ -107,7 +122,11 @@ object CoordTransform {
 
     /** Inverse of [latLonToTileFractional]: fractional (or integer) tile coordinates to WGS-84. */
     @JvmStatic
-    fun tileXyToLatLon(tx: Double, ty: Double, zoom: Int): LatLon {
+    fun tileXyToLatLon(
+        tx: Double,
+        ty: Double,
+        zoom: Int,
+    ): LatLon {
         val n = 2.0.pow(zoom.toDouble())
         val lon = (tx / n) * 360.0 - 180.0
         val latRad = atan(sinh(PI * (1.0 - (2.0 * ty) / n)))
@@ -117,7 +136,11 @@ object CoordTransform {
 
     /** Integer tile coordinate (floor, clamped to the valid tile range) at [zoom]. */
     @JvmStatic
-    fun latLonToTile(lat: Double, lon: Double, zoom: Int): Pair<Int, Int> {
+    fun latLonToTile(
+        lat: Double,
+        lon: Double,
+        zoom: Int,
+    ): Pair<Int, Int> {
         val (fx, fy) = latLonToTileFractional(lat, lon, zoom)
         val maxTile = (1 shl zoom) - 1
         val tx = floor(fx).toInt().coerceIn(0, maxTile)
@@ -127,13 +150,14 @@ object CoordTransform {
 
     /** Packs 16-bit tile coordinates into the unsigned 32-bit key `(tx << 16) | ty` as [Long]. */
     @JvmStatic
-    fun encodeTileKey(tx: Int, ty: Int): Long =
-        ((((tx and 0xFFFF).toLong()) shl 16) or (ty and 0xFFFF).toLong()) and 0xFFFFFFFFL
+    fun encodeTileKey(
+        tx: Int,
+        ty: Int,
+    ): Long = ((((tx and 0xFFFF).toLong()) shl 16) or (ty and 0xFFFF).toLong()) and 0xFFFFFFFFL
 
     /** Unpacks a tile key ([Long] or raw [Int] bit pattern) into `(tx, ty)`. */
     @JvmStatic
-    fun decodeTileKey(key: Long): Pair<Int, Int> =
-        (((key ushr 16) and 0xFFFFL).toInt()) to ((key and 0xFFFFL).toInt())
+    fun decodeTileKey(key: Long): Pair<Int, Int> = (((key ushr 16) and 0xFFFFL).toInt()) to ((key and 0xFFFFL).toInt())
 
     @JvmStatic
     fun decodeTileKey(key: Int): Pair<Int, Int> = decodeTileKey(key.toLong() and 0xFFFFFFFFL)
@@ -143,7 +167,11 @@ object CoordTransform {
      * fog statistics and region explored-area accounting.
      */
     @JvmStatic
-    fun cellAreaKm2AtTileY(ty: Long, cellZoom: Int, tileZoom: Int): Double {
+    fun cellAreaKm2AtTileY(
+        ty: Long,
+        cellZoom: Int,
+        tileZoom: Int,
+    ): Double {
         val (lat, _) = tileXyToLatLon(0.0, ty.toDouble() + 0.5, tileZoom)
         val cellSideKm = (EARTH_CIRCUMFERENCE_KM * cos((lat * PI) / 180.0)) / 2.0.pow(cellZoom.toDouble())
         return cellSideKm * cellSideKm
@@ -158,7 +186,11 @@ object CoordTransform {
      */
     @JvmStatic
     @JvmOverloads
-    fun z15TileKeysAround(lat: Double, lon: Double, radiusTiles: Int = 1): List<Long> {
+    fun z15TileKeysAround(
+        lat: Double,
+        lon: Double,
+        radiusTiles: Int = 1,
+    ): List<Long> {
         val clampedLat = max(-MERCATOR_MAX_LAT, min(MERCATOR_MAX_LAT, lat))
         val n = (1 shl 15).toDouble()
         val fx = ((lon + 180.0) / 360.0) * n

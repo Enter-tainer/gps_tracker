@@ -2,15 +2,6 @@ package moe.mgt.traceveil.core.epo
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.net.InetSocketAddress
-import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -28,6 +19,15 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetSocketAddress
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * EpoCacheManager 单测：用 JDK 内置 `com.sun.net.httpserver.HttpServer` 模拟
@@ -35,7 +35,6 @@ import org.junit.rules.TemporaryFolder
  * 字节数不匹配重取、失败语义与并发。
  */
 class EpoCacheManagerTest {
-
     @Rule
     @JvmField
     val tmp = TemporaryFolder()
@@ -65,17 +64,22 @@ class EpoCacheManagerTest {
             server.createContext("/api/epo") { ex -> handle(ex, dataHits, "data") }
         }
 
-        private fun handle(ex: HttpExchange, counter: AtomicInteger, kind: String) {
+        private fun handle(
+            ex: HttpExchange,
+            counter: AtomicInteger,
+            kind: String,
+        ) {
             counter.incrementAndGet()
             for ((k, v) in ex.requestHeaders) {
                 seenHeaders.computeIfAbsent("$kind:$k") { Collections.synchronizedList(ArrayList()) }.addAll(v)
             }
             val (status, body) = if (kind == "manifest") manifestHandler() else dataHandler()
-            val bytes: ByteArray = when (body) {
-                is ByteArray -> body
-                is String -> body.toByteArray(Charsets.UTF_8)
-                else -> ByteArray(0)
-            }
+            val bytes: ByteArray =
+                when (body) {
+                    is ByteArray -> body
+                    is String -> body.toByteArray(Charsets.UTF_8)
+                    else -> ByteArray(0)
+                }
             ex.responseHeaders.add("Content-Type", if (kind == "manifest") "application/json" else "application/octet-stream")
             if (bytes.isEmpty()) {
                 ex.sendResponseHeaders(status, -1)
@@ -86,10 +90,14 @@ class EpoCacheManagerTest {
             }
         }
 
-        fun headerValues(kind: String, name: String): List<String> =
+        fun headerValues(
+            kind: String,
+            name: String,
+        ): List<String> =
             seenHeaders.entries
                 .firstOrNull { it.key.startsWith("$kind:") && it.key.removePrefix("$kind:").equals(name, ignoreCase = true) }
-                ?.value?.toList() ?: emptyList()
+                ?.value
+                ?.toList() ?: emptyList()
 
         fun start() {
             server.start()
@@ -119,7 +127,11 @@ class EpoCacheManagerTest {
         return out.toByteArray()
     }
 
-    private fun makeRecord(svid: Int, hour: Int, seed: Int): ByteArray {
+    private fun makeRecord(
+        svid: Int,
+        hour: Int,
+        seed: Int,
+    ): ByteArray {
         val rec = ByteArray(72)
         val body = ByteArray(64) { ((it * 29 + seed * 13 + 7) and 0xFF).toByte() }
         val w0 = ((svid and 0xFF) shl 24) or (hour and 0x00FFFFFF)
@@ -131,7 +143,11 @@ class EpoCacheManagerTest {
         return rec
     }
 
-    private fun bundleData(count: Int, hourBase: Int = 1000, seed: Int = 1): ByteArray {
+    private fun bundleData(
+        count: Int,
+        hourBase: Int = 1000,
+        seed: Int = 1,
+    ): ByteArray {
         val recs = (0 until count).map { i -> makeRecord(1 + (i % 32), hourBase + i, seed + i) }
         return concat(*recs.toTypedArray())
     }
@@ -140,27 +156,28 @@ class EpoCacheManagerTest {
         generatedAt: String,
         data: ByteArray,
         validUntil: String? = "2027-01-02T00:00:00.000Z",
-    ): EpoManifest = EpoManifest(
-        generatedAt = generatedAt,
-        bytes = data.size,
-        records = data.size / 72,
-        files = 1,
-        validUntil = validUntil,
-        sources = listOf(
-            EpoManifestSource(
-                name = "EPO_GR_3_1.DAT",
-                url = "http://example.invalid/EPO_GR_3_1.DAT",
-                etag = "\"etag\"",
-                offset = 0,
-                bytes = data.size,
-                records = data.size / 72,
-                sha256 = "00",
-            ),
-        ),
-    )
+    ): EpoManifest =
+        EpoManifest(
+            generatedAt = generatedAt,
+            bytes = data.size,
+            records = data.size / 72,
+            files = 1,
+            validUntil = validUntil,
+            sources =
+                listOf(
+                    EpoManifestSource(
+                        name = "EPO_GR_3_1.DAT",
+                        url = "http://example.invalid/EPO_GR_3_1.DAT",
+                        etag = "\"etag\"",
+                        offset = 0,
+                        bytes = data.size,
+                        records = data.size / 72,
+                        sha256 = "00",
+                    ),
+                ),
+        )
 
-    private fun manifestJson(manifest: EpoManifest): String =
-        EpoJson.encodeToString(EpoManifest.serializer(), manifest)
+    private fun manifestJson(manifest: EpoManifest): String = EpoJson.encodeToString(EpoManifest.serializer(), manifest)
 
     private fun newManager(
         server: FakeEpoServer?,
@@ -168,17 +185,22 @@ class EpoCacheManagerTest {
         clock: LongArray,
         manifestUrl: String = server!!.manifestUrl,
         dataUrl: String = server!!.dataUrl,
-    ): EpoCacheManager = EpoCacheManager(
-        cacheDir = cacheDir,
-        client = OkHttpClient(),
-        manifestUrl = manifestUrl,
-        dataUrl = dataUrl,
-        clockMs = { clock[0] },
-    )
+    ): EpoCacheManager =
+        EpoCacheManager(
+            cacheDir = cacheDir,
+            client = OkHttpClient(),
+            manifestUrl = manifestUrl,
+            dataUrl = dataUrl,
+            clockMs = { clock[0] },
+        )
 
     private fun readMetaFetchedAt(cacheDir: File): Long {
         val text = File(cacheDir, "epo_meta.json").readText(Charsets.UTF_8)
-        return Json.parseToJsonElement(text).jsonObject["fetchedAt"]!!.jsonPrimitive.content.toLong()
+        return Json
+            .parseToJsonElement(text)
+            .jsonObject["fetchedAt"]!!
+            .jsonPrimitive.content
+            .toLong()
     }
 
     private fun expectEpo(block: suspend () -> Unit): EpoError {
@@ -260,7 +282,10 @@ class EpoCacheManagerTest {
             val metaFile = File(cacheDir, "epo_meta.json")
             val savedMeta = metaFile.readText()
             assertTrue(metaFile.delete())
-            val expectedFromIso = java.time.Instant.parse(generatedAt).toEpochMilli()
+            val expectedFromIso =
+                java.time.Instant
+                    .parse(generatedAt)
+                    .toEpochMilli()
             assertEquals(expectedFromIso, mgr.loadCached()!!.fetchedAt)
 
             // meta 损坏 → 同样回退
@@ -284,7 +309,12 @@ class EpoCacheManagerTest {
             metaFile.delete()
             val tolerant = mgr.loadCached()!!
             assertEquals("2026-12-18T18:00:18Z", tolerant.manifest.generatedAt)
-            assertEquals(java.time.Instant.parse("2026-12-18T18:00:18Z").toEpochMilli(), tolerant.fetchedAt)
+            assertEquals(
+                java.time.Instant
+                    .parse("2026-12-18T18:00:18Z")
+                    .toEpochMilli(),
+                tolerant.fetchedAt,
+            )
             assertNull(tolerant.manifest.validUntil)
             assertEquals(0, tolerant.manifest.sources.size)
 
@@ -678,7 +708,10 @@ class EpoCacheManagerTest {
         }
     }
 
-    private fun mgrBundleFromDir(dir: File, expectedData: ByteArray): CachedEpoBundle {
+    private fun mgrBundleFromDir(
+        dir: File,
+        expectedData: ByteArray,
+    ): CachedEpoBundle {
         val loaded = EpoCacheManager(cacheDir = dir).loadCached()
         assertNotNull("expected valid cache in ${dir.name}", loaded)
         assertArrayEquals(expectedData, loaded!!.data)
@@ -899,14 +932,15 @@ class EpoCacheManagerTest {
     fun productionShapedManifestJsonIsAcceptedAndStoredVerbatim() {
         withServer { server ->
             val data = bundleData(2)
-            val raw = """
+            val raw =
+                """
                 {"generatedAt":"2026-12-18T18:00:18.852Z","bytes":${data.size},"records":2,"files":7,
                  "validUntil":"2027-01-02T00:00:00.000Z","futureTopLevel":true,
                  "sources":[
                    {"name":"EPO_GR_3_1.DAT","url":"http://wpepodownload.mediatek.com/EPO_GR_3_1.DAT?vendor=QUECTEL&project=qgnss&device_id=0","etag":"\"647e26934133f0e506d4acf35c5d942d\"","offset":0,"bytes":${data.size},"records":2,"sha256":"8b4bbc5b20d0c78e94e26741409d4b8b4627a9c3d7e3fff3e5703ced9f6e4113","futureSourceField":"x"},
                    {"name":"EPO_GAL_7.DAT","offset":0,"bytes":72,"records":1}
                  ]}
-            """.trimIndent()
+                """.trimIndent()
             server.manifestHandler = { 200 to raw }
             server.dataHandler = { 200 to data }
             val cacheDir = File(tmp.root, "epo")

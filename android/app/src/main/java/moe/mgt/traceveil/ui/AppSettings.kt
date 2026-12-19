@@ -9,31 +9,39 @@ import moe.mgt.traceveil.ui.explore.FogLodPreference
 import moe.mgt.traceveil.ui.explore.MapStyleChoice
 
 /** User preferences shared by Compose screens, persisted under the same keys as iOS where applicable. */
-class AppSettings(context: Context) {
+class AppSettings(
+    context: Context,
+) {
     private val prefs = context.applicationContext.getSharedPreferences("traceveil_settings", Context.MODE_PRIVATE)
 
-    val mapStyle: StateFlow<MapStyleChoice> = MutableStateFlow(
-        MapStyleChoice.fromRaw(prefs.getString(KEY_MAP_STYLE, null)?.takeIf { it.isNotBlank() } ?: "bright"),
-    )
+    val mapStyle: StateFlow<MapStyleChoice> =
+        MutableStateFlow(
+            MapStyleChoice.fromRaw(prefs.getString(KEY_MAP_STYLE, null)?.takeIf { it.isNotBlank() } ?: "bright"),
+        )
     private val _mapStyle = mapStyle as MutableStateFlow<MapStyleChoice>
+
     fun setMapStyle(choice: MapStyleChoice) {
         _mapStyle.value = choice
         prefs.edit().putString(KEY_MAP_STYLE, choice.raw).apply()
     }
 
-    val fogStyle: StateFlow<FogRenderStyle> = MutableStateFlow(
-        FogRenderStyle.fromWire(prefs.getInt(KEY_FOG_STYLE, FogRenderStyle.DARK.wire)) ?: FogRenderStyle.DARK,
-    )
+    val fogStyle: StateFlow<FogRenderStyle> =
+        MutableStateFlow(
+            FogRenderStyle.fromWire(prefs.getInt(KEY_FOG_STYLE, FogRenderStyle.DARK.wire)) ?: FogRenderStyle.DARK,
+        )
     private val _fogStyle = fogStyle as MutableStateFlow<FogRenderStyle>
+
     fun setFogStyle(style: FogRenderStyle) {
         _fogStyle.value = style
         prefs.edit().putInt(KEY_FOG_STYLE, style.wire).apply()
     }
 
-    val fogLod: StateFlow<FogLodPreference> = MutableStateFlow(
-        FogLodPreference.fromRaw(prefs.getString(KEY_FOG_LOD, null)),
-    )
+    val fogLod: StateFlow<FogLodPreference> =
+        MutableStateFlow(
+            FogLodPreference.fromRaw(prefs.getString(KEY_FOG_LOD, null)),
+        )
     private val _fogLod = fogLod as MutableStateFlow<FogLodPreference>
+
     fun setFogLod(pref: FogLodPreference) {
         _fogLod.value = pref
         prefs.edit().putString(KEY_FOG_LOD, pref.raw).apply()
@@ -41,6 +49,7 @@ class AppSettings(context: Context) {
 
     val fogOpacity: StateFlow<Int> = MutableStateFlow(prefs.getInt(KEY_FOG_OPACITY, 215).coerceIn(80, 245))
     private val _fogOpacity = fogOpacity as MutableStateFlow<Int>
+
     fun setFogOpacity(value: Int) {
         val clamped = value.coerceIn(80, 245)
         _fogOpacity.value = clamped
@@ -49,16 +58,19 @@ class AppSettings(context: Context) {
 
     val keepAliveCustomMinutes: StateFlow<Int> = MutableStateFlow(prefs.getInt(KEY_KEEP_ALIVE_CUSTOM, 180).coerceIn(15, 720))
     private val _keepAliveCustomMinutes = keepAliveCustomMinutes as MutableStateFlow<Int>
+
     fun setKeepAliveCustomMinutes(value: Int) {
         val clamped = value.coerceIn(15, 720)
         _keepAliveCustomMinutes.value = clamped
         prefs.edit().putInt(KEY_KEEP_ALIVE_CUSTOM, clamped).apply()
     }
 
-    val epoProfile: StateFlow<EpoProfile> = MutableStateFlow(
-        EpoProfile.fromRaw(prefs.getString(KEY_EPO_PROFILE, null)),
-    )
+    val epoProfile: StateFlow<EpoProfile> =
+        MutableStateFlow(
+            EpoProfile.fromRaw(prefs.getString(KEY_EPO_PROFILE, null)),
+        )
     private val _epoProfile = epoProfile as MutableStateFlow<EpoProfile>
+
     fun setEpoProfile(profile: EpoProfile) {
         _epoProfile.value = profile
         prefs.edit().putString(KEY_EPO_PROFILE, profile.raw).apply()
@@ -67,6 +79,7 @@ class AppSettings(context: Context) {
     /** Device picker: also list non-MGT NUS peripherals (iOS `traceveil.picker.showAllNus`, default off). */
     val showAllNusDevices: StateFlow<Boolean> = MutableStateFlow(prefs.getBoolean(KEY_PICKER_SHOW_ALL_NUS, false))
     private val _showAllNusDevices = showAllNusDevices as MutableStateFlow<Boolean>
+
     fun setShowAllNusDevices(value: Boolean) {
         _showAllNusDevices.value = value
         prefs.edit().putBoolean(KEY_PICKER_SHOW_ALL_NUS, value).apply()

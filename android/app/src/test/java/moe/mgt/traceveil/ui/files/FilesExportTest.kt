@@ -167,12 +167,13 @@ class ExportNamesTest {
 
     @Test
     fun recordHelpersUseDisplayTitleAndDownloadedAt() {
-        val rec = record(
-            title = "dir/Trip: Day 1.gpz",
-            downloadedAt = 1_710_000_238_999L,
-            isGpsl0 = false,
-            rawFilename = "raw.gpz",
-        )
+        val rec =
+            record(
+                title = "dir/Trip: Day 1.gpz",
+                downloadedAt = 1_710_000_238_999L,
+                isGpsl0 = false,
+                rawFilename = "raw.gpz",
+            )
         assertEquals("dir/Trip: Day 1", rec.displayTitle)
         assertEquals("dir_Trip_ Day 1.gpx", ExportNames.gpxName(rec))
         assertEquals("dir_Trip_ Day 1_1710000238.gpz", ExportNames.rawName(rec))
@@ -182,18 +183,22 @@ class ExportNamesTest {
         assertEquals("無題_1700000000.gpsl0", ExportNames.rawName(gpsl0))
     }
 
-    private fun record(title: String, downloadedAt: Long, isGpsl0: Boolean, rawFilename: String) =
-        StoredTrackRecord(
-            id = UUID.fromString("12345678-1234-5678-9abc-def012345678"),
-            sourceName = title,
-            rawFilename = rawFilename,
-            gpxFilename = "track.gpx",
-            downloadedAt = downloadedAt,
-            rawByteCount = 10,
-            isCompressedSource = isGpsl0,
-            stats = TrackStats(1, 0.0, 0L, 0.0, null, null),
-            previewCoords = emptyList(),
-        )
+    private fun record(
+        title: String,
+        downloadedAt: Long,
+        isGpsl0: Boolean,
+        rawFilename: String,
+    ) = StoredTrackRecord(
+        id = UUID.fromString("12345678-1234-5678-9abc-def012345678"),
+        sourceName = title,
+        rawFilename = rawFilename,
+        gpxFilename = "track.gpx",
+        downloadedAt = downloadedAt,
+        rawByteCount = 10,
+        isCompressedSource = isGpsl0,
+        stats = TrackStats(1, 0.0, 0L, 0.0, null, null),
+        previewCoords = emptyList(),
+    )
 }
 
 // ---- 2. Staging/collision/pruning -----------------------------------------------------------------
@@ -219,13 +224,18 @@ class ExportStagingTest {
         previewCoords = emptyList(),
     )
 
-    private fun samplePoints() = listOf(
-        GpsPoint(1_714_723_200L, 312_304_000, 1_214_737_000, 150),
-        GpsPoint(1_714_723_202L, 312_304_800, 1_214_737_600, 155),
-    )
+    private fun samplePoints() =
+        listOf(
+            GpsPoint(1_714_723_200L, 312_304_000, 1_214_737_000, 150),
+            GpsPoint(1_714_723_202L, 312_304_800, 1_214_737_600, 155),
+        )
 
-    private fun writeGpx(folder: File, name: String, title: String, points: List<GpsPoint> = samplePoints()): File =
-        File(folder, name).also { it.writeBytes(TrackCodec.toGpxString(points, title).toByteArray(StandardCharsets.UTF_8)) }
+    private fun writeGpx(
+        folder: File,
+        name: String,
+        title: String,
+        points: List<GpsPoint> = samplePoints(),
+    ): File = File(folder, name).also { it.writeBytes(TrackCodec.toGpxString(points, title).toByteArray(StandardCharsets.UTF_8)) }
 
     private fun stagedFiles(cacheDir: File): List<File> =
         ExportStaging.stagingDir(cacheDir).listFiles()?.filter { it.isFile } ?: emptyList()
@@ -302,10 +312,13 @@ class ExportStagingTest {
         val cache = temp.newFolder("collide")
         val srcDir = temp.newFolder("src")
         val gpxA = writeGpx(srcDir, "a.gpx", "Dup")
-        val gpxB = writeGpx(
-            srcDir, "b.gpx", "Dup",
-            listOf(GpsPoint(1_714_723_300L, 312_304_000, 1_214_737_000, 150)),
-        )
+        val gpxB =
+            writeGpx(
+                srcDir,
+                "b.gpx",
+                "Dup",
+                listOf(GpsPoint(1_714_723_300L, 312_304_000, 1_214_737_000, 150)),
+            )
 
         val t = 1_700_000_000_000L
         val first = ExportStaging.stageGpx(cache, gpxA, "Dup", nowMs = t)
@@ -380,7 +393,10 @@ class ExportStagingTest {
             val staged = ExportStaging.stageGpx(cache, src, "t%02d".format(i), nowMs = base + i * 1_000L)
             assertEquals("t%02d.gpx".format(i), staged.name)
             val files = stagedFiles(cache)
-            assertTrue("count must stay bounded at ${ExportStaging.MAX_STAGED_FILES}, got ${files.size}", files.size <= ExportStaging.MAX_STAGED_FILES)
+            assertTrue(
+                "count must stay bounded at ${ExportStaging.MAX_STAGED_FILES}, got ${files.size}",
+                files.size <= ExportStaging.MAX_STAGED_FILES,
+            )
         }
         val names = stagedFiles(cache).map { it.name }.sorted()
         assertEquals(ExportStaging.MAX_STAGED_FILES, names.size)
@@ -461,9 +477,10 @@ class ExportStagingTest {
 
         // Missing source -> IOException, nothing staged.
         val missing = File(temp.root, "missing.gpx")
-        val ex = assertThrows(IOException::class.java) {
-            ExportStaging.stageCopy(shared, missing, "ok.gpx", nowMs = 1_700_000_000_000L)
-        }
+        val ex =
+            assertThrows(IOException::class.java) {
+                ExportStaging.stageCopy(shared, missing, "ok.gpx", nowMs = 1_700_000_000_000L)
+            }
         assertTrue(ex.message!!.contains("文件不存在"))
         assertTrue(stagedFiles(cache).isEmpty())
 
@@ -528,7 +545,10 @@ class ExportBackupPolicyTest {
         return factory.newDocumentBuilder().parse(projectFile(relative)).documentElement
     }
 
-    private fun children(root: Element, tag: String): List<Element> {
+    private fun children(
+        root: Element,
+        tag: String,
+    ): List<Element> {
         val nodes = root.getElementsByTagName(tag)
         return (0 until nodes.length).map { nodes.item(it) as Element }
     }
@@ -536,11 +556,12 @@ class ExportBackupPolicyTest {
     private fun pairs(children: List<Element>): Set<Pair<String, String>> =
         children.map { it.getAttribute("domain") to it.getAttribute("path") }.toSet()
 
-    private val expectedExclusions = setOf(
-        "sharedpref" to "traceveil_cloud.xml",
-        "file" to "CloudCache",
-        "file" to "epo",
-    )
+    private val expectedExclusions =
+        setOf(
+            "sharedpref" to "traceveil_cloud.xml",
+            "file" to "CloudCache",
+            "file" to "epo",
+        )
 
     @Test
     fun manifestKeepsBackupEnabledAndWiresBothRuleFiles() {
@@ -563,10 +584,12 @@ class ExportBackupPolicyTest {
         // No allowlist: user-owned local tracks and settings stay backed up by default.
         assertTrue(children(root, "include").isEmpty())
         // Specifically ensure user data is not excluded.
-        assertTrue(excludes.none { (domain, path) ->
-            domain == "file" && (path.startsWith("tracks") || path == ".") ||
-                domain == "sharedpref" && (path.startsWith("traceveil_settings") || path.startsWith("traceveil_ble"))
-        })
+        assertTrue(
+            excludes.none { (domain, path) ->
+                (domain == "file" && (path.startsWith("tracks") || path == ".")) ||
+                    (domain == "sharedpref" && (path.startsWith("traceveil_settings") || path.startsWith("traceveil_ble")))
+            },
+        )
     }
 
     @Test
@@ -585,13 +608,15 @@ class ExportBackupPolicyTest {
     fun fileProviderExposesSharedExportDirectoryAndLocalTracks() {
         val root = parseXml("src/main/res/xml/file_paths.xml")
         assertEquals("paths", root.tagName)
-        val cachePaths = children(root, "cache-path").associate {
-            it.getAttribute("name") to it.getAttribute("path")
-        }
+        val cachePaths =
+            children(root, "cache-path").associate {
+                it.getAttribute("name") to it.getAttribute("path")
+            }
         assertEquals("shared/", cachePaths["shared_cache"])
-        val filesPaths = children(root, "files-path").associate {
-            it.getAttribute("name") to it.getAttribute("path")
-        }
+        val filesPaths =
+            children(root, "files-path").associate {
+                it.getAttribute("name") to it.getAttribute("path")
+            }
         assertEquals("tracks/", filesPaths["tracks"])
         // Staged export dir must match the exported provider path.
         assertEquals(ExportStaging.SHARED_DIR_NAME, cachePaths["shared_cache"]!!.trimEnd('/'))

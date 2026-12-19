@@ -13,7 +13,10 @@ import java.util.Locale
  * Error thrown by [TrackCodec] for empty input, unsupported/corrupt GPSL0 streams and GPZ inputs
  * that contain no decodable block. The message is user-presentable for UI error surfaces.
  */
-class TrackCodecException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class TrackCodecException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)
 
 /**
  * Unified GPZ / GPSL0 decoder, track statistics helper and GPX 1.1 exporter.
@@ -92,15 +95,16 @@ object TrackCodec {
     @Throws(TrackCodecException::class)
     fun decodeGpz(data: ByteArray): List<GpsPoint> {
         if (data.isEmpty()) return emptyList()
-        val points: List<GpsPoint> = try {
-            RustEtlBridge.decodeGpz(data)
-        } catch (_: NativeLibraryException) {
-            GpzDecoder.decode(data)
-        } catch (_: LinkageError) {
-            GpzDecoder.decode(data)
-        } catch (e: RustEtlException) {
-            throw TrackCodecException("GPZ 解码失败: ${e.rustMessage ?: e.message}", e)
-        }
+        val points: List<GpsPoint> =
+            try {
+                RustEtlBridge.decodeGpz(data)
+            } catch (_: NativeLibraryException) {
+                GpzDecoder.decode(data)
+            } catch (_: LinkageError) {
+                GpzDecoder.decode(data)
+            } catch (e: RustEtlException) {
+                throw TrackCodecException("GPZ 解码失败: ${e.rustMessage ?: e.message}", e)
+            }
         if (points.isEmpty()) throw TrackCodecException("GPZ 解码失败：未找到有效数据块")
         return points
     }
@@ -111,11 +115,12 @@ object TrackCodec {
      * "no points" from "not a GPZ file" without exceptions.
      */
     @JvmStatic
-    fun decodeGpzOrEmpty(data: ByteArray): List<GpsPoint> = try {
-        decodeGpz(data)
-    } catch (_: TrackCodecException) {
-        emptyList()
-    }
+    fun decodeGpzOrEmpty(data: ByteArray): List<GpsPoint> =
+        try {
+            decodeGpz(data)
+        } catch (_: TrackCodecException) {
+            emptyList()
+        }
 
     /**
      * Compute stats for [points], mirroring `TrackCodec.computeStats` (`GpzCodec.swift:110-136`):
@@ -175,13 +180,18 @@ object TrackCodec {
      */
     @JvmStatic
     @JvmOverloads
-    fun toGpxString(points: List<GpsPoint>, title: String, creator: String = GPX_CREATOR): String {
+    fun toGpxString(
+        points: List<GpsPoint>,
+        title: String,
+        creator: String = GPX_CREATOR,
+    ): String {
         val cleanTitle = escapeXml(title)
-        val startIso = if (points.isNotEmpty()) {
-            formatIso(points[0].timestamp)
-        } else {
-            formatIso(Instant.now().epochSecond)
-        }
+        val startIso =
+            if (points.isNotEmpty()) {
+                formatIso(points[0].timestamp)
+            } else {
+                formatIso(Instant.now().epochSecond)
+            }
         val out = StringBuilder(points.size * 120 + 512)
         out.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n")
         out.append("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n")
@@ -215,21 +225,31 @@ object TrackCodec {
     /** UTF-8 bytes of [toGpxString]. */
     @JvmStatic
     @JvmOverloads
-    fun toGpxBytes(points: List<GpsPoint>, title: String, creator: String = GPX_CREATOR): ByteArray =
-        toGpxString(points, title, creator).toByteArray(Charsets.UTF_8)
+    fun toGpxBytes(
+        points: List<GpsPoint>,
+        title: String,
+        creator: String = GPX_CREATOR,
+    ): ByteArray = toGpxString(points, title, creator).toByteArray(Charsets.UTF_8)
 
     /** Great-circle distance in metres; same implementation as [CoordTransform.haversineMeters]. */
     @JvmStatic
-    fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
-        CoordTransform.haversineMeters(lat1, lon1, lat2, lon2)
+    fun haversineMeters(
+        lat1: Double,
+        lon1: Double,
+        lat2: Double,
+        lon2: Double,
+    ): Double = CoordTransform.haversineMeters(lat1, lon1, lat2, lon2)
 
     /** Alias of [haversineMeters]. */
     @JvmStatic
-    fun haversine(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
-        CoordTransform.haversineMeters(lat1, lon1, lat2, lon2)
+    fun haversine(
+        lat1: Double,
+        lon1: Double,
+        lat2: Double,
+        lon2: Double,
+    ): Double = CoordTransform.haversineMeters(lat1, lon1, lat2, lon2)
 
-    private fun escapeXml(text: String): String =
-        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    private fun escapeXml(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     private fun formatIso(epochSeconds: Long): String = GPX_TIME_FORMAT.format(Instant.ofEpochSecond(epochSeconds))
 }
@@ -267,6 +287,7 @@ internal object GpzDecoder {
                     prevV1 = pt
                     points.add(pt)
                 }
+
                 header == 0xFE -> {
                     if (offset + 16 > data.size) break@loop
                     val ts = readU32(data, offset)
@@ -279,6 +300,7 @@ internal object GpzDecoder {
                     prevV2 = pt
                     points.add(pt)
                 }
+
                 (header and 0xF0) == 0x00 -> {
                     val base = prevV1
                     if (curVer != 1 || base == null) break@loop
@@ -287,6 +309,7 @@ internal object GpzDecoder {
                     prevV1 = res.point
                     points.add(res.point)
                 }
+
                 (header and 0xF0) == 0x10 -> {
                     val base = prevV2
                     if (curVer != 2 || base == null) break@loop
@@ -295,15 +318,27 @@ internal object GpzDecoder {
                     prevV2 = res.point
                     points.add(res.point)
                 }
-                else -> break@loop
+
+                else -> {
+                    break@loop
+                }
             }
         }
         return points
     }
 
-    private class DeltaResult(val point: GpsPoint, val nextOffset: Int)
+    private class DeltaResult(
+        val point: GpsPoint,
+        val nextOffset: Int,
+    )
 
-    private fun applyDelta(data: ByteArray, start: Int, flags: Int, base: GpsPoint, v1: Boolean): DeltaResult? {
+    private fun applyDelta(
+        data: ByteArray,
+        start: Int,
+        flags: Int,
+        base: GpsPoint,
+        v1: Boolean,
+    ): DeltaResult? {
         var offset = start
         var tsBits = base.timestamp.toInt()
         var lat = base.lat1e7
@@ -330,17 +365,21 @@ internal object GpzDecoder {
             alt += r.first
             offset = r.second
         }
-        val pt = GpsPoint(
-            timestamp = tsBits.toLong() and 0xFFFFFFFFL,
-            lat1e7 = lat,
-            lon1e7 = lon,
-            alt1e1 = alt,
-        )
+        val pt =
+            GpsPoint(
+                timestamp = tsBits.toLong() and 0xFFFFFFFFL,
+                lat1e7 = lat,
+                lon1e7 = lon,
+                alt1e1 = alt,
+            )
         return DeltaResult(pt, offset)
     }
 
     /** ZigZag + LEB128 signed 32-bit varint, max 5 bytes; mirrors `track.rs:51-67`. */
-    private fun readVarintS32(data: ByteArray, start: Int): Pair<Int, Int>? {
+    private fun readVarintS32(
+        data: ByteArray,
+        start: Int,
+    ): Pair<Int, Int>? {
         var unsignedVal = 0
         var shift = 0
         var offset = start
@@ -358,11 +397,17 @@ internal object GpzDecoder {
         return null
     }
 
-    private fun readU32(data: ByteArray, off: Int): Long =
+    private fun readU32(
+        data: ByteArray,
+        off: Int,
+    ): Long =
         ((data[off].toLong() and 0xFFL)) or
             ((data[off + 1].toLong() and 0xFFL) shl 8) or
             ((data[off + 2].toLong() and 0xFFL) shl 16) or
             ((data[off + 3].toLong() and 0xFFL) shl 24)
 
-    private fun readI32(data: ByteArray, off: Int): Int = readU32(data, off).toInt()
+    private fun readI32(
+        data: ByteArray,
+        off: Int,
+    ): Int = readU32(data, off).toInt()
 }

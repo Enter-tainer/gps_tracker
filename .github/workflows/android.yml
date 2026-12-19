@@ -67,19 +67,22 @@ jobs:
         run: ./gradlew :app:lintDebug --stacktrace
 
       - name: Run ktlint
-        # Advisory for now: the existing sources predate ktlint (~6k findings),
-        # so this reports into the job log and the artifact below without
-        # failing the job. Once the tree is clean (or the check is gated to
-        # changed files) it can become a hard gate like Android Lint above.
+        # The sources are ktlint-formatted, so findings fail the job like
+        # Android Lint above. The full report is still uploaded below.
         if: ${{ !cancelled() }}
         run: |
           curl -sSLo "${RUNNER_TEMP:-/tmp}/ktlint.jar" \
             https://github.com/ktlint/ktlint/releases/download/2.0.0/ktlint
+          set +e
           java -jar "${RUNNER_TEMP:-/tmp}/ktlint.jar" --relative \
-            "app/src/**/*.kt" "*.kts" "app/*.kts" > ktlint-report.txt 2>&1 || true
+            "app/src/**/*.kt" "*.kts" "app/*.kts" > ktlint-report.txt 2>&1
+          status=$?
+          set -e
+          cat ktlint-report.txt
           count=$(grep -cE ':[0-9]+:[0-9]+:' ktlint-report.txt || true)
           echo "ktlint findings: ${count:-0}"
           grep -oE '\(standard:[a-z0-9-]+\)' ktlint-report.txt | sort | uniq -c | sort -rn | head -n 10 || true
+          exit $status
 
       - name: Assemble debug APK
         if: ${{ !cancelled() }}

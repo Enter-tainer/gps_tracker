@@ -16,7 +16,6 @@ import org.junit.Test
  * 3) auto-reconnect gating and bounded backoff policy.
  */
 class BleStateMachinesTest {
-
     // ------------------------------------------------------------ GATT setup
 
     /** Drive the machine from IDLE to WRITING_CCCD via the happy MTU path. */

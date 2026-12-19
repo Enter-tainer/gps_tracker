@@ -55,16 +55,16 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 import moe.mgt.traceveil.AppContainer
 import moe.mgt.traceveil.core.track.StoredTrackRecord
@@ -85,12 +85,13 @@ private data class RootTab(
     val icon: ImageVector,
 )
 
-private val RootTabs = listOf(
-    RootTab("设备", Icons.Rounded.Sensors, Icons.Outlined.Sensors),
-    RootTab("探索", Icons.Rounded.Explore, Icons.Outlined.Explore),
-    RootTab("同步", Icons.Rounded.Sync, Icons.Outlined.Sync),
-    RootTab("工具", Icons.Rounded.Build, Icons.Rounded.Build),
-)
+private val RootTabs =
+    listOf(
+        RootTab("设备", Icons.Rounded.Sensors, Icons.Outlined.Sensors),
+        RootTab("探索", Icons.Rounded.Explore, Icons.Outlined.Explore),
+        RootTab("同步", Icons.Rounded.Sync, Icons.Outlined.Sync),
+        RootTab("工具", Icons.Rounded.Build, Icons.Rounded.Build),
+    )
 
 @Composable
 fun TraceveilRoot(container: AppContainer) {
@@ -126,20 +127,25 @@ fun TraceveilRoot(container: AppContainer) {
     // Only the single foreground edge (ON_RESUME) and background edge (ON_STOP) run, so a
     // start/stop sequence never doubles resume side effects or background demand updates.
     DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (rootLifecycleEffect(event)) {
-                RootLifecycleEffect.FOREGROUND -> {
-                    val liveTab = selectedTab == 0 || selectedTab == 1
-                    container.ble.updateTelemetryDemand(appInForeground = true, liveTabVisible = liveTab, force = true)
-                    container.handleForegroundResumeAgnssCheck()
-                    scope.launch { container.refreshEpoCache(forceCheck = false) }
+        val observer =
+            LifecycleEventObserver { _, event ->
+                when (rootLifecycleEffect(event)) {
+                    RootLifecycleEffect.FOREGROUND -> {
+                        val liveTab = selectedTab == 0 || selectedTab == 1
+                        container.ble.updateTelemetryDemand(appInForeground = true, liveTabVisible = liveTab, force = true)
+                        container.handleForegroundResumeAgnssCheck()
+                        scope.launch { container.refreshEpoCache(forceCheck = false) }
+                    }
+
+                    RootLifecycleEffect.BACKGROUND -> {
+                        container.ble.updateTelemetryDemand(appInForeground = false)
+                    }
+
+                    RootLifecycleEffect.NONE -> {
+                        Unit
+                    }
                 }
-                RootLifecycleEffect.BACKGROUND -> {
-                    container.ble.updateTelemetryDemand(appInForeground = false)
-                }
-                RootLifecycleEffect.NONE -> Unit
             }
-        }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
@@ -171,7 +177,9 @@ fun TraceveilRoot(container: AppContainer) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = Color.Transparent,
-            contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+            contentWindowInsets =
+                androidx.compose.foundation.layout
+                    .WindowInsets(0, 0, 0, 0),
             bottomBar = {
                 TraceveilBottomBar(
                     selectedTab = selectedTab,
@@ -183,54 +191,65 @@ fun TraceveilRoot(container: AppContainer) {
             Box(Modifier.fillMaxSize().padding(bottom = bottom)) {
                 tabStateHolder.SaveableStateProvider(key = "tab_$selectedTab") {
                     when (selectedTab) {
-                    0 -> Box(Modifier.fillMaxSize().statusBarsPadding()) {
-                        DeviceHubScreen(
-                            container = container,
-                            onOpenDevicePicker = openDevicePicker,
-                            onOpenLiveMap = openLiveMap,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                    1 -> ExploreScreen(
-                        container = container,
-                        pendingReplay = pendingReplay,
-                        onConsumedReplay = { pendingReplay = null },
-                        onOpenDevicePicker = openDevicePicker,
-                        onNavigateToCloudLogin = { selectedTab = 3 },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    2 -> Box(Modifier.fillMaxSize().statusBarsPadding()) {
-                        FilesScreen(
-                            container = container,
-                            onOpenDevicePicker = openDevicePicker,
-                            onPreviewInExplore = { rec ->
-                                pendingReplay = rec
-                                selectedTab = 1
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                    else -> Box(Modifier.fillMaxSize().statusBarsPadding()) {
-                        androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
-                            ScreenHeader(
-                                title = "工具与云端",
-                                subtitle = "Cloudflare Access · Find My · 通信日志",
-                                trailing = {
-                                    ConnectionPill(
-                                        phase = blePhase,
-                                        onClick = openDevicePicker,
-                                    )
-                                },
-                            )
-                            ToolsContent(
-                                ble = container.ble,
-                                trackStore = container.trackStore,
-                                cloudAuth = container.cloudAuth,
-                                cloudSync = container.cloudSync,
-                                modifier = Modifier.fillMaxWidth().weight(1f),
+                        0 -> {
+                            Box(Modifier.fillMaxSize().statusBarsPadding()) {
+                                DeviceHubScreen(
+                                    container = container,
+                                    onOpenDevicePicker = openDevicePicker,
+                                    onOpenLiveMap = openLiveMap,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+
+                        1 -> {
+                            ExploreScreen(
+                                container = container,
+                                pendingReplay = pendingReplay,
+                                onConsumedReplay = { pendingReplay = null },
+                                onOpenDevicePicker = openDevicePicker,
+                                onNavigateToCloudLogin = { selectedTab = 3 },
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
-                    }
+
+                        2 -> {
+                            Box(Modifier.fillMaxSize().statusBarsPadding()) {
+                                FilesScreen(
+                                    container = container,
+                                    onOpenDevicePicker = openDevicePicker,
+                                    onPreviewInExplore = { rec ->
+                                        pendingReplay = rec
+                                        selectedTab = 1
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+
+                        else -> {
+                            Box(Modifier.fillMaxSize().statusBarsPadding()) {
+                                androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
+                                    ScreenHeader(
+                                        title = "工具与云端",
+                                        subtitle = "Cloudflare Access · Find My · 通信日志",
+                                        trailing = {
+                                            ConnectionPill(
+                                                phase = blePhase,
+                                                onClick = openDevicePicker,
+                                            )
+                                        },
+                                    )
+                                    ToolsContent(
+                                        ble = container.ble,
+                                        trackStore = container.trackStore,
+                                        cloudAuth = container.cloudAuth,
+                                        cloudSync = container.cloudSync,
+                                        modifier = Modifier.fillMaxWidth().weight(1f),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -259,19 +278,28 @@ internal enum class RootLifecycleEffect { FOREGROUND, BACKGROUND, NONE }
  * ON_START and ON_RESUME both fire on launch/resume, and ON_PAUSE/ON_STOP both fire when leaving;
  * only ON_RESUME drives foreground work and only ON_STOP drives background work.
  */
-internal fun rootLifecycleEffect(event: Lifecycle.Event): RootLifecycleEffect = when (event) {
-    Lifecycle.Event.ON_RESUME -> RootLifecycleEffect.FOREGROUND
-    Lifecycle.Event.ON_STOP -> RootLifecycleEffect.BACKGROUND
-    else -> RootLifecycleEffect.NONE
-}
+internal fun rootLifecycleEffect(event: Lifecycle.Event): RootLifecycleEffect =
+    when (event) {
+        Lifecycle.Event.ON_RESUME -> RootLifecycleEffect.FOREGROUND
+        Lifecycle.Event.ON_STOP -> RootLifecycleEffect.BACKGROUND
+        else -> RootLifecycleEffect.NONE
+    }
 
 @Composable
-private fun TraceveilBottomBar(selectedTab: Int, onSelect: (Int) -> Unit) {
+private fun TraceveilBottomBar(
+    selectedTab: Int,
+    onSelect: (Int) -> Unit,
+) {
     val extra = traceColors()
     val cs = MaterialTheme.colorScheme
     val haptic = LocalHapticFeedback.current
     Surface(
-        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp).padding(top = 6.dp, bottom = 8.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(top = 6.dp, bottom = 8.dp),
         shape = RoundedCornerShape(28.dp),
         color = if (extra.isDark) cs.surfaceContainerHigh.copy(alpha = 0.97f) else cs.surfaceBright.copy(alpha = 0.98f),
         border = BorderStroke(1.dp, extra.glassBorder),
@@ -287,11 +315,13 @@ private fun TraceveilBottomBar(selectedTab: Int, onSelect: (Int) -> Unit) {
                 val scale by animateFloatAsState(if (selected) 1f else 0.94f, tween(180), label = "tabScale")
                 val container by animateColorAsState(
                     if (selected) extra.emerald.copy(alpha = if (extra.isDark) 0.16f else 0.15f) else Color.Transparent,
-                    tween(200), label = "tabContainer",
+                    tween(200),
+                    label = "tabContainer",
                 )
                 val content by animateColorAsState(
                     if (selected) extra.emerald else cs.onSurfaceVariant,
-                    tween(200), label = "tabContent",
+                    tween(200),
+                    label = "tabContent",
                 )
                 Surface(
                     onClick = {
@@ -318,7 +348,9 @@ private fun TraceveilBottomBar(selectedTab: Int, onSelect: (Int) -> Unit) {
                         Spacer(Modifier.height(2.dp))
                         Text(
                             tab.label,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
+                            style =
+                                MaterialTheme.typography.labelSmall
+                                    .copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
                             color = content,
                         )
                     }
@@ -329,8 +361,9 @@ private fun TraceveilBottomBar(selectedTab: Int, onSelect: (Int) -> Unit) {
 }
 
 /** Finds the hosting Activity for Custom Tabs / system choosers from a possibly wrapped Compose context. */
-tailrec fun Context.findActivity(): android.app.Activity? = when (this) {
-    is android.app.Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
+tailrec fun Context.findActivity(): android.app.Activity? =
+    when (this) {
+        is android.app.Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }

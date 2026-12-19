@@ -107,7 +107,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import moe.mgt.traceveil.core.ble.BleLogLevel
@@ -131,6 +130,7 @@ import moe.mgt.traceveil.ui.components.StatusPill
 import moe.mgt.traceveil.ui.components.TraceSegmentedControl
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 import moe.mgt.traceveil.ui.theme.TraceExtraColors
+import java.util.Locale
 
 private val TerminalBackground = Color(0xFF0B1514)
 private val TerminalRule = Color(0xFF1D332F)
@@ -244,26 +244,33 @@ private fun GnssSignalPane(
 ) {
     // Constellation filter is shared between the sky plot and the satellite list.
     var selectedConstellationRaw by rememberSaveable { mutableStateOf<String?>(null) }
-    val availableConstellations = remember(sky.satellites) {
-        ConstellationId.entries.filter { constellation ->
-            sky.satellites.any { it.constellation == constellation }
+    val availableConstellations =
+        remember(sky.satellites) {
+            ConstellationId.entries.filter { constellation ->
+                sky.satellites.any { it.constellation == constellation }
+            }
         }
-    }
     LaunchedEffect(selectedConstellationRaw, availableConstellations) {
         if (selectedConstellationRaw != null && availableConstellations.none { it.raw == selectedConstellationRaw }) {
             selectedConstellationRaw = null
         }
     }
-    val activeConstellation = remember(selectedConstellationRaw, availableConstellations) {
-        availableConstellations.firstOrNull { it.raw == selectedConstellationRaw }
-    }
-    val filteredSatellites = remember(sky.satellites, activeConstellation) {
-        if (activeConstellation == null) sky.satellites
-        else sky.satellites.filter { it.constellation == activeConstellation }
-    }
-    val driftStats = remember(sky.positionHistory, sky.lockedOrigin) {
-        NmeaParser.computeDriftStats(sky.positionHistory, sky.lockedOrigin)
-    }
+    val activeConstellation =
+        remember(selectedConstellationRaw, availableConstellations) {
+            availableConstellations.firstOrNull { it.raw == selectedConstellationRaw }
+        }
+    val filteredSatellites =
+        remember(sky.satellites, activeConstellation) {
+            if (activeConstellation == null) {
+                sky.satellites
+            } else {
+                sky.satellites.filter { it.constellation == activeConstellation }
+            }
+        }
+    val driftStats =
+        remember(sky.positionHistory, sky.lockedOrigin) {
+            NmeaParser.computeDriftStats(sky.positionHistory, sky.lockedOrigin)
+        }
     val connected = phase.isConnected
     val sleeping = connected && sysInfo?.gpsState == GpsStateKind.IDLE_OFF
 
@@ -356,11 +363,12 @@ private fun FixAndStreamCard(
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     val fixQuality = sky.lastGga?.fixQuality ?: 0
-    val fixTint = when {
-        fixQuality >= 2 -> extra.emerald
-        fixQuality == 1 -> extra.sky
-        else -> cs.onSurfaceVariant
-    }
+    val fixTint =
+        when {
+            fixQuality >= 2 -> extra.emerald
+            fixQuality == 1 -> extra.sky
+            else -> cs.onSurfaceVariant
+        }
     val baselineEnabled = sky.baseline != null || sky.trackedCount > 0
     val baselineTint = if (sky.baseline == null) cs.onSurfaceVariant else extra.indigo
 
@@ -380,56 +388,71 @@ private fun FixAndStreamCard(
             }
         }
     }
-    val ttffText = when {
-        ttffCompleted != null -> String.format(Locale.US, "TTFF %.1fs ✓", ttffCompleted)
-        ttffStart != null -> String.format(
-            Locale.US,
-            "TTFF %.0fs…",
-            (nowMs - ttffStart).coerceAtLeast(0L) / 1000.0,
-        )
-        else -> null
-    }
+    val ttffText =
+        when {
+            ttffCompleted != null -> {
+                String.format(Locale.US, "TTFF %.1fs ✓", ttffCompleted)
+            }
+
+            ttffStart != null -> {
+                String.format(
+                    Locale.US,
+                    "TTFF %.0fs…",
+                    (nowMs - ttffStart).coerceAtLeast(0L) / 1000.0,
+                )
+            }
+
+            else -> {
+                null
+            }
+        }
 
     val connected = phase.isConnected
     val gpsState = sysInfo?.gpsState
-    val accent = when {
-        !connected -> cs.onSurfaceVariant
-        sky.isPaused -> extra.amber
-        gpsState != null -> gpsStateColor(gpsState, extra, extra.sky)
-        else -> extra.sky
-    }
-    val canWake = connected && sysInfo != null &&
-        (gpsState == GpsStateKind.IDLE_OFF || gpsState == GpsStateKind.INITIALIZING)
+    val accent =
+        when {
+            !connected -> cs.onSurfaceVariant
+            sky.isPaused -> extra.amber
+            gpsState != null -> gpsStateColor(gpsState, extra, extra.sky)
+            else -> extra.sky
+        }
+    val canWake =
+        connected && sysInfo != null &&
+            (gpsState == GpsStateKind.IDLE_OFF || gpsState == GpsStateKind.INITIALIZING)
 
     val statusTitle: String
     val statusCaption: String
     if (connected) {
         if (sysInfo != null) {
             statusTitle = "GPS ${sysInfo.gpsState.label}"
-            statusCaption = when {
-                sky.isPaused -> "已连接 · NMEA 解析已暂停"
-                !sysInfo.locationValid -> "已连接 · 实时 NMEA · 等待有效定位"
-                else -> "已连接 · 实时 NMEA · 定位有效"
-            }
+            statusCaption =
+                when {
+                    sky.isPaused -> "已连接 · NMEA 解析已暂停"
+                    !sysInfo.locationValid -> "已连接 · 实时 NMEA · 等待有效定位"
+                    else -> "已连接 · 实时 NMEA · 定位有效"
+                }
         } else {
             statusTitle = "已连接 · 等待遥测"
-            statusCaption = if (sky.isPaused) {
-                "已连接 · NMEA 解析已暂停"
-            } else {
-                "正在等待设备上报 SysInfo 与 NMEA"
-            }
+            statusCaption =
+                if (sky.isPaused) {
+                    "已连接 · NMEA 解析已暂停"
+                } else {
+                    "正在等待设备上报 SysInfo 与 NMEA"
+                }
         }
     } else {
         statusTitle = if (phase == ConnectionPhase.Disconnected) "未连接设备" else phase.displayText
         statusCaption = if (sky.isPaused) "NMEA 解析已暂停" else "连接设备后查看实时卫星与信号流"
     }
 
-    val panelBrush = Brush.horizontalGradient(
-        colors = listOf(
-            accent.copy(alpha = if (extra.isDark) 0.17f else 0.11f),
-            cs.surfaceContainerHigh.copy(alpha = if (extra.isDark) 0.58f else 0.38f),
-        ),
-    )
+    val panelBrush =
+        Brush.horizontalGradient(
+            colors =
+                listOf(
+                    accent.copy(alpha = if (extra.isDark) 0.17f else 0.11f),
+                    cs.surfaceContainerHigh.copy(alpha = if (extra.isDark) 0.58f else 0.38f),
+                ),
+        )
 
     SectionCard(
         modifier = modifier.animateContentSize(),
@@ -441,9 +464,10 @@ private fun FixAndStreamCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -474,16 +498,16 @@ private fun FixAndStreamCard(
         Spacer(Modifier.height(10.dp))
 
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
-                .background(panelBrush)
-                .border(
-                    width = 1.dp,
-                    color = accent.copy(alpha = if (connected) 0.26f else 0.14f),
-                    shape = RoundedCornerShape(18.dp),
-                )
-                .padding(12.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(panelBrush)
+                    .border(
+                        width = 1.dp,
+                        color = accent.copy(alpha = if (connected) 0.26f else 0.14f),
+                        shape = RoundedCornerShape(18.dp),
+                    ).padding(12.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -573,19 +597,21 @@ private fun PauseToggleButton(
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     val background by animateColorAsState(
-        targetValue = when {
-            !enabled -> cs.surfaceContainerHighest.copy(alpha = 0.35f)
-            paused -> extra.amber.copy(alpha = 0.2f)
-            else -> cs.surfaceContainerHighest.copy(alpha = 0.72f)
-        },
+        targetValue =
+            when {
+                !enabled -> cs.surfaceContainerHighest.copy(alpha = 0.35f)
+                paused -> extra.amber.copy(alpha = 0.2f)
+                else -> cs.surfaceContainerHighest.copy(alpha = 0.72f)
+            },
         label = "pause_button_background",
     )
     val tint by animateColorAsState(
-        targetValue = when {
-            !enabled -> cs.onSurface.copy(alpha = 0.3f)
-            paused -> extra.amber
-            else -> cs.onSurface
-        },
+        targetValue =
+            when {
+                !enabled -> cs.onSurface.copy(alpha = 0.3f)
+                paused -> extra.amber
+                else -> cs.onSurface
+            },
         label = "pause_button_tint",
     )
     Surface(
@@ -624,15 +650,17 @@ private fun SummaryStrip(
     val top4Tint = cn0Color(sky.maxCn0, extra, neutral)
     val epeTint = epeColor(epe?.epe2dM, extra, neutral)
     val top4Value = top4?.let { String.format(Locale.US, "%.1f dB", it) } ?: "--"
-    val top4Detail = baselineDelta(top4, sky.baseline?.highCn0, "dB")
-        ?: sky.maxCn0?.let { "峰值 $it dB" }
-        ?: "峰值 --"
+    val top4Detail =
+        baselineDelta(top4, sky.baseline?.highCn0, "dB")
+            ?: sky.maxCn0?.let { "峰值 $it dB" }
+            ?: "峰值 --"
     val trackedValue = "${sky.trackedCount}/${sky.satellites.size}"
     val trackedDetail = sky.lastGga?.let { "解算 ${it.usedSats} 颗" } ?: "等待 GGA"
     val epeValue = epe?.epe2dM?.let { formatEpe(it) } ?: "--"
-    val epeDetail = baselineDelta(epe?.epe2dM, sky.baseline?.epe2dM, "m")
-        ?: sky.hdop?.let { String.format(Locale.US, "HDOP %.1f", it) }
-        ?: "HDOP --"
+    val epeDetail =
+        baselineDelta(epe?.epe2dM, sky.baseline?.epe2dM, "m")
+            ?: sky.hdop?.let { String.format(Locale.US, "HDOP %.1f", it) }
+            ?: "HDOP --"
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         if (maxWidth >= 400.dp) {
@@ -724,10 +752,11 @@ private fun GnssCompactMetricTile(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(iconColor.copy(alpha = 0.14f)),
+                    modifier =
+                        Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(iconColor.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -740,11 +769,12 @@ private fun GnssCompactMetricTile(
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.sp,
-                        lineHeight = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            lineHeight = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -753,11 +783,12 @@ private fun GnssCompactMetricTile(
             Spacer(Modifier.height(6.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                    lineHeight = 20.sp,
-                ),
+                style =
+                    MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                    ),
                 color = cs.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -766,11 +797,12 @@ private fun GnssCompactMetricTile(
                 Spacer(Modifier.height(1.dp))
                 Text(
                     text = detail,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
-                        lineHeight = 13.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.5.sp,
+                            lineHeight = 13.sp,
+                        ),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -799,27 +831,34 @@ private fun SkyPlotCard(
     val cs = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     var showSectorRadar by rememberSaveable { mutableStateOf(true) }
-    val plottedCount = remember(filteredSatellites) {
-        filteredSatellites.count { it.elevation != null && it.azimuth != null }
-    }
-    val sectors = remember(filteredSatellites) {
-        if (filteredSatellites.isEmpty()) emptyList()
-        else NmeaParser.computeSectorSignals(filteredSatellites, sectorCount = 12)
-    }
-    val emptyTitle = when {
-        !connected -> "尚未连接设备"
-        sleeping -> "设备休眠中"
-        sky.isPaused -> "NMEA 解析已暂停"
-        filteredSatellites.isEmpty() -> "等待卫星信号"
-        else -> "等待方位数据"
-    }
-    val emptyDescription = when {
-        !connected -> "连接追踪器后查看实时卫星天空图"
-        sleeping -> "GPS 已休眠，唤醒后会重新开始接收卫星数据"
-        sky.isPaused -> "继续接收后将恢复天空图更新"
-        filteredSatellites.isEmpty() -> "请在室外开阔处等待卫星星历与信号"
-        else -> "已发现卫星，等待仰角与方位解析"
-    }
+    val plottedCount =
+        remember(filteredSatellites) {
+            filteredSatellites.count { it.elevation != null && it.azimuth != null }
+        }
+    val sectors =
+        remember(filteredSatellites) {
+            if (filteredSatellites.isEmpty()) {
+                emptyList()
+            } else {
+                NmeaParser.computeSectorSignals(filteredSatellites, sectorCount = 12)
+            }
+        }
+    val emptyTitle =
+        when {
+            !connected -> "尚未连接设备"
+            sleeping -> "设备休眠中"
+            sky.isPaused -> "NMEA 解析已暂停"
+            filteredSatellites.isEmpty() -> "等待卫星信号"
+            else -> "等待方位数据"
+        }
+    val emptyDescription =
+        when {
+            !connected -> "连接追踪器后查看实时卫星天空图"
+            sleeping -> "GPS 已休眠，唤醒后会重新开始接收卫星数据"
+            sky.isPaused -> "继续接收后将恢复天空图更新"
+            filteredSatellites.isEmpty() -> "请在室外开阔处等待卫星星历与信号"
+            else -> "已发现卫星，等待仰角与方位解析"
+        }
     val countLabel = "全部 (${sky.satellites.size})"
 
     SectionCard(
@@ -848,9 +887,10 @@ private fun SkyPlotCard(
         Spacer(Modifier.height(8.dp))
 
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(300.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .height(300.dp),
             contentAlignment = Alignment.Center,
         ) {
             SkyPlotCanvas(
@@ -904,10 +944,11 @@ private fun SkyPlotCard(
         Spacer(Modifier.height(10.dp))
 
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .selectableGroup(),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -960,12 +1001,13 @@ private fun SectorToggleChip(
     )
     Surface(
         onClick = { onCheckedChange(!checked) },
-        modifier = Modifier
-            .height(34.dp)
-            .semantics {
-                role = Role.Switch
-                stateDescription = if (checked) "已开启" else "已关闭"
-            },
+        modifier =
+            Modifier
+                .height(34.dp)
+                .semantics {
+                    role = Role.Switch
+                    stateDescription = if (checked) "已开启" else "已关闭"
+                },
         shape = CircleShape,
         color = background,
         contentColor = foreground,
@@ -987,7 +1029,10 @@ private fun SectorToggleChip(
 }
 
 @Composable
-private fun SkyLegend(extra: TraceExtraColors, neutral: Color) {
+private fun SkyLegend(
+    extra: TraceExtraColors,
+    neutral: Color,
+) {
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(11.dp),
@@ -1002,7 +1047,11 @@ private fun SkyLegend(extra: TraceExtraColors, neutral: Color) {
 }
 
 @Composable
-private fun LegendDot(color: Color, label: String, neutral: Color) {
+private fun LegendDot(
+    color: Color,
+    label: String,
+    neutral: Color,
+) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
             Modifier
@@ -1021,10 +1070,11 @@ private fun LegendUnlocked(neutral: Color) {
             drawCircle(
                 color = neutral.copy(alpha = 0.7f),
                 radius = size.minDimension / 2f - 0.7.dp.toPx(),
-                style = Stroke(
-                    width = 1.1.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 1.5.dp.toPx())),
-                ),
+                style =
+                    Stroke(
+                        width = 1.1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 1.5.dp.toPx())),
+                    ),
             )
         }
         Text("未锁定", style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp), color = neutral, maxLines = 1)
@@ -1032,7 +1082,10 @@ private fun LegendUnlocked(neutral: Color) {
 }
 
 @Composable
-private fun LegendSolving(extra: TraceExtraColors, neutral: Color) {
+private fun LegendSolving(
+    extra: TraceExtraColors,
+    neutral: Color,
+) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) {
             Canvas(Modifier.size(12.dp)) {
@@ -1072,12 +1125,13 @@ private fun ConstellationChip(
     )
     Surface(
         onClick = onClick,
-        modifier = Modifier
-            .height(34.dp)
-            .semantics {
-                this.selected = selected
-                role = Role.RadioButton
-            },
+        modifier =
+            Modifier
+                .height(34.dp)
+                .semantics {
+                    this.selected = selected
+                    role = Role.RadioButton
+                },
         shape = CircleShape,
         color = background,
         contentColor = cs.onSurface,
@@ -1163,17 +1217,19 @@ private fun AccuracyDetailCard(
             }
             Spacer(Modifier.height(9.dp))
             Text(
-                text = String.format(
-                    Locale.US,
-                    "N: %.2fm · E: %.2fm · D: %.2fm",
-                    epe.northM,
-                    epe.eastM,
-                    epe.downM,
-                ),
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                ),
+                text =
+                    String.format(
+                        Locale.US,
+                        "N: %.2fm · E: %.2fm · D: %.2fm",
+                        epe.northM,
+                        epe.eastM,
+                        epe.downM,
+                    ),
+                style =
+                    MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    ),
                 color = neutral,
             )
         }
@@ -1215,11 +1271,12 @@ private fun AccuracyBox(
             Spacer(Modifier.height(3.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                ),
+                style =
+                    MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                    ),
                 color = color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1229,7 +1286,11 @@ private fun AccuracyBox(
 }
 
 @Composable
-private fun DopCell(label: String, value: String, modifier: Modifier = Modifier) {
+private fun DopCell(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
     val cs = MaterialTheme.colorScheme
     Surface(
         modifier = modifier,
@@ -1250,10 +1311,11 @@ private fun DopCell(label: String, value: String, modifier: Modifier = Modifier)
             Spacer(Modifier.width(4.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                ),
+                style =
+                    MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                 color = cs.onSurface,
                 maxLines = 1,
             )
@@ -1317,9 +1379,10 @@ private fun DriftScatterCard(
             )
             Spacer(Modifier.width(12.dp))
             Surface(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(138.dp),
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .height(138.dp),
                 shape = RoundedCornerShape(16.dp),
                 color = cs.surfaceContainerHigh.copy(alpha = 0.42f),
                 border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.28f)),
@@ -1340,7 +1403,11 @@ private fun DriftScatterCard(
 }
 
 @Composable
-private fun DriftStatRow(label: String, value: String, valueColor: Color) {
+private fun DriftStatRow(
+    label: String,
+    value: String,
+    valueColor: Color,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1354,11 +1421,12 @@ private fun DriftStatRow(label: String, value: String, valueColor: Color) {
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp,
-            ),
+            style =
+                MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                ),
             color = valueColor,
             maxLines = 1,
         )
@@ -1390,10 +1458,11 @@ private fun Cn0TrendCard(
             trailing = {
                 Text(
                     text = "近 90 秒 · dB-Hz",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                        ),
                     color = neutral,
                     maxLines = 1,
                 )
@@ -1436,11 +1505,12 @@ private fun TrendLegendLine(
                 end = Offset(size.width, size.height / 2f),
                 strokeWidth = 2.2.dp.toPx(),
                 cap = StrokeCap.Round,
-                pathEffect = if (dashed) {
-                    PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()))
-                } else {
-                    null
-                },
+                pathEffect =
+                    if (dashed) {
+                        PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()))
+                    } else {
+                        null
+                    },
             )
         }
         Text(
@@ -1471,9 +1541,10 @@ private fun Cn0BarsCard(
     var sortIndex by rememberSaveable { mutableIntStateOf(0) }
     val safeSortIndex = sortIndex.coerceIn(0, GnssSatSort.entries.lastIndex)
     val sortMode = GnssSatSort.entries[safeSortIndex]
-    val sorted = remember(filteredSatellites, sortMode) {
-        filterAndSortSatellites(filteredSatellites, constellation = null, sortMode = sortMode)
-    }
+    val sorted =
+        remember(filteredSatellites, sortMode) {
+            filterAndSortSatellites(filteredSatellites, constellation = null, sortMode = sortMode)
+        }
     val shown = remember(sorted) { sorted.take(20) }
     val unitLabel = activeConstellation?.let { "${it.displayName} · dB-Hz" } ?: "C/N0 dB-Hz"
 
@@ -1488,10 +1559,11 @@ private fun Cn0BarsCard(
             trailing = {
                 Text(
                     text = unitLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                        ),
                     color = cs.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1552,49 +1624,55 @@ private fun SatelliteRow(sat: SatRecord) {
         targetValue = ((sat.cn0 ?: 0).coerceIn(0, 55) / 55f),
         label = "cn0_bar_${sat.key}",
     )
-    val baseRowColor = lerp(
-        cs.surfaceContainerHigh,
-        constellationTint,
-        if (extra.isDark) 0.10f else 0.055f,
-    )
-    val rowColor = (if (sat.inUse) lerp(baseRowColor, extra.emerald, 0.10f) else baseRowColor)
-        .copy(alpha = if (extra.isDark) 0.62f else 0.72f)
+    val baseRowColor =
+        lerp(
+            cs.surfaceContainerHigh,
+            constellationTint,
+            if (extra.isDark) 0.10f else 0.055f,
+        )
+    val rowColor =
+        (if (sat.inUse) lerp(baseRowColor, extra.emerald, 0.10f) else baseRowColor)
+            .copy(alpha = if (extra.isDark) 0.62f else 0.72f)
     val elevationText = formatElevation(sat.elevation)
     val cn0Text = sat.cn0?.toString() ?: "--"
 
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 28.dp)
-            .clearAndSetSemantics {
-                contentDescription = buildString {
-                    append(satellitePrnLabel(sat))
-                    sat.signalLabel?.let { append("，").append(it) }
-                    append("，信噪比 ").append(cn0Text).append(" dB-Hz")
-                    append("，仰角 ").append(elevationText)
-                    append(if (sat.inUse) "，参与解算" else "，未参与解算")
-                }
-            },
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 28.dp)
+                .clearAndSetSemantics {
+                    contentDescription =
+                        buildString {
+                            append(satellitePrnLabel(sat))
+                            sat.signalLabel?.let { append("，").append(it) }
+                            append("，信噪比 ").append(cn0Text).append(" dB-Hz")
+                            append("，仰角 ").append(elevationText)
+                            append(if (sat.inUse) "，参与解算" else "，未参与解算")
+                        }
+                },
         shape = RoundedCornerShape(8.dp),
         color = rowColor,
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 28.dp)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 28.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ConstellationGlyph(constellation = sat.constellation, size = 12.dp)
             Spacer(Modifier.width(4.dp))
             Text(
                 text = satellitePrnLabel(sat),
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.5.sp,
-                    lineHeight = 14.sp,
-                ),
+                style =
+                    MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                    ),
                 color = cs.onSurface,
                 maxLines = 1,
                 modifier = Modifier.widthIn(min = 48.dp),
@@ -1604,47 +1682,52 @@ private fun SatelliteRow(sat: SatRecord) {
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = signalLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 9.sp,
-                        lineHeight = 11.sp,
-                    ),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 9.sp,
+                            lineHeight = 11.sp,
+                        ),
                     color = neutral,
                     maxLines = 1,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(cs.onSurface.copy(alpha = 0.06f))
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                    modifier =
+                        Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(cs.onSurface.copy(alpha = 0.06f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
                 )
             }
             Spacer(Modifier.width(6.dp))
             Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(6.dp)
-                    .clip(CircleShape)
-                    .background(cs.onSurface.copy(alpha = 0.07f)),
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .height(6.dp)
+                        .clip(CircleShape)
+                        .background(cs.onSurface.copy(alpha = 0.07f)),
             ) {
                 if (ratio > 0.001f) {
                     Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(ratio.coerceIn(0f, 1f))
-                            .clip(CircleShape)
-                            .background(strengthTint),
+                        modifier =
+                            Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(ratio.coerceIn(0f, 1f))
+                                .clip(CircleShape)
+                                .background(strengthTint),
                     )
                 }
             }
             Spacer(Modifier.width(7.dp))
             Text(
                 text = cn0Text,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.5.sp,
-                    lineHeight = 14.sp,
-                ),
+                style =
+                    MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                    ),
                 color = strengthTint,
                 maxLines = 1,
                 textAlign = TextAlign.End,
@@ -1653,11 +1736,12 @@ private fun SatelliteRow(sat: SatRecord) {
             Spacer(Modifier.width(4.dp))
             Text(
                 text = elevationText,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    lineHeight = 13.sp,
-                ),
+                style =
+                    MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 13.sp,
+                    ),
                 color = neutral,
                 maxLines = 1,
                 textAlign = TextAlign.End,
@@ -1683,32 +1767,36 @@ private fun SatelliteEmptyState(
 ) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
-    val title = when {
-        !connected -> "尚未连接设备"
-        sleeping -> "设备休眠中"
-        paused -> "NMEA 解析已暂停"
-        filtered -> "该星座暂无卫星"
-        else -> "暂无卫星数据"
-    }
-    val description = when {
-        !connected -> "连接追踪器并接收 NMEA 后，将在这里显示卫星详情"
-        sleeping -> "GPS 已休眠，唤醒后会重新开始接收卫星数据"
-        paused -> "继续 NMEA 数据流后将重新显示卫星列表"
-        filtered -> "切换上方星座筛选，或选择「全部」查看其他卫星"
-        else -> "请确认设备在室外，或在上方「唤醒 GPS」后等待卫星信号"
-    }
+    val title =
+        when {
+            !connected -> "尚未连接设备"
+            sleeping -> "设备休眠中"
+            paused -> "NMEA 解析已暂停"
+            filtered -> "该星座暂无卫星"
+            else -> "暂无卫星数据"
+        }
+    val description =
+        when {
+            !connected -> "连接追踪器并接收 NMEA 后，将在这里显示卫星详情"
+            sleeping -> "GPS 已休眠，唤醒后会重新开始接收卫星数据"
+            paused -> "继续 NMEA 数据流后将重新显示卫星列表"
+            filtered -> "切换上方星座筛选，或选择「全部」查看其他卫星"
+            else -> "请确认设备在室外，或在上方「唤醒 GPS」后等待卫星信号"
+        }
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 16.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
-            modifier = Modifier
-                .size(64.dp)
-                .clip(CircleShape)
-                .background(extra.sky.copy(alpha = 0.13f))
-                .border(1.dp, extra.sky.copy(alpha = 0.24f), CircleShape),
+            modifier =
+                Modifier
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(extra.sky.copy(alpha = 0.13f))
+                    .border(1.dp, extra.sky.copy(alpha = 0.24f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -1771,18 +1859,18 @@ private fun RawNmeaCard(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel = if (expanded) "折叠原始 NMEA 报文" else "展开原始 NMEA 报文",
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        expanded = !expanded
-                    },
-                )
-                .padding(vertical = 4.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (expanded) "折叠原始 NMEA 报文" else "展开原始 NMEA 报文",
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            expanded = !expanded
+                        },
+                    ).padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -1810,9 +1898,10 @@ private fun RawNmeaCard(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = null,
                 tint = cs.onSurfaceVariant,
-                modifier = Modifier
-                    .size(22.dp)
-                    .graphicsLayer { rotationZ = chevronRotation },
+                modifier =
+                    Modifier
+                        .size(22.dp)
+                        .graphicsLayer { rotationZ = chevronRotation },
             )
         }
 
@@ -1824,16 +1913,18 @@ private fun RawNmeaCard(
             Column(Modifier.padding(top = 10.dp)) {
                 if (lines.isEmpty()) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 14.dp),
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(cs.onSurface.copy(alpha = 0.05f)),
+                            modifier =
+                                Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(cs.onSurface.copy(alpha = 0.05f)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -1851,11 +1942,12 @@ private fun RawNmeaCard(
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            text = if (sky.isPaused) {
-                                "NMEA 解析已暂停，继续后将重新填充终端"
-                            } else {
-                                "连接设备并收到 GSV / GGA / RMC 等报文后显示"
-                            },
+                            text =
+                                if (sky.isPaused) {
+                                    "NMEA 解析已暂停，继续后将重新填充终端"
+                                } else {
+                                    "连接设备并收到 GSV / GGA / RMC 等报文后显示"
+                                },
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -1869,9 +1961,10 @@ private fun RawNmeaCard(
                     ) {
                         Column(Modifier.fillMaxWidth()) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 6.dp),
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -1883,21 +1976,23 @@ private fun RawNmeaCard(
                                 )
                                 Text(
                                     text = "NMEA 0183 · 实时数据流",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.sp,
-                                    ),
+                                    style =
+                                        MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                        ),
                                     color = TerminalLine.copy(alpha = 0.62f),
                                     maxLines = 1,
                                 )
                                 Spacer(Modifier.weight(1f))
                                 Text(
                                     text = if (sky.isPaused) "PAUSED" else "LIVE",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    ),
+                                    style =
+                                        MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
                                     color = if (sky.isPaused) TerminalWarning else TerminalFresh.copy(alpha = 0.85f),
                                     maxLines = 1,
                                 )
@@ -1912,22 +2007,24 @@ private fun RawNmeaCard(
                             // scrolling horizontally (and selecting/copying via long-press).
                             SelectionContainer {
                                 Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 196.dp)
-                                        .verticalScroll(scrollState)
-                                        .horizontalScroll(horizontalScrollState)
-                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    modifier =
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 196.dp)
+                                            .verticalScroll(scrollState)
+                                            .horizontalScroll(horizontalScrollState)
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
                                     verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     lines.forEachIndexed { index, line ->
                                         Text(
                                             text = line,
-                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 10.5.sp,
-                                                lineHeight = 16.sp,
-                                            ),
+                                            style =
+                                                MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 10.5.sp,
+                                                    lineHeight = 16.sp,
+                                                ),
                                             color = if (index == lines.lastIndex) TerminalFresh else TerminalLine,
                                             maxLines = 1,
                                             softWrap = false,
