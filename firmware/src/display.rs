@@ -147,6 +147,16 @@ fn ble_is_connected() -> bool {
     false
 }
 
+#[cfg(all(feature = "ble", feature = "findmy"))]
+fn findmy_is_adv_active() -> bool {
+    crate::ble::is_findmy_adv_active()
+}
+
+#[cfg(all(not(feature = "ble"), feature = "findmy"))]
+fn findmy_is_adv_active() -> bool {
+    false
+}
+
 /// Transparent `WriteOnlyDataCommand` wrapper that expands `ssd1306::set_brightness`
 /// tagged precharge levels into full 3-register hardware dimming (`0xD9` Phase1/Phase2
 /// Pre-Charge + `0xDB` VCOMH Deselect + `0x81` Contrast) so low/pre-sleep dimming
@@ -2164,7 +2174,13 @@ fn findmy_status_text(info: &SystemInfo, _findmy_addr: Option<[u8; 6]>) -> Strin
             out.push_str("Address ready").ok();
         }
         crate::findmy::FindMyDiagState::Advertising => {
-            out.push_str("Broadcasting").ok();
+            if findmy_is_adv_active() {
+                out.push_str("Broadcasting").ok();
+            } else if ble_is_connected() {
+                out.push_str("Paused").ok();
+            } else {
+                out.push_str("Waiting BLE idle").ok();
+            }
         }
         crate::findmy::FindMyDiagState::SetAddrFailed => {
             out.push_str("Set addr failed").ok();

@@ -75,9 +75,15 @@ static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyA
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FAST_ADV_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+static FINDMY_ADV_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_connected() -> bool {
     BLE_CONNECTED.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn is_findmy_adv_active() -> bool {
+    FINDMY_ADV_ACTIVE.load(Ordering::Acquire)
 }
 
 // Kept in .bss so large protocol / download buffers never touch the task call stack.
@@ -337,7 +343,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         let advertiser = {
             let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::BLE_ADV);
-            let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
+            match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
+                Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
+                Err(err) => defmt::warn!("BLE disable ext adv before reconfig failed: {:?}", err),
+            }
 
             if let Some(fm) = findmy_opt {
                 let sets = [
@@ -360,8 +369,12 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         let advertiser = match advertiser {
-            Ok(adv) => adv,
+            Ok(adv) => {
+                FINDMY_ADV_ACTIVE.store(findmy_opt.is_some(), Ordering::Release);
+                adv
+            }
             Err(err) => {
+                FINDMY_ADV_ACTIVE.store(false, Ordering::Release);
                 defmt::warn!("BLE advertise_ext error: {:?}", err);
                 Timer::after_secs(1).await;
                 continue;
@@ -383,7 +396,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         let stop_fut = async {
             let _ = select(BLE_RECONFIG_SIGNAL.wait(), deadline_fut).await;
-            let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
+            match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
+                Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
+                Err(err) => defmt::warn!("BLE disable ext adv on stop failed: {:?}", err),
+            }
             Timer::after_millis(25).await;
         };
 
@@ -402,7 +418,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         // keep broadcasting a frozen MAC/key in SDC until disconnect (never rotating
         // on 15-min boundaries and triggering iOS unwanted-tracking alerts).
         // The outer loop resumes Set 1 with the latest rotated key after disconnect.
-        let _ = stack.command(LeSetExtAdvEnable::new(false, &[])).await;
+        match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
+            Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
+            Err(err) => defmt::warn!("BLE disable ext adv on connect failed: {:?}", err),
+        }
 
         let gatt_conn = match conn.with_attribute_server(server) {
             Ok(gc) => gc,
