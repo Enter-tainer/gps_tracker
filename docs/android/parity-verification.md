@@ -106,6 +106,7 @@
 | 全量 JVM 单测（第二轮审计修复后最终） | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；30 suites，**351 tests，0 failures，0 errors，13 skipped** |
 | 最终 arm64 Debug APK | `.\gradlew.bat :app:assembleDebug --console=plain` | **BUILD SUCCESSFUL** |
 | 模拟器 x86_64 测试包 | `.\gradlew.bat -PemulatorX64=true :app:assembleDebug --console=plain` | 构建/安装/截图验证通过（仅测试用 x86_64 ABI） |
+| Android Lint | `.\gradlew.bat :app:lintDebug --console=plain` | **BUILD SUCCESSFUL**；**0 errors / 44 warnings**，主要是版本升级建议（UseKtx 18、GradleDependency 11、NewerVersionAvailable 6 等）与 `MiniMapTileLoader` 的 3 条 LogNotTimber，无阻断问题 |
 
 - 13 skipped 全部来自 `RustNativeIntegrationTest`：Android Gradle 单测 JVM 默认不提供桌面 host JNA 动态库；代理此前另用宿主 DLL/JUnitCore 跑过原生 EPO/云/ETL 集成用例（见各自 notes）。App 内 arm64/x86_64 `.so` 已实际在真机/模拟器运行（连接、GPSL0 下载解码、迷雾/行政区 ETL 等）。
 - 最终 APK（16:18 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,296,679 bytes**，SHA-256 `1B84E169C36329C5A5B069E131EE809B9EE8B34BC5BE56CE93C3A18A63C9C016`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37。
