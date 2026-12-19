@@ -7,6 +7,9 @@ pub mod gpz;
 #[path = "../../../firmware/src/storage/nor_w25q128.rs"]
 pub mod nor_w25q128;
 
+#[path = "../../../firmware/src/storage/pending_buf.rs"]
+pub mod pending_buf;
+
 #[path = "../../../firmware/src/storage/lfs_store.rs"]
 pub mod lfs_store;
 
