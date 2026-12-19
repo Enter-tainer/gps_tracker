@@ -28,6 +28,7 @@ import moe.mgt.traceveil.ui.files.MiniMapViewport
 import moe.mgt.traceveil.ui.files.miniMapDisplayCoords
 import moe.mgt.traceveil.ui.files.miniMapRegionForDisplay
 import moe.mgt.traceveil.ui.files.miniMapViewport
+import moe.mgt.traceveil.ui.explore.MapStyleChoice
 
 /**
  * Pure view-model rules for the Device tab (DashboardView.swift + DeviceHubView.swift).
@@ -290,8 +291,31 @@ internal fun epoCacheTimestampLine(bundle: CachedEpoBundle): String {
 internal fun epeLabel(meters: Double): String = String.format(Locale.US, "EPE ±%.1f m", meters)
 
 // ---------------------------------------------------------------------------
-// LiveMiniMapPreview geometry (real data only: live fix + sampled real trail)
+// LiveMiniMapPreview geometry / HUD rules (real data only: live fix + sampled real trail)
 // ---------------------------------------------------------------------------
+
+/** iOS `TrackerPinView` shows the course arrow only while moving at >= 1.5 km/h. */
+internal const val LIVE_MAP_HEADING_MIN_SPEED_KMH: Float = 1.5f
+
+/** Dashboard ready-map attribution, consistent with the OpenFreeMap credit shown in Explore. */
+internal fun liveMapAttributionLines(style: MapStyleChoice): List<String> = when (style) {
+    MapStyleChoice.SATELLITE -> listOf(
+        "© Esri World Imagery · OpenFreeMap",
+        "© OpenStreetMap contributors",
+    )
+    else -> listOf(
+        "© OpenFreeMap · OpenMapTiles",
+        "© OpenStreetMap contributors",
+    )
+}
+
+/**
+ * iOS `TrackerPinView(course:isMoving:)` semantics: a valid course arrow is drawn only when
+ * the tracker is actually moving ([LIVE_MAP_HEADING_MIN_SPEED_KMH]); a stationary fix keeps the
+ * plain location dot.
+ */
+internal fun showLiveHeadingArrow(speedKmh: Float, courseDegrees: Float): Boolean =
+    speedKmh.isFinite() && speedKmh >= LIVE_MAP_HEADING_MIN_SPEED_KMH && courseDegrees.isFinite()
 
 /** Maximum real trail points passed to the dashboard live minimap fit/draw. */
 internal const val MAX_LIVE_MAP_TRAIL_POINTS: Int = 160
@@ -416,10 +440,10 @@ internal data class LiveMapGeometry(
 )
 
 /**
- * Converts an EPE radius in real metres to thumbnail pixels through the SAME Web-Mercator
- * viewport that projects the tiles: project a point [epeMeters] north of the fix and measure
- * its distance from the projected fix. Clamped to a small visually readable minimum and a
- * fraction of the shorter card side so a huge reported accuracy never covers the whole map.
+ * Converts an EPE radius in real metres to canvas pixels for the offline fallback. Mirrors the
+ * shared TraceveilMapView live layer range (drawn only for 1 m < EPE < 1000 m) and projects a
+ * point [epeMeters] north of the fix through the same Web-Mercator viewport. Clamped to a small
+ * visually readable minimum and a fraction of the shorter card side.
  */
 internal fun liveMapEpeRadiusPx(
     viewport: MiniMapViewport,
@@ -429,7 +453,7 @@ internal fun liveMapEpeRadiusPx(
     minPx: Float = 8f,
     maxFraction: Float = 0.35f,
 ): Float? {
-    if (epeMeters == null || !epeMeters.isFinite() || epeMeters <= 0.0) return null
+    if (epeMeters == null || !epeMeters.isFinite() || epeMeters <= 1.0 || epeMeters >= 1000.0) return null
     if (!displayLat.isFinite() || !displayLon.isFinite()) return null
     val center = viewport.project(displayLat, displayLon)
     val north = viewport.project(displayLat + epeMeters / 111_320.0, displayLon)

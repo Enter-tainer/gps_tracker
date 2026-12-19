@@ -97,16 +97,24 @@
 - 修复：删除 `Cn0ScaleTile` / `ScaleKey`；`SummaryStrip` 在窄屏（<400dp，含 360dp 真机）改成三列紧凑指标卡（18dp 圆角、22dp 图标块、10sp 标题、15sp 数值、9.5sp 等宽详情），宽屏仍用原 `MetricTile` 三列；不再出现第四张图例卡。天空图内图例保持不变。
 - 验证：临时 debug 预览页放入 43.3 dB / 8/8 解算 6 颗 / 4.2 m / HDOP 0.9 的合成数据，在 360dp 模拟器渲染浅/暗两主题，三张卡标题、数值、详情均不截断；预览页已删除。截图：`evidence/gnss-summary-strip-light.png`、`evidence/gnss-summary-strip-dark.png`。
 
-### 2.11 首页「实时坐标」小地图改为真实地图（移除假网格与合成轨迹）
+### 2.11 首页「实时坐标」小地图改为真实地图（OpenFreeMap + 与全屏实时地图/iOS 统一）
 
 - 反馈：设备首页实时坐标卡片里，有有效定位时显示的地图是假的（抽象路网网格 + 无真实轨迹时合成的一条蜿蜒轨迹）。
 - 根因：`DashboardContent.LiveMiniMapPreview` 只是 Canvas 风格化示意图；`DashboardLogic.buildTrailPreview` 在无真实轨迹时故意返回 `synthetic=true` 的虚构路线，只有全屏 `LiveTrackerMapSheet` 使用真实 MapLibre/实时轨迹。
-- 修复：新增 `ui/dashboard/DashboardLiveMap.kt`，与全屏实时地图同源的真实数据：
-  - 复用已验证的 `MiniMapTileLoader` + `MiniMapMath` 拉取真实 OSM 栅格瓦片（`tile.openstreetmap.de`，明/暗主题、内存/磁盘缓存、限并发）；卡片内渲染真实街道底图与 `© OpenStreetMap contributors / openstreetmap.de` 署名。
-  - 仅绘制真实数据：真实 `liveTrailSegments`（按 GCJ 模式转换、边界抽样），当前定位点（带脉冲），真实 `course` 航向箭头，真实 `epeMeters` 换算为像素的虚线 EPE 精度环（不再有抽象路网/装饰性范围环）；无轨迹时只显示底图 + 定位点/航向/EPE，**不再合成路线**。
-  - `gcjMode` 从 Settings 下发；`DashboardLogic` 移除旧 `buildTrailPreview` 合成分支，改为纯函数 `buildLiveMapCoords` 等并对真实/空轨迹/非法坐标/点数上限/GCJ 加测试（`DashboardLogicTest` 18 项）。
-  - 加载中显示简洁骨架/「正在加载地图…」，离线或瓦片不可用时显示中性渐变背景 + 真实轨迹/定位点/EPE +「离线 · 地图不可用」，不画假地图；点击卡片仍打开真实 MapLibre `LiveTrackerMapSheet`。
-- 验证：在模拟器用临时 preview harness 注入真实上海坐标轨迹，浅/暗两主题均显示真实街道、真实轨迹/航向/EPE 环与署名；loading 与离线回退正常。预览 harness 已删除，不随包发布。截图（仅截取地图卡片）：`evidence/dashboard-live-map-light.png`、`evidence/dashboard-live-map-dark.png`。
+- 修复：新增 `ui/dashboard/DashboardLiveMap.kt`，直接复用 `TraceveilMapView` + `settings.mapStyle`（与 Explore / `LiveTrackerMapSheet` 同一套 **MapLibre + OpenFreeMap** 样式，默认 Bright/Liberty/Dark/Fiord/卫星可选）与同一个 `mvtFetcher`；不再使用 OSM 栅格 `MiniMapTileLoader` 或 `tile.openstreetmap.de`。
+  - 仅绘制真实数据：真实 fix、真实 `liveTrailSegments`（按 settings.gcjMode 转换）、与全屏实时地图/Explore 相同的 live 图层（`#3B82F6` 蓝轨迹、蓝色半透明 EPE 填充/环、`#2563EB` 蓝点白描边，EPE 可见范围 1–1000m）；无轨迹时只显示真实底图 + 定位点/EPE，**不再合成路线**。
+  - 方向指示对齐 iOS `TrackerPinView`：仅当设备在移动（`speed >= 1.5 km/h` 且 course 有效）时，在蓝点上方叠加天空蓝 `#0DA6E8` 三角箭头并按 course 旋转；静止时只有蓝点白圈，去掉之前 iOS 没有的绿色脉冲/常显白箭头。离线降级覆盖层也用同一套视觉语言。
+  - 底图署名与 Explore 一致：`© OpenFreeMap · OpenMapTiles / © OpenStreetMap contributors`（卫星样式对应 Esri/OSM），不再出现 OSM 栅格署名。
+  - `gcjMode` 从 Settings 下发；`DashboardLogic` 移除旧 `buildTrailPreview` 合成分支及旧 OSM 坐标/署名 helper，改为移动判定/署名 helper 与真实坐标测试（`DashboardLogicTest` 19 项）。
+  - 加载中由不透明中性骨架 +「正在加载地图…」遮住地图加载；6s 样式超时或离线显示中性渐变 + 真实轨迹/定位点/EPE +「离线 · 地图不可用」；恢复后自动回真实地图。全卡透明无障碍层拦截地图手势，点击打开真实 `LiveTrackerMapSheet`。
+- 验证：模拟器临时 preview harness 注入真实上海坐标轨迹，浅色地图显示 OpenFreeMap 矢量街景、蓝轨迹、蓝点白边、移动时的天空蓝 45° 箭头/静止时无箭头的状态、EPE ±5.0m/±80.0m 环、OpenFreeMap 两行署名；离线降级无假路网/合成轨迹。harness 已删除，不随包发布。截图（仅截取地图卡片）：`evidence/dashboard-live-map-light.png`（移动+箭头）、`evidence/dashboard-live-map-stationary-epe.png`（静止+80m EPE）。
+
+### 2.13 GNSS 在设备休眠/断开时清空旧数据
+
+- 反馈：设备进入休眠（`GPS 休眠待机 / SLEEP`）后，GNSS 页仍保留休眠前的卫星、曲线、定位与 EPE。
+- 根因：`GnssSkyModel` 只在收到新 NMEA 的 `pruneAndPublish` 时清理过期卫星；休眠/断连后设备不再发 NMEA，旧快照因此永久留在 `StateFlow`；断连 reset 也未调用 `skyModel.reset()`。
+- 修复：`BleModels.gpsStateClearsGnssData` 判定 `IDLE_OFF` 与 `INITIALIZING` 为无有效 GNSS 流状态；`BleManager.applySysInfo` 在进入休眠/初始化的边沿清空 NMEA 缓冲并 `skyModel.reset()`（清卫星、GGA/RMC、EPE/DOP、趋势、位置轨迹、天空图、原始 NMEA），休眠期间忽略迟到 NMEA，唤醒进入活动状态后恢复接收；`resetTransportState`（断连）同样重置 model 与休眠标志。GNSS 空态在休眠时明确显示「设备休眠中 · GPS 已休眠，唤醒后会重新开始接收卫星数据」。
+- 验证：新增 `GnssSleepClearTest`（状态判定 + 输出实时 NMEA 后 reset 回到空 `GnssSkyState`）通过；与 `GnssSignalLogicTest` 定向测试通过，最终全量测试见下。
 
 ### 2.12 第三轮只读审计修复与无障碍/健壮性
 
@@ -140,14 +148,14 @@
 
 | 项目 | 命令 | 结果 |
 | --- | --- | --- |
-| 全量 JVM 单测（第三轮收尾后最终） | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；31 suites，**364 tests，0 failures，0 errors，13 skipped** |
+| 全量 JVM 单测（最终） | `.\gradlew.bat :app:testDebugUnitTest --rerun --console=plain` | **BUILD SUCCESSFUL**；32 suites，**367 tests，0 failures，0 errors，13 skipped** |
 | 最终 arm64 Debug APK | `.\gradlew.bat :app:assembleDebug --console=plain` | **BUILD SUCCESSFUL** |
 | 模拟器 x86_64 测试包 | `.\gradlew.bat -PemulatorX64=true :app:assembleDebug --console=plain` | 构建/安装/截图验证通过（仅测试用 x86_64 ABI） |
 | Android Lint | `.\gradlew.bat :app:lintDebug --console=plain` | **BUILD SUCCESSFUL**；**0 errors / 44 warnings**，主要是版本升级建议（UseKtx 18、GradleDependency 11、NewerVersionAvailable 6 等）与 `MiniMapTileLoader` 的 3 条 LogNotTimber，无阻断问题 |
 
 - 13 skipped 全部来自 `RustNativeIntegrationTest`：Android Gradle 单测 JVM 默认不提供桌面 host JNA 动态库；代理此前另用宿主 DLL/JUnitCore 跑过原生 EPO/云/ETL 集成用例（见各自 notes）。App 内 arm64/x86_64 `.so` 已实际在真机/模拟器运行（连接、GPSL0 下载解码、迷雾/行政区 ETL 等）。
-- 最终 APK（17:24 第三轮收尾 + 真实实时地图 + GNSS 三列摘要后 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,329,471 bytes**，SHA-256 `09D0FBE93C541B29A7D93EF4EED96116EC708CCCDB1C2F51D8C230EF8CB325B5`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37；已安装真机并保持停止（避免触发自动重连）。
-- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DashboardLogicTest` 18、`DevicePickerSheetTest` 8、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 4、`MiniMapMathTest` 13、`GcjDisplayModeTest` 4、`BleStateMachinesTest` 20、`BleScanManifestTest` 1、`RootLifecycleTest` 3、`AppContainerTest` 7、`FilesExportTest`（ExportNames 8 / ExportStaging 9 / ExportBackupPolicy 5）、`ToolsScreenTest` 10、云测试套件（CloudPure 28 / CloudAuthManager 24 / CloudSyncStore 25）等，全部通过。
+- 最终 APK（17:49 首页 MapLibre/OpenFreeMap 统一 + GNSS 休眠清空等收尾后 arm64 重建）：`android/app/build/outputs/apk/debug/app-debug.apk`，**37,329,471 bytes**，SHA-256 `EAAEF02BA1D41B492E294757C1DF33BA0D1D96B2E8DC01FD584C028769213745`；仅 `arm64-v8a`（`libgpsl0_ffi.so` 595,456 B，16KB 页对齐；`libmaplibre.so`、`libjnidispatch.so` 等），minSdk 26 / targetSdk & compileSdk 37；已安装真机并保持停止（避免触发自动重连）。
+- 新增/更新的相关测试：`DisplayBrightnessTest` 8、`DashboardBrightnessTest` 2、`DashboardLogicTest` 19、`DevicePickerSheetTest` 8、`TrackLineSegmentsTest` 4、`OverlayTileServerTest` 4、`MiniMapMathTest` 13、`GcjDisplayModeTest` 4、`BleStateMachinesTest` 20、`BleScanManifestTest` 1、`GnssSleepClearTest` 2、`RootLifecycleTest` 3、`AppContainerTest` 7、`FilesExportTest`（ExportNames 8 / ExportStaging 9 / ExportBackupPolicy 5）、`ToolsScreenTest` 10、云测试套件（CloudPure 28 / CloudAuthManager 24 / CloudSyncStore 25）等，全部通过。
 
 ## 5. 真机与模拟器验收
 
@@ -189,4 +197,4 @@
 6. **发布构建**：交付为 debug APK（arm64-v8a），未做 release/R8/minify 与商店签名；x86_64 仅用于模拟器测试。
 7. 真实设备上的「已连接时打开设备选择器」因安全约束不再重连验证，由边沿逻辑单测与 iOS 对照覆盖；模拟器与最终真机已验证未连接路径。
 8. 残余边角：损坏/非空 GPZ 仍保持 Android 的严格失败语义（iOS 会存 0 点空记录）——有意不复刻静默空记录；`network_security_config` 仅放行 loopback 明文，`http://10.0.2.2`/LAN 本地开发服务器需要 HTTPS 或改配置；`CloudCache`/MVT 磁盘缓存无统一容量上限；BLE 的 GATT 连接/握手已由最终真机自动重连实际验证，但下载 FIN 早到、蓝牙开关动态切换、扫描中自动重连退避等路径仅有纯 JVM 状态机测试，未在真机/固件模拟器再测。
-9. 第三轮后更新：`clearOfflineCache` 已用 epoch 防止在途 refresh/ingest/MVT 回填，但“校验后、写入前”仍非严格线性化；失败 MVT 暂无 5–15s 负缓存，离线重绘可能反复重试（单测要求失败后可立即重试成功）；矢量行政区在 HYBRID 的 z≈10.2–11 交接及世界遮罩 zoom 淡出仍与 Web 有细微差异（WGS OFF 默认观感已验证，未在真机复测该窄区间）；首页实时地图与缩略图复用 `openstreetmap.de` 社区瓦片源，正式上线仍建议换商用/自建瓦片；真实首页实时小地图只在模拟器以合成实时坐标验证（未再连接真机追踪器取实时位置）；GNSS 卫星行/摘要视觉验证使用临时合成数据 harness（已删除），未在真机连接设备后用真实卫星数据复测字体缩放极限。
+9. 第三轮后更新：`clearOfflineCache` 已用 epoch 防止在途 refresh/ingest/MVT 回填，但“校验后、写入前”仍非严格线性化；失败 MVT 暂无 5–15s 负缓存，离线重绘可能反复重试（单测要求失败后可立即重试成功）；矢量行政区在 HYBRID 的 z≈10.2–11 交接及世界遮罩 zoom 淡出仍与 Web 有细微差异（WGS OFF 默认观感已验证，未在真机复测该窄区间）；首页实时小地图已统一为 MapLibre/OpenFreeMap，但 Files 本机轨迹缩略图仍用 OSM 栅格静态快照（OpenFreeMap 无静态栅格 API，属文件缩略图的轻量快照差异；正式上线仍建议换商用/自建栅格源或改用矢量快照）；首页实时小地图只在模拟器以合成实时坐标验证（未再连接真机追踪器取实时位置）；GNSS 卫星行/摘要视觉验证使用临时合成数据 harness（已删除），未在真机连接设备后用真实卫星数据复测字体缩放极限；GNSS 休眠清空由 JVM 单测/代码路径验证，未在真机连接设备触发休眠复测。

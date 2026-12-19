@@ -13,6 +13,7 @@ import moe.mgt.traceveil.core.epo.CachedEpoBundle
 import moe.mgt.traceveil.core.epo.EpoCacheManager
 import moe.mgt.traceveil.core.epo.EpoManifest
 import moe.mgt.traceveil.core.track.PreviewCoord
+import moe.mgt.traceveil.ui.explore.MapStyleChoice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -522,13 +523,18 @@ class DashboardLogicTest {
         val fix = PreviewCoord(31.0, 121.0)
         val path = requireNotNull(buildLiveMapPath(fix, emptyList()))
 
-        // Tiny EPE floors at the readable minimum; huge EPE is capped to the shorter side fraction.
-        val tiny = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 0.001, 800, 480, minEpePx = 8f)
-        assertEquals(8f, requireNotNull(tiny.epeRadiusPx), 0.001f)
-        val huge = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 1_000_000_000.0, 800, 480)
-        assertEquals(480f * 0.35f, requireNotNull(huge.epeRadiusPx), 0.01f)
+        // Same visibility window as TraceveilMapView's tv-epe-fill layer (1 m < EPE < 1000 m).
+        // In range, a tiny projected radius floors at the readable minimum and a large radius
+        // is capped at a fraction of the shorter card side.
+        val small = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 2.0, 800, 480, minEpePx = 14f)
+        assertEquals(14f, requireNotNull(small.epeRadiusPx), 0.001f)
+        val large = buildLiveMapGeometry(path, GcjCorrectionMode.OFF, 900.0, 800, 480, minEpePx = 14f)
+        assertEquals(480f * 0.35f, requireNotNull(large.epeRadiusPx), 0.01f)
 
-        for (bad in listOf(null, Double.NaN, Double.POSITIVE_INFINITY, 0.0, -4.0)) {
+        for (bad in listOf(
+            null, Double.NaN, Double.POSITIVE_INFINITY, 0.0, -4.0,
+            1.0, 0.999, 1000.0, 1_000_000_000.0,
+        )) {
             assertNull(buildLiveMapGeometry(path, GcjCorrectionMode.OFF, bad, 800, 480).epeRadiusPx)
         }
         // Degenerate canvas sizes yield no viewport/overlay geometry instead of crashing.
@@ -537,5 +543,27 @@ class DashboardLogicTest {
         assertTrue(zero.trail.isEmpty())
         assertNull(zero.marker)
         assertNull(zero.epeRadiusPx)
+    }
+
+    @Test
+    fun headingArrowMatchesIosMovingRuleAndAttributionMatchesOpenFreeMap() {
+        // iOS TrackerPinView: arrow only while moving (>= 1.5 km/h) with a finite course.
+        assertFalse(showLiveHeadingArrow(speedKmh = 0f, courseDegrees = 90f))
+        assertFalse(showLiveHeadingArrow(speedKmh = 1.49f, courseDegrees = 90f))
+        assertTrue(showLiveHeadingArrow(speedKmh = 1.5f, courseDegrees = 90f))
+        assertTrue(showLiveHeadingArrow(speedKmh = 24f, courseDegrees = -45f))
+        assertFalse(showLiveHeadingArrow(speedKmh = Float.NaN, courseDegrees = 90f))
+        assertFalse(showLiveHeadingArrow(speedKmh = Float.POSITIVE_INFINITY, courseDegrees = 90f))
+        assertFalse(showLiveHeadingArrow(speedKmh = 8f, courseDegrees = Float.NaN))
+
+        val vectorCredit = listOf("© OpenFreeMap · OpenMapTiles", "© OpenStreetMap contributors")
+        assertEquals(vectorCredit, liveMapAttributionLines(MapStyleChoice.BRIGHT))
+        assertEquals(vectorCredit, liveMapAttributionLines(MapStyleChoice.LIBERTY))
+        assertEquals(vectorCredit, liveMapAttributionLines(MapStyleChoice.DARK))
+        assertEquals(vectorCredit, liveMapAttributionLines(MapStyleChoice.FIORD))
+        assertEquals(
+            listOf("© Esri World Imagery · OpenFreeMap", "© OpenStreetMap contributors"),
+            liveMapAttributionLines(MapStyleChoice.SATELLITE),
+        )
     }
 }

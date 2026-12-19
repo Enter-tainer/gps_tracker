@@ -122,6 +122,7 @@ import moe.mgt.traceveil.ui.components.MetricTile
 import moe.mgt.traceveil.ui.components.SectionCard
 import moe.mgt.traceveil.ui.components.SoftDivider
 import moe.mgt.traceveil.ui.components.TransferProgressBanner
+import moe.mgt.traceveil.ui.explore.MapStyleChoice
 import moe.mgt.traceveil.ui.theme.LocalTraceExtra
 
 /**
@@ -152,6 +153,7 @@ fun DashboardContent(
     val trailSegments by ble.liveTrailSegments.collectAsStateWithLifecycle()
     val customKeepAliveMinutes by container.settings.keepAliveCustomMinutes.collectAsStateWithLifecycle()
     val gcjMode by container.settings.gcjMode.collectAsStateWithLifecycle()
+    val mapStyle by container.settings.mapStyle.collectAsStateWithLifecycle()
 
     var busyAction by remember { mutableStateOf<String?>(null) }
     var actionFeedback by remember { mutableStateOf<String?>(null) }
@@ -262,6 +264,11 @@ fun DashboardContent(
                     trailSegments = trailSegments,
                     epeMeters = lastEpe,
                     gcjMode = gcjMode,
+                    mapStyle = mapStyle,
+                    mvtFetcher = { z, x, y ->
+                        container.cloudSync.cachedRegionMvtTileSync(z, x, y)
+                            ?: runCatching { container.cloudSync.fetchRegionMvtTile(z, x, y) }.getOrDefault(ByteArray(0))
+                    },
                     onOpenLiveMap = {
                         haptics.hapticLight()
                         onOpenLiveMap()
@@ -913,6 +920,8 @@ private fun CoordinatesCard(
     trailSegments: List<List<PreviewCoord>>,
     epeMeters: Double?,
     gcjMode: GcjCorrectionMode,
+    mapStyle: MapStyleChoice,
+    mvtFetcher: suspend (z: Int, x: Int, y: Int) -> ByteArray,
     onOpenLiveMap: () -> Unit,
     onCopyCoordinates: (Double, Double) -> Unit,
     modifier: Modifier = Modifier,
@@ -967,9 +976,12 @@ private fun CoordinatesCard(
                 latitude = info.latitude,
                 longitude = info.longitude,
                 course = info.course,
+                speedKmh = info.speed,
                 epeMeters = epeMeters,
                 trailSegments = trailSegments,
                 gcjMode = gcjMode,
+                styleChoice = mapStyle,
+                mvtFetcher = mvtFetcher,
                 onClick = onOpenLiveMap,
                 modifier = Modifier
                     .fillMaxWidth()

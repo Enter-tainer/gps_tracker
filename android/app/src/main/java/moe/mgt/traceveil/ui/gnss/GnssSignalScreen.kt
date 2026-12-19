@@ -265,6 +265,7 @@ private fun GnssSignalPane(
         NmeaParser.computeDriftStats(sky.positionHistory, sky.lockedOrigin)
     }
     val connected = phase.isConnected
+    val sleeping = connected && sysInfo?.gpsState == GpsStateKind.IDLE_OFF
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -295,6 +296,7 @@ private fun GnssSignalPane(
                 availableConstellations = availableConstellations,
                 activeConstellation = activeConstellation,
                 connected = connected,
+                sleeping = sleeping,
                 onSelectConstellation = { selectedConstellationRaw = it?.raw },
             )
         }
@@ -324,6 +326,7 @@ private fun GnssSignalPane(
                 activeConstellation = activeConstellation,
                 connected = connected,
                 paused = sky.isPaused,
+                sleeping = sleeping,
             )
         }
         item(key = "gnss_raw_nmea") {
@@ -788,6 +791,7 @@ private fun SkyPlotCard(
     availableConstellations: List<ConstellationId>,
     activeConstellation: ConstellationId?,
     connected: Boolean,
+    sleeping: Boolean = false,
     onSelectConstellation: (ConstellationId?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -804,12 +808,14 @@ private fun SkyPlotCard(
     }
     val emptyTitle = when {
         !connected -> "尚未连接设备"
+        sleeping -> "设备休眠中"
         sky.isPaused -> "NMEA 解析已暂停"
         filteredSatellites.isEmpty() -> "等待卫星信号"
         else -> "等待方位数据"
     }
     val emptyDescription = when {
         !connected -> "连接追踪器后查看实时卫星天空图"
+        sleeping -> "GPS 已休眠，唤醒后会重新开始接收卫星数据"
         sky.isPaused -> "继续接收后将恢复天空图更新"
         filteredSatellites.isEmpty() -> "请在室外开阔处等待卫星星历与信号"
         else -> "已发现卫星，等待仰角与方位解析"
@@ -1456,6 +1462,7 @@ private fun Cn0BarsCard(
     activeConstellation: ConstellationId?,
     connected: Boolean,
     paused: Boolean,
+    sleeping: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val extra = LocalTraceExtra.current
@@ -1508,6 +1515,7 @@ private fun Cn0BarsCard(
                 connected = connected,
                 paused = paused,
                 filtered = activeConstellation != null,
+                sleeping = sleeping,
             )
         } else {
             // Dense single-line rows mirror the iOS satellite list: one row shows identity,
@@ -1671,17 +1679,20 @@ private fun SatelliteEmptyState(
     connected: Boolean,
     paused: Boolean,
     filtered: Boolean,
+    sleeping: Boolean = false,
 ) {
     val extra = LocalTraceExtra.current
     val cs = MaterialTheme.colorScheme
     val title = when {
         !connected -> "尚未连接设备"
+        sleeping -> "设备休眠中"
         paused -> "NMEA 解析已暂停"
         filtered -> "该星座暂无卫星"
         else -> "暂无卫星数据"
     }
     val description = when {
         !connected -> "连接追踪器并接收 NMEA 后，将在这里显示卫星详情"
+        sleeping -> "GPS 已休眠，唤醒后会重新开始接收卫星数据"
         paused -> "继续 NMEA 数据流后将重新显示卫星列表"
         filtered -> "切换上方星座筛选，或选择「全部」查看其他卫星"
         else -> "请确认设备在室外，或在上方「唤醒 GPS」后等待卫星信号"

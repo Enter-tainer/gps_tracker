@@ -245,6 +245,13 @@ enum class GpsStateKind(val code: Int, val label: String, val shortBadge: String
     }
 }
 
+/**
+ * Satellite plots/NMEA are live telemetry only. Entering sleep (or boot initialization) must
+ * invalidate retained GNSS data instead of leaving stale satellites on screen.
+ */
+internal fun gpsStateClearsGnssData(state: GpsStateKind): Boolean =
+    state == GpsStateKind.IDLE_OFF || state == GpsStateKind.INITIALIZING
+
 data class SysInfo(
     val version: Int,
     val latitude: Double,

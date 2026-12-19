@@ -344,6 +344,7 @@ class BleManager(context: Context) {
     private val pendingRpcs = HashMap<Int, PendingRpc>()
     private val telemSysInfoFrags = ArrayList<ByteArray>()
     private val nmeaBuffer = ByteArrayOutputStream()
+    private var gnssSleeping = false
     private val writeMutex = Mutex()
     private var writeAck: CompletableDeferred<Unit>? = null
     private var activeDownload: ActiveDownload? = null
@@ -776,6 +777,8 @@ class BleManager(context: Context) {
         negotiatedMtu = 23
         telemSysInfoFrags.clear()
         nmeaBuffer.reset()
+        gnssSleeping = false
+        skyModel.reset()
         _activeDownloadProgress.value = null
         _activeUploadProgress.value = null
         markLiveTrailGap()
@@ -1183,6 +1186,15 @@ class BleManager(context: Context) {
 
     private fun applySysInfo(info: SysInfo) {
         val now = System.currentTimeMillis()
+        if (gpsStateClearsGnssData(info.gpsState)) {
+            if (!gnssSleeping) {
+                gnssSleeping = true
+                nmeaBuffer.reset()
+                skyModel.reset()
+            }
+        } else {
+            gnssSleeping = false
+        }
         _sysInfo.value = info
         _lastSysInfoAt.value = now
         if (!info.locationValid || !info.latitude.isFinite() || !info.longitude.isFinite()) return
@@ -1672,7 +1684,7 @@ class BleManager(context: Context) {
                     var end = i
                     if (end > start && all[end - 1] == 0x0D.toByte()) end--
                     val rawLine = String(all, start, end - start, StandardCharsets.UTF_8)
-                    if (rawLine.startsWith("$")) skyModel.feed(rawLine)
+                    if (rawLine.startsWith("$") && !gnssSleeping) skyModel.feed(rawLine)
                     start = i + 1
                 }
             }
