@@ -1,11 +1,11 @@
 pub mod filter;
 #[cfg(feature = "board-v2")]
 pub mod lis2dw12;
+#[cfg(feature = "board-v1")]
+pub mod lis3dh;
 
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "board-v2")]
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-#[cfg(feature = "board-v2")]
 use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 
@@ -14,22 +14,17 @@ use crate::system_info::SYSTEM_INFO;
 use filter::{MotionEvent, MotionFilter};
 
 static GPS_SLEEPING: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "board-v2")]
 static DISPLAY_ON: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "board-v2")]
 static IMU_MODE_CHANGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub fn set_gps_sleeping(sleeping: bool) {
     let prev = GPS_SLEEPING.swap(sleeping, Ordering::AcqRel);
-    #[cfg(feature = "board-v2")]
     if prev != sleeping {
         IMU_MODE_CHANGE.signal(());
     }
-    #[cfg(not(feature = "board-v2"))]
-    let _ = prev;
 }
 
-#[cfg(feature = "board-v2")]
+#[allow(dead_code)]
 pub fn set_display_on(on: bool) {
     let prev = DISPLAY_ON.swap(on, Ordering::AcqRel);
     if prev != on {
@@ -37,7 +32,7 @@ pub fn set_display_on(on: bool) {
     }
 }
 
-#[cfg(feature = "board-v2")]
+#[allow(dead_code)]
 fn should_sleep() -> bool {
     GPS_SLEEPING.load(Ordering::Acquire) && !DISPLAY_ON.load(Ordering::Acquire)
 }
@@ -46,71 +41,150 @@ fn should_sleep() -> bool {
 mod v1_imu {
     use super::*;
     use crate::ble;
+    use crate::button;
     use embassy_embedded_hal::shared_bus::blocking::i2c::I2cDevice;
+    use embassy_futures::select::select;
     use embassy_nrf::twim;
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-    use lis3dh::accelerometer::Accelerometer;
-    use lis3dh::{Lis3dh, Range, SlaveAddr};
+    use embassy_time::{Duration, Instant};
+    use lis3dh::{DoubleTapDetector, LIS3DH_ADDR_HIGH, LIS3DH_ADDR_LOW, LIS3DH_WHO_AM_I, Lis3dh};
 
     type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
 
-    #[embassy_executor::task]
-    pub async fn imu_task(i2c: SharedI2c) {
-        let mut lis = match Lis3dh::new_i2c_with_config(
-            i2c,
-            SlaveAddr::Alternate,
-            lis3dh::Configuration {
-                mode: lis3dh::Mode::HighResolution,
-                datarate: lis3dh::DataRate::Hz_50,
-                ..lis3dh::Configuration::default()
-            },
-        ) {
-            Ok(mut dev) => {
-                let _ = dev.set_range(Range::G2);
-                Some(dev)
+    fn probe_imu(i2c: &mut SharedI2c) -> Option<u8> {
+        for addr in [LIS3DH_ADDR_HIGH, LIS3DH_ADDR_LOW] {
+            let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+            let mut dev = Lis3dh::new(&mut *i2c, addr);
+            if let Ok(who) = dev.who_am_i() {
+                if who == LIS3DH_WHO_AM_I {
+                    defmt::info!("v1 IMU detected: LIS3DH (WHO_AM_I=0x33) at 0x{:02X}", addr);
+                    return Some(addr);
+                }
+                defmt::warn!("v1 unknown IMU WHO_AM_I=0x{:02X} at 0x{:02X}", who, addr);
             }
-            Err(_) => {
-                defmt::warn!("v1 LIS3DH not found at 0x19; IMU degraded");
-                None
-            }
-        };
+        }
+        None
+    }
 
+    #[embassy_executor::task]
+    pub async fn imu_task(mut i2c: SharedI2c) {
         let mut filter = MotionFilter::new();
         gnss::set_motion(true);
 
-        let Some(mut dev) = lis.take() else {
+        let Some(addr) = probe_imu(&mut i2c) else {
+            defmt::warn!("v1 LIS3DH not found at 0x19/0x18; IMU degraded");
             loop {
                 Timer::after_secs(60).await;
             }
         };
 
+        let mut dev = Lis3dh::new(i2c, addr);
+        let mut tap_detector = DoubleTapDetector::new();
+        let mut sleep_mode: Option<bool> = None;
+        let mut tap_armed = false;
+        let mut next_sample_at = Instant::now();
+
         loop {
-            let accel_res = {
-                let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
-                dev.accel_norm()
-            };
-            if let Ok(sample) = accel_res {
-                let event = filter.update(sample.x, sample.y, sample.z);
-                // Publish the level on every sample. The GNSS task re-reads it each
-                // tick, so a single lost edge cannot latch `moving` at true forever.
-                gnss::set_motion(filter.is_moving());
-                match event {
-                    MotionEvent::StartedMoving => {
-                        let mut info = SYSTEM_INFO.lock().await;
-                        info.is_stationary = false;
+            let want_sleep = should_sleep();
+            if sleep_mode != Some(want_sleep) {
+                if want_sleep {
+                    let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                    if let Err(e) = dev.configure_sleep_50hz() {
+                        defmt::warn!("v1 LIS3DH sleep cfg error: {:?}", defmt::Debug2Format(&e));
                     }
-                    MotionEvent::StoppedMoving => {
-                        let mut info = SYSTEM_INFO.lock().await;
-                        info.is_stationary = true;
+                    tap_detector.reset();
+                    tap_armed = false;
+                    sleep_mode = Some(true);
+                } else {
+                    {
+                        let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                        if let Err(e) = dev.configure_active_tap() {
+                            defmt::warn!(
+                                "v1 LIS3DH active cfg error: {:?}",
+                                defmt::Debug2Format(&e)
+                            );
+                        }
                     }
-                    MotionEvent::FreefallDetected => {
-                        defmt::info!("v1 freefall detected -> fast BLE adv");
-                        ble::request_fast_advertising();
+                    // Wait for 400 Hz HR turn-on (7/ODR = 17.5 ms) and click HPF settling.
+                    Timer::after_millis(30).await;
+                    if should_sleep() {
+                        let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                        if let Err(e) = dev.configure_sleep_50hz() {
+                            defmt::warn!(
+                                "v1 LIS3DH sleep cfg error: {:?}",
+                                defmt::Debug2Format(&e)
+                            );
+                        }
+                        tap_detector.reset();
+                        tap_armed = false;
+                        sleep_mode = Some(true);
+                    } else {
+                        let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                        match dev.arm_active_tap() {
+                            Ok(status) => {
+                                tap_detector.seed_post_arm(status);
+                                tap_armed = true;
+                            }
+                            Err(e) => {
+                                defmt::warn!("v1 LIS3DH arm error: {:?}", defmt::Debug2Format(&e));
+                                tap_armed = false;
+                            }
+                        }
+                        sleep_mode = Some(false);
                     }
-                    MotionEvent::None => {}
+                    next_sample_at = Instant::now();
                 }
             }
-            Timer::after_millis(50).await;
+
+            let now = Instant::now();
+            if now >= next_sample_at {
+                next_sample_at = now + Duration::from_millis(50);
+
+                if tap_armed {
+                    let click_res = {
+                        let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                        dev.read_click_status()
+                    };
+                    if let Ok(status) = click_res
+                        && tap_detector.observe(status, now.as_millis() as u32)
+                    {
+                        defmt::info!("v1 LIS3DH double-tap -> short press");
+                        button::trigger_short_press_from_imu().await;
+                    }
+                }
+
+                let accel_res = {
+                    let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
+                    dev.read_accel_g()
+                };
+                if let Ok(sample) = accel_res {
+                    let event = filter.update(sample.x_g, sample.y_g, sample.z_g);
+                    // Publish the level on every sample. The GNSS task re-reads it each
+                    // tick, so a single lost edge cannot latch `moving` at true forever.
+                    gnss::set_motion(filter.is_moving());
+                    match event {
+                        MotionEvent::StartedMoving => {
+                            let mut info = SYSTEM_INFO.lock().await;
+                            info.is_stationary = false;
+                        }
+                        MotionEvent::StoppedMoving => {
+                            let mut info = SYSTEM_INFO.lock().await;
+                            info.is_stationary = true;
+                        }
+                        MotionEvent::FreefallDetected => {
+                            defmt::info!("v1 freefall detected -> fast BLE adv");
+                            ble::request_fast_advertising();
+                        }
+                        MotionEvent::None => {}
+                    }
+                }
+            }
+
+            IMU_MODE_CHANGE.reset();
+            if sleep_mode != Some(should_sleep()) {
+                continue;
+            }
+            let _ = select(IMU_MODE_CHANGE.wait(), Timer::at(next_sample_at)).await;
         }
     }
 }

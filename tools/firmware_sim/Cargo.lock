@@ -70,6 +70,7 @@ name = "firmware-sim"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "embedded-hal",
  "embedded-hal-async",
  "embedded-storage",
  "embedded-storage-async",

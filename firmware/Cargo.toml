@@ -78,7 +78,6 @@ heapless = "0.9"
 libm = "0.2"
 # 注意：以下驱动版本可能随时间更新，建议去 crates.io 确认
 bmp280-rs = { version = "0.1", optional = true }
-lis3dh = "0.4.4"
 embedded-sdmmc = { version = "0.9", optional = true }
 usb-device = { version = "0.3.2", optional = true }
 nrf-usbd = { version = "0.3.0", optional = true }
