@@ -1053,11 +1053,12 @@ async fn render_current_page<DI: WriteOnlyDataCommand>(
     }
 }
 
-fn gps_badge_label(state: GpsState) -> (&'static str, bool) {
+fn gps_badge_label(state: GpsState, fix_coarse: bool) -> (&'static str, bool) {
     match state {
         GpsState::S0Initializing => ("INIT", false),
         GpsState::S1GpsSearchingFix => ("SRCH", false),
         GpsState::S2IdleGpsOff => ("SLP", false),
+        GpsState::S3TrackingFixed if fix_coarse => ("~FIX", false),
         GpsState::S3TrackingFixed => ("FIX", true),
         GpsState::S4AnalyzingStillness => ("STL", false),
         GpsState::S5AgnssProcessing => ("AGNS", false),
@@ -1105,7 +1106,7 @@ fn draw_top_bar<DI: WriteOnlyDataCommand>(
     let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
 
     // 1. State badge pill (left)
-    let (badge, solid) = gps_badge_label(info.gps_state);
+    let (badge, solid) = gps_badge_label(info.gps_state, telem.fix_coarse);
     let bw = (badge.len() as i32) * 6 + 4;
     if solid {
         let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))

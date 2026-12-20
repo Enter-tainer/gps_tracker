@@ -3,6 +3,9 @@
 //! Shared directly with `tools/firmware_sim`.
 
 use super::caps::{GnssCaps, TrackProfile};
+use super::nmea_stream::{
+    FixQuality, HIGH_SPEED_RELAX_KMH, MAX_EPE_2D_FOR_VALID_FIX_M, MAX_EPE_2D_TO_HOLD_FIX_M,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmState {
@@ -66,10 +69,16 @@ pub struct SmCore {
     /// True if currently awake due to indoor periodic sniff check while moving.
     pub indoor_backoff_active: bool,
     pub fix_valid: bool,
+    /// Current tick's fix quality (`None`, `Coarse`, or `Fine`).
+    pub fix_quality: FixQuality,
+    /// Last accepted fix quality while in `S3Tracking` (preserved across 1-second debounce
+    /// glitches so hysteresis does not unexpectedly snap back to strict acquisition).
+    pub tracked_quality: FixQuality,
     pub avg_speed_kmh: f32,
-    /// Continuous seconds spent in `S3Tracking` with a valid fix on a still device.
-    /// Adaptive Low Power is only allowed past `caps.alp_after_track_s` of these, so it
-    /// can never slow down the acquisition or a reacquisition.
+    /// Continuous seconds spent in `S3Tracking` with a stable `Fine` fix (low/moderate speed,
+    /// or high speed with tight EPE). Adaptive Low Power is only allowed past
+    /// `caps.alp_after_track_s` of these, so it can never slow down acquisition, reacquisition,
+    /// or urban-canyon `Coarse` convergence.
     pub stable_track_s: u32,
 }
 
@@ -96,6 +105,8 @@ impl SmCore {
             sleep_sniff_countdown_s: None,
             indoor_backoff_active: false,
             fix_valid: false,
+            fix_quality: FixQuality::None,
+            tracked_quality: FixQuality::None,
             avg_speed_kmh: 0.0,
             stable_track_s: 0,
         }
@@ -111,6 +122,15 @@ impl SmCore {
         self.moving
     }
 
+    /// Quality level currently held in `S3Tracking` (`FixQuality::None` when not tracking).
+    pub fn hold_quality(&self) -> FixQuality {
+        if self.state == SmState::S3Tracking {
+            self.tracked_quality
+        } else {
+            FixQuality::None
+        }
+    }
+
     /// Switch tracking profile (updates stillness timeout, ALP policy, and fix gate).
     pub fn set_profile(&mut self, profile: TrackProfile) {
         self.profile = profile;
@@ -121,11 +141,11 @@ impl SmCore {
 
     /// Whether Adaptive Low Power (`$PAIR732,1`) should be on right now.
     ///
-    /// ALP duty-cycles the fix engine (~5.5 mA instead of ~10 mA) but it slows
-    /// convergence and drops SBAS, so it is only allowed once the receiver has been
-    /// tracking a stable, still fix for `caps.alp_after_track_s` seconds (and only
-    /// in profiles that allow ALP). Search (S1) and reacquisition (S4) always run at
-    /// full rate.
+    /// ALP duty-cycles the fix engine (~5.5 mA instead of ~10 mA) during active 1 Hz
+    /// tracking as well as stationary tracking, but it slows convergence and drops SBAS,
+    /// so it is only allowed after `caps.alp_after_track_s` continuous seconds of `Fine`
+    /// tracking (and only in profiles that allow ALP). Search (S1), reacquisition (S4),
+    /// and `Coarse` fallback always run at full power.
     pub fn alp_desired(&self) -> bool {
         self.profile.allow_alp()
             && self.caps.alp_after_track_s > 0
@@ -205,6 +225,8 @@ impl SmCore {
             self.state = SmState::S2Sleep;
             self.sleep_sniff_countdown_s = None;
             self.fix_valid = false;
+            self.fix_quality = FixQuality::None;
+            self.tracked_quality = FixQuality::None;
             SmAction::PowerOffGps {
                 reason: SleepReason::LowBattery,
                 next_sniff_in_s: None,
@@ -268,6 +290,8 @@ impl SmCore {
         self.sleep_sniff_countdown_s = None;
         self.indoor_backoff_active = from_backoff;
         self.fix_valid = false;
+        self.fix_quality = FixQuality::None;
+        self.tracked_quality = FixQuality::None;
         SmAction::PowerOnGps {
             warm_restart: false,
         }
@@ -294,6 +318,8 @@ impl SmCore {
         self.no_signal_elapsed_s = 0;
         self.stable_track_s = 0;
         self.fix_valid = false;
+        self.fix_quality = FixQuality::None;
+        self.tracked_quality = FixQuality::None;
         let next = if schedule_backoff && (self.moving || self.keep_alive_s > 0 || self.tap_awake) {
             let s = self.advance_backoff();
             self.sleep_sniff_countdown_s = Some(s);
@@ -344,6 +370,7 @@ impl SmCore {
     /// `saw_sky` decides the short sniff promotion; `saw_signal` decides whether the
     /// acquisition budget advances. They are the same measurement with their own
     /// thresholds, so the window can be tuned without moving the sniff gate.
+    #[allow(dead_code)]
     pub fn tick_1s_ex(
         &mut self,
         has_valid_fix: bool,
@@ -352,6 +379,39 @@ impl SmCore {
         saw_signal: bool,
         agnss_active: bool,
     ) -> SmAction {
+        let quality = if has_valid_fix {
+            FixQuality::Fine
+        } else {
+            FixQuality::None
+        };
+        self.tick_1s_quality(
+            quality,
+            avg_speed_kmh,
+            None,
+            gsv_saw_sky,
+            saw_signal,
+            agnss_active,
+        )
+    }
+
+    /// Tiered variant of `tick_1s_ex` accepting `FixQuality` (`None`, `Coarse`, or `Fine`)
+    /// and optional receiver-reported 2D EPE.
+    ///
+    /// Both `Coarse` and `Fine` keep the state machine in `S3Tracking`, but Adaptive Low Power
+    /// (`stable_track_s`) only advances on a `Fine` fix that is either `<= 20 km/h` (where the
+    /// Fine gate already enforces tight EPE) or backed by a tight EPE (`<= 20 m` to engage,
+    /// `<= 30 m` to hold) at higher speeds.
+    pub fn tick_1s_quality(
+        &mut self,
+        fix_quality: FixQuality,
+        avg_speed_kmh: f32,
+        epe_2d_m: Option<f32>,
+        gsv_saw_sky: bool,
+        saw_signal: bool,
+        agnss_active: bool,
+    ) -> SmAction {
+        let has_valid_fix = fix_quality.is_valid();
+        self.fix_quality = fix_quality;
         self.fix_valid = has_valid_fix;
         self.avg_speed_kmh = avg_speed_kmh;
 
@@ -414,6 +474,7 @@ impl SmCore {
                     self.backoff_stage = 0;
                     self.consecutive_failed_acquires = 0;
                     self.state = SmState::S3Tracking;
+                    self.tracked_quality = fix_quality;
                     self.phase_elapsed_s = 0;
                     self.stable_track_s = 0;
                     return SmAction::None;
@@ -437,6 +498,7 @@ impl SmCore {
                     self.backoff_stage = 0;
                     self.consecutive_failed_acquires = 0;
                     self.state = SmState::S3Tracking;
+                    self.tracked_quality = fix_quality;
                     self.phase_elapsed_s = 0;
                     self.stable_track_s = 0;
                     return SmAction::None;
@@ -468,6 +530,7 @@ impl SmCore {
                     self.backoff_stage = 0;
                     self.consecutive_failed_acquires = 0;
                     self.state = SmState::S3Tracking;
+                    self.tracked_quality = fix_quality;
                     self.phase_elapsed_s = 0;
                     self.stable_track_s = 0;
                     return SmAction::None;
@@ -495,6 +558,7 @@ impl SmCore {
                     self.fix_lost_elapsed_s = self.fix_lost_elapsed_s.saturating_add(1);
                     if self.fix_lost_elapsed_s >= TRACKING_FIX_LOSS_DEBOUNCE_SECS {
                         self.state = SmState::S4Reacquire;
+                        self.tracked_quality = FixQuality::None;
                         self.phase_elapsed_s = 0;
                         self.no_signal_elapsed_s = 0;
                         self.stable_track_s = 0;
@@ -502,10 +566,24 @@ impl SmCore {
                     return SmAction::None;
                 }
                 self.fix_lost_elapsed_s = 0;
+                self.tracked_quality = fix_quality;
                 self.phase_elapsed_s += 1;
-                // Adaptive Low Power may only engage while the device is actually
-                // tracking a stable, still fix; see `alp_desired`.
-                if !self.moving && avg_speed_kmh <= STILLNESS_VEHICLE_SPEED_KMH {
+                // Adaptive Low Power engages during active or still `Fine` tracking once stable:
+                // <= 20 km/h already passed the Fine EPE/HDOP gate; above 20 km/h (where high-speed
+                // relaxation bypasses EPE) require tight EPE (20 m acquire / 30 m hold) so ALP
+                // backs off immediately in degraded highway/urban corridors.
+                let epe_tight = match epe_2d_m {
+                    Some(epe) => {
+                        let limit = if self.alp_desired() {
+                            MAX_EPE_2D_TO_HOLD_FIX_M
+                        } else {
+                            MAX_EPE_2D_FOR_VALID_FIX_M
+                        };
+                        epe.is_finite() && epe >= 0.0 && epe <= limit
+                    }
+                    None => false,
+                };
+                if fix_quality.is_fine() && (avg_speed_kmh <= HIGH_SPEED_RELAX_KMH || epe_tight) {
                     self.stable_track_s = self.stable_track_s.saturating_add(1);
                 } else {
                     self.stable_track_s = 0;
@@ -518,6 +596,7 @@ impl SmCore {
                     self.fix_lost_elapsed_s = 0;
                     self.backoff_stage = 0;
                     self.state = SmState::S3Tracking;
+                    self.tracked_quality = fix_quality;
                     self.phase_elapsed_s = 0;
                     self.stable_track_s = 0;
                     return SmAction::None;

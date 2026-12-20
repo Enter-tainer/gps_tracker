@@ -60,7 +60,10 @@ use crate::system_info::{GpsState, SYSTEM_INFO};
 #[cfg(feature = "gps-l76k")]
 use agnss::AgnssOutcome;
 use driver::{ActiveProtocol, GnssProtocol};
-use nmea_stream::{FixTracker, GsvSnrTracker, NmeaLineBuffer, PqtmEpe, PqtmepeParse, SpeedAverage};
+use nmea_stream::{
+    FixGateContext, FixQuality, FixTracker, GsvSnrTracker, NmeaLineBuffer, PqtmEpe, PqtmepeParse,
+    SpeedAverage, TrackLogGate,
+};
 use state_machine::{SmAction, SmCore, SmState};
 
 const EPE_STALE_TIMEOUT_MS: u64 = 2_500;
@@ -247,7 +250,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
     lc76g_pa::ensure_safe_idle_pins(&mut hw);
 
-    let mut last_logged_ts: u32 = 0;
+    let mut log_gate = TrackLogGate::new();
 
     loop {
         if !sm.is_awake() {
@@ -349,6 +352,8 @@ pub async fn gnss_task(mut hw: GnssHw) {
         }
 
         speed_avg.clear();
+        log_gate.reset_session();
+        let mut moving_usable_s: u32 = 0;
         #[cfg(feature = "gps-l76k")]
         casic.reset(Instant::now().as_millis());
         let mut fix_tracker = FixTracker::new();
@@ -735,6 +740,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 &sm,
                             )
                             .await;
+                            moving_usable_s = 0;
                         }
 
                         let fresh_epe = last_epe.and_then(|(epe, ts)| {
@@ -753,14 +759,15 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         // leaves `tap_awake = false` so normal sleep is untouched.
                         sm.tap_awake = crate::nmea_tap_link::is_wake_active(now_ms);
 
-                        let (fix_ok, avg_spd, fix_ts, lat, lon, alt) = compute_fix_metrics(
+                        let (fix_quality, avg_spd, fix_ts, lat, lon, alt) = compute_fix_metrics(
                             &fix_tracker,
                             &mut speed_avg,
+                            &mut moving_usable_s,
                             fresh_epe_2d,
                             now_ms,
-                            sm.state == SmState::S3Tracking,
-                            sm.profile,
+                            &sm,
                         );
+                        let fix_ok = fix_quality.is_valid();
 
                         #[cfg(not(feature = "sim"))]
                         if !fix_ok
@@ -768,23 +775,24 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             && (now_ms / 1000).is_multiple_of(5)
                         {
                             defmt::debug!(
-                                "GPS fix gate: sats={} hdop={} epe={:?} gga_ok={} rmc_ok={} dt_ok={}",
+                                "GPS fix gate: sats={} hdop={} epe={:?} gga_ok={} rmc_ok={} dt_ok={} mv_s={}",
                                 fix_tracker.satellites,
                                 fix_tracker.hdop,
                                 fresh_epe_2d,
                                 fix_tracker.gga_fix_valid,
                                 fix_tracker.rmc_active,
-                                fix_tracker.has_fresh_datetime(now_ms)
+                                fix_tracker.has_fresh_datetime(now_ms),
+                                moving_usable_s
                             );
                         }
 
                         if fix_ok && fix_ts > 0 {
                             #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
                             agnss_lc76g::update_ref_from_fix(fix_ts, lat, lon, alt, now_ms).await;
-                            if fix_ts != last_logged_ts
+                            if log_gate.should_log(fix_quality, fix_ts, lat, lon, fresh_epe_2d)
                                 && storage::append_gpx_point(fix_ts, lat, lon, alt).await
                             {
-                                last_logged_ts = fix_ts;
+                                log_gate.record_logged(fix_ts, lat, lon);
                             }
                         }
 
@@ -799,8 +807,14 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         let saw_signal =
                             signal_sats >= proto.caps().acquire_min_strong_sats as usize;
 
-                        let action =
-                            sm.tick_1s_ex(fix_ok, avg_spd, saw_sky, saw_signal, agnss_active);
+                        let action = sm.tick_1s_quality(
+                            fix_quality,
+                            avg_spd,
+                            fresh_epe_2d,
+                            saw_sky,
+                            saw_signal,
+                            agnss_active,
+                        );
 
                         // Adaptive Low Power stays off while acquiring and is switched on
                         // only after a stable fix (see `SmCore::alp_desired`). The
@@ -828,6 +842,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
                             dt.epe_2d_m = fresh_epe.map(|e| e.epe_2d_m);
                             dt.epe_3d_m = fresh_epe.map(|e| e.epe_3d_m);
+                            dt.fix_coarse = fix_quality == FixQuality::Coarse;
                             dt.sky = gsv_tracker.display_snapshot(now_ms);
                         }
 
@@ -862,6 +877,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                     let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
                                     dt.epe_2d_m = None;
                                     dt.epe_3d_m = None;
+                                    dt.fix_coarse = false;
                                     dt.sky = nmea_stream::GnssDisplaySnapshot::empty();
                                 }
                                 defmt::info!(
@@ -918,6 +934,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 &sm,
                             )
                             .await;
+                            moving_usable_s = 0;
                         }
                         #[cfg(not(all(feature = "board-v2", feature = "gps-lc76g-pa")))]
                         let _ = is_agnss_pending;
@@ -1219,18 +1236,18 @@ async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
 fn compute_fix_metrics(
     fix: &FixTracker,
     speed_avg: &mut SpeedAverage,
+    moving_usable_s: &mut u32,
     fresh_epe_2d_m: Option<f32>,
     now_ms: u64,
-    hold_fix: bool,
-    profile: TrackProfile,
-) -> (bool, f32, u32, f64, f64, f32) {
+    sm: &SmCore,
+) -> (FixQuality, f32, u32, f64, f64, f32) {
     // Feed the rolling average from every usable RMC, *not* only when the fix already
     // passed the gate: the high-speed relaxation needs motion evidence precisely while
     // the gate is still rejecting, otherwise it could never engage. `speed_knots` is
     // only `Some` while RMC reports an active fix, so this cannot pick up garbage from
     // an invalid RMC; implausible magnitudes are dropped separately using the active
-    // profile's speed ceiling (e.g. 60 km/h Walk, 400 km/h Auto/HSR, 1200 km/h Flight).
-    let max_speed = profile.max_plausible_speed_kmh();
+    // profile's speed ceiling (e.g. 60 km/h Walk, 1200 km/h Auto & Flight).
+    let max_speed = sm.profile.max_plausible_speed_kmh();
     if let Some(knots) = fix.speed_knots {
         let kmh = knots * 1.852;
         if kmh.is_finite() && (0.0..=max_speed).contains(&kmh) {
@@ -1245,8 +1262,26 @@ fn compute_fix_metrics(
         0.0
     };
 
-    let fix_valid =
-        fix.is_fresh_fix_ok_for_profile(now_ms, fresh_epe_2d_m, trusted_spd, hold_fix, profile);
+    // Track continuous usable-fix seconds while moving for the urban-canyon Coarse grace window.
+    // Brief pauses decay by 1 s/tick instead of wiping progress, while total fix loss resets to 0.
+    if !fix.has_usable_fix(now_ms) {
+        *moving_usable_s = 0;
+    } else if sm.is_moving() || trusted_spd > nmea_stream::COARSE_VEHICLE_SPEED_KMH {
+        *moving_usable_s = moving_usable_s.saturating_add(1);
+    } else {
+        *moving_usable_s = moving_usable_s.saturating_sub(1);
+    }
+
+    let fix_quality = fix.classify_fix(FixGateContext {
+        now_ms,
+        epe_2d_m: fresh_epe_2d_m,
+        avg_speed_kmh: trusted_spd,
+        prev_quality: sm.hold_quality(),
+        imu_moving: sm.is_moving(),
+        moving_usable_s: *moving_usable_s,
+        profile: sm.profile,
+    });
+    let fix_valid = fix_quality.is_valid();
 
     let mut unix_ts: u32 = 0;
     if fix.has_fresh_datetime(now_ms)
@@ -1266,7 +1301,7 @@ fn compute_fix_metrics(
     }
 
     (
-        fix_valid,
+        fix_quality,
         speed_avg.average_kmh(),
         unix_ts,
         fix.lat,

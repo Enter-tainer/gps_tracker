@@ -30,13 +30,68 @@ pub const FIX_STALE_TIMEOUT_MS: u64 = 5_000;
 /// speed — so a stationary tightness bound would reject perfectly usable highway
 /// fixes. GGA/RMC validity and the 4-satellite minimum still apply.
 pub const HIGH_SPEED_RELAX_KMH: f32 = 20.0;
-/// Default ground speed plausibility ceiling (for `TrackProfile::Auto`, covers HSR).
+/// Default ground speed plausibility ceiling (for `TrackProfile::Auto`, covers HSR & aviation).
 /// Profile-aware callers should use `TrackProfile::max_plausible_speed_kmh()`.
 #[allow(dead_code)]
-pub const MAX_PLAUSIBLE_SPEED_KMH: f32 = 400.0;
+pub const MAX_PLAUSIBLE_SPEED_KMH: f32 = 1_200.0;
 /// Filled samples required before the rolling average may relax the gate, so one
 /// bogus speed sample right after a wake-up cannot unlock it.
 pub const MIN_SPEED_SAMPLES_FOR_RELAX: usize = 4;
+
+/// Minimum satellites required for an urban-canyon `Coarse` fix fallback.
+pub const COARSE_MIN_SATS: u8 = 6;
+/// Seconds of continuous usable fix (while moving) reserved for `Fine` convergence
+/// before falling back to `Coarse`, keeping open-sky cold starts clean.
+pub const COARSE_GRACE_SECS: u32 = 12;
+/// Rolling speed threshold (matches `STILLNESS_VEHICLE_SPEED_KMH`) that counts as
+/// moving for `Coarse` fallback even if the IMU sees a smooth ride.
+pub const COARSE_VEHICLE_SPEED_KMH: f32 = 5.0;
+/// Minimum seconds between logged track points while in `Coarse` fix mode.
+pub const COARSE_LOG_MIN_INTERVAL_S: u32 = 5;
+/// Floor/ceiling and EPE multiplier for the minimum displacement between logged `Coarse` points.
+pub const COARSE_LOG_MIN_DIST_M: f32 = 15.0;
+pub const COARSE_LOG_MAX_DIST_M: f32 = 45.0;
+pub const COARSE_LOG_EPE_FACTOR: f32 = 0.7;
+/// Fallback EPE assumption when computing `Coarse` distance gate on receivers without `$PQTMEPE`.
+pub const COARSE_DEFAULT_EPE_M: f32 = 40.0;
+
+/// Tiered GNSS fix quality separating full-rate accurate tracking from urban-canyon fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixQuality {
+    /// No usable fix.
+    #[default]
+    None,
+    /// Degraded fix accepted while moving after the fine-fix grace period:
+    /// state machine tracks it (with ALP kept off) and storage logs decimated, distance-gated points.
+    Coarse,
+    /// Full-accuracy fix (meets strict/hold EPE+HDOP budget, or high-speed relaxation > 20 km/h):
+    /// logged at 1 Hz and eligible for ALP once still.
+    Fine,
+}
+
+impl FixQuality {
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub const fn is_fine(self) -> bool {
+        matches!(self, Self::Fine)
+    }
+}
+
+/// Inputs for tiered `FixTracker::classify_fix`.
+#[derive(Clone, Copy, Debug)]
+pub struct FixGateContext {
+    pub now_ms: u64,
+    pub epe_2d_m: Option<f32>,
+    pub avg_speed_kmh: f32,
+    pub prev_quality: FixQuality,
+    pub imu_moving: bool,
+    pub moving_usable_s: u32,
+    pub profile: super::caps::TrackProfile,
+}
 
 #[inline]
 pub fn nmea_xor_checksum(payload: &[u8]) -> u8 {
@@ -520,13 +575,93 @@ impl FixTracker {
         rmc_fresh && self.fix_time.is_some() && has_valid_year
     }
 
-    /// Is this epoch a usable fix?
+    /// Basic receiver-level validity: fresh GGA + RMC datetime, both active, >= 4 sats, finite HDOP.
+    pub fn has_usable_fix(&self, now_ms: u64) -> bool {
+        let gga_fresh = self
+            .last_gga_ms
+            .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
+            .unwrap_or(false);
+        gga_fresh
+            && self.has_fresh_datetime(now_ms)
+            && self.gga_fix_valid
+            && self.rmc_active
+            && self.satellites >= 4
+            && self.hdop.is_finite()
+            && self.hdop > 0.0
+    }
+
+    /// Classify the current epoch into `None`, `Coarse`, or `Fine`.
+    ///
+    /// - `Fine`: matches the profile's strict/hold accuracy budget, or high-speed relaxation (> 20 km/h).
+    /// - `Coarse`: urban-canyon fallback requiring motion (IMU moving or speed > 5 km/h), >= 6 sats,
+    ///   relaxed EPE/HDOP bounds, and either already tracking or past the `COARSE_GRACE_SECS` window.
+    pub fn classify_fix(&self, ctx: FixGateContext) -> FixQuality {
+        let gga_fresh = self
+            .last_gga_ms
+            .map(|t| ctx.now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
+            .unwrap_or(false);
+        let usable = gga_fresh
+            && self.has_fresh_datetime(ctx.now_ms)
+            && self.gga_fix_valid
+            && self.rmc_active;
+        if !usable {
+            return FixQuality::None;
+        }
+        // High-speed relaxation (state_spec `GPS_HIGH_SPEED_THRESHOLD`): only the
+        // satellite count matters once the device is clearly driving / flying.
+        if ctx.avg_speed_kmh > HIGH_SPEED_RELAX_KMH {
+            return if self.satellites >= 4 {
+                FixQuality::Fine
+            } else {
+                FixQuality::None
+            };
+        }
+        let (hdop_no_epe, hdop_with_epe, max_epe_2d_m) =
+            ctx.profile.fix_budget(ctx.prev_quality.is_fine());
+        if fix_quality_within(
+            true,
+            self.hdop,
+            self.satellites,
+            ctx.epe_2d_m,
+            hdop_no_epe,
+            hdop_with_epe,
+            max_epe_2d_m,
+        ) {
+            return FixQuality::Fine;
+        }
+
+        // Urban-canyon Coarse fallback: only while moving (blocks indoor desk drift),
+        // and only after the initial grace period (or immediately when holding/degrading
+        // from an active S3 tracking session).
+        let moving_enough = ctx.imu_moving || ctx.avg_speed_kmh > COARSE_VEHICLE_SPEED_KMH;
+        let already_tracking = ctx.prev_quality.is_valid();
+        let grace_ok = already_tracking || ctx.moving_usable_s >= COARSE_GRACE_SECS;
+        if moving_enough && grace_ok && self.satellites >= COARSE_MIN_SATS {
+            let (c_hdop_no_epe, c_hdop_with_epe, c_max_epe) =
+                ctx.profile.coarse_budget(already_tracking);
+            if fix_quality_within(
+                true,
+                self.hdop,
+                self.satellites,
+                ctx.epe_2d_m,
+                c_hdop_no_epe,
+                c_hdop_with_epe,
+                c_max_epe,
+            ) {
+                return FixQuality::Coarse;
+            }
+        }
+        FixQuality::None
+    }
+
+    /// Is this epoch a usable `Fine` fix?
     ///
     /// `hold_fix` separates the two decisions the same thresholds used to conflate:
     /// *acquiring* a fix and *keeping* one. Both are applied inside
     /// `is_fix_quality_good`, this only picks the budget. Re-entering after a loss is
     /// always judged by the strict acquisition budget, so a fix that degraded has to
     /// genuinely recover before it is trusted again.
+    #[allow(dead_code)]
     pub fn is_fresh_fix_ok(
         &self,
         now_ms: u64,
@@ -543,6 +678,7 @@ impl FixTracker {
         )
     }
 
+    #[allow(dead_code)]
     pub fn is_fresh_fix_ok_for_profile(
         &self,
         now_ms: u64,
@@ -551,30 +687,87 @@ impl FixTracker {
         hold_fix: bool,
         profile: super::caps::TrackProfile,
     ) -> bool {
-        let gga_fresh = self
-            .last_gga_ms
-            .map(|t| now_ms.saturating_sub(t) <= FIX_STALE_TIMEOUT_MS)
-            .unwrap_or(false);
-        let usable =
-            gga_fresh && self.has_fresh_datetime(now_ms) && self.gga_fix_valid && self.rmc_active;
-        if !usable {
+        self.classify_fix(FixGateContext {
+            now_ms,
+            epe_2d_m,
+            avg_speed_kmh,
+            prev_quality: if hold_fix {
+                FixQuality::Fine
+            } else {
+                FixQuality::None
+            },
+            imu_moving: false,
+            moving_usable_s: 0,
+            profile,
+        })
+        .is_fine()
+    }
+}
+
+/// Fast equirectangular ground distance in metres (accurate within ~0.1% for < 10 km).
+pub fn approx_distance_m(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f32 {
+    let mid_lat_rad = ((lat1_deg + lat2_deg) * 0.5).to_radians();
+    let dlat_m = (lat2_deg - lat1_deg) * 111_132.0;
+    let dlon_m = (lon2_deg - lon1_deg) * 111_320.0 * libm::cos(mid_lat_rad);
+    libm::sqrt(dlat_m * dlat_m + dlon_m * dlon_m) as f32
+}
+
+/// Decides whether the current epoch should be written to track storage.
+///
+/// - `Fine` fixes are logged at full 1 Hz (every unique `fix_ts`).
+/// - `Coarse` fixes log the first anchor immediately after the grace period, then
+///   require both `>= COARSE_LOG_MIN_INTERVAL_S` and displacement `>= clamp(0.7 * EPE, 15, 45) m`
+///   so urban-canyon jitter does not create stationary spiderwebs.
+#[derive(Clone, Debug, Default)]
+pub struct TrackLogGate {
+    last_logged_ts: u32,
+    last_logged_pos: Option<(u32, f64, f64)>,
+}
+
+impl TrackLogGate {
+    pub const fn new() -> Self {
+        Self {
+            last_logged_ts: 0,
+            last_logged_pos: None,
+        }
+    }
+
+    /// Reset per-wake spatial anchor while preserving `last_logged_ts` to avoid duplicate timestamps.
+    pub fn reset_session(&mut self) {
+        self.last_logged_pos = None;
+    }
+
+    pub fn should_log(
+        &self,
+        quality: FixQuality,
+        fix_ts: u32,
+        lat: f64,
+        lon: f64,
+        epe_2d_m: Option<f32>,
+    ) -> bool {
+        if fix_ts == 0 || fix_ts == self.last_logged_ts || !quality.is_valid() {
             return false;
         }
-        // High-speed relaxation (state_spec `GPS_HIGH_SPEED_THRESHOLD`): only the
-        // satellite count matters once the device is clearly driving / flying.
-        if avg_speed_kmh > HIGH_SPEED_RELAX_KMH {
-            return self.satellites >= 4;
+        if quality.is_fine() {
+            return true;
         }
-        let (hdop_no_epe, hdop_with_epe, max_epe_2d_m) = profile.fix_budget(hold_fix);
-        fix_quality_within(
-            true,
-            self.hdop,
-            self.satellites,
-            epe_2d_m,
-            hdop_no_epe,
-            hdop_with_epe,
-            max_epe_2d_m,
-        )
+        let Some((prev_ts, prev_lat, prev_lon)) = self.last_logged_pos else {
+            return true;
+        };
+        if fix_ts.saturating_sub(prev_ts) < COARSE_LOG_MIN_INTERVAL_S {
+            return false;
+        }
+        let epe = epe_2d_m
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(COARSE_DEFAULT_EPE_M);
+        let min_dist =
+            (epe * COARSE_LOG_EPE_FACTOR).clamp(COARSE_LOG_MIN_DIST_M, COARSE_LOG_MAX_DIST_M);
+        approx_distance_m(prev_lat, prev_lon, lat, lon) >= min_dist
+    }
+
+    pub fn record_logged(&mut self, fix_ts: u32, lat: f64, lon: f64) {
+        self.last_logged_ts = fix_ts;
+        self.last_logged_pos = Some((fix_ts, lat, lon));
     }
 }
 
