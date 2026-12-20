@@ -372,7 +372,6 @@ impl LfsWorkspace {
                     for tmp in [
                         b"/_comp.pay\0".as_slice(),
                         b"/_comp.out\0".as_slice(),
-                        b"/_fm.tmp\0".as_slice(),
                         b"/_epo.tmp\0".as_slice(),
                         b"/_dl.gl0\0".as_slice(),
                     ] {
@@ -645,7 +644,7 @@ impl LfsWorkspace {
         })
     }
 
-    /// Return the `target_idx`-th visible entry inside `dir_cstr` (skips `.`, `..`, `_`-prefixed internal files, and FindMy key files).
+    /// Return the `target_idx`-th visible entry inside `dir_cstr` (skips `.`, `..`, and `_`-prefixed internal files).
     pub fn list_dir_at(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
@@ -675,13 +674,7 @@ impl LfsWorkspace {
                     break;
                 }
                 let name = info_name_slice(&(*ptr).info);
-                if name == b"."
-                    || name == b".."
-                    || name.first() == Some(&b'_')
-                    || name.eq_ignore_ascii_case(b"FINDMY.KEY")
-                    || name.eq_ignore_ascii_case(b"FINDMY.SKC")
-                    || name.eq_ignore_ascii_case(b"PROFILE.CFG")
-                {
+                if name == b"." || name == b".." || name.first() == Some(&b'_') {
                     continue;
                 }
                 if visible == target_idx {

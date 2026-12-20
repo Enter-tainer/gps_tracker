@@ -12,7 +12,12 @@ pub mod sd_fat;
 
 #[cfg(feature = "ble")]
 pub use internal_kv::init_internal_kv;
-pub use internal_kv::{FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE};
+#[allow(unused_imports)]
+pub use internal_kv::{
+    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, delete_findmy_sk_cache, read_display_brightness,
+    read_findmy_keys, read_findmy_sk_cache, read_track_profile, write_display_brightness,
+    write_findmy_keys, write_findmy_sk_cache, write_track_profile,
+};
 
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
@@ -25,132 +30,6 @@ pub use sd_fat::{
     open_file_compressed, read_file, reset_transfer_state, set_gps_time, trigger_compaction,
     with_usb_card,
 };
-
-// ---------------------------------------------------------------------------
-// Unified small-config persistence: internal flash KV (primary) with one-time
-// automatic fallback migration from legacy external SD FAT32 / W25Q128 files.
-// ---------------------------------------------------------------------------
-
-async fn legacy_read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
-    #[cfg(feature = "board-v1")]
-    {
-        sd_fat::read_findmy_keys().await
-    }
-    #[cfg(feature = "board-v2")]
-    {
-        v2_nor::read_findmy_keys().await
-    }
-}
-
-async fn legacy_read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
-    #[cfg(feature = "board-v1")]
-    {
-        sd_fat::read_findmy_sk_cache().await
-    }
-    #[cfg(feature = "board-v2")]
-    {
-        v2_nor::read_findmy_sk_cache().await
-    }
-}
-
-async fn legacy_delete_findmy_sk_cache() {
-    #[cfg(feature = "board-v1")]
-    {
-        let _ = sd_fat::delete_findmy_sk_cache().await;
-    }
-    #[cfg(feature = "board-v2")]
-    {
-        let _ = v2_nor::delete_findmy_sk_cache().await;
-    }
-}
-
-async fn legacy_read_track_profile() -> Option<u8> {
-    #[cfg(feature = "board-v1")]
-    {
-        sd_fat::read_track_profile().await
-    }
-    #[cfg(feature = "board-v2")]
-    {
-        v2_nor::read_track_profile().await
-    }
-}
-
-async fn legacy_read_display_brightness() -> Option<u8> {
-    #[cfg(feature = "board-v1")]
-    {
-        sd_fat::read_display_brightness().await
-    }
-    #[cfg(feature = "board-v2")]
-    {
-        v2_nor::read_display_brightness().await
-    }
-}
-
-pub async fn read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
-    if let Some(keys) = internal_kv::read_findmy_keys().await {
-        return Some(keys);
-    }
-    let legacy = legacy_read_findmy_keys().await?;
-    if internal_kv::write_findmy_keys(&legacy).await {
-        defmt::info!("Migrated FINDMY.KEY from external storage to internal flash KV");
-    }
-    Some(legacy)
-}
-
-pub async fn write_findmy_keys(data: &[u8; FINDMY_KEY_SIZE]) -> bool {
-    internal_kv::write_findmy_keys(data).await
-}
-
-pub async fn read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
-    if let Some(cache) = internal_kv::read_findmy_sk_cache().await {
-        return Some(cache);
-    }
-    let legacy = legacy_read_findmy_sk_cache().await?;
-    if internal_kv::write_findmy_sk_cache(&legacy).await {
-        defmt::info!("Migrated FINDMY.SKC from external storage to internal flash KV");
-    }
-    Some(legacy)
-}
-
-pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
-    internal_kv::write_findmy_sk_cache(data).await
-}
-
-pub async fn delete_findmy_sk_cache() -> bool {
-    let ok = internal_kv::delete_findmy_sk_cache().await;
-    legacy_delete_findmy_sk_cache().await;
-    ok
-}
-
-pub async fn read_track_profile() -> Option<u8> {
-    if let Some(id) = internal_kv::read_track_profile().await {
-        return Some(id);
-    }
-    let legacy = legacy_read_track_profile().await?;
-    if internal_kv::write_track_profile(legacy).await {
-        defmt::info!("Migrated PROFILE.CFG from external storage to internal flash KV");
-    }
-    Some(legacy)
-}
-
-pub async fn write_track_profile(profile_id: u8) -> bool {
-    internal_kv::write_track_profile(profile_id).await
-}
-
-pub async fn read_display_brightness() -> Option<u8> {
-    if let Some(mode) = internal_kv::read_display_brightness().await {
-        return Some(mode);
-    }
-    let legacy = legacy_read_display_brightness().await?;
-    if internal_kv::write_display_brightness(legacy).await {
-        defmt::info!("Migrated DISP.CFG from external storage to internal flash KV");
-    }
-    Some(legacy)
-}
-
-pub async fn write_display_brightness(mode_id: u8) -> bool {
-    internal_kv::write_display_brightness(mode_id).await
-}
 
 #[cfg(feature = "board-v2")]
 mod v2_nor {
@@ -186,16 +65,7 @@ mod v2_nor {
     use crate::board::{self, AonFlashPeripherals};
 
     pub const MAX_PATH_LENGTH: usize = 64;
-    pub const FINDMY_KEY_SIZE: usize = 68;
-    pub const FINDMY_SK_CACHE_SIZE: usize = 36;
 
-    const FINDMY_KEY_PATH: &[u8] = b"/FINDMY.KEY\0";
-    const FINDMY_SKC_PATH: &[u8] = b"/FINDMY.SKC\0";
-    const FINDMY_TMP_PATH: &[u8] = b"/_fm.tmp\0";
-    const PROFILE_CFG_PATH: &[u8] = b"/PROFILE.CFG\0";
-    const PROFILE_TMP_PATH: &[u8] = b"/_pf.tmp\0";
-    const DISP_CFG_PATH: &[u8] = b"/DISP.CFG\0";
-    const DISP_TMP_PATH: &[u8] = b"/_dp.tmp\0";
     const EPO_TMP_PATH: &[u8] = b"/_epo.tmp\0";
     const EPO_BIN_PATH: &[u8] = b"/_epo.bin\0";
 
@@ -706,13 +576,7 @@ mod v2_nor {
 
     fn is_protected_name(path: &[u8]) -> bool {
         let base = basename_of(path);
-        base.is_empty()
-            || base == b"."
-            || base == b".."
-            || base.first() == Some(&b'_')
-            || base.eq_ignore_ascii_case(b"FINDMY.KEY")
-            || base.eq_ignore_ascii_case(b"FINDMY.SKC")
-            || base.eq_ignore_ascii_case(b"PROFILE.CFG")
+        base.is_empty() || base == b"." || base == b".." || base.first() == Some(&b'_')
     }
 
     fn to_lfs_cpath(path: &[u8], out: &mut [u8; MAX_PATH_LENGTH + 4]) -> usize {
@@ -1137,147 +1001,6 @@ mod v2_nor {
             }
         }
         removed
-    }
-
-    pub async fn read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
-        let mut guard = NOR_RT.lock().await;
-        let rt = guard.as_mut()?;
-        if !rt.present {
-            return None;
-        }
-        let mut buf = [0u8; FINDMY_KEY_SIZE];
-        match with_lfs(rt, |lfs, bus| {
-            lfs.read_file_chunk(bus, FINDMY_KEY_PATH, 0, &mut buf)
-        }) {
-            Some(Ok(n)) if n == FINDMY_KEY_SIZE => Some(buf),
-            _ => None,
-        }
-    }
-
-    pub async fn write_findmy_keys(data: &[u8; FINDMY_KEY_SIZE]) -> bool {
-        let mut guard = NOR_RT.lock().await;
-        let Some(rt) = guard.as_mut() else {
-            return false;
-        };
-        if !rt.present {
-            return false;
-        }
-        matches!(
-            with_lfs(rt, |lfs, bus| {
-                lfs.write_file_atomic(bus, FINDMY_KEY_PATH, FINDMY_TMP_PATH, data)
-            }),
-            Some(Ok(()))
-        )
-    }
-
-    pub async fn delete_findmy_sk_cache() -> bool {
-        let mut guard = NOR_RT.lock().await;
-        let Some(rt) = guard.as_mut() else {
-            return false;
-        };
-        if !rt.present {
-            return false;
-        }
-        matches!(
-            with_lfs(rt, |lfs, bus| { lfs.remove_path(bus, FINDMY_SKC_PATH) }),
-            Some(Ok(()))
-        )
-    }
-
-    pub async fn read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
-        let mut guard = NOR_RT.lock().await;
-        let rt = guard.as_mut()?;
-        if !rt.present {
-            return None;
-        }
-        let mut buf = [0u8; FINDMY_SK_CACHE_SIZE];
-        match with_lfs(rt, |lfs, bus| {
-            lfs.read_file_chunk(bus, FINDMY_SKC_PATH, 0, &mut buf)
-        }) {
-            Some(Ok(n)) if n == FINDMY_SK_CACHE_SIZE => Some(buf),
-            _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
-        let mut guard = NOR_RT.lock().await;
-        let Some(rt) = guard.as_mut() else {
-            return false;
-        };
-        if !rt.present {
-            return false;
-        }
-        matches!(
-            with_lfs(rt, |lfs, bus| {
-                lfs.write_file_atomic(bus, FINDMY_SKC_PATH, FINDMY_TMP_PATH, data)
-            }),
-            Some(Ok(()))
-        )
-    }
-
-    pub async fn read_track_profile() -> Option<u8> {
-        let mut guard = NOR_RT.lock().await;
-        let rt = guard.as_mut()?;
-        if !rt.present {
-            return None;
-        }
-        let mut buf = [0u8; 1];
-        match with_lfs(rt, |lfs, bus| {
-            lfs.read_file_chunk(bus, PROFILE_CFG_PATH, 0, &mut buf)
-        }) {
-            Some(Ok(1)) => Some(buf[0]),
-            _ => None,
-        }
-    }
-
-    pub async fn write_track_profile(profile_id: u8) -> bool {
-        let mut guard = NOR_RT.lock().await;
-        let Some(rt) = guard.as_mut() else {
-            return false;
-        };
-        if !rt.present {
-            return false;
-        }
-        let data = [profile_id];
-        matches!(
-            with_lfs(rt, |lfs, bus| {
-                lfs.write_file_atomic(bus, PROFILE_CFG_PATH, PROFILE_TMP_PATH, &data)
-            }),
-            Some(Ok(()))
-        )
-    }
-
-    pub async fn read_display_brightness() -> Option<u8> {
-        let mut guard = NOR_RT.lock().await;
-        let rt = guard.as_mut()?;
-        if !rt.present {
-            return None;
-        }
-        let mut buf = [0u8; 1];
-        match with_lfs(rt, |lfs, bus| {
-            lfs.read_file_chunk(bus, DISP_CFG_PATH, 0, &mut buf)
-        }) {
-            Some(Ok(1)) => Some(buf[0]),
-            _ => None,
-        }
-    }
-
-    pub async fn write_display_brightness(mode_id: u8) -> bool {
-        let mut guard = NOR_RT.lock().await;
-        let Some(rt) = guard.as_mut() else {
-            return false;
-        };
-        if !rt.present {
-            return false;
-        }
-        let data = [mode_id];
-        matches!(
-            with_lfs(rt, |lfs, bus| {
-                lfs.write_file_atomic(bus, DISP_CFG_PATH, DISP_TMP_PATH, &data)
-            }),
-            Some(Ok(()))
-        )
     }
 
     #[allow(dead_code)]
