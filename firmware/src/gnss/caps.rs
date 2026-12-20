@@ -16,7 +16,7 @@ pub enum AgnssProtocol {
     PairEasyAlp,
 }
 
-/// User-selectable GNSS tracking & navigation profile (persisted in `/PROFILE.CFG`,
+/// User-selectable GNSS tracking & navigation profile (persisted in internal flash KV,
 /// switched live over BLE via `OP_SET_PROFILE`).
 ///
 /// Couples LC76G's native dynamic model (`$PAIR080,<nav_mode>`) with firmware-side

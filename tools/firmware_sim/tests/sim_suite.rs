@@ -1578,23 +1578,23 @@ fn test_littlefs_unlimited_files_findmy_dpd_and_low_batt_lock() {
             .exists(&mut bus, b"/2026/06/20260615.gpsl0\0")
     );
 
-    // Atomic FindMy key/SKC persistence + hidden from root listing
-    let mut keys = [0xA5u8; 68];
-    keys[0] = 0x12;
-    keys[67] = 0x99;
+    // Atomic `_`-prefixed internal file persistence (`/_epo.bin`) + hidden from root listing
+    let mut epo_blob = [0xA5u8; 68];
+    epo_blob[0] = 0x12;
+    epo_blob[67] = 0x99;
     lfs_reloaded
         .as_mut()
-        .write_file_atomic(&mut bus, b"/FINDMY.KEY\0", b"/_fm.tmp\0", &keys)
+        .write_file_atomic(&mut bus, b"/_epo.bin\0", b"/_epo.tmp\0", &epo_blob)
         .unwrap();
     let mut rk = [0u8; 68];
     assert_eq!(
         lfs_reloaded
             .as_mut()
-            .read_file_chunk(&mut bus, b"/FINDMY.KEY\0", 0, &mut rk)
+            .read_file_chunk(&mut bus, b"/_epo.bin\0", 0, &mut rk)
             .unwrap(),
         68
     );
-    assert_eq!(rk, keys);
+    assert_eq!(rk, epo_blob);
     let root0 = lfs_reloaded
         .as_mut()
         .list_dir_at(&mut bus, b"/\0", 0)
