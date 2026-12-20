@@ -6,8 +6,13 @@ use ble_sim::dual_adv::{
 };
 use ble_sim::findmy_crypto::{derive_advertisement, derive_key_at, reconstruct_public_key_x};
 use ble_sim::sim_sdc::{create_sim_controller, AdvApiMode, SimController, SimSdcConfig};
-use bt_hci::cmd::le::LeSetExtAdvEnable;
-use bt_hci::param::{AddrKind, BdAddr};
+use bt_hci::cmd::le::{
+    LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable, LeSetExtAdvParams,
+};
+use bt_hci::param::{
+    AddrKind, AdvChannelMap, AdvEventProps, AdvFilterPolicy, AdvHandle, AdvSet, BdAddr,
+    Duration as HciDuration, ExtDuration as HciExtDuration, Operation, PhyKind as HciPhyKind,
+};
 use trouble_host::prelude::*;
 
 const TEST_PRIV_KEY: [u8; 28] = [0x11u8; 28];
@@ -561,6 +566,409 @@ async fn test_findmy_paused_during_gatt_connection_and_resumes_rotated_on_discon
             let air_payload: [u8; 31] = s1.adv_data.as_slice().try_into().unwrap();
             assert_eq!(air_payload[6], 0x00);
             assert_eq!(reconstruct_public_key_x(&fm_addr_1, &air_payload), fm_pub_1);
+
+            drop(advertiser2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } => {}
+    }
+}
+
+#[allow(dead_code)]
+mod rotate_server {
+    use trouble_host::prelude::*;
+
+    #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
+    pub struct RotateNusService {
+        #[characteristic(
+            uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+            write,
+            write_without_response
+        )]
+        pub rx: heapless::Vec<u8, 244>,
+    }
+
+    #[gatt_server]
+    pub struct RotateTrackerServer {
+        pub _nus: RotateNusService,
+    }
+}
+
+#[tokio::test]
+async fn test_findmy_rotates_mac_and_payload_while_gatt_connected() {
+    let (controller, sim) = create_sim_controller(SimSdcConfig::default());
+    let mut resources: HostResources<DefaultPacketPool, 1, 2, 2> = HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources)
+        .set_random_address(Address::random(DEVICE_MAC))
+        .build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
+
+    let server = rotate_server::RotateTrackerServer::new_default(DEVICE_NAME)
+        .expect("RotateTrackerServer init");
+    let (nus_adv, nus_adv_len, nus_scan, nus_scan_len) = encode_nus_adv_and_scan_data();
+    let (fm_payload_0, fm_addr_0, fm_pub_0) =
+        derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 0, 95);
+    let (fm_payload_1, fm_addr_1, fm_pub_1) =
+        derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 1, 95);
+    let (fm_payload_2, fm_addr_2, fm_pub_2) =
+        derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 2, 70);
+    assert_ne!(fm_addr_0, fm_addr_1);
+    assert_ne!(fm_addr_1, fm_addr_2);
+
+    let sets_0 = build_dual_sets(
+        &nus_adv[..nus_adv_len],
+        &nus_scan[..nus_scan_len],
+        &fm_payload_0,
+        fm_addr_0,
+    );
+    let mut handles_0 = AdvertisementSet::handles(&sets_0);
+
+    tokio::select! {
+        r = runner.run() => {
+            panic!("runner exited unexpectedly: {r:?}");
+        }
+        _ = async {
+            let advertiser = peripheral
+                .advertise_ext(&sets_0, &mut handles_0)
+                .await
+                .expect("initial dual adv start");
+
+            let peer_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xC2];
+            let conn_handle = 0x0042u16;
+            sim.simulate_central_connect(0, conn_handle, peer_mac);
+
+            let conn = advertiser
+                .accept()
+                .await
+                .expect("accept simulated Central connection");
+
+            // Set 0 stops on connect; Set 1 stays active with counter=0.
+            let snap0 = sim.snapshot_adv_sets();
+            assert!(!snap0.get(&0).unwrap().enabled);
+            let s1_0 = snap0.get(&1).unwrap();
+            assert!(s1_0.enabled);
+            assert_eq!(s1_0.random_addr, Some(fm_addr_0));
+            let air0: [u8; 31] = s1_0.adv_data.as_slice().try_into().unwrap();
+            assert_eq!(reconstruct_public_key_x(&fm_addr_0, &air0), fm_pub_0);
+
+            let gatt_conn = conn
+                .with_attribute_server(&server)
+                .expect("attach attribute server");
+
+            let set1 = [AdvSet {
+                adv_handle: AdvHandle::new(1),
+                duration: HciDuration::from_micros(0),
+                max_ext_adv_events: 0,
+            }];
+
+            let gatt_loop = async {
+                loop {
+                    if let GattConnectionEvent::Disconnected { .. } = gatt_conn.next().await {
+                        break;
+                    }
+                }
+            };
+
+            let central_and_rotate = async {
+                // 1. Exchange MTU while Set 1 is broadcasting counter=0.
+                sim.inject_att_pdu(conn_handle, &[0x02, 0xF7, 0x00]);
+                let (_, mtu_rsp) = sim
+                    .wait_tx_att_pdu(Duration::from_secs(2))
+                    .await
+                    .expect("Exchange MTU Response before rotation");
+                assert_eq!(mtu_rsp[0], 0x03);
+
+                // 2. Rotate Set 1 to counter=1 while GATT remains connected.
+                stack
+                    .command(LeSetExtAdvEnable::new(false, &set1))
+                    .await
+                    .expect("disable Set 1");
+                stack
+                    .command(LeSetAdvSetRandomAddr::new(
+                        AdvHandle::new(1),
+                        BdAddr::new(fm_addr_1),
+                    ))
+                    .await
+                    .expect("update Set 1 random addr");
+                stack
+                    .command(LeSetExtAdvData::new(
+                        AdvHandle::new(1),
+                        Operation::Complete,
+                        false,
+                        &fm_payload_1,
+                    ))
+                    .await
+                    .expect("update Set 1 adv data");
+                stack
+                    .command(LeSetExtAdvEnable::new(true, &set1))
+                    .await
+                    .expect("re-enable Set 1");
+
+                let snap1 = sim.snapshot_adv_sets();
+                assert!(!snap1.get(&0).unwrap().enabled, "Set 0 must remain stopped while connected");
+                let s1_1 = snap1.get(&1).unwrap();
+                assert!(s1_1.enabled, "Set 1 must be active after rotation");
+                assert_eq!(s1_1.random_addr, Some(fm_addr_1));
+                let air1: [u8; 31] = s1_1.adv_data.as_slice().try_into().unwrap();
+                assert_eq!(reconstruct_public_key_x(&fm_addr_1, &air1), fm_pub_1);
+
+                // 3. Disable Set 1 mid-connection, then re-enable with counter=2.
+                stack
+                    .command(LeSetExtAdvEnable::new(false, &set1))
+                    .await
+                    .expect("disable Set 1 mid-connection");
+                assert!(!sim.snapshot_adv_sets().get(&1).unwrap().enabled);
+
+                stack
+                    .command(LeSetAdvSetRandomAddr::new(
+                        AdvHandle::new(1),
+                        BdAddr::new(fm_addr_2),
+                    ))
+                    .await
+                    .expect("update Set 1 addr to counter=2");
+                stack
+                    .command(LeSetExtAdvData::new(
+                        AdvHandle::new(1),
+                        Operation::Complete,
+                        false,
+                        &fm_payload_2,
+                    ))
+                    .await
+                    .expect("update Set 1 data to counter=2");
+                stack
+                    .command(LeSetExtAdvEnable::new(true, &set1))
+                    .await
+                    .expect("re-enable Set 1 with counter=2");
+
+                let snap2 = sim.snapshot_adv_sets();
+                let s1_2 = snap2.get(&1).unwrap();
+                assert!(s1_2.enabled);
+                assert_eq!(s1_2.random_addr, Some(fm_addr_2));
+                let air2: [u8; 31] = s1_2.adv_data.as_slice().try_into().unwrap();
+                assert_eq!(reconstruct_public_key_x(&fm_addr_2, &air2), fm_pub_2);
+                assert_eq!(air2[6], 0x40); // medium battery status byte
+
+                // 4. Verify GATT still responds after multiple Set 1 rotations, then disconnect.
+                sim.inject_att_pdu(conn_handle, &[0x02, 0xF7, 0x00]);
+                let (_, mtu_rsp2) = sim
+                    .wait_tx_att_pdu(Duration::from_secs(2))
+                    .await
+                    .expect("Exchange MTU Response after Set 1 rotations");
+                assert_eq!(mtu_rsp2[0], 0x03);
+                sim.simulate_disconnect(conn_handle, 0x13);
+            };
+
+            tokio::join!(gatt_loop, central_and_rotate);
+            drop(gatt_conn);
+
+            // 5. Outer loop disables all sets and resumes dual advertising cleanly after disconnect.
+            stack
+                .command(LeSetExtAdvEnable::new(false, &[]))
+                .await
+                .expect("disable all sets before resuming dual adv");
+            let sets_2 = build_dual_sets(
+                &nus_adv[..nus_adv_len],
+                &nus_scan[..nus_scan_len],
+                &fm_payload_2,
+                fm_addr_2,
+            );
+            let mut handles_2 = AdvertisementSet::handles(&sets_2);
+            let advertiser2 = peripheral
+                .advertise_ext(&sets_2, &mut handles_2)
+                .await
+                .expect("resume dual advertising after disconnect");
+
+            let snap_resumed = sim.snapshot_adv_sets();
+            assert!(snap_resumed.get(&0).unwrap().enabled);
+            assert!(snap_resumed.get(&1).unwrap().enabled);
+            assert_eq!(snap_resumed.get(&1).unwrap().random_addr, Some(fm_addr_2));
+
+            drop(advertiser2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } => {}
+    }
+}
+
+#[allow(dead_code)]
+mod first_enable_server {
+    use trouble_host::prelude::*;
+
+    #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
+    pub struct FirstEnableNusService {
+        #[characteristic(
+            uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+            write,
+            write_without_response
+        )]
+        pub rx: heapless::Vec<u8, 244>,
+    }
+
+    #[gatt_server]
+    pub struct FirstEnableTrackerServer {
+        pub _nus: FirstEnableNusService,
+    }
+}
+
+#[tokio::test]
+async fn test_findmy_first_activated_while_gatt_connected() {
+    let (controller, sim) = create_sim_controller(SimSdcConfig::default());
+    let mut resources: HostResources<DefaultPacketPool, 1, 2, 2> = HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources)
+        .set_random_address(Address::random(DEVICE_MAC))
+        .build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
+
+    let server = first_enable_server::FirstEnableTrackerServer::new_default(DEVICE_NAME)
+        .expect("FirstEnableTrackerServer init");
+    let (nus_adv, nus_adv_len, nus_scan, nus_scan_len) = encode_nus_adv_and_scan_data();
+    let (fm_payload_0, fm_addr_0, fm_pub_0) =
+        derive_advertisement(&TEST_PRIV_KEY, &TEST_SK0, 0, 95);
+
+    let nus_only_sets = [AdvertisementSet {
+        params: AdvertisementParameters {
+            interval_min: embassy_time::Duration::from_millis(100),
+            interval_max: embassy_time::Duration::from_millis(100),
+            own_addr_kind: Some(AddrKind::RANDOM),
+            ..Default::default()
+        },
+        data: Advertisement::ConnectableScannableUndirected {
+            adv_data: &nus_adv[..nus_adv_len],
+            scan_data: &nus_scan[..nus_scan_len],
+        },
+        address: None,
+    }];
+    let mut nus_handles = AdvertisementSet::handles(&nus_only_sets);
+
+    tokio::select! {
+        r = runner.run() => {
+            panic!("runner exited unexpectedly: {r:?}");
+        }
+        _ = async {
+            let advertiser = peripheral
+                .advertise_ext(&nus_only_sets, &mut nus_handles)
+                .await
+                .expect("initial NUS-only adv start");
+            assert!(
+                !sim.snapshot_adv_sets().contains_key(&1),
+                "Set 1 must not be configured before Find My key provisioning"
+            );
+
+            let peer_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xC3];
+            let conn_handle = 0x0043u16;
+            sim.simulate_central_connect(0, conn_handle, peer_mac);
+
+            let conn = advertiser
+                .accept()
+                .await
+                .expect("accept simulated Central connection");
+            let gatt_conn = conn
+                .with_attribute_server(&server)
+                .expect("attach attribute server");
+
+            let gatt_loop = async {
+                loop {
+                    if let GattConnectionEvent::Disconnected { .. } = gatt_conn.next().await {
+                        break;
+                    }
+                }
+            };
+
+            let central_and_provision = async {
+                // Mirrors `sync_findmy_set_while_connected` when `!set1_configured`:
+                // user provisions Find My key over BLE while already connected.
+                let interval = HciExtDuration::from_micros(2000 * 1000);
+                let props = AdvEventProps::new()
+                    .set_connectable_adv(false)
+                    .set_scannable_adv(false)
+                    .set_anonymous_adv(false)
+                    .set_legacy_adv(true);
+                stack
+                    .command(LeSetExtAdvParams::new(
+                        AdvHandle::new(1),
+                        props,
+                        interval,
+                        interval,
+                        AdvChannelMap::ALL,
+                        AddrKind::RANDOM,
+                        AddrKind::PUBLIC,
+                        BdAddr::default(),
+                        AdvFilterPolicy::Unfiltered,
+                        0,
+                        HciPhyKind::Le1M,
+                        0,
+                        HciPhyKind::Le1M,
+                        0,
+                        false,
+                    ))
+                    .await
+                    .expect("configure Set 1 params while connected");
+                stack
+                    .command(LeSetAdvSetRandomAddr::new(
+                        AdvHandle::new(1),
+                        BdAddr::new(fm_addr_0),
+                    ))
+                    .await
+                    .expect("set Set 1 random addr while connected");
+                stack
+                    .command(LeSetExtAdvData::new(
+                        AdvHandle::new(1),
+                        Operation::Complete,
+                        false,
+                        &fm_payload_0,
+                    ))
+                    .await
+                    .expect("set Set 1 adv data while connected");
+                let set1 = [AdvSet {
+                    adv_handle: AdvHandle::new(1),
+                    duration: HciDuration::from_micros(0),
+                    max_ext_adv_events: 0,
+                }];
+                stack
+                    .command(LeSetExtAdvEnable::new(true, &set1))
+                    .await
+                    .expect("enable Set 1 while connected");
+
+                let snap = sim.snapshot_adv_sets();
+                assert!(!snap.get(&0).unwrap().enabled, "Set 0 must remain stopped while connected");
+                let s1 = snap.get(&1).expect("Set 1 must exist after provisioning");
+                assert!(s1.enabled, "Set 1 must be active immediately after provisioning");
+                assert_eq!(s1.props, 0x0010, "Set 1 must be Legacy ADV_NONCONN_IND");
+                assert_eq!(s1.random_addr, Some(fm_addr_0));
+                let air: [u8; 31] = s1.adv_data.as_slice().try_into().unwrap();
+                assert_eq!(reconstruct_public_key_x(&fm_addr_0, &air), fm_pub_0);
+
+                // Verify GATT still responds after activating Set 1 mid-connection.
+                sim.inject_att_pdu(conn_handle, &[0x02, 0xF7, 0x00]);
+                let (_, mtu_rsp) = sim
+                    .wait_tx_att_pdu(Duration::from_secs(2))
+                    .await
+                    .expect("Exchange MTU Response after first Set 1 enable");
+                assert_eq!(mtu_rsp[0], 0x03);
+                sim.simulate_disconnect(conn_handle, 0x13);
+            };
+
+            tokio::join!(gatt_loop, central_and_provision);
+            drop(gatt_conn);
+
+            stack
+                .command(LeSetExtAdvEnable::new(false, &[]))
+                .await
+                .expect("disable all sets before resuming dual adv");
+            let dual_sets = build_dual_sets(
+                &nus_adv[..nus_adv_len],
+                &nus_scan[..nus_scan_len],
+                &fm_payload_0,
+                fm_addr_0,
+            );
+            let mut dual_handles = AdvertisementSet::handles(&dual_sets);
+            let advertiser2 = peripheral
+                .advertise_ext(&dual_sets, &mut dual_handles)
+                .await
+                .expect("resume dual adv after disconnect");
+            let snap_resumed = sim.snapshot_adv_sets();
+            assert!(snap_resumed.get(&0).unwrap().enabled);
+            assert!(snap_resumed.get(&1).unwrap().enabled);
 
             drop(advertiser2);
             tokio::time::sleep(Duration::from_millis(20)).await;

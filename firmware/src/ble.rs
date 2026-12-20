@@ -2,8 +2,13 @@ use core::cell::RefCell;
 use core::cmp;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use bt_hci::cmd::le::LeSetExtAdvEnable;
-use bt_hci::param::{AddrKind, BdAddr};
+use bt_hci::cmd::le::{
+    LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable, LeSetExtAdvParams,
+};
+use bt_hci::param::{
+    AddrKind, AdvChannelMap, AdvEventProps, AdvFilterPolicy, AdvHandle, AdvSet, BdAddr,
+    Duration as HciDuration, ExtDuration as HciExtDuration, Operation, PhyKind as HciPhyKind,
+};
 use embassy_executor::task;
 use embassy_futures::select::{Either, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
@@ -60,7 +65,7 @@ pub type BleController = SoftdeviceController<'static>;
 pub type BleResources = HostResources<DefaultPacketPool, 1, 2, 2>;
 pub type BleStack = Stack<'static, BleController, DefaultPacketPool>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FindMyAdvData {
     pub payload: [u8; 31],
     pub addr: [u8; 6],
@@ -73,6 +78,7 @@ static TX_BULK_CH: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 4
 static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyAdvData>>> =
     BlockingMutex::new(RefCell::new(None));
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static FINDMY_UPDATE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FAST_ADV_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
 static FINDMY_ADV_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -217,6 +223,7 @@ pub fn set_findmy_adv(data: Option<FindMyAdvData>) {
         *cell.borrow_mut() = data;
     });
     BLE_RECONFIG_SIGNAL.signal(());
+    FINDMY_UPDATE_SIGNAL.signal(());
 }
 
 pub fn request_fast_advertising() {
@@ -413,15 +420,12 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         defmt::info!("BLE client connected");
-        // Pause Find My advertising (Set 1) while a BLE client is connected:
-        // Set 0 stops automatically on connection, whereas Set 1 would otherwise
-        // keep broadcasting a frozen MAC/key in SDC until disconnect (never rotating
-        // on 15-min boundaries and triggering iOS unwanted-tracking alerts).
-        // The outer loop resumes Set 1 with the latest rotated key after disconnect.
-        match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
-            Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
-            Err(err) => defmt::warn!("BLE disable ext adv on connect failed: {:?}", err),
-        }
+        // Keep Find My advertising (Set 1) active while BLE is connected and let
+        // `findmy_sync_fut` rotate Set 1's MAC/payload independently on 15-min
+        // boundaries (or key re-provisioning) without touching Set 0 or the ACL link.
+        let mut set1_configured = findmy_opt.is_some();
+        let mut applied_findmy = findmy_opt;
+        FINDMY_UPDATE_SIGNAL.reset();
 
         let gatt_conn = match conn.with_attribute_server(server) {
             Ok(gc) => gc,
@@ -696,9 +700,24 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
+        let findmy_sync_fut = async {
+            loop {
+                let desired = FINDMY_ADV.lock(|cell| *cell.borrow());
+                if desired != applied_findmy {
+                    if sync_findmy_set_while_connected(stack, &mut set1_configured, desired).await {
+                        applied_findmy = desired;
+                    } else {
+                        let _ = select(FINDMY_UPDATE_SIGNAL.wait(), Timer::after_secs(5)).await;
+                        continue;
+                    }
+                }
+                FINDMY_UPDATE_SIGNAL.wait().await;
+            }
+        };
+
         let _ = select3(
             gatt_fut,
-            select(rx_fut, bulk_down_fut),
+            select3(rx_fut, bulk_down_fut, findmy_sync_fut),
             select3(tx_fut, telem_ticker_fut, link_opt_fut),
         )
         .await;
@@ -706,6 +725,108 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         reset_connection_state().await;
         fast_deadline = Some(Instant::now() + Duration::from_secs(FAST_ADV_TRIGGER_SECS));
     }
+}
+
+async fn sync_findmy_set_while_connected(
+    stack: &'static BleStack,
+    set1_configured: &mut bool,
+    desired: Option<FindMyAdvData>,
+) -> bool {
+    const FINDMY_HANDLE: AdvHandle = AdvHandle::new(1);
+    let set1 = [AdvSet {
+        adv_handle: FINDMY_HANDLE,
+        duration: HciDuration::from_micros(0),
+        max_ext_adv_events: 0,
+    }];
+
+    if *set1_configured {
+        match stack.command(LeSetExtAdvEnable::new(false, &set1)).await {
+            Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
+            Err(err) => {
+                defmt::warn!("FindMy Set 1 disable while connected failed: {:?}", err);
+                return false;
+            }
+        }
+    }
+
+    let Some(fm) = desired else {
+        defmt::info!("FindMy Set 1 stopped while BLE connected");
+        return true;
+    };
+
+    if !*set1_configured {
+        let interval = HciExtDuration::from_micros(FINDMY_ADV_INTERVAL_MS * 1000);
+        let props = AdvEventProps::new()
+            .set_connectable_adv(false)
+            .set_scannable_adv(false)
+            .set_anonymous_adv(false)
+            .set_legacy_adv(true);
+        if let Err(err) = stack
+            .command(LeSetExtAdvParams::new(
+                FINDMY_HANDLE,
+                props,
+                interval,
+                interval,
+                AdvChannelMap::ALL,
+                AddrKind::RANDOM,
+                AddrKind::PUBLIC,
+                BdAddr::default(),
+                AdvFilterPolicy::Unfiltered,
+                0,
+                HciPhyKind::Le1M,
+                0,
+                HciPhyKind::Le1M,
+                0,
+                false,
+            ))
+            .await
+        {
+            defmt::warn!("FindMy Set 1 params while connected failed: {:?}", err);
+            return false;
+        }
+        *set1_configured = true;
+    }
+
+    if let Err(err) = stack
+        .command(LeSetAdvSetRandomAddr::new(
+            FINDMY_HANDLE,
+            BdAddr::new(fm.addr),
+        ))
+        .await
+    {
+        defmt::warn!("FindMy Set 1 random addr while connected failed: {:?}", err);
+        return false;
+    }
+
+    if let Err(err) = stack
+        .command(LeSetExtAdvData::new(
+            FINDMY_HANDLE,
+            Operation::Complete,
+            false,
+            &fm.payload,
+        ))
+        .await
+    {
+        defmt::warn!("FindMy Set 1 adv data while connected failed: {:?}", err);
+        return false;
+    }
+
+    if let Err(err) = stack.command(LeSetExtAdvEnable::new(true, &set1)).await {
+        defmt::warn!("FindMy Set 1 enable while connected failed: {:?}", err);
+        return false;
+    }
+
+    FINDMY_ADV_ACTIVE.store(true, Ordering::Release);
+    defmt::info!(
+        "FindMy Set 1 rotated while BLE connected: MAC={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        fm.addr[5],
+        fm.addr[4],
+        fm.addr[3],
+        fm.addr[2],
+        fm.addr[1],
+        fm.addr[0]
+    );
+    true
 }
 
 async fn reset_connection_state() {
