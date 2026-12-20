@@ -90,8 +90,11 @@ usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb",
 tzdb = { version = "0.7", default-features = false, features = ["alloc"] }
 
 # --- Storage & GPSL0 Compression ---
+embedded-storage = "0.3.1"
+embedded-storage-async = "0.4.1"
 gpsl0-core = { path = "../gpsl0/gpsl0-core", default-features = false }
 littlefs-rust-core = { version = "0.1.0", default-features = false, features = ["no_malloc"], optional = true }
+sequential-storage = { version = "8.0.2", default-features = false, features = ["defmt"] }
 
 # --- Find My (Apple Offline Finding) ---
 p224 = { version = "0.13", default-features = false, features = ["arithmetic"], optional = true }

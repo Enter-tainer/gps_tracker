@@ -8,10 +8,13 @@ edition = "2024"
 [dependencies]
 chrono = { version = "0.4", default-features = false }
 embedded-hal-async = "1.0"
+embedded-storage = "0.3.1"
+embedded-storage-async = "0.4.1"
 gpsl0-core = { path = "../../gpsl0/gpsl0-core" }
 libm = "0.2"
 littlefs-rust-core = { version = "0.1.0", default-features = false, features = ["no_malloc"] }
 nmea = { version = "0.7", default-features = false, features = ["GNSS"] }
+sequential-storage = { version = "8.0.2", default-features = false }
 
 [dev-dependencies]
 pollster = "0.4"
@@ -22,6 +25,7 @@ host-test = []
 # Declared because the shared firmware sources test `feature = "sim"` even
 # though the host simulator never enables it (it is the emulator build knob).
 sim = []
+ble = []
 board-v1 = []
 board-v2 = []
 gps-lc76g-pa = []

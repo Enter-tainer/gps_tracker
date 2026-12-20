@@ -81,8 +81,8 @@ use {defmt_rtt as _, panic_probe as _};
 use crate::board::{BOARD_CAPS, LfclkMode};
 use crate::gnss::GNSS_CAPS;
 
-/// Relocate VTOR to our vector table at 0x0002_7000 before RAM init so
-/// Nordic MBR forwarding (Adafruit UF2 bootloader) does not fault `nrf-mpsl`.
+/// Relocate VTOR to our vector table at 0x0000_1000 (`nosd`, right after MBR) before RAM init
+/// so Nordic MBR forwarding (Adafruit UF2 bootloader) does not fault `nrf-mpsl`.
 #[cortex_m_rt::pre_init]
 unsafe fn relocate_vtor() {
     unsafe extern "C" {
@@ -173,6 +173,8 @@ static I2C_TX_BUF: StaticCell<[u8; 32]> = StaticCell::new();
 static I2C_BUS: StaticCell<BlockingMutex<NoopRawMutex, RefCell<twim::Twim<'static>>>> =
     StaticCell::new();
 
+#[cfg(feature = "ble")]
+static MPSL_SESSION_MEM: StaticCell<nrf_mpsl::SessionMem<1>> = StaticCell::new();
 #[cfg(feature = "ble")]
 static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
 #[cfg(feature = "ble")]
@@ -609,8 +611,11 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
     #[cfg(feature = "ble")]
     let lfclk_cfg = build_mpsl_lfclk_cfg();
     #[cfg(feature = "ble")]
-    let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::new(
-        board.mpsl, Irqs, lfclk_cfg
+    let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::with_timeslots(
+        board.mpsl,
+        Irqs,
+        lfclk_cfg,
+        MPSL_SESSION_MEM.init(nrf_mpsl::SessionMem::new()),
     )));
     #[cfg(feature = "ble")]
     spawner.spawn(unwrap!(mpsl_task(mpsl)));
@@ -632,7 +637,7 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
 
     if usb_only {
         #[cfg(feature = "ble")]
-        let _ = (board.sdc, board.rng);
+        let _ = (board.sdc, board.rng, board.nvmc);
         #[cfg(feature = "i2c-spi")]
         {
             let mut sd_spi_config = spim::Config::default();
@@ -684,6 +689,8 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
     } else {
         let _ = board.usbd;
         disable_usbd_after_bootloader();
+        #[cfg(feature = "ble")]
+        storage::init_internal_kv(nrf_mpsl::Flash::take(mpsl, board.nvmc));
         #[cfg(feature = "i2c-spi")]
         {
             let mut sd_spi_config = spim::Config::default();
@@ -806,11 +813,17 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
     #[cfg(feature = "ble")]
     let lfclk_cfg = build_mpsl_lfclk_cfg();
     #[cfg(feature = "ble")]
-    let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::new(
-        board.mpsl, Irqs, lfclk_cfg
+    let mpsl = MPSL.init(unwrap!(MultiprotocolServiceLayer::with_timeslots(
+        board.mpsl,
+        Irqs,
+        lfclk_cfg,
+        MPSL_SESSION_MEM.init(nrf_mpsl::SessionMem::new()),
     )));
     #[cfg(feature = "ble")]
     spawner.spawn(unwrap!(mpsl_task(mpsl)));
+
+    #[cfg(feature = "ble")]
+    storage::init_internal_kv(nrf_mpsl::Flash::take(mpsl, board.nvmc));
 
     #[cfg(feature = "ble")]
     init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;

@@ -3897,3 +3897,120 @@ fn test_v2_pending_buf_littlefs_gpz_roundtrip_and_page_aligned_flushes() {
     assert_eq!(got_pts, expected_pts);
     assert!(bus.in_dpd);
 }
+
+#[test]
+fn test_internal_kv_roundtrip_persistence_wear_and_corruption_recovery() {
+    use firmware_sim::storage::internal_kv::{
+        FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, KV_FLASH_END, KV_FLASH_START, KV_PAGE_SIZE, KvStore,
+        MemFlash,
+    };
+
+    // Partition invariants matching Adafruit_nRF52_Bootloader DFU_APP_DATA_RESERVED (40 KiB).
+    assert_eq!(KV_FLASH_START, 0x000E_A000);
+    assert_eq!(KV_FLASH_END, 0x000F_4000);
+    assert_eq!((KV_FLASH_END - KV_FLASH_START) as usize, 10 * KV_PAGE_SIZE);
+
+    pollster::block_on(async {
+        // 1. Fresh 10-page partition matching real hardware address window.
+        let flash = MemFlash::<10>::new(KV_FLASH_START);
+        let mut kv = KvStore::new(flash, KV_FLASH_START..KV_FLASH_END);
+
+        assert_eq!(kv.read_findmy_keys().await.unwrap(), None);
+        assert_eq!(kv.read_findmy_sk_cache().await.unwrap(), None);
+        assert_eq!(kv.read_track_profile().await.unwrap(), None);
+        assert_eq!(kv.read_display_brightness().await.unwrap(), None);
+
+        let mut keys = [0u8; FINDMY_KEY_SIZE];
+        for (i, b) in keys.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let mut skc = [0u8; FINDMY_SK_CACHE_SIZE];
+        for (i, b) in skc.iter_mut().enumerate() {
+            *b = 0xA0u8.wrapping_add(i as u8);
+        }
+
+        kv.write_findmy_keys(&keys).await.unwrap();
+        kv.write_findmy_sk_cache(&skc).await.unwrap();
+        kv.write_track_profile(2).await.unwrap();
+        kv.write_display_brightness(4).await.unwrap();
+
+        assert_eq!(kv.read_findmy_keys().await.unwrap(), Some(keys));
+        assert_eq!(kv.read_findmy_sk_cache().await.unwrap(), Some(skc));
+        assert_eq!(kv.read_track_profile().await.unwrap(), Some(2));
+        assert_eq!(kv.read_display_brightness().await.unwrap(), Some(4));
+
+        // 2. Simulated reboot: drop KvStore, reopen over the exact same flash bytes.
+        let flash = kv.into_inner();
+        let mut kv = KvStore::new(flash, KV_FLASH_START..KV_FLASH_END);
+        assert_eq!(kv.read_findmy_keys().await.unwrap(), Some(keys));
+        assert_eq!(kv.read_findmy_sk_cache().await.unwrap(), Some(skc));
+        assert_eq!(kv.read_track_profile().await.unwrap(), Some(2));
+        assert_eq!(kv.read_display_brightness().await.unwrap(), Some(4));
+
+        // 3. Delete SK cache (simulates key reprovisioning) without touching other keys.
+        kv.delete_findmy_sk_cache().await.unwrap();
+        assert_eq!(kv.read_findmy_sk_cache().await.unwrap(), None);
+        assert_eq!(kv.read_findmy_keys().await.unwrap(), Some(keys));
+        assert_eq!(kv.read_track_profile().await.unwrap(), Some(2));
+        assert_eq!(kv.read_display_brightness().await.unwrap(), Some(4));
+
+        // 4. Wear-leveling + GC wrap test over a small 3-page partition:
+        //    overwrite SK cache 300 times (>2 full 4 KiB pages) and verify keys/profile survive GC.
+        let small_end = KV_FLASH_START + (3 * KV_PAGE_SIZE) as u32;
+        let mut small_kv = KvStore::new(
+            MemFlash::<3>::new(KV_FLASH_START),
+            KV_FLASH_START..small_end,
+        );
+        small_kv.write_findmy_keys(&keys).await.unwrap();
+        small_kv.write_track_profile(1).await.unwrap();
+        for step in 0..300u32 {
+            let mut next_skc = [0u8; FINDMY_SK_CACHE_SIZE];
+            next_skc[..32].fill((step & 0xFF) as u8);
+            next_skc[32..36].copy_from_slice(&step.to_le_bytes());
+            small_kv.write_findmy_sk_cache(&next_skc).await.unwrap();
+        }
+        let mut expected_last = [0u8; FINDMY_SK_CACHE_SIZE];
+        expected_last[..32].fill((299u32 & 0xFF) as u8);
+        expected_last[32..36].copy_from_slice(&299u32.to_le_bytes());
+        let small_flash = small_kv.into_inner();
+        assert!(
+            small_flash.erase_count > 0 && small_flash.erase_count < 15,
+            "expected GC erases across 3 pages to stay bounded, got {}",
+            small_flash.erase_count
+        );
+        let mut reopened = KvStore::new(small_flash, KV_FLASH_START..small_end);
+        assert_eq!(reopened.read_findmy_keys().await.unwrap(), Some(keys));
+        assert_eq!(reopened.read_track_profile().await.unwrap(), Some(1));
+        assert_eq!(
+            reopened.read_findmy_sk_cache().await.unwrap(),
+            Some(expected_last)
+        );
+
+        // 5. Auto-recovery from non-0xFF foreign data in DFU_APP_DATA_RESERVED (e.g.
+        //    factory Arduino/CircuitPython LittleFS header on page 3 with a 0xFF gap in
+        //    the middle that would otherwise trick sequential-storage into overwriting it).
+        let mut foreign = MemFlash::<10>::new(KV_FLASH_START);
+        let p3 = &mut foreign.raw_mut()[3];
+        p3[0..4].copy_from_slice(&2u32.to_le_bytes());
+        p3[40..48].copy_from_slice(b"littlefs");
+        p3[128..132].copy_from_slice(&0u32.to_le_bytes());
+        p3[168..176].copy_from_slice(b"littlefs");
+        let mut foreign_kv = KvStore::new(foreign, KV_FLASH_START..KV_FLASH_END);
+        assert_eq!(foreign_kv.read_findmy_keys().await.unwrap(), None);
+        foreign_kv.write_track_profile(2).await.unwrap();
+        foreign_kv.write_display_brightness(3).await.unwrap();
+        foreign_kv.write_findmy_keys(&keys).await.unwrap();
+        assert_eq!(foreign_kv.read_track_profile().await.unwrap(), Some(2));
+        assert_eq!(foreign_kv.read_display_brightness().await.unwrap(), Some(3));
+        assert_eq!(foreign_kv.read_findmy_keys().await.unwrap(), Some(keys));
+        // Reopen after reboot: sentinel is already present so keys persist without erasing.
+        let foreign_flash = foreign_kv.into_inner();
+        let erases_after_init = foreign_flash.erase_count;
+        let mut foreign_reopened = KvStore::new(foreign_flash, KV_FLASH_START..KV_FLASH_END);
+        assert_eq!(
+            foreign_reopened.read_findmy_keys().await.unwrap(),
+            Some(keys)
+        );
+        assert_eq!(foreign_reopened.into_inner().erase_count, erases_after_init);
+    });
+}

@@ -65,6 +65,8 @@ pub struct Board {
     #[cfg(feature = "ble")]
     pub rng: Peri<'static, peripherals::RNG>,
     #[cfg(feature = "ble")]
+    pub nvmc: Peri<'static, peripherals::NVMC>,
+    #[cfg(feature = "ble")]
     pub mpsl: nrf_mpsl::Peripherals<'static>,
     #[cfg(feature = "ble")]
     pub sdc: nrf_sdc::Peripherals<'static>,
@@ -113,6 +115,8 @@ impl Board {
             wdt: p.WDT,
             #[cfg(feature = "ble")]
             rng: p.RNG,
+            #[cfg(feature = "ble")]
+            nvmc: p.NVMC,
             #[cfg(feature = "ble")]
             mpsl: nrf_mpsl::Peripherals::new(
                 p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31,

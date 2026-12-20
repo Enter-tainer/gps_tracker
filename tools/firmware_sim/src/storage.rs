@@ -15,3 +15,6 @@ pub mod lfs_store;
 
 #[path = "../../../firmware/src/storage/gpsl0_compact.rs"]
 pub mod gpsl0_compact;
+
+#[path = "../../../firmware/src/storage/internal_kv.rs"]
+pub mod internal_kv;
