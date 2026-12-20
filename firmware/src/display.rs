@@ -370,6 +370,7 @@ pub async fn display_task(i2c: SharedI2c) {
 
     // Show startup logo
     let _ = display.set_display_on(true);
+    crate::imu::set_display_on(true);
     sync_brightness_from_globals(&mut display, &mut last_applied_brightness, 0).await;
     render_logo(&mut display);
     Timer::after_millis(LOGO_DISPLAY_MS).await;
@@ -950,6 +951,8 @@ fn turn_display_on<DI: WriteOnlyDataCommand>(
     let _diag = crate::diag::DiagScope::enter(crate::diag::OLED_I2C);
     let _ = display.set_display_on(true);
     *display_on = true;
+    #[cfg(feature = "board-v1")]
+    crate::imu::set_display_on(true);
     *last_activity = Instant::now();
 }
 
@@ -962,6 +965,8 @@ fn turn_display_off<DI: WriteOnlyDataCommand>(display: &mut Display<DI>, display
     let _ = display.flush();
     let _ = display.set_display_on(false);
     *display_on = false;
+    #[cfg(feature = "board-v1")]
+    crate::imu::set_display_on(false);
 }
 
 fn render_logo<DI: WriteOnlyDataCommand>(display: &mut Display<DI>) {

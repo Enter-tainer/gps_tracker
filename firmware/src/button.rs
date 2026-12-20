@@ -1,4 +1,3 @@
-#[cfg(feature = "board-v2")]
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(feature = "board-v1")]
 use cortex_m::peripheral::SCB;
@@ -19,18 +18,12 @@ const LONG_PRESS_MS: u64 = 2000;
 #[cfg(feature = "board-v1")]
 const VERY_LONG_PRESS_MS: u64 = 5000;
 const LIST_SD_ON_BUTTON: bool = false;
-#[cfg(feature = "board-v2")]
 const IMU_AFTER_BUTTON_GUARD_MS: u32 = 500;
-#[cfg(feature = "board-v2")]
 const IMU_DOUBLE_TAP_COOLDOWN_MS: u32 = 700;
 
-#[cfg(feature = "board-v2")]
 static PHYSICAL_PRESS_SEEN: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "board-v2")]
 static LAST_PHYSICAL_PRESS_MS: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "board-v2")]
 static IMU_TAP_SEEN: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "board-v2")]
 static LAST_IMU_TAP_MS: AtomicU32 = AtomicU32::new(0);
 
 #[task]
@@ -48,12 +41,8 @@ pub async fn button_task(mut button: Input<'static>) {
         match select(button.wait_for_high(), Timer::after_millis(LONG_PRESS_MS)).await {
             Either::First(_) => {
                 defmt::info!("Button short press");
-                #[cfg(feature = "board-v2")]
-                {
-                    LAST_PHYSICAL_PRESS_MS
-                        .store(Instant::now().as_millis() as u32, Ordering::Relaxed);
-                    PHYSICAL_PRESS_SEEN.store(true, Ordering::Release);
-                }
+                LAST_PHYSICAL_PRESS_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
+                PHYSICAL_PRESS_SEEN.store(true, Ordering::Release);
                 handle_short_press().await;
                 last_valid = Instant::now().as_millis();
                 Timer::after_millis(1).await;
@@ -118,9 +107,9 @@ pub async fn usb_only_button_task(mut button: Input<'static>) {
     }
 }
 
-/// Trigger the same short-press action from a board-v2 IMU double-tap.
+/// Trigger the same short-press action from an IMU double-tap (v1 LIS3DH or v2 LIS2DW12).
 /// Suppresses spurious taps right after a physical button press or duplicate edges.
-#[cfg(feature = "board-v2")]
+#[allow(dead_code)]
 pub async fn trigger_short_press_from_imu() {
     let now_ms = Instant::now().as_millis() as u32;
     if PHYSICAL_PRESS_SEEN.load(Ordering::Acquire) {
