@@ -568,7 +568,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             switch spatialQueryShape {
             case let .point(lat, lon, radiusMeters):
                 let c = CoordTransform.displayCoordinate(lat: lat, lon: lon, mode: gcjMode)
-                let circle = SpatialRadiusCircle(center: c, radius: max(10.0, min(50_000.0, radiusMeters)))
+                let circle = SpatialRadiusCircle(center: c, radius: max(10.0, min(50000.0, radiusMeters)))
                 coord.spatialAreaOverlay = circle
                 mapView.addOverlay(circle, level: .aboveLabels)
             case let .bbox(minLat, minLon, maxLat, maxLon):
