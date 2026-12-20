@@ -1,4 +1,5 @@
 import Foundation
+import Gpsl0FFI
 
 /// Input track descriptor for Rust `tv_rebuild_visited_regions_json`.
 struct RebuildTrackInput: Encodable, Sendable {
