@@ -247,6 +247,8 @@ data class SpatialQueryMatch(
     val matchedPoints: Long,
     val firstTs: Long,
     val lastTs: Long,
+    val minDistanceM: Double? = null,
+    val closestTs: Long? = null,
 )
 
 @Serializable

@@ -85,6 +85,24 @@ class AppSettings(
         prefs.edit().putBoolean(KEY_PICKER_SHOW_ALL_NUS, value).apply()
     }
 
+    /** OpenRailwayMap vector overlay on Android MapLibre (matches Web default on). */
+    val showRailway: StateFlow<Boolean> = MutableStateFlow(prefs.getBoolean(KEY_SHOW_RAILWAY, true))
+    private val _showRailway = showRailway as MutableStateFlow<Boolean>
+
+    fun setShowRailway(value: Boolean) {
+        _showRailway.value = value
+        prefs.edit().putBoolean(KEY_SHOW_RAILWAY, value).apply()
+    }
+
+    /** Mapterhorn DEM hillshade overlay on Android MapLibre (matches Web default on). */
+    val showTerrain: StateFlow<Boolean> = MutableStateFlow(prefs.getBoolean(KEY_SHOW_TERRAIN, true))
+    private val _showTerrain = showTerrain as MutableStateFlow<Boolean>
+
+    fun setShowTerrain(value: Boolean) {
+        _showTerrain.value = value
+        prefs.edit().putBoolean(KEY_SHOW_TERRAIN, value).apply()
+    }
+
     companion object {
         const val KEY_MAP_STYLE = "traceveil.map.style"
         const val KEY_FOG_STYLE = "traceveil.fog.style"
@@ -93,5 +111,7 @@ class AppSettings(
         const val KEY_KEEP_ALIVE_CUSTOM = "traceveil.keepAlive.customMin"
         const val KEY_EPO_PROFILE = "traceveil.agnss.profile"
         const val KEY_PICKER_SHOW_ALL_NUS = "traceveil.picker.showAllNus"
+        const val KEY_SHOW_RAILWAY = "traceveil.map.showRailway"
+        const val KEY_SHOW_TERRAIN = "traceveil.map.showTerrain"
     }
 }

@@ -123,6 +123,13 @@ enum CoordTransform {
         }
     }
 
+    static func wgs84FromDisplay(_ coord: CLLocationCoordinate2D, mode: GcjCorrectionMode) -> (lat: Double, lon: Double) {
+        if mode != .off, !outOfChina(lat: coord.latitude, lon: coord.longitude) {
+            return gcj02ToWgs84(lat: coord.latitude, lon: coord.longitude)
+        }
+        return (coord.latitude, coord.longitude)
+    }
+
     static func haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double) -> Double {
         let r = 6_371_000.0
         let dLat = (lat2 - lat1) * pi / 180.0
@@ -131,6 +138,30 @@ enum CoordTransform {
         let s2 = sin(dLon / 2.0)
         let h = s1 * s1 + cos(lat1 * pi / 180.0) * cos(lat2 * pi / 180.0) * s2 * s2
         return 2.0 * r * atan2(sqrt(h), sqrt(max(0.0, 1.0 - h)))
+    }
+
+    static func pointToSegmentDistanceMeters(
+        point: (lat: Double, lon: Double),
+        segStart: (lat: Double, lon: Double),
+        segEnd: (lat: Double, lon: Double)
+    ) -> Double {
+        let cosLat = cos(point.lat * pi / 180.0)
+        let mPerDegLat = 111_319.9
+        let mPerDegLon = 111_319.9 * cosLat
+
+        let x1 = (segStart.lon - point.lon) * mPerDegLon
+        let y1 = (segStart.lat - point.lat) * mPerDegLat
+        let x2 = (segEnd.lon - point.lon) * mPerDegLon
+        let y2 = (segEnd.lat - point.lat) * mPerDegLat
+
+        let dx = x2 - x1
+        let dy = y2 - y1
+        let lenSq = dx * dx + dy * dy
+        if lenSq <= 1e-9 {
+            return hypot(x1, y1)
+        }
+        let t = max(0.0, min(1.0, -(x1 * dx + y1 * dy) / lenSq))
+        return hypot(x1 + t * dx, y1 + t * dy)
     }
 
     static func boundingRegion(for coordinates: [CLLocationCoordinate2D], paddingFactor: Double = 1.35) -> MKCoordinateRegion? {

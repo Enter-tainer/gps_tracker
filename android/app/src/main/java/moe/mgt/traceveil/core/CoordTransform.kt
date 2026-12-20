@@ -4,6 +4,7 @@ import kotlin.math.atan
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -65,6 +66,36 @@ object CoordTransform {
         val s2 = sin(dLon / 2.0)
         val h = s1 * s1 + cos(lat1 * PI / 180.0) * cos(lat2 * PI / 180.0) * s2 * s2
         return 2.0 * r * atan2(sqrt(h), sqrt(max(0.0, 1.0 - h)))
+    }
+
+    /**
+     * Shortest distance in metres from `(lat, lon)` to segment `(lat1, lon1) -> (lat2, lon2)`
+     * using local equirectangular projection (matches Web `coordTransform.ts`).
+     */
+    @JvmStatic
+    fun pointToSegmentDistanceMeters(
+        lat: Double,
+        lon: Double,
+        lat1: Double,
+        lon1: Double,
+        lat2: Double,
+        lon2: Double,
+    ): Double {
+        val cosLat = cos((lat * PI) / 180.0)
+        val mPerDegLat = 111_319.9
+        val mPerDegLon = 111_319.9 * cosLat
+
+        val x1 = (lon1 - lon) * mPerDegLon
+        val y1 = (lat1 - lat) * mPerDegLat
+        val x2 = (lon2 - lon) * mPerDegLon
+        val y2 = (lat2 - lat) * mPerDegLat
+
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-9) return hypot(x1, y1)
+        val t = (-(x1 * dx + y1 * dy) / lenSq).coerceIn(0.0, 1.0)
+        return hypot(x1 + t * dx, y1 + t * dy)
     }
 
     /**
@@ -210,5 +241,59 @@ object CoordTransform {
             }
         }
         return keys
+    }
+
+    /**
+     * All Z15 tile keys covering a WGS-84 bounding box (matches Web `getZ15TilesForBbox`),
+     * capped to [maxTiles] so huge zooms stay within the Worker's query cap.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun z15TileKeysForBbox(
+        minLat: Double,
+        minLon: Double,
+        maxLat: Double,
+        maxLon: Double,
+        maxTiles: Int = 1600,
+    ): List<Long> {
+        val loLat = min(minLat, maxLat)
+        val hiLat = max(minLat, maxLat)
+        val loLon = min(minLon, maxLon)
+        val hiLon = max(minLon, maxLon)
+        val (nwTx, nwTy) = latLonToTile(hiLat, loLon, 15)
+        val (seTx, seTy) = latLonToTile(loLat, hiLon, 15)
+        val xStart = min(nwTx, seTx)
+        val xEnd = max(nwTx, seTx)
+        val yStart = min(nwTy, seTy)
+        val yEnd = max(nwTy, seTy)
+        val out = ArrayList<Long>()
+        for (tx in xStart..xEnd) {
+            for (ty in yStart..yEnd) {
+                out.add(encodeTileKey(tx, ty))
+                if (out.size >= maxTiles) return out
+            }
+        }
+        return out
+    }
+
+    /** Z15 tile keys covering a circle of radius [radiusMeters] around `(lat, lon)`. */
+    @JvmStatic
+    @JvmOverloads
+    fun z15TileKeysForPointRadius(
+        lat: Double,
+        lon: Double,
+        radiusMeters: Double,
+        maxTiles: Int = 1600,
+    ): List<Long> {
+        val pad = max(10.0, radiusMeters) * 1.15
+        val dLat = pad / 111_000.0
+        val dLon = pad / (111_000.0 * max(0.2, cos((lat * PI) / 180.0)))
+        return z15TileKeysForBbox(
+            minLat = (lat - dLat).coerceIn(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT),
+            minLon = (lon - dLon).coerceIn(-180.0, 180.0),
+            maxLat = (lat + dLat).coerceIn(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT),
+            maxLon = (lon + dLon).coerceIn(-180.0, 180.0),
+            maxTiles = maxTiles,
+        )
     }
 }

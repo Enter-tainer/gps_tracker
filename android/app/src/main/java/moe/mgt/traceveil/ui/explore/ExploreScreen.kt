@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Layers
@@ -78,6 +80,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -143,6 +146,9 @@ import moe.mgt.traceveil.ui.components.SoftDivider
 import moe.mgt.traceveil.ui.components.StatusPill
 import moe.mgt.traceveil.ui.components.TraceSegmentedControl
 import moe.mgt.traceveil.ui.components.traceColors
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -236,19 +242,76 @@ private val PreviewPinSaver: Saver<PreviewCoord?, String> =
 private val SpatialMatchesSaver =
     listSaver<List<SpatialQueryMatch>, String>(
         save = { list ->
-            list.map { "${it.trackId}\u001F${it.matchedPoints}\u001F${it.firstTs}\u001F${it.lastTs}" }
+            list.map {
+                listOf(
+                    it.trackId,
+                    it.matchedPoints.toString(),
+                    it.firstTs.toString(),
+                    it.lastTs.toString(),
+                    it.minDistanceM?.toString().orEmpty(),
+                    it.closestTs?.toString().orEmpty(),
+                ).joinToString("\u001F")
+            }
         },
         restore = { saved ->
             saved.mapNotNull { row ->
                 val p = row.split('\u001F')
-                if (p.size != 4) return@mapNotNull null
+                if (p.size < 4) return@mapNotNull null
                 val matched = p[1].toLongOrNull() ?: return@mapNotNull null
                 val first = p[2].toLongOrNull() ?: return@mapNotNull null
                 val last = p[3].toLongOrNull() ?: return@mapNotNull null
-                SpatialQueryMatch(p[0], matched, first, last)
+                val minDist = p.getOrNull(4)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                val closest = p.getOrNull(5)?.takeIf { it.isNotEmpty() }?.toLongOrNull()
+                SpatialQueryMatch(p[0], matched, first, last, minDist, closest)
             }
         },
     )
+
+/** Saves the active spatial query shape (point+radius or WGS-84 bbox). */
+private val SpatialShapeSaver: Saver<SpatialQueryShape?, String> =
+    Saver(
+        save = { shape ->
+            when (shape) {
+                null -> ""
+                is SpatialQueryShape.Point -> "P|${shape.lat}|${shape.lon}|${shape.radiusMeters}"
+                is SpatialQueryShape.Bbox -> "B|${shape.minLat}|${shape.minLon}|${shape.maxLat}|${shape.maxLon}"
+            }
+        },
+        restore = { raw ->
+            if (raw.isEmpty()) {
+                null
+            } else {
+                val p = raw.split('|')
+                when (p.firstOrNull()) {
+                    "P" -> {
+                        val lat = p.getOrNull(1)?.toDoubleOrNull()
+                        val lon = p.getOrNull(2)?.toDoubleOrNull()
+                        val rad = p.getOrNull(3)?.toDoubleOrNull()
+                        if (lat != null && lon != null && rad != null) SpatialQueryShape.Point(lat, lon, rad) else null
+                    }
+
+                    "B" -> {
+                        val minLat = p.getOrNull(1)?.toDoubleOrNull()
+                        val minLon = p.getOrNull(2)?.toDoubleOrNull()
+                        val maxLat = p.getOrNull(3)?.toDoubleOrNull()
+                        val maxLon = p.getOrNull(4)?.toDoubleOrNull()
+                        if (minLat != null && minLon != null && maxLat != null && maxLon != null) {
+                            SpatialQueryShape.Bbox(minLat, minLon, maxLat, maxLon)
+                        } else {
+                            null
+                        }
+                    }
+
+                    else -> {
+                        null
+                    }
+                }
+            }
+        },
+    )
+
+private val SPATIAL_RADIUS_OPTIONS = listOf(50, 100, 200, 500, 1000)
+private val SPATIAL_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
 
 /** Saves region drill-down as an ordered list of rids; region objects are re-resolved from cloud state. */
 private val RegionRidStackSaver =
@@ -332,6 +395,8 @@ fun ExploreScreen(
     val fogStyle by container.settings.fogStyle.collectAsStateWithLifecycle()
     val fogLod by container.settings.fogLod.collectAsStateWithLifecycle()
     val fogOpacity by container.settings.fogOpacity.collectAsStateWithLifecycle()
+    val showRailway by container.settings.showRailway.collectAsStateWithLifecycle()
+    val showTerrain by container.settings.showTerrain.collectAsStateWithLifecycle()
     val localTracks by container.trackStore.tracks.collectAsStateWithLifecycle()
 
     val scope = rememberCoroutineScope()
@@ -343,6 +408,9 @@ fun ExploreScreen(
     var searchText by rememberSaveable { mutableStateOf("") }
     var currentZoom by rememberSaveable { mutableFloatStateOf(5.0f) }
     var showFogSheet by remember { mutableStateOf(false) }
+    var showConfirmRebuild by remember { mutableStateOf(false) }
+    var rebuildMessage by remember { mutableStateOf<String?>(null) }
+    var rebuildIsError by remember { mutableStateOf(false) }
     var showStyleMenu by remember { mutableStateOf(false) }
     var showModeMenu by remember { mutableStateOf(false) }
 
@@ -366,6 +434,11 @@ fun ExploreScreen(
     var selectedRegionRid by rememberSaveable { mutableIntStateOf(0) }
 
     var spatialQueryPin by rememberSaveable(stateSaver = PreviewPinSaver) { mutableStateOf<PreviewCoord?>(null) }
+    var spatialQueryShape by rememberSaveable(stateSaver = SpatialShapeSaver) { mutableStateOf<SpatialQueryShape?>(null) }
+    var spatialPanelOpen by rememberSaveable { mutableStateOf(false) }
+    var spatialTool by rememberSaveable { mutableStateOf(SpatialQueryTool.POINT) }
+    var spatialRadiusMeters by rememberSaveable { mutableIntStateOf(200) }
+    var isDrawingBbox by remember { mutableStateOf(false) }
     var spatialQueryMatches by rememberSaveable(stateSaver = SpatialMatchesSaver) {
         mutableStateOf<List<SpatialQueryMatch>>(emptyList())
     }
@@ -514,10 +587,15 @@ fun ExploreScreen(
     fun runSpatialQuery(
         wgsLat: Double,
         wgsLon: Double,
+        radiusMeters: Int = spatialRadiusMeters,
     ) {
         cancelSpatialQuery()
         val generation = spatialQueryGeneration
+        spatialPanelOpen = true
+        spatialTool = SpatialQueryTool.POINT
+        isDrawingBbox = false
         spatialQueryPin = PreviewCoord(wgsLat, wgsLon)
+        spatialQueryShape = SpatialQueryShape.Point(wgsLat, wgsLon, radiusMeters.toDouble())
         spatialQueryMatches = emptyList()
         spatialQueryError = null
         if (!authState.isSignedIn) {
@@ -531,7 +609,7 @@ fun ExploreScreen(
         spatialQueryJob =
             scope.launch {
                 try {
-                    val result = container.cloudSync.querySpatial(wgsLat, wgsLon, 1)
+                    val result = container.cloudSync.querySpatialVerified(wgsLat, wgsLon, radiusMeters.toDouble())
                     if (generation != spatialQueryGeneration) return@launch
                     spatialQueryMatches = result
                     spatialQueryError = null
@@ -552,12 +630,62 @@ fun ExploreScreen(
             }
     }
 
-    // If Explore is re-entered while a spatial query was in flight, its saved pin has
+    fun runSpatialBboxQuery(
+        minLat: Double,
+        minLon: Double,
+        maxLat: Double,
+        maxLon: Double,
+    ) {
+        cancelSpatialQuery()
+        val generation = spatialQueryGeneration
+        spatialPanelOpen = true
+        spatialTool = SpatialQueryTool.BBOX
+        isDrawingBbox = false
+        spatialQueryPin = null
+        spatialQueryShape = SpatialQueryShape.Bbox(minLat, minLon, maxLat, maxLon)
+        spatialQueryMatches = emptyList()
+        spatialQueryError = null
+        if (!authState.isSignedIn) {
+            spatialQueryError = "请先登录云端账号再使用空间查询"
+            spatialQueryCompleted = true
+            isQueryingSpatial = false
+            return
+        }
+        spatialQueryCompleted = false
+        isQueryingSpatial = true
+        spatialQueryJob =
+            scope.launch {
+                try {
+                    val result = container.cloudSync.querySpatialBboxVerified(minLat, minLon, maxLat, maxLon)
+                    if (generation != spatialQueryGeneration) return@launch
+                    spatialQueryMatches = result
+                    spatialQueryError = null
+                    spatialQueryCompleted = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (generation != spatialQueryGeneration) return@launch
+                    spatialQueryMatches = emptyList()
+                    spatialQueryError = e.message?.takeIf { it.isNotBlank() } ?: "框选空间查询失败，请稍后重试"
+                    spatialQueryCompleted = true
+                } finally {
+                    if (generation == spatialQueryGeneration) {
+                        isQueryingSpatial = false
+                        spatialQueryJob = null
+                    }
+                }
+            }
+    }
+
+    // If Explore is re-entered while a spatial query was in flight, its saved shape has
     // completed=false: restart it instead of showing a fake confirmed-empty result.
     LaunchedEffect(Unit) {
-        val pin = spatialQueryPin
-        if (pin != null && !spatialQueryCompleted && !isQueryingSpatial && spatialQueryError == null) {
-            runSpatialQuery(pin.lat, pin.lon)
+        if (!spatialQueryCompleted && !isQueryingSpatial && spatialQueryError == null) {
+            when (val shape = spatialQueryShape) {
+                is SpatialQueryShape.Point -> runSpatialQuery(shape.lat, shape.lon, shape.radiusMeters.roundToInt())
+                is SpatialQueryShape.Bbox -> runSpatialBboxQuery(shape.minLat, shape.minLon, shape.maxLat, shape.maxLon)
+                null -> spatialQueryPin?.let { runSpatialQuery(it.lat, it.lon) }
+            }
         }
     }
 
@@ -791,6 +919,7 @@ fun ExploreScreen(
             liveEpeMeters = skyState.lastEpe?.epe2dM,
             liveTrailSegments = liveTrail,
             queryPin = spatialQueryPin,
+            spatialShape = spatialQueryShape,
             startPoint = startPoint,
             endPoint = endPoint,
         )
@@ -866,6 +995,13 @@ fun ExploreScreen(
             },
             onLongPressWgs = { lat, lon -> runSpatialQuery(lat, lon) },
             onStyleLoaded = {},
+            showRailway = showRailway,
+            showTerrain = showTerrain,
+            isDrawingBbox = isDrawingBbox,
+            onBboxDrawnWgs = { minLat, minLon, maxLat, maxLon ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                runSpatialBboxQuery(minLat, minLon, maxLat, maxLon)
+            },
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -1014,20 +1150,50 @@ fun ExploreScreen(
                             }
                         }
                     }
-                    if (spatialQueryPin != null) {
+                    if (spatialPanelOpen || spatialQueryShape != null || spatialQueryPin != null) {
                         SpatialQueryBanner(
-                            pin = spatialQueryPin!!,
+                            tool = spatialTool,
+                            radiusMeters = spatialRadiusMeters,
+                            shape = spatialQueryShape,
+                            isDrawingBbox = isDrawingBbox,
                             querying = isQueryingSpatial,
-                            interrupted = !isQueryingSpatial && !spatialQueryCompleted && spatialQueryError == null,
+                            interrupted =
+                                spatialQueryShape != null &&
+                                    !isQueryingSpatial &&
+                                    !spatialQueryCompleted &&
+                                    spatialQueryError == null,
                             error = spatialQueryError,
                             matches = spatialQueryMatches,
                             tracks = cloudState.tracks,
+                            onSelectTool = { next ->
+                                spatialTool = next
+                                if (next == SpatialQueryTool.BBOX) {
+                                    isDrawingBbox = true
+                                } else {
+                                    isDrawingBbox = false
+                                }
+                            },
+                            onSelectRadius = { nextRadius ->
+                                spatialRadiusMeters = nextRadius
+                                val currentPoint =
+                                    (spatialQueryShape as? SpatialQueryShape.Point)
+                                        ?: spatialQueryPin?.let {
+                                            SpatialQueryShape.Point(it.lat, it.lon, nextRadius.toDouble())
+                                        }
+                                if (currentPoint != null) {
+                                    runSpatialQuery(currentPoint.lat, currentPoint.lon, nextRadius)
+                                }
+                            },
+                            onToggleDrawBbox = { isDrawingBbox = !isDrawingBbox },
                             onSelectMatch = { match ->
                                 cloudState.tracks.firstOrNull { it.id == match.trackId }?.let { selectCloudTrack(it) }
                             },
                             onClose = {
                                 cancelSpatialQuery()
+                                spatialPanelOpen = false
+                                isDrawingBbox = false
                                 spatialQueryPin = null
+                                spatialQueryShape = null
                                 spatialQueryMatches = emptyList()
                                 spatialQueryError = null
                                 spatialQueryCompleted = false
@@ -1079,6 +1245,19 @@ fun ExploreScreen(
                         label = "地图与迷雾设置",
                         active = activeOverlayStrategy != MapOverlayStrategy.NONE,
                         onClick = { showFogSheet = true },
+                    )
+                    MapRoundButton(
+                        icon = Icons.Rounded.Search,
+                        label = "空间反查",
+                        active = spatialPanelOpen || spatialQueryShape != null,
+                        onClick = {
+                            if (spatialPanelOpen && spatialQueryShape == null) {
+                                spatialPanelOpen = false
+                                isDrawingBbox = false
+                            } else {
+                                spatialPanelOpen = true
+                            }
+                        },
                     )
                     if (cloudState.tracks.isNotEmpty()) {
                         MapRoundButton(icon = Icons.Rounded.OpenInFull, label = "适配全部轨迹", active = false, onClick = { fitAllTracks() })
@@ -1295,10 +1474,61 @@ fun ExploreScreen(
                 fogLod = fogLod,
                 fogStyle = fogStyle,
                 fogOpacity = fogOpacity,
+                showRailway = showRailway,
+                showTerrain = showTerrain,
+                isSignedIn = authState.isSignedIn,
+                rebuildStage = cloudState.rebuildStage,
+                rebuildMessage = rebuildMessage,
+                rebuildIsError = rebuildIsError,
                 onFogLodChange = { container.settings.setFogLod(it) },
                 onFogStyleChange = { container.settings.setFogStyle(it) },
                 onFogOpacityChange = { container.settings.setFogOpacity(it) },
+                onShowRailwayChange = { container.settings.setShowRailway(it) },
+                onShowTerrainChange = { container.settings.setShowTerrain(it) },
+                onRequestRebuildFog = { showConfirmRebuild = true },
                 onDismiss = { showFogSheet = false },
+            )
+        }
+
+        if (showConfirmRebuild) {
+            AlertDialog(
+                onDismissRequest = { showConfirmRebuild = false },
+                title = { Text("全量重刷全局迷雾？") },
+                text = {
+                    Text("将拉取云端全部 GPSL0 轨迹，在本机通过 Rust 重新光栅化迷雾与行政区划热力并写回云端。轨迹较多时可能需要数十秒。")
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showConfirmRebuild = false
+                            rebuildMessage = null
+                            rebuildIsError = false
+                            scope.launch {
+                                runCatching { container.cloudSync.rebuildGlobalFog() }
+                                    .onSuccess { stats ->
+                                        rebuildIsError = false
+                                        rebuildMessage =
+                                            String.format(
+                                                Locale.US,
+                                                "全局迷雾重刷完成：%d 瓦片 · %.2f km²",
+                                                stats.tileCount,
+                                                stats.exploredAreaKm2,
+                                            )
+                                    }.onFailure { err ->
+                                        rebuildIsError = true
+                                        rebuildMessage = err.message ?: "全量重刷失败"
+                                    }
+                            }
+                        },
+                    ) {
+                        Text("开始重刷")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showConfirmRebuild = false }) {
+                        Text("取消")
+                    }
+                },
             )
         }
     }
@@ -1895,21 +2125,28 @@ private fun heatColor(heat: Double): Color =
 
 @Composable
 private fun SpatialQueryBanner(
-    pin: PreviewCoord,
+    tool: SpatialQueryTool,
+    radiusMeters: Int,
+    shape: SpatialQueryShape?,
+    isDrawingBbox: Boolean,
     querying: Boolean,
     interrupted: Boolean,
     error: String?,
     matches: List<SpatialQueryMatch>,
     tracks: List<CloudTrackMetadata>,
+    onSelectTool: (SpatialQueryTool) -> Unit,
+    onSelectRadius: (Int) -> Unit,
+    onToggleDrawBbox: () -> Unit,
     onSelectMatch: (SpatialQueryMatch) -> Unit,
     onClose: () -> Unit,
 ) {
     val extra = traceColors()
+    val cs = MaterialTheme.colorScheme
     Surface(
-        modifier = Modifier.widthIn(max = 270.dp),
+        modifier = Modifier.widthIn(max = 286.dp),
         shape = RoundedCornerShape(18.dp),
         color = traceColors().glass,
-        border = BorderStroke(1.dp, extra.indigo.copy(alpha = 0.3f)),
+        border = BorderStroke(1.dp, extra.indigo.copy(alpha = 0.35f)),
         shadowElevation = 8.dp,
     ) {
         Column(Modifier.padding(11.dp)) {
@@ -1922,90 +2159,247 @@ private fun SpatialQueryBanner(
                     color = extra.indigo,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
                     Icon(
                         Icons.Rounded.Close,
                         contentDescription = "关闭空间查询",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(17.dp),
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
             Spacer(Modifier.height(6.dp))
-            Text(
-                String.format(Locale.US, "%.5f°, %.5f°", pin.lat, pin.lon),
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(5.dp))
-            when {
-                querying -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = extra.indigo)
-                        Spacer(Modifier.width(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                SpatialQueryTool.entries.forEach { t ->
+                    val selected = tool == t
+                    Surface(
+                        onClick = { onSelectTool(t) },
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (selected) extra.indigo else cs.surfaceContainerHighest.copy(alpha = 0.7f),
+                    ) {
                         Text(
-                            "正在查询经过此处的历史轨迹…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            t.label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (selected) Color.White else cs.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 }
-
-                interrupted -> {
-                    Text(
-                        "查询在离开页面时中断，正在重试或可长按地图重新查询。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                error != null -> {
-                    Text(error, style = MaterialTheme.typography.bodySmall, color = extra.rose)
-                }
-
-                matches.isEmpty() -> {
-                    Text("附近暂无已入库的历史轨迹记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-
-                else -> {
-                    Text(
-                        "找到 ${matches.size} 条经过轨迹：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    matches.take(4).forEach { m ->
-                        val tr = tracks.firstOrNull { it.id == m.trackId }
+                if (tool == SpatialQueryTool.BBOX) {
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        onClick = onToggleDrawBbox,
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (isDrawingBbox) extra.amber.copy(alpha = 0.18f) else extra.indigo.copy(alpha = 0.14f),
+                    ) {
                         Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { if (tr != null) onSelectMatch(m) }
-                                .padding(horizontal = 4.dp, vertical = 3.dp),
+                            Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                tr?.date ?: m.trackId,
-                                style =
-                                    MaterialTheme.typography.labelSmall
-                                        .copy(fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurface,
+                            Icon(
+                                Icons.Rounded.CropFree,
+                                contentDescription = null,
+                                tint = if (isDrawingBbox) extra.amber else extra.indigo,
+                                modifier = Modifier.size(12.dp),
                             )
-                            Spacer(Modifier.width(5.dp))
+                            Spacer(Modifier.width(3.dp))
                             Text(
-                                tr?.title ?: "",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
+                                if (isDrawingBbox) "拖动中…" else "拖动画框",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (isDrawingBbox) extra.amber else extra.indigo,
                             )
-                            Spacer(Modifier.width(4.dp))
+                        }
+                    }
+                }
+            }
+            if (tool == SpatialQueryTool.POINT) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SPATIAL_RADIUS_OPTIONS.forEach { r ->
+                        val selected = radiusMeters == r
+                        val label = if (r >= 1000) "${r / 1000}km" else "${r}m"
+                        Surface(
+                            onClick = { onSelectRadius(r) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) extra.indigo.copy(alpha = 0.2f) else Color.Transparent,
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (selected) extra.indigo else cs.outlineVariant.copy(alpha = 0.6f),
+                                ),
+                        ) {
                             Text(
-                                "${m.matchedPoints} 点",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = extra.sky,
+                                label,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                                color = if (selected) extra.indigo else cs.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                             )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            when (shape) {
+                is SpatialQueryShape.Point -> {
+                    Text(
+                        String.format(Locale.US, "%.5f°, %.5f° · 半径 %dm", shape.lat, shape.lon, shape.radiusMeters.roundToInt()),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+
+                is SpatialQueryShape.Bbox -> {
+                    Text(
+                        String.format(
+                            Locale.US,
+                            "框选 %.4f°~%.4f°, %.4f°~%.4f°",
+                            min(shape.minLat, shape.maxLat),
+                            max(shape.minLat, shape.maxLat),
+                            min(shape.minLon, shape.maxLon),
+                            max(shape.minLon, shape.maxLon),
+                        ),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+
+                null -> {
+                    Text(
+                        if (tool == SpatialQueryTool.BBOX) {
+                            "在地图上单指拖动画出矩形区域即可反查"
+                        } else {
+                            "长按地图任意位置即可精确反查经过轨迹"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+            }
+            if (shape != null) {
+                Spacer(Modifier.height(5.dp))
+                when {
+                    querying -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = extra.indigo)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "正在精确校验经过此处的历史轨迹…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    interrupted -> {
+                        Text(
+                            "查询在离开页面时中断，正在重试或可重新查询。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+
+                    error != null -> {
+                        Text(error, style = MaterialTheme.typography.bodySmall, color = extra.rose)
+                    }
+
+                    matches.isEmpty() -> {
+                        Text("范围内暂无已入库的历史轨迹记录", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+
+                    else -> {
+                        Text(
+                            "精确命中 ${matches.size} 条轨迹：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                        Column(
+                            Modifier
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            matches.take(12).forEach { m ->
+                                val tr = tracks.firstOrNull { it.id == m.trackId }
+                                val visitTs = m.closestTs ?: m.firstTs
+                                val timeText =
+                                    if (visitTs > 0L) {
+                                        Instant.ofEpochSecond(visitTs).atZone(ZoneId.systemDefault()).format(SPATIAL_TIME_FMT)
+                                    } else {
+                                        ""
+                                    }
+                                val distText =
+                                    m.minDistanceM?.let { d ->
+                                        if (d >= 1000.0) {
+                                            String.format(Locale.US, "%.2fkm", d / 1000.0)
+                                        } else {
+                                            String.format(Locale.US, "%.0fm", d)
+                                        }
+                                    }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 3.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { if (tr != null) onSelectMatch(m) }
+                                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                tr?.date ?: m.trackId,
+                                                style =
+                                                    MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                color = cs.onSurface,
+                                            )
+                                            if (timeText.isNotEmpty()) {
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    timeText,
+                                                    style =
+                                                        MaterialTheme.typography.labelSmall
+                                                            .copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                                                    color = cs.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        val title = tr?.title.orEmpty()
+                                        if (title.isNotEmpty()) {
+                                            Text(
+                                                title,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = cs.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        if (distText != null) {
+                                            Text(
+                                                distText,
+                                                style =
+                                                    MaterialTheme.typography.labelSmall
+                                                        .copy(fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace),
+                                                color = extra.indigo,
+                                            )
+                                        }
+                                        Text(
+                                            "${m.matchedPoints} 点",
+                                            style =
+                                                MaterialTheme.typography.labelSmall
+                                                    .copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                                            color = extra.sky,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2020,9 +2414,18 @@ private fun FogSettingsSheet(
     fogLod: FogLodPreference,
     fogStyle: FogRenderStyle,
     fogOpacity: Int,
+    showRailway: Boolean,
+    showTerrain: Boolean,
+    isSignedIn: Boolean,
+    rebuildStage: String?,
+    rebuildMessage: String?,
+    rebuildIsError: Boolean,
     onFogLodChange: (FogLodPreference) -> Unit,
     onFogStyleChange: (FogRenderStyle) -> Unit,
     onFogOpacityChange: (Int) -> Unit,
+    onShowRailwayChange: (Boolean) -> Unit,
+    onShowTerrainChange: (Boolean) -> Unit,
+    onRequestRebuildFog: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2100,7 +2503,52 @@ private fun FogSettingsSheet(
                 colors = SliderDefaults.colors(thumbColor = extra.sky, activeTrackColor = extra.sky),
             )
             Text("浓度范围 80–245（默认 215）。已走过区域会从迷雾中擦亮，未探索区域保持暗幕。", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            if (isSignedIn) {
+                Spacer(Modifier.height(12.dp))
+                OutlineActionButton(
+                    text = rebuildStage ?: "从云端轨迹全量重刷迷雾",
+                    icon = Icons.Rounded.Refresh,
+                    enabled = rebuildStage == null,
+                    onClick = onRequestRebuildFog,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (rebuildMessage != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        rebuildMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (rebuildIsError) extra.rose else extra.emerald,
+                    )
+                }
+            }
             Spacer(Modifier.height(16.dp))
+            SoftDivider()
+            Spacer(Modifier.height(14.dp))
+            SettingLabel("底图叠加图层")
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("铁路图层 (OpenRailwayMap)", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                    Text("叠加全球铁路干线、地铁与站场矢量", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(checked = showRailway, onCheckedChange = onShowRailwayChange)
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("地形阴影 (Mapterhorn)", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                    Text("基于高程 DEM 渲染山体阴影起伏", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(checked = showTerrain, onCheckedChange = onShowTerrainChange)
+            }
+            Spacer(Modifier.height(14.dp))
             SoftDivider()
             Spacer(Modifier.height(14.dp))
             Row(
@@ -2114,7 +2562,7 @@ private fun FogSettingsSheet(
                 Icon(Icons.Rounded.Info, contentDescription = null, tint = extra.sky, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(7.dp))
                 Text(
-                    "底图 © OpenFreeMap · 数据 © OpenMapTiles / OpenStreetMap contributors；卫星影像 © Esri。",
+                    "底图 © OpenFreeMap · 数据 © OpenMapTiles / OSM；卫星影像 © Esri；铁路 © OpenRailwayMap；地形 © Mapterhorn。",
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                 )

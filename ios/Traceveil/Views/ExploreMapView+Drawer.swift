@@ -418,23 +418,85 @@ extension ExploreMapView {
         playbackTask = nil
     }
 
-    func runSpatialQuery(wgsLat: Double, wgsLon: Double) {
+    func clearSpatialQuery() {
+        spatialQueryTask?.cancel()
+        spatialQueryTask = nil
+        spatialPanelOpen = false
+        isDrawingBbox = false
+        spatialQueryPinWgs = nil
+        spatialQueryShape = nil
+        spatialQueryMatches = []
+        spatialQueryError = nil
+        isQueryingSpatial = false
+    }
+
+    func runSpatialQuery(wgsLat: Double, wgsLon: Double, radiusMeters: Int? = nil) {
+        spatialQueryTask?.cancel()
+        let rad = radiusMeters ?? spatialRadiusMeters
+        spatialPanelOpen = true
+        spatialTool = .point
+        isDrawingBbox = false
         spatialQueryPinWgs = (wgsLat, wgsLon)
+        spatialQueryShape = .point(lat: wgsLat, lon: wgsLon, radiusMeters: Double(rad))
         spatialQueryMatches = []
         spatialQueryError = nil
         guard cloudAuth.isSignedIn else {
             spatialQueryError = "请先登录云端账号再使用空间查询"
+            isQueryingSpatial = false
             return
         }
         isQueryingSpatial = true
-        Task {
+        spatialQueryTask = Task {
             do {
-                let matches = try await cloudSync.querySpatial(wgsLat: wgsLat, wgsLon: wgsLon, radiusTiles: 1)
+                let matches = try await cloudSync.querySpatialVerified(
+                    wgsLat: wgsLat,
+                    wgsLon: wgsLon,
+                    radiusMeters: Double(rad)
+                )
+                guard !Task.isCancelled else { return }
                 spatialQueryMatches = matches
             } catch {
+                guard !Task.isCancelled else { return }
                 spatialQueryError = error.localizedDescription
             }
+            if !Task.isCancelled {
+                isQueryingSpatial = false
+            }
+        }
+    }
+
+    func runSpatialBboxQuery(minLat: Double, minLon: Double, maxLat: Double, maxLon: Double) {
+        spatialQueryTask?.cancel()
+        spatialPanelOpen = true
+        spatialTool = .bbox
+        isDrawingBbox = false
+        spatialQueryPinWgs = nil
+        spatialQueryShape = .bbox(minLat: minLat, minLon: minLon, maxLat: maxLat, maxLon: maxLon)
+        spatialQueryMatches = []
+        spatialQueryError = nil
+        guard cloudAuth.isSignedIn else {
+            spatialQueryError = "请先登录云端账号再使用空间查询"
             isQueryingSpatial = false
+            return
+        }
+        isQueryingSpatial = true
+        spatialQueryTask = Task {
+            do {
+                let matches = try await cloudSync.querySpatialBboxVerified(
+                    minLat: minLat,
+                    minLon: minLon,
+                    maxLat: maxLat,
+                    maxLon: maxLon
+                )
+                guard !Task.isCancelled else { return }
+                spatialQueryMatches = matches
+            } catch {
+                guard !Task.isCancelled else { return }
+                spatialQueryError = error.localizedDescription
+            }
+            if !Task.isCancelled {
+                isQueryingSpatial = false
+            }
         }
     }
 }

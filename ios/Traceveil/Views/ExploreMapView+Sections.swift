@@ -119,6 +119,21 @@ extension ExploreMapView {
                     .presentationCompactAdaptation(.popover)
             }
 
+            // Spatial Query Panel Toggle
+            Button {
+                TVTheme.hapticLight()
+                withAnimation {
+                    if spatialPanelOpen, spatialQueryShape == nil {
+                        spatialPanelOpen = false
+                        isDrawingBbox = false
+                    } else {
+                        spatialPanelOpen = true
+                    }
+                }
+            } label: {
+                mapControlIcon("magnifyingglass", active: spatialPanelOpen || spatialQueryShape != nil)
+            }
+
             // Fit all tracks
             if !cloudSync.tracks.isEmpty {
                 Button {
@@ -199,6 +214,36 @@ extension ExploreMapView {
                     .tint(TVTheme.sky)
             }
 
+            if cloudAuth.isSignedIn {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        showConfirmRebuild = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if cloudSync.rebuildStage != nil {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(cloudSync.rebuildStage ?? "从云端轨迹全量重刷迷雾")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(cloudSync.rebuildStage != nil)
+
+                    if let msg = rebuildMessage {
+                        Text(msg)
+                            .font(.caption2)
+                            .foregroundStyle(rebuildIsError ? TVTheme.rose : TVTheme.emerald)
+                    }
+                }
+            }
+
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
@@ -220,7 +265,9 @@ extension ExploreMapView {
         .frame(width: 272)
     }
 
-    // MARK: - Long-Press Spatial Query Banner
+    // MARK: - Spatial Query Banner (Point + Radius & Bbox)
+
+    private static let spatialRadiusOptions = [50, 100, 200, 500, 1000]
 
     var spatialQueryBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -231,9 +278,7 @@ extension ExploreMapView {
                 Spacer()
                 Button {
                     withAnimation {
-                        spatialQueryPinWgs = nil
-                        spatialQueryMatches = []
-                        spatialQueryError = nil
+                        clearSpatialQuery()
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -242,54 +287,178 @@ extension ExploreMapView {
                 .buttonStyle(.plain)
             }
 
-            if isQueryingSpatial {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text("正在查询经过此处的历史轨迹…")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            } else if let err = spatialQueryError {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(TVTheme.rose)
-            } else if spatialQueryMatches.isEmpty {
-                Text("附近暂无已入库的历史轨迹记录")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("找到 \(spatialQueryMatches.count) 条经过轨迹：")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                ForEach(spatialQueryMatches.prefix(4)) { m in
-                    let tr = cloudSync.tracks.first { $0.id == m.trackId }
+            HStack(spacing: 6) {
+                ForEach(SpatialQueryTool.allCases) { tool in
+                    let active = spatialTool == tool
                     Button {
-                        if let tr {
-                            selectCloudTrack(tr)
-                        }
+                        TVTheme.hapticLight()
+                        spatialTool = tool
+                        isDrawingBbox = (tool == .bbox)
                     } label: {
-                        HStack(spacing: 6) {
-                            Text(tr?.date ?? m.trackId)
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                            Text(tr?.title ?? "")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer()
-                            Text("\(m.matchedPoints) 点")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(TVTheme.sky)
-                        }
-                        .padding(.vertical, 3)
+                        Text(tool.rawValue)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(active ? .white : .secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(active ? TVTheme.indigo : Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if spatialTool == .bbox {
+                    Spacer()
+                    Button {
+                        TVTheme.hapticLight()
+                        isDrawingBbox.toggle()
+                    } label: {
+                        Label(isDrawingBbox ? "拖动中…" : "拖动画框", systemImage: "viewfinder")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isDrawingBbox ? TVTheme.amber : TVTheme.indigo)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background((isDrawingBbox ? TVTheme.amber : TVTheme.indigo).opacity(0.15), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
+
+            if spatialTool == .point {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(Self.spatialRadiusOptions, id: \.self) { rad in
+                            let active = spatialRadiusMeters == rad
+                            let label = rad >= 1000 ? "\(rad / 1000)km" : "\(rad)m"
+                            Button {
+                                spatialRadiusMeters = rad
+                                if case let .point(lat, lon, _) = spatialQueryShape {
+                                    runSpatialQuery(wgsLat: lat, wgsLon: lon, radiusMeters: rad)
+                                } else if let pin = spatialQueryPinWgs {
+                                    runSpatialQuery(wgsLat: pin.lat, wgsLon: pin.lon, radiusMeters: rad)
+                                }
+                            } label: {
+                                Text(label)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(active ? TVTheme.indigo : .secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(active ? TVTheme.indigo.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .stroke(active ? TVTheme.indigo : Color.secondary.opacity(0.35), lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            spatialShapeCaption
+
+            if spatialQueryShape != nil {
+                spatialResultsContent
+            }
         }
         .padding(12)
-        .frame(maxWidth: 260, alignment: .leading)
+        .frame(maxWidth: 276, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+    }
+
+    @ViewBuilder
+    private var spatialShapeCaption: some View {
+        switch spatialQueryShape {
+        case let .point(lat, lon, radius):
+            Text(String(format: "%.5f°, %.5f° · 半径 %dm", lat, lon, Int(radius.rounded())))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        case let .bbox(minLat, minLon, maxLat, maxLon):
+            Text(String(format: "框选 %.4f°~%.4f°, %.4f°~%.4f°", min(minLat, maxLat), max(minLat, maxLat), min(minLon, maxLon), max(minLon, maxLon)))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        case nil:
+            Text(spatialTool == .bbox ? "在地图上单指拖动画出矩形区域即可反查" : "长按地图任意位置即可精确反查经过轨迹")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var spatialResultsContent: some View {
+        if isQueryingSpatial {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在精确校验经过此处的历史轨迹…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let err = spatialQueryError {
+            Text(err)
+                .font(.caption2)
+                .foregroundStyle(TVTheme.rose)
+        } else if spatialQueryMatches.isEmpty {
+            Text("范围内暂无已入库的历史轨迹记录")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else {
+            Text("精确命中 \(spatialQueryMatches.count) 条轨迹：")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(spatialQueryMatches.prefix(12)) { m in
+                        spatialMatchRow(m)
+                    }
+                }
+            }
+            .frame(maxHeight: 165)
+        }
+    }
+
+    private func spatialMatchRow(_ m: SpatialQueryMatch) -> some View {
+        let tr = cloudSync.tracks.first { $0.id == m.trackId }
+        let ts = m.closestTs ?? m.firstTs
+        let timeStr = ts > 0 ? Date(timeIntervalSince1970: TimeInterval(ts)).formatted(date: .omitted, time: .shortened) : ""
+        let distStr: String? = m.minDistanceM.map { d in
+            d >= 1000 ? String(format: "%.2fkm", d / 1000.0) : String(format: "%.0fm", d)
+        }
+        return Button {
+            if let tr {
+                selectCloudTrack(tr)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(tr?.date ?? m.trackId)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                        if !timeStr.isEmpty {
+                            Text(timeStr)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let title = tr?.title, !title.isEmpty {
+                        Text(title)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 1) {
+                    if let distStr {
+                        Text(distStr)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(TVTheme.indigo)
+                    }
+                    Text("\(m.matchedPoints) 点")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(TVTheme.sky)
+                }
+            }
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 3-Detent Draggable Bottom Drawer

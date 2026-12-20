@@ -148,6 +148,20 @@ class RustCloudEtlAdapter(
                 throw CloudEtlException("行政区归类结果解析失败: ${e.message}", e)
             }
         }
+
+    override suspend fun rebuildVisitedRegionsRaw(
+        reqJson: ByteArray,
+        fogBytes: ByteArray,
+    ): ByteArray =
+        withContext(dispatcher) {
+            try {
+                bridge.rebuildVisitedRegionsRaw(reqJson, fogBytes)
+            } catch (e: RustEtlException) {
+                throw CloudEtlException(e.message ?: "Rust 行政区全量重刷失败", e)
+            } catch (e: LinkageError) {
+                throw CloudEtlException("原生库不可用: ${e.message}", e)
+            }
+        }
 }
 
 /** Convenience: converts cloud region DTOs back into the ETL model. */

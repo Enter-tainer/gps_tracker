@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,10 +18,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.jsonObject
+import moe.mgt.traceveil.core.CoordTransform
 import moe.mgt.traceveil.core.etl.RustCloudEtlAdapter
 import moe.mgt.traceveil.core.native.FogRendererHandle
 import moe.mgt.traceveil.core.native.RegionRendererHandle
@@ -33,6 +40,10 @@ import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -45,6 +56,7 @@ data class CloudSyncState(
     /** Epoch milliseconds; mirrors iOS `lastSyncedAt: Date?`. */
     val lastSyncedAtMillis: Long? = null,
     val activeIngestStage: String? = null,
+    val rebuildStage: String? = null,
     val ingestingRecordIds: Set<String> = emptySet(),
     val syncError: String? = null,
     val fogRevision: Long = 0L,
@@ -791,6 +803,220 @@ class CloudSyncStore(
         return IngestAllResult(succeeded, failed, lastError)
     }
 
+    /**
+     * Full cloud fog & visited-regions rebuild (matches Web `rebuildGlobalFogInBrowser`):
+     * fetches `GET /api/tracks/all-gpsl0`, decodes & rasterizes every track into a fresh FGP1 fog
+     * pack via Rust, PUTs `/api/fog`, classifies all Z15 tiles against Z10 region MVTs, runs Rust
+     * `tv_rebuild_visited_regions_json`, PUTs `/api/regions/visited`, and refreshes local caches.
+     */
+    suspend fun rebuildGlobalFog(onProgress: ((String) -> Unit)? = null): FogStats {
+        if (!auth.isSignedIn) throw CloudAuthError.NotSignedIn
+        val epoch = currentCacheEpoch()
+        if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+
+        fun report(stage: String) {
+            onProgress?.invoke(stage)
+            _state.update { if (isCacheEpochCurrent(epoch)) it.copy(rebuildStage = stage, syncError = null) else it }
+        }
+
+        return try {
+            cloudStateMutex.withLock {
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                report("拉取全量 GPSL0 轨迹真源…")
+                val token = auth.validAccessToken(forceRefresh = false)
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                val baseUrl = token.baseUrl
+                ensureMvtCacheServer(baseUrl, epoch)
+
+                val bundleReq =
+                    Request
+                        .Builder()
+                        .url("$baseUrl/api/tracks/all-gpsl0")
+                        .get()
+                        .build()
+                val bundleRes = executeAuthorized(bundleReq, timeouts.uploadMs)
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                if (bundleRes.code !in 200..299) {
+                    throw CloudSyncError.HttpError(bundleRes.code, "拉取全量轨迹失败")
+                }
+
+                val entries =
+                    withContext(Dispatchers.Default) {
+                        parseAllGpsl0Bundle(bundleRes.body)
+                    }
+                val dateById = _state.value.tracks.associate { it.id to it.date }
+                val utc8DateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US).withZone(ZoneOffset.ofHours(8))
+
+                var fogBytes = ByteArray(0)
+                val rebuildTracks = ArrayList<RebuildTrackPayload>(entries.size)
+                val allTileKeys = LinkedHashSet<Long>()
+                val total = entries.size
+
+                for ((index, entry) in entries.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                    if (index == 0 || (index + 1) % 10 == 0 || index + 1 == total) {
+                        report("正在重算迷雾 (${index + 1}/$total)…")
+                    }
+                    runCatching {
+                        val safeId = sanitizeTrackIdForPath(entry.trackId)
+                        writeBytesAtomically(File(tracksCacheDir, "$safeId.gpsl0"), entry.gpsl0Bytes, epoch)
+                    }
+                    val (nextFog, headers, inferredDate) =
+                        withContext(Dispatchers.Default) {
+                            val pts = etl.decodeTrack(entry.gpsl0Bytes)
+                            val tilesBin = etl.rasterizeTrackFogBin(pts)
+                            val tileHeaders = CloudTrackTiles.parseHeaders(tilesBin)
+                            val merged = etl.mergeFogPack(fogBytes, tilesBin, incrementVisitCount = true)
+                            val firstTs = pts.firstOrNull()?.timestamp ?: 0L
+                            val date =
+                                dateById[entry.trackId]
+                                    ?: if (firstTs > 0L) utc8DateFmt.format(Instant.ofEpochSecond(firstTs)) else ""
+                            Triple(merged, tileHeaders, date)
+                        }
+                    fogBytes = nextFog
+                    rebuildTracks.add(RebuildTrackPayload(entry.trackId, inferredDate, headers))
+                    for (h in headers) allTileKeys.add(h.tileKey)
+                }
+
+                if (fogBytes.size < 16) {
+                    fogBytes =
+                        byteArrayOf(
+                            0x46,
+                            0x47,
+                            0x50,
+                            0x31,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        )
+                }
+
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                report("正在写回全局迷雾 global-fog.bin…")
+                val putFogReq =
+                    Request
+                        .Builder()
+                        .url("$baseUrl/api/fog")
+                        .put(fogBytes.toRequestBody("application/octet-stream".toMediaType()))
+                        .build()
+                val putFogRes = executeAuthorized(putFogReq, timeouts.uploadMs)
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                if (putFogRes.code !in 200..299) {
+                    throw CloudSyncError.HttpError(putFogRes.code, "写回全局迷雾失败")
+                }
+                saveFogCache(fogBytes, etag = null, epoch = epoch)
+
+                var nextRegions = _state.value.visitedRegions
+                if (allTileKeys.isNotEmpty()) {
+                    runCatching {
+                        val metaData = fetchRegionsMetaData(baseUrl, epoch)
+                        if (metaData != null && metaData.size > 64 && isCacheEpochCurrent(epoch)) {
+                            report("正在读取全球区县空间索引…")
+                            val z10Groups = LinkedHashMap<Pair<Int, Int>, MutableList<Long>>()
+                            for (key in allTileKeys) {
+                                val tx = ((key ushr 16) and 0xFFFFL).toInt()
+                                val ty = (key and 0xFFFFL).toInt()
+                                z10Groups.getOrPut((tx shr 5) to (ty shr 5)) { mutableListOf() }.add(key)
+                            }
+                            val sem = Semaphore(6)
+                            val tileKeyToRid = LinkedHashMap<Long, Long>()
+                            val pairsList =
+                                coroutineScope {
+                                    z10Groups.entries
+                                        .map { (parent, keys) ->
+                                            async {
+                                                sem.withPermit {
+                                                    val mvt = fetchRegionMvtTile(10, parent.first, parent.second)
+                                                    if (mvt.isEmpty()) {
+                                                        emptyList()
+                                                    } else {
+                                                        withContext(Dispatchers.Default) {
+                                                            etl.classifyMvtTile(mvt, keys.toLongArray())
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }.awaitAll()
+                                }
+                            for (pairs in pairsList) {
+                                for ((k, rid) in pairs) tileKeyToRid[k] = rid
+                            }
+                            if (tileKeyToRid.isNotEmpty() && isCacheEpochCurrent(epoch)) {
+                                report("正在聚合省/市/区县层级热力…")
+                                val rebuiltJson =
+                                    withContext(Dispatchers.Default) {
+                                        val reqJson = buildRebuildVisitedRegionsRequest(rebuildTracks, tileKeyToRid, metaData)
+                                        etl.rebuildVisitedRegionsRaw(reqJson, fogBytes)
+                                    }
+                                val putRegionsReq =
+                                    Request
+                                        .Builder()
+                                        .url("$baseUrl/api/regions/visited")
+                                        .header("Content-Type", "application/json")
+                                        .put(rebuiltJson.toRequestBody("application/json".toMediaType()))
+                                        .build()
+                                val putRegionsRes = executeAuthorized(putRegionsReq, timeouts.uploadMs)
+                                if (putRegionsRes.code in 200..299 && isCacheEpochCurrent(epoch)) {
+                                    val root = CloudJson.parseToJsonElement(rebuiltJson.utf8Text()).jsonObject
+                                    val visitedEl = root["visitedRegions"]
+                                    if (visitedEl != null) {
+                                        nextRegions =
+                                            CloudJson.decodeFromJsonElement(
+                                                ListSerializer(CloudVisitedRegion.serializer()),
+                                                visitedEl,
+                                            )
+                                        rebuildRegionHandle(nextRegions, epoch)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val statsNow = fogStats
+                val current = _state.value
+                val nextTracks = current.tracks
+                val dates = nextTracks.map { it.date }.sorted()
+                val nextStats =
+                    CloudBootstrapStats(
+                        trackCount = nextTracks.size,
+                        totalPoints = nextTracks.sumOf { it.pointCount.toLong() },
+                        totalDistanceM = Math.round(nextTracks.sumOf { it.distanceM }).toDouble(),
+                        totalDurationS = nextTracks.sumOf { it.durationS },
+                        totalElevGainM = Math.round(nextTracks.sumOf { it.elevGainM }).toDouble(),
+                        firstDate = dates.firstOrNull(),
+                        lastDate = dates.lastOrNull(),
+                        visitedTilesZ15 = statsNow.tileCount.toInt(),
+                        exploredCellsZ21 = statsNow.totalCells.toInt(),
+                        exploredAreaKm2 = statsNow.exploredAreaKm2,
+                    )
+                if (isCacheEpochCurrent(epoch)) {
+                    _state.update {
+                        if (isCacheEpochCurrent(epoch)) {
+                            it.copy(visitedRegions = nextRegions, stats = nextStats, lastSyncedAtMillis = clock())
+                        } else {
+                            it
+                        }
+                    }
+                    saveBootstrapCache(CloudBootstrapResponse(nextStats, nextTracks, nextRegions), epoch)
+                }
+                statsNow
+            }
+        } finally {
+            _state.update { if (isCacheEpochCurrent(epoch)) it.copy(rebuildStage = null) else it }
+        }
+    }
+
     private fun addIngesting(
         recordId: String,
         epoch: Long,
@@ -932,13 +1158,87 @@ class CloudSyncStore(
         wgsLat: Double,
         wgsLon: Double,
         radiusTiles: Int = 1,
+    ): List<SpatialQueryMatch> = querySpatialByTileKeys(CloudTileMath.z15TileKeysAround(wgsLat, wgsLon, radiusTiles).toList())
+
+    /**
+     * Point-radius spatial query with exact client-side point-to-segment verification
+     * (matches Web `verifyPointSpatialMatches`).
+     */
+    suspend fun querySpatialVerified(
+        wgsLat: Double,
+        wgsLon: Double,
+        radiusMeters: Double = 200.0,
     ): List<SpatialQueryMatch> {
-        val keys = CloudTileMath.z15TileKeysAround(wgsLat, wgsLon, radiusTiles)
+        val keys = CoordTransform.z15TileKeysForPointRadius(wgsLat, wgsLon, radiusMeters)
+        val candidates = querySpatialByTileKeys(keys)
+        if (candidates.isEmpty()) return emptyList()
+        val sem = Semaphore(6)
+        val verified =
+            coroutineScope {
+                candidates
+                    .map { cand ->
+                        async {
+                            sem.withPermit {
+                                try {
+                                    val pts = loadCloudTrackPoints(cand.trackId)
+                                    withContext(Dispatchers.Default) {
+                                        verifyPointSpatialMatch(wgsLat, wgsLon, radiusMeters, cand, pts)
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    cand
+                                }
+                            }
+                        }
+                    }.awaitAll()
+            }
+        return verified.filterNotNull().sortedByDescending { it.closestTs ?: it.firstTs }
+    }
+
+    /**
+     * Bounding-box spatial query with exact client-side point-in-bbox verification
+     * (matches Web `verifyBboxSpatialMatches`).
+     */
+    suspend fun querySpatialBboxVerified(
+        minLat: Double,
+        minLon: Double,
+        maxLat: Double,
+        maxLon: Double,
+    ): List<SpatialQueryMatch> {
+        val keys = CoordTransform.z15TileKeysForBbox(minLat, minLon, maxLat, maxLon)
+        val candidates = querySpatialByTileKeys(keys)
+        if (candidates.isEmpty()) return emptyList()
+        val sem = Semaphore(6)
+        val verified =
+            coroutineScope {
+                candidates
+                    .map { cand ->
+                        async {
+                            sem.withPermit {
+                                try {
+                                    val pts = loadCloudTrackPoints(cand.trackId)
+                                    withContext(Dispatchers.Default) {
+                                        verifyBboxSpatialMatch(minLat, minLon, maxLat, maxLon, cand, pts)
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    cand
+                                }
+                            }
+                        }
+                    }.awaitAll()
+            }
+        return verified.filterNotNull().sortedByDescending { it.firstTs }
+    }
+
+    private suspend fun querySpatialByTileKeys(keys: List<Long>): List<SpatialQueryMatch> {
         if (keys.isEmpty()) return emptyList()
         val token = auth.validAccessToken(forceRefresh = false)
         val body =
             CloudJson
-                .encodeToString(SpatialQueryRequest.serializer(), SpatialQueryRequest(keys.toList()))
+                .encodeToString(SpatialQueryRequest.serializer(), SpatialQueryRequest(keys))
                 .toByteArray(Charsets.UTF_8)
         val request =
             Request
