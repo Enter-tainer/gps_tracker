@@ -243,14 +243,15 @@ extension CloudSyncStore {
         guard !tileKeyToRid.isEmpty else { return nil }
 
         rebuildStage = "正在聚合省/市/区县层级热力…"
-        guard let rebuiltJson = await Task.detached(priority: .userInitiated) {
+        let rebuiltJsonOpt = await Task.detached(priority: .userInitiated) {
             try? RustEtlBridge.rebuildVisitedRegionsRaw(
                 tracks: rebuildTracks,
                 tileKeyToRid: tileKeyToRid,
                 metaFileData: metaData,
                 fogData: fogBytes
             )
-        }.value else { return nil }
+        }.value
+        guard let rebuiltJson = rebuiltJsonOpt else { return nil }
 
         guard let url = URL(string: "\(baseUrl)/api/regions/visited") else { return nil }
         var req = URLRequest(url: url)
