@@ -1102,8 +1102,8 @@ impl MockLis3dhI2c {
         use firmware_sim::imu::lis3dh::{LIS3DH_WHO_AM_I, bits as l3_bits, reg as l3_reg};
         let mut regs = HashMap::new();
         regs.insert(l3_reg::WHO_AM_I, LIS3DH_WHO_AM_I);
-        // +1.000 g on Z: 1000 mg in 12-bit left-justified HR (±2 g, 1 mg/LSB) => 1000 << 4 = 0x3E80
-        let z_raw: i16 = 1000 << 4;
+        // +1.000 g on Z: 500 LSBs in 12-bit left-justified HR (±4 g, 2 mg/LSB) => 500 << 4 = 0x1F40
+        let z_raw: i16 = 500 << 4;
         let [zl, zh] = z_raw.to_le_bytes();
         regs.insert(l3_reg::OUT_X_L, 0x00);
         regs.insert(l3_reg::OUT_X_L + 1, 0x00);
@@ -1114,7 +1114,7 @@ impl MockLis3dhI2c {
         // Simulate a stale latched click flag before boot/re-arm.
         regs.insert(
             l3_reg::CLICK_SRC,
-            l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_DCLICK | 0x04,
+            l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_SCLICK | 0x04,
         );
         Self {
             regs,
@@ -1160,12 +1160,12 @@ impl embedded_hal::i2c::I2c for MockLis3dhI2c {
                         let val = *self.regs.get(&addr).unwrap_or(&0);
                         *slot = val;
                         if addr == l3_reg::CLICK_SRC && self.clear_click_ia_on_read {
-                            // Genuine LIS3DH clears IA on CLICK_SRC read, while DCLICK can
+                            // Genuine LIS3DH clears IA on CLICK_SRC read, while SCLICK can
                             // still echo the CLICK_CFG enable bit.
                             let echo = if *self.regs.get(&l3_reg::CLICK_CFG).unwrap_or(&0)
-                                == l3_bits::CLICK_DOUBLE_XYZ
+                                == l3_bits::CLICK_SINGLE_XYZ
                             {
-                                l3_bits::CLICK_SRC_DCLICK
+                                l3_bits::CLICK_SRC_SCLICK
                             } else {
                                 0
                             };
@@ -1182,15 +1182,15 @@ impl embedded_hal::i2c::I2c for MockLis3dhI2c {
 #[test]
 fn test_lis3dh_mock_double_tap_and_latch_guard() {
     use firmware_sim::imu::lis3dh::{
-        ClickLatchEdge, ClickStatus, LIS3DH_ADDR_HIGH, LIS3DH_WHO_AM_I, Lis3dh, bits as l3_bits,
+        ClickStatus, DoubleTapDetector, LIS3DH_ADDR_HIGH, LIS3DH_WHO_AM_I, Lis3dh, bits as l3_bits,
         reg as l3_reg,
     };
 
     let mut dev = Lis3dh::new(MockLis3dhI2c::new(), LIS3DH_ADDR_HIGH);
     assert_eq!(dev.who_am_i().unwrap(), LIS3DH_WHO_AM_I);
 
-    // Stage 1: configure active 400 Hz double-tap, keeping CLICK_CFG disarmed during settling.
-    dev.configure_active_double_tap().unwrap();
+    // Stage 1: configure active 400 Hz tap mode (±4 g), keeping CLICK_CFG disarmed during settling.
+    dev.configure_active_tap().unwrap();
     assert_eq!(
         dev.read_reg(l3_reg::CTRL_REG1).unwrap(),
         l3_bits::ODR_400HZ | l3_bits::XYZ_EN
@@ -1200,83 +1200,95 @@ fn test_lis3dh_mock_double_tap_and_latch_guard() {
         l3_bits::CTRL2_HPCLICK
     );
     assert_eq!(
+        dev.read_reg(l3_reg::CTRL_REG3).unwrap(),
+        l3_bits::CTRL3_I1_CLICK
+    );
+    assert_eq!(
         dev.read_reg(l3_reg::CTRL_REG4).unwrap(),
-        l3_bits::CTRL4_BDU | l3_bits::CTRL4_HR
+        l3_bits::CTRL4_BDU | l3_bits::CTRL4_FS_4G | l3_bits::CTRL4_HR
     );
     assert_eq!(
         dev.read_reg(l3_reg::CLICK_THS).unwrap(),
-        l3_bits::CLICK_THS_LIR | l3_bits::DOUBLE_TAP_THS_500MG
+        l3_bits::CLICK_THS_LIR | l3_bits::TAP_THS_625MG
     );
     assert_eq!(
         dev.read_reg(l3_reg::TIME_LIMIT).unwrap(),
-        l3_bits::DOUBLE_TAP_TIME_LIMIT_60MS
+        l3_bits::TAP_TIME_LIMIT_80MS
     );
     assert_eq!(
         dev.read_reg(l3_reg::TIME_LATENCY).unwrap(),
-        l3_bits::DOUBLE_TAP_TIME_LATENCY_30MS
-    );
-    assert_eq!(
-        dev.read_reg(l3_reg::TIME_WINDOW).unwrap(),
-        l3_bits::DOUBLE_TAP_TIME_WINDOW_530MS
+        l3_bits::TAP_TIME_LATENCY_30MS
     );
     assert_eq!(dev.read_reg(l3_reg::CLICK_CFG).unwrap(), 0x00);
 
-    // Stage 2: arm double-tap; stale latch must already be drained so arm read sees IA=0.
-    let post_arm = dev.arm_active_double_tap().unwrap();
+    // Stage 2: arm single-click detection; stale latch must already be drained so IA=0.
+    let post_arm = dev.arm_active_tap().unwrap();
     assert_eq!(
         dev.read_reg(l3_reg::CLICK_CFG).unwrap(),
-        l3_bits::CLICK_DOUBLE_XYZ
+        l3_bits::CLICK_SINGLE_XYZ
     );
     assert!(!post_arm.ia);
 
-    // Multi-byte auto-increment accel read returns +1.0 g on Z.
+    // Multi-byte auto-increment accel read returns +1.0 g on Z (±4 g, 2 mg/LSB).
     let sample = dev.read_accel_g().unwrap();
     assert!(sample.x_g.abs() < 0.001);
     assert!(sample.y_g.abs() < 0.001);
-    assert!((sample.z_g - 1.0).abs() < 0.002);
+    assert!((sample.z_g - 1.0).abs() < 0.003);
 
-    // Idle poll where LIS3DH echoes DCLICK=1 with IA=0 MUST NOT trigger.
-    let mut edge = ClickLatchEdge::new();
-    let _ = edge.observe(post_arm);
+    // Idle poll where LIS3DH echoes SCLICK=1 with IA=0 MUST NOT register a tap.
+    let mut det = DoubleTapDetector::new();
+    det.seed_post_arm(post_arm);
     let idle = dev.read_click_status().unwrap();
-    assert!(idle.double_click && !idle.ia);
-    assert!(!idle.is_valid_double_tap());
-    assert!(!edge.observe(idle));
+    assert!(idle.single_click && !idle.ia);
+    assert!(!idle.is_valid_single_tap());
+    assert!(!det.observe(idle, 100));
 
-    // Real double-tap latches IA|DCLICK, triggers once, and auto-clears on read.
-    let mut bus = dev.release();
-    bus.regs.insert(
-        l3_reg::CLICK_SRC,
-        l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_DCLICK | 0x04,
-    );
-    let mut dev = Lis3dh::new(bus, LIS3DH_ADDR_HIGH);
-    let tap1 = dev.read_click_status().unwrap();
-    assert!(tap1.is_valid_double_tap());
-    assert!(edge.observe(tap1));
-    // Next poll sees IA cleared -> does not re-trigger and re-arms edge.
-    let after1 = dev.read_click_status().unwrap();
-    assert!(!after1.ia);
-    assert!(!edge.observe(after1));
+    let single_click =
+        ClickStatus::from_raw(l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_SCLICK | 0x04);
+    let no_click = ClickStatus::from_raw(l3_bits::CLICK_SRC_SCLICK);
+
+    // Tap 1 at 1000 ms, bounce at 1050 ms (< 80 ms, ignored without dropping tap 1),
+    // idle polls in between, then Tap 2 at 1250 ms -> completes double-tap!
+    assert!(!det.observe(single_click, 1000));
+    assert!(!det.observe(no_click, 1025));
+    assert!(!det.observe(single_click, 1050)); // bounce (< 80 ms) ignored
+    assert!(!det.observe(no_click, 1100));
+    assert!(!det.observe(no_click, 1150));
+    assert!(!det.observe(no_click, 1200));
+    assert!(det.observe(single_click, 1250)); // Tap 2 (dt = 250 ms) fires!
+
+    // Stray 3rd tap within 700 ms cooldown is ignored and does not arm a new pair.
+    assert!(!det.observe(no_click, 1300));
+    assert!(!det.observe(single_click, 1450));
+    assert!(!det.observe(no_click, 1500));
+    assert!(!det.observe(single_click, 1650));
+
+    // After cooldown expires (>= 1950 ms), two spaced taps (> 600 ms) do NOT pair,
+    // while a valid follow-up pair (dt = 300 ms) fires cleanly.
+    assert!(!det.observe(no_click, 1950));
+    assert!(!det.observe(single_click, 2000));
+    assert!(!det.observe(no_click, 2050));
+    assert!(!det.observe(single_click, 2700)); // dt = 700 ms > 600 ms -> becomes new Tap 1
+    assert!(!det.observe(no_click, 2750));
+    assert!(det.observe(single_click, 3000)); // dt = 300 ms -> fires!
 
     // Stuck-high latch (simulating non-clearing silicon/bus quirk) MUST NOT loop-trigger.
     let mut bus = dev.release();
     bus.clear_click_ia_on_read = false;
     bus.regs.insert(
         l3_reg::CLICK_SRC,
-        l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_DCLICK | 0x04,
+        l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_SCLICK | 0x04,
     );
     let mut dev = Lis3dh::new(bus, LIS3DH_ADDR_HIGH);
-    assert!(edge.observe(dev.read_click_status().unwrap()));
-    for _ in 0..5 {
-        assert!(!edge.observe(dev.read_click_status().unwrap()));
+    det.reset();
+    for t in (4000..=5000).step_by(50) {
+        assert!(!det.observe(dev.read_click_status().unwrap(), t));
     }
 
-    // Floating/stuck-high 0xFF and single-click-only values are rejected.
-    edge.reset();
-    assert!(!edge.observe(ClickStatus::from_raw(0xFF)));
-    assert!(!edge.observe(ClickStatus::from_raw(
-        l3_bits::CLICK_SRC_IA | l3_bits::CLICK_SRC_SCLICK | 0x04
-    )));
+    // Floating/stuck-high 0xFF is rejected.
+    det.reset();
+    assert!(!det.observe(ClickStatus::from_raw(0xFF), 6000));
+    assert!(!det.observe(ClickStatus::from_raw(0xFF), 6250));
 
     // Sleep mode drops back to 50 Hz HR and disables click + HPCLICK.
     dev.configure_sleep_50hz().unwrap();
@@ -1285,6 +1297,7 @@ fn test_lis3dh_mock_double_tap_and_latch_guard() {
         l3_bits::ODR_50HZ | l3_bits::XYZ_EN
     );
     assert_eq!(dev.read_reg(l3_reg::CTRL_REG2).unwrap(), 0x00);
+    assert_eq!(dev.read_reg(l3_reg::CTRL_REG3).unwrap(), 0x00);
     assert_eq!(dev.read_reg(l3_reg::CLICK_CFG).unwrap(), 0x00);
     assert_eq!(dev.read_reg(l3_reg::CLICK_THS).unwrap(), 0x00);
 }

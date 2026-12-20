@@ -47,7 +47,7 @@ mod v1_imu {
     use embassy_nrf::twim;
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
     use embassy_time::{Duration, Instant};
-    use lis3dh::{ClickLatchEdge, LIS3DH_ADDR_HIGH, LIS3DH_ADDR_LOW, LIS3DH_WHO_AM_I, Lis3dh};
+    use lis3dh::{DoubleTapDetector, LIS3DH_ADDR_HIGH, LIS3DH_ADDR_LOW, LIS3DH_WHO_AM_I, Lis3dh};
 
     type SharedI2c = I2cDevice<'static, NoopRawMutex, twim::Twim<'static>>;
 
@@ -79,9 +79,9 @@ mod v1_imu {
         };
 
         let mut dev = Lis3dh::new(i2c, addr);
-        let mut click_edge = ClickLatchEdge::new();
+        let mut tap_detector = DoubleTapDetector::new();
         let mut sleep_mode: Option<bool> = None;
-        let mut double_tap_armed = false;
+        let mut tap_armed = false;
         let mut next_sample_at = Instant::now();
 
         loop {
@@ -92,13 +92,13 @@ mod v1_imu {
                     if let Err(e) = dev.configure_sleep_50hz() {
                         defmt::warn!("v1 LIS3DH sleep cfg error: {:?}", defmt::Debug2Format(&e));
                     }
-                    click_edge.reset();
-                    double_tap_armed = false;
+                    tap_detector.reset();
+                    tap_armed = false;
                     sleep_mode = Some(true);
                 } else {
                     {
                         let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
-                        if let Err(e) = dev.configure_active_double_tap() {
+                        if let Err(e) = dev.configure_active_tap() {
                             defmt::warn!(
                                 "v1 LIS3DH active cfg error: {:?}",
                                 defmt::Debug2Format(&e)
@@ -115,22 +115,19 @@ mod v1_imu {
                                 defmt::Debug2Format(&e)
                             );
                         }
-                        click_edge.reset();
-                        double_tap_armed = false;
+                        tap_detector.reset();
+                        tap_armed = false;
                         sleep_mode = Some(true);
                     } else {
                         let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
-                        match dev.arm_active_double_tap() {
+                        match dev.arm_active_tap() {
                             Ok(status) => {
-                                click_edge.reset();
-                                // Seed the edge guard with the post-arm CLICK_SRC read so a
-                                // stuck-high latch cannot fire on the very first poll.
-                                let _ = click_edge.observe(status);
-                                double_tap_armed = true;
+                                tap_detector.seed_post_arm(status);
+                                tap_armed = true;
                             }
                             Err(e) => {
                                 defmt::warn!("v1 LIS3DH arm error: {:?}", defmt::Debug2Format(&e));
-                                double_tap_armed = false;
+                                tap_armed = false;
                             }
                         }
                         sleep_mode = Some(false);
@@ -143,13 +140,13 @@ mod v1_imu {
             if now >= next_sample_at {
                 next_sample_at = now + Duration::from_millis(50);
 
-                if double_tap_armed {
+                if tap_armed {
                     let click_res = {
                         let _diag = crate::diag::DiagScope::enter(crate::diag::IMU_I2C);
                         dev.read_click_status()
                     };
                     if let Ok(status) = click_res
-                        && click_edge.observe(status)
+                        && tap_detector.observe(status, now.as_millis() as u32)
                     {
                         defmt::info!("v1 LIS3DH double-tap -> short press");
                         button::trigger_short_press_from_imu().await;
