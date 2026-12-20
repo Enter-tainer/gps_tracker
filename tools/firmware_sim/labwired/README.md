@@ -72,26 +72,27 @@ card attached:
 |---|---|
 | `traceveil-v2.yaml` | board v2 (LC76G-PA / LIS2DW12 / W25Q128) — stock chip descriptor |
 | `traceveil-v1.yaml` | board v1 (L76K / LIS3DH / microSD) with `external_devices` |
-| `chips/nrf52840-traceveil.yaml` | copy of LabWired's nRF52840 descriptor whose **flash base is 0x27000**, the app's link address |
+| `chips/nrf52840-traceveil.yaml` | copy of LabWired's nRF52840 descriptor whose **flash base is 0x1000**, the `nosd` app's link address |
 | `boot.yaml` | boot gate (2 virtual seconds, fidelity-clean) |
 | `v1-boot.yaml` | board-v1 boot with GNSS + SD devices attached |
 
 ### Why a copied chip descriptor
 
-`firmware/memory.x` links the app at **0x27000** (the low flash belongs to the
-MBR / Adafruit UF2 bootloader). The bundled `nrf52840` descriptor has flash base
+`firmware/memory.x` links the app at **0x1000** (`nosd` layout: 4 KiB Nordic MBR
+at `0x0..0x1000`, app at `0x1000..0xEA000`, internal KV at `0xEA000..0xF4000`,
+Adafruit UF2 bootloader at `0xF4000..0x100000`). The bundled `nrf52840` descriptor has flash base
 `0x0`, and LabWired's fast-boot reads `(SP, PC)` from `flash.base`:
 
 ```
-vector table @0x00027000: 200207d0 00027101 ...   <- real, in the ELF
+vector table @0x00001000: 200207d0 00001101 ...   <- real, in the ELF
 vector table @0x00000000: FFFFFFFF FFFFFFFF ...   <- erased flash, what it read
 -> "Memory access violation at 0xfffffffe"
 ```
 
-`memory_overrides: {reset_vector_offset: "0x27000"}` does **not** help: the
+`memory_overrides: {reset_vector_offset: "0x1000"}` does **not** help: the
 relocation only runs when the flash-base vectors are *invalid*, and an erased
 0xFFFFFFFF pair is accepted as valid. Hence the descriptor copy with
-`flash.base: 0x00027000`. `debug_schema:` entries were stripped (they point into
+`flash.base: 0x00001000`. `debug_schema:` entries were stripped (they point into
 the LabWired repository). `uart0` is declared as the generic `uart` model with
 `profile: nrf52` because the external-device resolver can only attach a stream
 device to that model, not to `nrf52840_uart`.

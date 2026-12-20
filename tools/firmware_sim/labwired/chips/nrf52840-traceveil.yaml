@@ -30,8 +30,8 @@ gpio_output_ohms: 200
 # ratings" gives no GPIO pin current (only the NFC antenna pins, 80 mA).
 
 flash:
-  base: 0x00027000
-  size: "820KB"
+  base: 0x00001000
+  size: "932KB"
 ram:
   base: 0x20000000
   size: "256KB"

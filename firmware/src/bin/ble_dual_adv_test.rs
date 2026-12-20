@@ -22,8 +22,8 @@ use static_cell::StaticCell;
 use trouble_host::prelude::*;
 use {defmt_rtt as _, panic_probe as _};
 
-/// Relocate VTOR to our vector table at 0x0002_7000 before RAM init so
-/// Nordic MBR forwarding (Adafruit UF2 bootloader) does not fault `nrf-mpsl`.
+/// Relocate VTOR to our vector table at 0x0000_1000 (`nosd`, right after MBR) before RAM init
+/// so Nordic MBR forwarding (Adafruit UF2 bootloader) does not fault `nrf-mpsl`.
 #[cortex_m_rt::pre_init]
 unsafe fn relocate_vtor() {
     unsafe extern "C" {

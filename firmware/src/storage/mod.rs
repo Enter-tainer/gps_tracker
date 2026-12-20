@@ -1,5 +1,6 @@
 pub mod gpsl0_compact;
 pub mod gpz;
+pub mod internal_kv;
 #[cfg(feature = "board-v2")]
 pub mod lfs_store;
 pub mod nor_w25q128;
@@ -9,19 +10,147 @@ pub mod pending_buf;
 #[cfg(feature = "board-v1")]
 pub mod sd_fat;
 
+#[cfg(feature = "ble")]
+pub use internal_kv::init_internal_kv;
+pub use internal_kv::{FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE};
+
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
 pub(crate) use sd_fat::SdSpiDevice;
 #[cfg(feature = "board-v1")]
 #[allow(unused_imports)]
 pub use sd_fat::{
-    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, ListDirOutcome, MAX_PATH_LENGTH, append_gpx_point,
-    close_file, compaction_task, delete_file, delete_findmy_sk_cache, enter_usb_mode,
-    exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file, open_file_compressed,
-    read_display_brightness, read_file, read_findmy_keys, read_findmy_sk_cache, read_track_profile,
-    reset_transfer_state, set_gps_time, trigger_compaction, with_usb_card,
-    write_display_brightness, write_findmy_keys, write_findmy_sk_cache, write_track_profile,
+    ListDirOutcome, MAX_PATH_LENGTH, append_gpx_point, close_file, compaction_task, delete_file,
+    enter_usb_mode, exit_usb_mode, flush_sd_cache, init_sd_logger, list_dir_next, open_file,
+    open_file_compressed, read_file, reset_transfer_state, set_gps_time, trigger_compaction,
+    with_usb_card,
 };
+
+// ---------------------------------------------------------------------------
+// Unified small-config persistence: internal flash KV (primary) with one-time
+// automatic fallback migration from legacy external SD FAT32 / W25Q128 files.
+// ---------------------------------------------------------------------------
+
+async fn legacy_read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
+    #[cfg(feature = "board-v1")]
+    {
+        sd_fat::read_findmy_keys().await
+    }
+    #[cfg(feature = "board-v2")]
+    {
+        v2_nor::read_findmy_keys().await
+    }
+}
+
+async fn legacy_read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
+    #[cfg(feature = "board-v1")]
+    {
+        sd_fat::read_findmy_sk_cache().await
+    }
+    #[cfg(feature = "board-v2")]
+    {
+        v2_nor::read_findmy_sk_cache().await
+    }
+}
+
+async fn legacy_delete_findmy_sk_cache() {
+    #[cfg(feature = "board-v1")]
+    {
+        let _ = sd_fat::delete_findmy_sk_cache().await;
+    }
+    #[cfg(feature = "board-v2")]
+    {
+        let _ = v2_nor::delete_findmy_sk_cache().await;
+    }
+}
+
+async fn legacy_read_track_profile() -> Option<u8> {
+    #[cfg(feature = "board-v1")]
+    {
+        sd_fat::read_track_profile().await
+    }
+    #[cfg(feature = "board-v2")]
+    {
+        v2_nor::read_track_profile().await
+    }
+}
+
+async fn legacy_read_display_brightness() -> Option<u8> {
+    #[cfg(feature = "board-v1")]
+    {
+        sd_fat::read_display_brightness().await
+    }
+    #[cfg(feature = "board-v2")]
+    {
+        v2_nor::read_display_brightness().await
+    }
+}
+
+pub async fn read_findmy_keys() -> Option<[u8; FINDMY_KEY_SIZE]> {
+    if let Some(keys) = internal_kv::read_findmy_keys().await {
+        return Some(keys);
+    }
+    let legacy = legacy_read_findmy_keys().await?;
+    if internal_kv::write_findmy_keys(&legacy).await {
+        defmt::info!("Migrated FINDMY.KEY from external storage to internal flash KV");
+    }
+    Some(legacy)
+}
+
+pub async fn write_findmy_keys(data: &[u8; FINDMY_KEY_SIZE]) -> bool {
+    internal_kv::write_findmy_keys(data).await
+}
+
+pub async fn read_findmy_sk_cache() -> Option<[u8; FINDMY_SK_CACHE_SIZE]> {
+    if let Some(cache) = internal_kv::read_findmy_sk_cache().await {
+        return Some(cache);
+    }
+    let legacy = legacy_read_findmy_sk_cache().await?;
+    if internal_kv::write_findmy_sk_cache(&legacy).await {
+        defmt::info!("Migrated FINDMY.SKC from external storage to internal flash KV");
+    }
+    Some(legacy)
+}
+
+pub async fn write_findmy_sk_cache(data: &[u8; FINDMY_SK_CACHE_SIZE]) -> bool {
+    internal_kv::write_findmy_sk_cache(data).await
+}
+
+pub async fn delete_findmy_sk_cache() -> bool {
+    let ok = internal_kv::delete_findmy_sk_cache().await;
+    legacy_delete_findmy_sk_cache().await;
+    ok
+}
+
+pub async fn read_track_profile() -> Option<u8> {
+    if let Some(id) = internal_kv::read_track_profile().await {
+        return Some(id);
+    }
+    let legacy = legacy_read_track_profile().await?;
+    if internal_kv::write_track_profile(legacy).await {
+        defmt::info!("Migrated PROFILE.CFG from external storage to internal flash KV");
+    }
+    Some(legacy)
+}
+
+pub async fn write_track_profile(profile_id: u8) -> bool {
+    internal_kv::write_track_profile(profile_id).await
+}
+
+pub async fn read_display_brightness() -> Option<u8> {
+    if let Some(mode) = internal_kv::read_display_brightness().await {
+        return Some(mode);
+    }
+    let legacy = legacy_read_display_brightness().await?;
+    if internal_kv::write_display_brightness(legacy).await {
+        defmt::info!("Migrated DISP.CFG from external storage to internal flash KV");
+    }
+    Some(legacy)
+}
+
+pub async fn write_display_brightness(mode_id: u8) -> bool {
+    internal_kv::write_display_brightness(mode_id).await
+}
 
 #[cfg(feature = "board-v2")]
 mod v2_nor {
@@ -1635,12 +1764,8 @@ mod v2_nor {
 #[cfg(feature = "board-v2")]
 #[allow(unused_imports)]
 pub use v2_nor::{
-    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, ListDirOutcome, MAX_PATH_LENGTH, append_gpx_point,
-    close_file, compaction_task, delete_file, delete_findmy_sk_cache, epo_abort_write,
-    epo_append_chunk, epo_begin_write, epo_commit_write, epo_file_size, epo_read_chunk,
-    epo_remove_staged, flush_sd_cache, init_nor_flash, list_dir_next, open_file,
-    open_file_compressed, read_display_brightness, read_file, read_findmy_keys,
-    read_findmy_sk_cache, read_track_profile, reset_transfer_state, set_gps_time,
-    trigger_compaction, write_display_brightness, write_findmy_keys, write_findmy_sk_cache,
-    write_track_profile,
+    ListDirOutcome, MAX_PATH_LENGTH, append_gpx_point, close_file, compaction_task, delete_file,
+    epo_abort_write, epo_append_chunk, epo_begin_write, epo_commit_write, epo_file_size,
+    epo_read_chunk, epo_remove_staged, flush_sd_cache, init_nor_flash, list_dir_next, open_file,
+    open_file_compressed, read_file, reset_transfer_state, set_gps_time, trigger_compaction,
 };

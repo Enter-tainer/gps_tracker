@@ -62,8 +62,8 @@ uv run gt uf2 build
 把模块切到 bootloader 模式（通常是**双击复位键**，会出现一个 U 盘），
 把 `gps-tracker.uf2` 拖进去，设备自动重启。
 
-> 固件用 nrf-sdc，UF2 里只有应用（链接在 `0x27000`），不会覆盖 MBR / bootloader / 旧的 S140 区。
-> 如果芯片上应用区之外还是空的（全新裸片），先用下面方式 B 烧一次。
+> 固件用 nrf-sdc（不依赖 Nordic SoftDevice），采用 `nosd` 布局：应用链接在 `0x1000`（紧跟 4 KiB MBR，上限 `0xEA000`），内部配置/密钥存放在 Bootloader 预留的 `0xEA000..0xF4000`（40 KiB `DFU_APP_DATA_RESERVED`，UF2 升级时自动保留）。
+> 首次切换到 `nosd` 需先用 SWD 擦除旧 SoftDevice 并刷入对应板型的 Adafruit `*_nosd.hex` Bootloader（含 MBR）。
 
 ### 方式 B：probe-rs（需要 SWD 调试器）
 
