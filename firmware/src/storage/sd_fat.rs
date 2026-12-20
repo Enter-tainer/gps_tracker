@@ -1094,6 +1094,7 @@ impl SdLogger {
             self.finish_listing();
         }
         if !self.transfer.listing_in_progress {
+            let _ = self.flush_cache();
             let (dir, is_root) = match self.open_dir_from_path(path) {
                 Ok(result) => result,
                 Err(_) => return ListDirOutcome::Error,
@@ -1173,6 +1174,8 @@ impl SdLogger {
         if let Some(file) = self.transfer.open_file.take() {
             let _ = self.volume_mgr.close_file(file);
         }
+        self.finish_listing();
+        let _ = self.flush_cache();
 
         let (dir, is_root) = self.open_dir_from_path(dir_path.as_bytes()).ok()?;
         let file = match self

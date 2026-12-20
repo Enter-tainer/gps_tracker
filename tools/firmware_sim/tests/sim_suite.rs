@@ -3716,3 +3716,184 @@ fn test_solar_panel_twilight_blue_and_golden_hour() {
     assert!(polar.civil_min.is_none());
     assert!(polar.blue_hour.is_none());
 }
+
+#[test]
+fn test_v2_pending_buf_page_alignment_and_error_retention() {
+    use firmware_sim::storage::gpz::ENCODER_BUFFER_SIZE;
+    use firmware_sim::storage::nor_w25q128::FLASH_PAGE_SIZE;
+    use firmware_sim::storage::pending_buf::{
+        PendingWriteBuf, V2_PENDING_CAP, V2_PENDING_FLUSH_THRESHOLD,
+    };
+
+    assert_eq!(FLASH_PAGE_SIZE, 256);
+    assert_eq!(V2_PENDING_FLUSH_THRESHOLD, 1024);
+    assert_eq!(V2_PENDING_CAP, 1024 + ENCODER_BUFFER_SIZE);
+
+    let mut pb =
+        PendingWriteBuf::<V2_PENDING_FLUSH_THRESHOLD, V2_PENDING_CAP, FLASH_PAGE_SIZE>::new();
+    let ymd = (2026, 12, 19);
+    let mut expected = Vec::new();
+    let mut flushed = Vec::new();
+    let mut routine_sizes = Vec::new();
+
+    // Below 1 KiB threshold: never triggers routine flush.
+    let head: Vec<u8> = (0u32..1020).map(|i| (i & 0xFF) as u8).collect();
+    pb.set_ymd(ymd);
+    assert!(pb.push(&head));
+    expected.extend_from_slice(&head);
+    assert_eq!(pb.len(), 1020);
+    assert_eq!(pb.aligned_flush_len(), None);
+
+    // Crossing 1 KiB with a 17-byte record leaves a 13-byte tail after a 1024-byte aligned flush.
+    let rec17: Vec<u8> = (1020u32..1037).map(|i| (i & 0xFF) as u8).collect();
+    assert!(pb.push(&rec17));
+    expected.extend_from_slice(&rec17);
+    assert_eq!(pb.aligned_flush_len(), Some(1024));
+
+    // A failed flush keeps contents, length, and date untouched for retry.
+    assert!(!pb.flush_prefix(1024, |got_ymd, bytes| {
+        assert_eq!(got_ymd, ymd);
+        assert_eq!(bytes.len(), 1024);
+        false
+    }));
+    assert_eq!(pb.len(), 1037);
+    assert_eq!(pb.ymd(), Some(ymd));
+
+    // Overflowing push fails cleanly without mutating state.
+    let too_big = [0xAAu8; ENCODER_BUFFER_SIZE];
+    assert_eq!(pb.remaining_cap(), V2_PENDING_CAP - 1037);
+    assert!(!pb.push(&too_big));
+    assert_eq!(pb.len(), 1037);
+
+    // Retrying the aligned flush emits exactly 1024 bytes and shifts the 13-byte tail to offset 0.
+    assert!(pb.flush_prefix(1024, |got_ymd, bytes| {
+        assert_eq!(got_ymd, ymd);
+        routine_sizes.push(bytes.len());
+        flushed.extend_from_slice(bytes);
+        true
+    }));
+    assert_eq!(pb.len(), 13);
+    assert_eq!(pb.ymd(), Some(ymd));
+
+    // Push another 1020 bytes -> 1033 bytes -> second aligned flush of 1024 bytes, leaving 9 bytes.
+    let chunk2: Vec<u8> = (1037u32..2057).map(|i| (i & 0xFF) as u8).collect();
+    assert!(pb.push(&chunk2));
+    expected.extend_from_slice(&chunk2);
+    assert_eq!(pb.aligned_flush_len(), Some(1024));
+    assert!(pb.flush_prefix(1024, |got_ymd, bytes| {
+        assert_eq!(got_ymd, ymd);
+        routine_sizes.push(bytes.len());
+        flushed.extend_from_slice(bytes);
+        true
+    }));
+    assert_eq!(pb.len(), 9);
+    assert_eq!(pb.ymd(), Some(ymd));
+
+    assert_eq!(routine_sizes, vec![1024, 1024]);
+    assert!(pb.flush_all(|got_ymd, bytes| {
+        assert_eq!(got_ymd, ymd);
+        flushed.extend_from_slice(bytes);
+        true
+    }));
+    assert!(pb.is_empty());
+    assert_eq!(pb.ymd(), Some(ymd));
+    assert_eq!(flushed, expected);
+
+    pb.clear();
+    assert_eq!(pb.ymd(), None);
+}
+
+#[test]
+fn test_v2_pending_buf_littlefs_gpz_roundtrip_and_page_aligned_flushes() {
+    use firmware_sim::storage::gpz::{
+        ENCODER_BUFFER_SIZE, FULL_BLOCK_INTERVAL, GpsDataEncoder, GpxPointInternal,
+        GpzStreamDecoder, format_track_cpath,
+    };
+    use firmware_sim::storage::nor_w25q128::FLASH_PAGE_SIZE;
+    use firmware_sim::storage::pending_buf::{
+        PendingWriteBuf, V2_PENDING_CAP, V2_PENDING_FLUSH_THRESHOLD,
+    };
+
+    let mut bus = SimNorFlash::new();
+    let mut lfs = Box::pin(LfsWorkspace::new_zeroed());
+    lfs.as_mut().mount_or_format(&mut bus).unwrap();
+
+    let mut encoder = GpsDataEncoder::new(FULL_BLOCK_INTERVAL);
+    let mut pending =
+        PendingWriteBuf::<V2_PENDING_FLUSH_THRESHOLD, V2_PENDING_CAP, FLASH_PAGE_SIZE>::new();
+    let mut routine_flush_sizes = Vec::new();
+    let mut expected_pts = Vec::new();
+    let mut cpath = [0u8; 32];
+    let clen = format_track_cpath(2026, 12, 19, b"gpz", &mut cpath);
+    let cstr = &cpath[..clen + 1];
+
+    let base_ts = 1_797_638_400u32; // 2026-12-19T00:00:00Z
+    for i in 0u32..600 {
+        let pt = GpxPointInternal::from_raw(
+            base_ts + i,
+            39.9042 + (i as f64) * 0.00012,
+            116.4074 + (i as f64) * 0.00015,
+            45.0 + ((i % 20) as f32) * 0.3,
+        );
+        expected_pts.push(pt);
+        pending.set_ymd((2026, 12, 19));
+        assert!(pending.remaining_cap() >= ENCODER_BUFFER_SIZE);
+        let n = encoder.encode(pt);
+        assert!(n > 0);
+        assert!(pending.push(encoder.buffer()));
+
+        if let Some(aligned_len) = pending.aligned_flush_len() {
+            assert_eq!(aligned_len % FLASH_PAGE_SIZE, 0);
+            assert!(pending.flush_prefix(aligned_len, |(y, m, d), bytes| {
+                routine_flush_sizes.push(bytes.len());
+                lfs.as_mut().ensure_ym_dirs(&mut bus, y, m).unwrap();
+                lfs.as_mut().append_bytes(&mut bus, cstr, bytes).unwrap();
+                assert_eq!((y, m, d), (2026, 12, 19));
+                true
+            }));
+        }
+    }
+
+    assert!(
+        !routine_flush_sizes.is_empty(),
+        "600 moving 1 Hz points should trigger at least one 1 KiB routine flush"
+    );
+    assert!(
+        routine_flush_sizes.iter().all(|&sz| sz == 1024),
+        "routine flushes must stay 1 KiB page-aligned: {routine_flush_sizes:?}"
+    );
+    let tail_len = pending.len();
+    assert!(tail_len > 0 && tail_len < V2_PENDING_FLUSH_THRESHOLD);
+
+    let size_before_flush_all = lfs.as_mut().file_size(&mut bus, cstr).unwrap();
+    assert_eq!(
+        size_before_flush_all as usize,
+        routine_flush_sizes.iter().sum::<usize>()
+    );
+
+    assert!(pending.flush_all(|(y, m, _d), bytes| {
+        lfs.as_mut().ensure_ym_dirs(&mut bus, y, m).unwrap();
+        lfs.as_mut().append_bytes(&mut bus, cstr, bytes).unwrap();
+        true
+    }));
+    let total_size = lfs.as_mut().file_size(&mut bus, cstr).unwrap();
+    assert_eq!(total_size, size_before_flush_all + tail_len as u32);
+    assert!(bus.in_dpd);
+
+    let mut raw = vec![0u8; total_size as usize];
+    let read_n = lfs
+        .as_mut()
+        .read_file_chunk(&mut bus, cstr, 0, &mut raw)
+        .unwrap();
+    assert_eq!(read_n, raw.len());
+
+    let mut dec = GpzStreamDecoder::new();
+    let mut got_pts = Vec::new();
+    for b in raw {
+        if let Some(pt) = dec.push_byte(b) {
+            got_pts.push(pt);
+        }
+    }
+    assert_eq!(got_pts, expected_pts);
+    assert!(bus.in_dpd);
+}

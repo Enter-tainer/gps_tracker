@@ -3,6 +3,8 @@ pub mod gpz;
 #[cfg(feature = "board-v2")]
 pub mod lfs_store;
 pub mod nor_w25q128;
+#[cfg(feature = "board-v2")]
+pub mod pending_buf;
 
 #[cfg(feature = "board-v1")]
 pub mod sd_fat;
@@ -47,9 +49,10 @@ mod v2_nor {
     use super::lfs_store::LfsWorkspace;
     use super::nor_w25q128::{
         CMD_BLOCK_ERASE_64K, CMD_DEEP_POWER_DOWN, CMD_JEDEC_ID, CMD_PAGE_PROGRAM, CMD_READ_DATA,
-        CMD_READ_SR1, CMD_RELEASE_POWER_DOWN, CMD_SECTOR_ERASE_4K, CMD_WRITE_ENABLE, NorError,
-        NorFlashBus,
+        CMD_READ_SR1, CMD_RELEASE_POWER_DOWN, CMD_SECTOR_ERASE_4K, CMD_WRITE_ENABLE,
+        FLASH_PAGE_SIZE, NorError, NorFlashBus,
     };
+    use super::pending_buf::{PendingWriteBuf, V2_PENDING_CAP, V2_PENDING_FLUSH_THRESHOLD};
     use crate::Irqs;
     use crate::board::{self, AonFlashPeripherals};
 
@@ -271,9 +274,11 @@ mod v2_nor {
         present: bool,
         lfs: Pin<&'static mut LfsWorkspace>,
         encoder: GpsDataEncoder,
-        pending_buf: [u8; 320],
-        pending_len: usize,
-        pending_ymd: Option<(u16, u8, u8)>,
+        pending: &'static mut PendingWriteBuf<
+            V2_PENDING_FLUSH_THRESHOLD,
+            V2_PENDING_CAP,
+            FLASH_PAGE_SIZE,
+        >,
         open_cpath: [u8; MAX_PATH_LENGTH + 4],
         open_cpath_len: usize,
         open_in_ram: bool,
@@ -300,6 +305,9 @@ mod v2_nor {
     static COMPACT_READ_BUF: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0u8; 4096]);
     static COMPACT_STAGE_BUF: ConstStaticCell<[u8; 8192]> = ConstStaticCell::new([0u8; 8192]);
     static DL_RAM_BUF: ConstStaticCell<[u8; 8192]> = ConstStaticCell::new([0u8; 8192]);
+    static PENDING_BUF: ConstStaticCell<
+        PendingWriteBuf<V2_PENDING_FLUSH_THRESHOLD, V2_PENDING_CAP, FLASH_PAGE_SIZE>,
+    > = ConstStaticCell::new(PendingWriteBuf::new());
     static TODAY_YMD_PACKED: AtomicU32 = AtomicU32::new(0);
     static COMPACT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
     static ON_DEMAND_REQ_ID: AtomicU32 = AtomicU32::new(1);
@@ -338,17 +346,25 @@ mod v2_nor {
         }
     }
 
+    fn with_lfs_fields<R>(
+        periphs: &mut Option<AonFlashPeripherals>,
+        lfs: Pin<&mut LfsWorkspace>,
+        f: impl FnOnce(Pin<&mut LfsWorkspace>, &mut W25q128Spim<'_>) -> R,
+    ) -> Option<R> {
+        let p = periphs.as_mut()?;
+        let out = {
+            let mut bus = W25q128Spim::new(p);
+            f(lfs, &mut bus)
+        };
+        board::release_v2_flash_pins_hi_z(p);
+        Some(out)
+    }
+
     fn with_lfs<R>(
         rt: &mut NorRuntime,
         f: impl FnOnce(Pin<&mut LfsWorkspace>, &mut W25q128Spim<'_>) -> R,
     ) -> Option<R> {
-        let p = rt.periphs.as_mut()?;
-        let out = {
-            let mut bus = W25q128Spim::new(p);
-            f(rt.lfs.as_mut(), &mut bus)
-        };
-        board::release_v2_flash_pins_hi_z(p);
-        Some(out)
+        with_lfs_fields(&mut rt.periphs, rt.lfs.as_mut(), f)
     }
 
     /// Initialize W25Q128 LittleFS on `board-v2` (pinned in `.bss`; degrades gracefully if unpopulated).
@@ -358,9 +374,7 @@ mod v2_nor {
             present: false,
             lfs: Pin::static_mut(LFS_WORKSPACE.take()),
             encoder: GpsDataEncoder::new(FULL_BLOCK_INTERVAL),
-            pending_buf: [0; 320],
-            pending_len: 0,
-            pending_ymd: None,
+            pending: PENDING_BUF.take(),
             open_cpath: [0; MAX_PATH_LENGTH + 4],
             open_cpath_len: 0,
             open_in_ram: false,
@@ -440,42 +454,43 @@ mod v2_nor {
         }
     }
 
-    fn flush_pending_inner(rt: &mut NorRuntime) -> bool {
-        if !rt.present || rt.pending_len == 0 {
-            rt.pending_len = 0;
+    fn flush_pending_len(rt: &mut NorRuntime, write_len: usize) -> bool {
+        if !rt.present {
+            rt.pending.clear();
             return true;
         }
-        let Some((y, m, d)) = rt.pending_ymd else {
-            rt.pending_len = 0;
-            return false;
-        };
-        let mut cpath = [0u8; 32];
-        let clen = format_track_cpath(y, m, d, b"gpz", &mut cpath);
-        let mut copy = [0u8; 320];
-        let len = rt.pending_len;
-        copy[..len].copy_from_slice(&rt.pending_buf[..len]);
-
-        let res = with_lfs(rt, |mut lfs, bus| {
-            lfs.as_mut().ensure_ym_dirs(bus, y, m)?;
-            lfs.append_bytes(bus, &cpath[..clen + 1], &copy[..len])
-        });
-        match res {
-            Some(Ok(())) => {
-                rt.pending_len = 0;
-                if let Some(ref mut free) = rt.cached_free_bytes {
-                    *free = free.saturating_sub(len as u32);
+        let periphs = &mut rt.periphs;
+        let lfs = &mut rt.lfs;
+        let cached_free_bytes = &mut rt.cached_free_bytes;
+        rt.pending.flush_prefix(write_len, |(y, m, d), bytes| {
+            let mut cpath = [0u8; 32];
+            let clen = format_track_cpath(y, m, d, b"gpz", &mut cpath);
+            let res = with_lfs_fields(periphs, lfs.as_mut(), |mut lfs, bus| {
+                lfs.as_mut().ensure_ym_dirs(bus, y, m)?;
+                lfs.append_bytes(bus, &cpath[..clen + 1], bytes)
+            });
+            match res {
+                Some(Ok(())) => {
+                    if let Some(ref mut free) = *cached_free_bytes {
+                        *free = free.saturating_sub(bytes.len() as u32);
+                    }
+                    true
                 }
-                true
+                Some(Err(e)) => {
+                    defmt::warn!(
+                        "W25Q128 LittleFS flush error: {:?}",
+                        defmt::Debug2Format(&e)
+                    );
+                    false
+                }
+                None => false,
             }
-            Some(Err(e)) => {
-                defmt::warn!(
-                    "W25Q128 LittleFS flush error: {:?}",
-                    defmt::Debug2Format(&e)
-                );
-                false
-            }
-            None => false,
-        }
+        })
+    }
+
+    fn flush_pending_inner(rt: &mut NorRuntime) -> bool {
+        let len = rt.pending.len();
+        flush_pending_len(rt, len)
     }
 
     pub async fn append_gpx_point(
@@ -500,21 +515,19 @@ mod v2_nor {
         }
 
         let mut rolled_over = false;
-        if let Some(prev_ymd) = rt.pending_ymd {
-            if prev_ymd != ymd {
-                if !flush_pending_inner(rt) {
-                    return false;
-                }
-                rt.encoder.clear();
-                rolled_over = true;
-            }
-        }
-        rt.pending_ymd = Some(ymd);
-
-        if rt.pending_len + ENCODER_BUFFER_SIZE > rt.pending_buf.len() {
+        if let Some(prev_ymd) = rt.pending.ymd()
+            && prev_ymd != ymd
+        {
             if !flush_pending_inner(rt) {
                 return false;
             }
+            rt.encoder.clear();
+            rolled_over = true;
+        }
+        rt.pending.set_ymd(ymd);
+
+        if rt.pending.remaining_cap() < ENCODER_BUFFER_SIZE && !flush_pending_inner(rt) {
+            return false;
         }
 
         let pt = GpxPointInternal::from_raw(timestamp, latitude, longitude, altitude_m);
@@ -522,15 +535,16 @@ mod v2_nor {
         if n == 0 {
             return false;
         }
-        rt.pending_buf[rt.pending_len..rt.pending_len + n].copy_from_slice(rt.encoder.buffer());
-        rt.pending_len += n;
+        if !rt.pending.push(rt.encoder.buffer()) {
+            return false;
+        }
 
         if rolled_over {
             advance_today_ymd(ymd.0, ymd.1, ymd.2);
         }
 
-        if rt.pending_len >= 256 {
-            return flush_pending_inner(rt);
+        if let Some(aligned_len) = rt.pending.aligned_flush_len() {
+            return flush_pending_len(rt, aligned_len);
         }
         true
     }
@@ -611,7 +625,7 @@ mod v2_nor {
             return ListDirOutcome::Done;
         }
 
-        if rt.pending_len > 0 {
+        if !rt.pending.is_empty() {
             let _ = flush_pending_inner(rt);
         }
 
@@ -986,12 +1000,11 @@ mod v2_nor {
                     let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, COMP_DL_TMP));
                 }
             }
-            if let Some((ymd, true)) = parsed {
-                if rt.pending_ymd == Some(ymd) {
-                    rt.pending_len = 0;
-                    rt.pending_ymd = None;
-                    rt.encoder.clear();
-                }
+            if let Some((ymd, true)) = parsed
+                && rt.pending.ymd() == Some(ymd)
+            {
+                rt.pending.clear();
+                rt.encoder.clear();
             }
         }
         removed
@@ -1330,7 +1343,7 @@ mod v2_nor {
                 return Err(NorError::BusError);
             }
             let aborted =
-                rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending_ymd == Some(ymd);
+                rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending.ymd() == Some(ymd);
             with_lfs(rt, |mut lfs, bus| {
                 if aborted {
                     let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
@@ -1409,7 +1422,7 @@ mod v2_nor {
                 return Err(NorError::BusError);
             }
             let aborted =
-                rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending_ymd == Some(ymd);
+                rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending.ymd() == Some(ymd);
             with_lfs(rt, |lfs, bus| {
                 if aborted {
                     return Err(NorError::Aborted);
