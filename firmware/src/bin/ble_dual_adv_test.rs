@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-use bt_hci::cmd::le::LeSetExtAdvEnable;
-use bt_hci::param::{AddrKind, BdAddr};
+use bt_hci::cmd::le::{LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable};
+use bt_hci::param::{AddrKind, AdvHandle, AdvSet, BdAddr, Duration as HciDuration, Operation};
 use defmt::{info, unwrap, warn};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -53,6 +53,7 @@ const MAX_GATT_PAYLOAD: usize = 244;
 const TEST_PRIV_KEY: [u8; 28] = [0x11u8; 28];
 const TEST_SK0: [u8; 32] = [0x22u8; 32];
 const ROTATION_SECS: u64 = 30;
+const CONNECTED_ROTATION_SECS: u64 = 15;
 
 #[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
 struct NusService {
@@ -409,7 +410,10 @@ async fn main(spawner: Spawner) {
                 }
             };
 
-            info!("NUS Central connected! (FindMy Set 1 stays active in SDC)");
+            info!(
+                "NUS Central connected! (FindMy Set 1 stays active and will rotate every {}s)",
+                CONNECTED_ROTATION_SECS
+            );
             let gatt_conn = match conn.with_attribute_server(&server) {
                 Ok(gc) => gc,
                 Err(e) => {
@@ -418,13 +422,20 @@ async fn main(spawner: Spawner) {
                 }
             };
 
+            let set1 = [AdvSet {
+                adv_handle: AdvHandle::new(1),
+                duration: HciDuration::from_micros(0),
+                max_ext_adv_events: 0,
+            }];
+            let mut next_rotation = Timer::after_secs(CONNECTED_ROTATION_SECS);
+
             loop {
-                match gatt_conn.next().await {
-                    GattConnectionEvent::Disconnected { reason } => {
+                match select(gatt_conn.next(), &mut next_rotation).await {
+                    Either::First(GattConnectionEvent::Disconnected { reason }) => {
                         info!("NUS disconnected: {:?}", reason);
                         break;
                     }
-                    GattConnectionEvent::Gatt { event } => match event {
+                    Either::First(GattConnectionEvent::Gatt { event }) => match event {
                         GattEvent::Write(write_ev) => {
                             let handle = write_ev.handle();
                             let mut payload = Vec::<u8, MAX_GATT_PAYLOAD>::new();
@@ -460,7 +471,60 @@ async fn main(spawner: Spawner) {
                             }
                         }
                     },
-                    _ => {}
+                    Either::First(_) => {}
+                    Either::Second(()) => {
+                        next_rotation = Timer::after_secs(CONNECTED_ROTATION_SECS);
+                        counter = counter.wrapping_add(1);
+                        let (new_payload, new_addr, new_pub_x) = derive_findmy_adv(counter, 95);
+                        info!(
+                            "Connected FindMy rotation -> counter={} MAC (BE)={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} pub_x[0..4]={:02x}{:02x}{:02x}{:02x}",
+                            counter,
+                            new_addr[5],
+                            new_addr[4],
+                            new_addr[3],
+                            new_addr[2],
+                            new_addr[1],
+                            new_addr[0],
+                            new_pub_x[0],
+                            new_pub_x[1],
+                            new_pub_x[2],
+                            new_pub_x[3]
+                        );
+                        if let Err(e) = stack.command(LeSetExtAdvEnable::new(false, &set1)).await {
+                            warn!("Connected Set 1 disable error: {:?}", e);
+                            continue;
+                        }
+                        if let Err(e) = stack
+                            .command(LeSetAdvSetRandomAddr::new(
+                                AdvHandle::new(1),
+                                BdAddr::new(new_addr),
+                            ))
+                            .await
+                        {
+                            warn!("Connected Set 1 set_random_addr error: {:?}", e);
+                            continue;
+                        }
+                        if let Err(e) = stack
+                            .command(LeSetExtAdvData::new(
+                                AdvHandle::new(1),
+                                Operation::Complete,
+                                false,
+                                &new_payload,
+                            ))
+                            .await
+                        {
+                            warn!("Connected Set 1 set_ext_adv_data error: {:?}", e);
+                            continue;
+                        }
+                        if let Err(e) = stack.command(LeSetExtAdvEnable::new(true, &set1)).await {
+                            warn!("Connected Set 1 enable error: {:?}", e);
+                            continue;
+                        }
+                        info!(
+                            "Connected Set 1 rotation OK! counter={} active on air",
+                            counter
+                        );
+                    }
                 }
             }
         }
