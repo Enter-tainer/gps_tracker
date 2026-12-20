@@ -18,6 +18,28 @@ enum class ExploreMode(
     TRACKS("轨迹"),
 }
 
+enum class SpatialQueryTool(
+    val label: String,
+) {
+    POINT("点查"),
+    BBOX("框选"),
+}
+
+sealed interface SpatialQueryShape {
+    data class Point(
+        val lat: Double,
+        val lon: Double,
+        val radiusMeters: Double,
+    ) : SpatialQueryShape
+
+    data class Bbox(
+        val minLat: Double,
+        val minLon: Double,
+        val maxLat: Double,
+        val maxLon: Double,
+    ) : SpatialQueryShape
+}
+
 enum class FogLodPreference(
     val raw: String,
     val label: String,
@@ -117,6 +139,7 @@ data class MapDataSnapshot(
     val liveEpeMeters: Double? = null,
     val liveTrailSegments: List<List<PreviewCoord>> = emptyList(),
     val queryPin: PreviewCoord? = null,
+    val spatialShape: SpatialQueryShape? = null,
     val startPoint: PreviewCoord? = null,
     val endPoint: PreviewCoord? = null,
     val overviewColorHex: String = "#66F2A93B",

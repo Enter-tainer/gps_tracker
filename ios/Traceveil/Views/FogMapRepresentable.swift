@@ -68,6 +68,20 @@ private final class PlaybackAnnotation: MKPointAnnotation {}
 private final class QueryPinAnnotation: MKPointAnnotation {}
 private final class TrackStartAnnotation: MKPointAnnotation {}
 private final class TrackEndAnnotation: MKPointAnnotation {}
+private final class SpatialRadiusCircle: MKCircle {}
+private final class SpatialBboxPolygon: MKPolygon {}
+
+enum SpatialQueryTool: String, CaseIterable, Identifiable {
+    case point = "点查"
+    case bbox = "框选"
+
+    var id: String { rawValue }
+}
+
+enum SpatialQueryShape: Equatable {
+    case point(lat: Double, lon: Double, radiusMeters: Double)
+    case bbox(minLat: Double, minLon: Double, maxLat: Double, maxLon: Double)
+}
 
 enum MapOverlayStrategy: String, Equatable {
     case hybrid
@@ -180,13 +194,20 @@ struct FogMapViewRepresentable: UIViewRepresentable {
     let liveEpeMeters: Double?
     let liveTrailSegments: [[PreviewCoord]]
     let spatialQueryPinWgs: (lat: Double, lon: Double)?
+    let spatialQueryShape: SpatialQueryShape?
+    let isDrawingBbox: Bool
 
     let cameraRequest: MapCameraRequest?
     let onZoomChanged: (Double) -> Void
     let onLongPressWgs: (Double, Double) -> Void
+    let onBboxDrawnWgs: (Double, Double, Double, Double) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onZoomChanged: onZoomChanged, onLongPressWgs: onLongPressWgs)
+        Coordinator(
+            onZoomChanged: onZoomChanged,
+            onLongPressWgs: onLongPressWgs,
+            onBboxDrawnWgs: onBboxDrawnWgs
+        )
     }
 
     func makeUIView(context: Context) -> MKMapView {
@@ -206,6 +227,15 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         longPress.minimumPressDuration = 0.55
         mapView.addGestureRecognizer(longPress)
 
+        let bboxPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleBboxPan(_:))
+        )
+        bboxPan.maximumNumberOfTouches = 1
+        bboxPan.isEnabled = isDrawingBbox
+        mapView.addGestureRecognizer(bboxPan)
+        context.coordinator.bboxPanGesture = bboxPan
+
         // Default initial view over China / East Asia if no tracks yet
         let initRegion = MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: 31.23, longitude: 121.47),
@@ -219,7 +249,10 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         let coord = context.coordinator
         coord.onZoomChanged = onZoomChanged
         coord.onLongPressWgs = onLongPressWgs
+        coord.onBboxDrawnWgs = onBboxDrawnWgs
         coord.gcjMode = gcjMode
+        coord.bboxPanGesture?.isEnabled = isDrawingBbox
+        mapView.isScrollEnabled = !isDrawingBbox
 
         // 1. Update Map Style
         updateMapStyle(mapView, coord)
@@ -500,8 +533,16 @@ struct FogMapViewRepresentable: UIViewRepresentable {
     }
 
     private func updateSpatialQueryPin(_ mapView: MKMapView, _ coord: Coordinator) {
-        // 7. Spatial Query Pin
-        if let qp = spatialQueryPinWgs {
+        // 7. Spatial Query Pin + Radius Circle / Bbox Polygon
+        let effectivePin: (lat: Double, lon: Double)? = switch spatialQueryShape {
+        case let .point(lat, lon, _):
+            (lat, lon)
+        case .bbox:
+            nil
+        case nil:
+            spatialQueryPinWgs
+        }
+        if let qp = effectivePin {
             let c = CoordTransform.displayCoordinate(lat: qp.lat, lon: qp.lon, mode: gcjMode)
             if let ann = coord.queryAnnotation {
                 ann.coordinate = c
@@ -516,11 +557,46 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             mapView.removeAnnotation(ann)
             coord.queryAnnotation = nil
         }
-    }
 
+        let shapeSig = "\(String(describing: spatialQueryShape))|\(gcjMode.rawValue)"
+        if coord.lastSpatialShapeSignature != shapeSig {
+            coord.lastSpatialShapeSignature = shapeSig
+            if let old = coord.spatialAreaOverlay {
+                mapView.removeOverlay(old)
+                coord.spatialAreaOverlay = nil
+            }
+            switch spatialQueryShape {
+            case let .point(lat, lon, radiusMeters):
+                let c = CoordTransform.displayCoordinate(lat: lat, lon: lon, mode: gcjMode)
+                let circle = SpatialRadiusCircle(center: c, radius: max(10.0, min(50000.0, radiusMeters)))
+                coord.spatialAreaOverlay = circle
+                mapView.addOverlay(circle, level: .aboveLabels)
+            case let .bbox(minLat, minLon, maxLat, maxLon):
+                let loLat = min(minLat, maxLat)
+                let hiLat = max(minLat, maxLat)
+                let loLon = min(minLon, maxLon)
+                let hiLon = max(minLon, maxLon)
+                var corners = [
+                    CoordTransform.displayCoordinate(lat: loLat, lon: loLon, mode: gcjMode),
+                    CoordTransform.displayCoordinate(lat: loLat, lon: hiLon, mode: gcjMode),
+                    CoordTransform.displayCoordinate(lat: hiLat, lon: hiLon, mode: gcjMode),
+                    CoordTransform.displayCoordinate(lat: hiLat, lon: loLon, mode: gcjMode)
+                ]
+                let poly = SpatialBboxPolygon(coordinates: &corners, count: corners.count)
+                coord.spatialAreaOverlay = poly
+                mapView.addOverlay(poly, level: .aboveLabels)
+            case nil:
+                break
+            }
+        }
+    }
+}
+
+extension FogMapViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         var onZoomChanged: (Double) -> Void
         var onLongPressWgs: (Double, Double) -> Void
+        var onBboxDrawnWgs: (Double, Double, Double, Double) -> Void
         var gcjMode: GcjCorrectionMode = .auto
 
         var lastMapStyle: AppleMapStyleChoice?
@@ -528,6 +604,7 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         var lastOverviewSignature: String = ""
         var lastSelectedSignature: String = ""
         var lastLiveTrailSignature: String = ""
+        var lastSpatialShapeSignature: String = ""
         var lastCameraToken: UUID?
 
         var fogOverlay: SmoothFogOverlay?
@@ -536,6 +613,10 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         var selectedOverlays: [MKOverlay] = []
         var liveTrailOverlays: [MKOverlay] = []
         var epeCircle: MKCircle?
+        var spatialAreaOverlay: MKOverlay?
+        weak var bboxPanGesture: UIPanGestureRecognizer?
+        private var dragStartPt: CGPoint?
+        private var dragLayer: CAShapeLayer?
 
         fileprivate var trackerAnnotation: TrackerLiveAnnotation?
         fileprivate var playbackAnnotation: PlaybackAnnotation?
@@ -543,9 +624,14 @@ struct FogMapViewRepresentable: UIViewRepresentable {
         fileprivate var startAnnotation: TrackStartAnnotation?
         fileprivate var endAnnotation: TrackEndAnnotation?
 
-        init(onZoomChanged: @escaping (Double) -> Void, onLongPressWgs: @escaping (Double, Double) -> Void) {
+        init(
+            onZoomChanged: @escaping (Double) -> Void,
+            onLongPressWgs: @escaping (Double, Double) -> Void,
+            onBboxDrawnWgs: @escaping (Double, Double, Double, Double) -> Void
+        ) {
             self.onZoomChanged = onZoomChanged
             self.onLongPressWgs = onLongPressWgs
+            self.onBboxDrawnWgs = onBboxDrawnWgs
         }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated _: Bool) {
@@ -563,13 +649,51 @@ struct FogMapViewRepresentable: UIViewRepresentable {
             guard gesture.state == .began, let mapView = gesture.view as? MKMapView else { return }
             let pt = gesture.location(in: mapView)
             let tapped = mapView.convert(pt, toCoordinateFrom: mapView)
-            let wgs: (lat: Double, lon: Double) = if gcjMode != .off, !CoordTransform.outOfChina(lat: tapped.latitude, lon: tapped.longitude) {
-                CoordTransform.gcj02ToWgs84(lat: tapped.latitude, lon: tapped.longitude)
-            } else {
-                (tapped.latitude, tapped.longitude)
-            }
+            let wgs = CoordTransform.wgs84FromDisplay(tapped, mode: gcjMode)
             TVTheme.hapticLight()
             onLongPressWgs(wgs.lat, wgs.lon)
+        }
+
+        @objc func handleBboxPan(_ gesture: UIPanGestureRecognizer) {
+            guard let mapView = gesture.view as? MKMapView else { return }
+            let pt = gesture.location(in: mapView)
+            switch gesture.state {
+            case .began:
+                dragStartPt = pt
+                let layer = dragLayer ?? {
+                    let s = CAShapeLayer()
+                    s.fillColor = UIColor.systemIndigo.withAlphaComponent(0.18).cgColor
+                    s.strokeColor = UIColor.systemIndigo.cgColor
+                    s.lineWidth = 2.0
+                    s.lineDashPattern = [6, 4]
+                    mapView.layer.addSublayer(s)
+                    dragLayer = s
+                    return s
+                }()
+                layer.path = UIBezierPath(rect: CGRect(origin: pt, size: .zero)).cgPath
+            case .changed:
+                guard let start = dragStartPt else { return }
+                let rect = CGRect(
+                    x: min(start.x, pt.x),
+                    y: min(start.y, pt.y),
+                    width: abs(pt.x - start.x),
+                    height: abs(pt.y - start.y)
+                )
+                dragLayer?.path = UIBezierPath(rect: rect).cgPath
+            case .ended, .cancelled:
+                let start = dragStartPt
+                dragStartPt = nil
+                dragLayer?.path = nil
+                guard gesture.state == .ended, let start, abs(pt.x - start.x) >= 12, abs(pt.y - start.y) >= 12 else { return }
+                let p1 = mapView.convert(CGPoint(x: min(start.x, pt.x), y: min(start.y, pt.y)), toCoordinateFrom: mapView)
+                let p2 = mapView.convert(CGPoint(x: max(start.x, pt.x), y: max(start.y, pt.y)), toCoordinateFrom: mapView)
+                let w1 = CoordTransform.wgs84FromDisplay(p1, mode: gcjMode)
+                let w2 = CoordTransform.wgs84FromDisplay(p2, mode: gcjMode)
+                TVTheme.hapticLight()
+                onBboxDrawnWgs(min(w1.lat, w2.lat), min(w1.lon, w2.lon), max(w1.lat, w2.lat), max(w1.lon, w2.lon))
+            default:
+                break
+            }
         }
 
         func mapView(_: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -596,6 +720,20 @@ struct FogMapViewRepresentable: UIViewRepresentable {
                     r.strokeColor = UIColor.systemBlue
                     r.lineWidth = 3.5
                 }
+                return r
+            }
+            if let circle = overlay as? SpatialRadiusCircle {
+                let r = MKCircleRenderer(circle: circle)
+                r.fillColor = UIColor.systemIndigo.withAlphaComponent(0.16)
+                r.strokeColor = UIColor.systemIndigo.withAlphaComponent(0.9)
+                r.lineWidth = 2.0
+                return r
+            }
+            if let poly = overlay as? SpatialBboxPolygon {
+                let r = MKPolygonRenderer(polygon: poly)
+                r.fillColor = UIColor.systemIndigo.withAlphaComponent(0.16)
+                r.strokeColor = UIColor.systemIndigo.withAlphaComponent(0.9)
+                r.lineWidth = 2.0
                 return r
             }
             if let circle = overlay as? MKCircle {

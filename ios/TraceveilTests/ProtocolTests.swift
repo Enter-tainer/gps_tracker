@@ -282,4 +282,75 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(parsed[0], aidIni)
         XCTAssertEqual(parsed[1], ephPkt)
     }
+
+    func testSpatialVerificationPointAndBbox() {
+        let d = CoordTransform.pointToSegmentDistanceMeters(
+            point: (31.2305, 121.4705),
+            segStart: (31.2300, 121.4700),
+            segEnd: (31.2300, 121.4710)
+        )
+        XCTAssertEqual(d, 55.66, accuracy: 1.5)
+
+        let cand = SpatialQueryMatch(trackId: "t1", matchedPoints: 5, firstTs: 1000, lastTs: 1010)
+        let pts = [
+            GpsPoint(timestamp: 1000, lat1e7: 312_300_000, lon1e7: 1_214_700_000, alt1e1: 100),
+            GpsPoint(timestamp: 1005, lat1e7: 312_300_000, lon1e7: 1_214_720_000, alt1e1: 100)
+        ]
+        let hit = RustEtlBridge.verifyPointSpatialMatch(
+            queryLat: 31.2305,
+            queryLon: 121.4710,
+            radiusMeters: 100.0,
+            candidate: cand,
+            points: pts
+        )
+        XCTAssertNotNil(hit)
+        XCTAssertEqual(hit?.minDistanceM ?? 0, 55.7, accuracy: 1.5)
+        XCTAssertEqual(hit?.closestTs, 1002)
+
+        let miss = RustEtlBridge.verifyPointSpatialMatch(
+            queryLat: 31.2305,
+            queryLon: 121.4710,
+            radiusMeters: 30.0,
+            candidate: cand,
+            points: pts
+        )
+        XCTAssertNil(miss)
+
+        let bboxHit = RustEtlBridge.verifyBboxSpatialMatch(
+            minCorner: (31.229, 121.469),
+            maxCorner: (31.231, 121.471),
+            candidate: cand,
+            points: pts
+        )
+        XCTAssertEqual(bboxHit?.matchedPoints, 1)
+        XCTAssertEqual(bboxHit?.firstTs, 1000)
+
+        let keys = RustEtlBridge.z15TileKeysForPointRadius(lat: 31.2304, lon: 121.4737, radiusMeters: 200.0)
+        XCTAssertFalse(keys.isEmpty)
+    }
+
+    func testParseAllGpsl0Bundle() throws {
+        var raw = Data()
+        raw.append(contentsOf: [2, 0, 0, 0]) // count = 2
+        let id1 = Data("2026-12-19".utf8)
+        let blob1 = Data([1, 2, 3, 4])
+        raw.append(contentsOf: [UInt8(id1.count), 0])
+        raw.append(id1)
+        raw.append(contentsOf: [UInt8(blob1.count), 0, 0, 0])
+        raw.append(blob1)
+
+        let id2 = Data("2026-12-20".utf8)
+        let blob2 = Data([9, 8, 7])
+        raw.append(contentsOf: [UInt8(id2.count), 0])
+        raw.append(id2)
+        raw.append(contentsOf: [UInt8(blob2.count), 0, 0, 0])
+        raw.append(blob2)
+
+        let parsed = try RustEtlBridge.parseAllGpsl0Bundle(raw)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed[0].trackId, "2026-12-19")
+        XCTAssertEqual(parsed[0].gpsl0Bytes, blob1)
+        XCTAssertEqual(parsed[1].trackId, "2026-12-20")
+        XCTAssertEqual(parsed[1].gpsl0Bytes, blob2)
+    }
 }

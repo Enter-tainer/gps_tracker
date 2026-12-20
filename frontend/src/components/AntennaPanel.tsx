@@ -377,7 +377,7 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
   const [sortMode, setSortMode] = useState<SortMode>("cn0");
   const [rawOpen, setRawOpen] = useState(false);
   const [rawPaused, setRawPaused] = useState(false);
-  const [rawFilter, setRawFilter] = useState<"ALL" | "GSV" | "GGA" | "RMC" | "EPE">("ALL");
+  const [rawFilter, setRawFilter] = useState<"ALL" | "GSV" | "GGA" | "RMC" | "GSA" | "EPE">("ALL");
   const [rawLines, setRawLines] = useState<string[]>([]);
   const [, setTick] = useState(0);
 
@@ -1593,7 +1593,7 @@ export function AntennaPanel({ bleService, isConnected, sysInfo, logger }: Anten
         {rawOpen && (
           <div className="border-t border-border p-3 sm:p-4">
             <div className="mb-2 flex flex-wrap items-center gap-1.5">
-              {(["ALL", "GSV", "GGA", "RMC", "EPE"] as const).map((f) => (
+              {(["ALL", "GSV", "GGA", "RMC", "GSA", "EPE"] as const).map((f) => (
                 <button
                   key={f}
                   type="button"

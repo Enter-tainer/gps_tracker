@@ -187,8 +187,26 @@ struct SpatialQueryMatch: Codable, Identifiable, Hashable, Sendable {
     let matchedPoints: Int
     let firstTs: Int
     let lastTs: Int
+    let minDistanceM: Double?
+    let closestTs: Int?
 
     var id: String { trackId }
+
+    init(
+        trackId: String,
+        matchedPoints: Int,
+        firstTs: Int,
+        lastTs: Int,
+        minDistanceM: Double? = nil,
+        closestTs: Int? = nil
+    ) {
+        self.trackId = trackId
+        self.matchedPoints = matchedPoints
+        self.firstTs = firstTs
+        self.lastTs = lastTs
+        self.minDistanceM = minDistanceM
+        self.closestTs = closestTs
+    }
 }
 
 struct TrackRegionClassificationResult: Codable, Sendable {
@@ -356,7 +374,7 @@ final class RegionRendererHandle: @unchecked Sendable {
 enum RustEtlBridge {
     private static let trackTileStride = 16 + 512
 
-    fileprivate static func consumeBytesResult(_ ptr: UnsafeMutablePointer<UInt8>?) throws -> Data {
+    static func consumeBytesResult(_ ptr: UnsafeMutablePointer<UInt8>?) throws -> Data {
         guard let ptr else { throw RustEtlError.nullResult }
         defer { gpsl0_free_result(ptr) }
 
@@ -589,6 +607,161 @@ enum RustEtlBridge {
             }
         }
         return keys
+    }
+
+    static func z15TileKeysForBbox(
+        minLat: Double,
+        minLon: Double,
+        maxLat: Double,
+        maxLon: Double,
+        maxTiles: Int = 1600
+    ) -> [Int] {
+        let loLat = max(-85.05112878, min(85.05112878, min(minLat, maxLat)))
+        let hiLat = max(-85.05112878, min(85.05112878, max(minLat, maxLat)))
+        let loLon = max(-180.0, min(180.0, min(minLon, maxLon)))
+        let hiLon = max(-180.0, min(180.0, max(minLon, maxLon)))
+        let n = Double(1 << 15)
+        let maxIdx = (1 << 15) - 1
+
+        func tileXY(lat: Double, lon: Double) -> (Int, Int) {
+            let fx = ((lon + 180.0) / 360.0) * n
+            let rad = lat * .pi / 180.0
+            let fy = (1.0 - log(tan(rad) + 1.0 / cos(rad)) / .pi) * 0.5 * n
+            return (max(0, min(maxIdx, Int(floor(fx)))), max(0, min(maxIdx, Int(floor(fy)))))
+        }
+
+        let (nwX, nwY) = tileXY(lat: hiLat, lon: loLon)
+        let (seX, seY) = tileXY(lat: loLat, lon: hiLon)
+        var keys: [Int] = []
+        for tx in min(nwX, seX) ... max(nwX, seX) {
+            for ty in min(nwY, seY) ... max(nwY, seY) {
+                keys.append((tx << 16) | ty)
+                if keys.count >= maxTiles { return keys }
+            }
+        }
+        return keys
+    }
+
+    static func z15TileKeysForPointRadius(
+        lat: Double,
+        lon: Double,
+        radiusMeters: Double,
+        maxTiles: Int = 1600
+    ) -> [Int] {
+        let pad = max(10.0, radiusMeters) * 1.15
+        let dLat = pad / 111_000.0
+        let dLon = pad / (111_000.0 * max(0.2, cos(lat * .pi / 180.0)))
+        return z15TileKeysForBbox(
+            minLat: lat - dLat,
+            minLon: lon - dLon,
+            maxLat: lat + dLat,
+            maxLon: lon + dLon,
+            maxTiles: maxTiles
+        )
+    }
+
+    static func verifyPointSpatialMatch(
+        queryLat: Double,
+        queryLon: Double,
+        radiusMeters: Double,
+        candidate: SpatialQueryMatch,
+        points: [GpsPoint]
+    ) -> SpatialQueryMatch? {
+        guard !points.isEmpty else { return nil }
+        var minDist = Double.infinity
+        var closestTs = candidate.firstTs
+        var hitCount = 0
+        var firstHitTs = Int.max
+        var lastHitTs = 0
+
+        let degPadLat = (radiusMeters * 1.5) / 111_000.0
+        let degPadLon = (radiusMeters * 1.5) / (111_000.0 * max(0.2, cos(queryLat * .pi / 180.0)))
+
+        for i in 0 ..< points.count {
+            let p = points[i]
+            let lat = p.latitude
+            let lon = p.longitude
+            let ts = Int(p.timestamp)
+
+            if abs(lat - queryLat) <= degPadLat * 4.0, abs(lon - queryLon) <= degPadLon * 4.0 {
+                let dPt = CoordTransform.haversineMeters(lat1: queryLat, lon1: queryLon, lat2: lat, lon2: lon)
+                if dPt < minDist {
+                    minDist = dPt
+                    closestTs = ts
+                }
+                if dPt <= radiusMeters {
+                    hitCount += 1
+                    if ts < firstHitTs { firstHitTs = ts }
+                    if ts > lastHitTs { lastHitTs = ts }
+                }
+            }
+
+            if i > 0 {
+                let prev = points[i - 1]
+                let pLat = prev.latitude
+                let pLon = prev.longitude
+                let segMinLat = min(lat, pLat) - degPadLat
+                let segMaxLat = max(lat, pLat) + degPadLat
+                let segMinLon = min(lon, pLon) - degPadLon
+                let segMaxLon = max(lon, pLon) + degPadLon
+
+                if queryLat >= segMinLat, queryLat <= segMaxLat,
+                   queryLon >= segMinLon, queryLon <= segMaxLon,
+                   CoordTransform.haversineMeters(lat1: pLat, lon1: pLon, lat2: lat, lon2: lon) <= 500.0 {
+                    let dSeg = CoordTransform.pointToSegmentDistanceMeters(
+                        point: (queryLat, queryLon),
+                        segStart: (pLat, pLon),
+                        segEnd: (lat, lon)
+                    )
+                    if dSeg < minDist {
+                        minDist = dSeg
+                        closestTs = (Int(prev.timestamp) + ts) / 2
+                    }
+                }
+            }
+        }
+
+        guard minDist <= radiusMeters else { return nil }
+        return SpatialQueryMatch(
+            trackId: candidate.trackId,
+            matchedPoints: max(1, hitCount),
+            firstTs: firstHitTs < Int.max ? firstHitTs : closestTs,
+            lastTs: lastHitTs > 0 ? lastHitTs : closestTs,
+            minDistanceM: (minDist * 10.0).rounded() / 10.0,
+            closestTs: closestTs
+        )
+    }
+
+    static func verifyBboxSpatialMatch(
+        minCorner: (lat: Double, lon: Double),
+        maxCorner: (lat: Double, lon: Double),
+        candidate: SpatialQueryMatch,
+        points: [GpsPoint]
+    ) -> SpatialQueryMatch? {
+        let loLat = min(minCorner.lat, maxCorner.lat)
+        let hiLat = max(minCorner.lat, maxCorner.lat)
+        let loLon = min(minCorner.lon, maxCorner.lon)
+        let hiLon = max(minCorner.lon, maxCorner.lon)
+        var hits = 0
+        var firstHitTs = Int.max
+        var lastHitTs = 0
+        for p in points {
+            let lat = p.latitude
+            let lon = p.longitude
+            if lat >= loLat, lat <= hiLat, lon >= loLon, lon <= hiLon {
+                hits += 1
+                let ts = Int(p.timestamp)
+                if ts < firstHitTs { firstHitTs = ts }
+                if ts > lastHitTs { lastHitTs = ts }
+            }
+        }
+        guard hits > 0 else { return nil }
+        return SpatialQueryMatch(
+            trackId: candidate.trackId,
+            matchedPoints: hits,
+            firstTs: firstHitTs,
+            lastTs: lastHitTs
+        )
     }
 }
 

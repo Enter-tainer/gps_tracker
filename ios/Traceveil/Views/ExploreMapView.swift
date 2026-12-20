@@ -119,6 +119,9 @@ struct ExploreMapView: View {
     @State var mode: ExploreMode = .fog
     @State var detent: DrawerDetent = .mini
     @State var showFogPopover = false
+    @State var showConfirmRebuild = false
+    @State var rebuildMessage: String?
+    @State var rebuildIsError = false
     @State var searchText = ""
     @State var currentMapZoom: Double = 5.0
 
@@ -136,11 +139,17 @@ struct ExploreMapView: View {
     @State var regionParentStack: [CloudVisitedRegion] = []
     @State var selectedRegionRid: UInt32 = 0
 
-    // Long-press spatial query
+    // Spatial query (point+radius & bbox)
     @State var spatialQueryPinWgs: (lat: Double, lon: Double)?
+    @State var spatialQueryShape: SpatialQueryShape?
+    @State var spatialPanelOpen = false
+    @State var spatialTool: SpatialQueryTool = .point
+    @State var spatialRadiusMeters: Int = 200
+    @State var isDrawingBbox = false
     @State var spatialQueryMatches: [SpatialQueryMatch] = []
     @State var isQueryingSpatial = false
     @State var spatialQueryError: String?
+    @State var spatialQueryTask: Task<Void, Never>?
 
     // Camera command
     @State var cameraRequest: MapCameraRequest?
@@ -272,6 +281,8 @@ struct ExploreMapView: View {
                     liveEpeMeters: ble.skyModel.lastEpe?.epe2dM,
                     liveTrailSegments: ble.liveTrailSegments,
                     spatialQueryPinWgs: spatialQueryPinWgs,
+                    spatialQueryShape: spatialQueryShape,
+                    isDrawingBbox: isDrawingBbox,
                     cameraRequest: cameraRequest,
                     onZoomChanged: { z in
                         if abs(z - currentMapZoom) >= 0.25 {
@@ -280,6 +291,9 @@ struct ExploreMapView: View {
                     },
                     onLongPressWgs: { lat, lon in
                         runSpatialQuery(wgsLat: lat, wgsLon: lon)
+                    },
+                    onBboxDrawnWgs: { minLat, minLon, maxLat, maxLon in
+                        runSpatialBboxQuery(minLat: minLat, minLon: minLon, maxLat: maxLat, maxLon: maxLon)
                     }
                 )
                 .ignoresSafeArea()
@@ -305,7 +319,7 @@ struct ExploreMapView: View {
                                 .background(.ultraThinMaterial, in: Capsule())
                                 .shadow(color: .black.opacity(0.1), radius: 6, y: 2)
                             }
-                            if spatialQueryPinWgs != nil {
+                            if spatialPanelOpen || spatialQueryShape != nil || spatialQueryPinWgs != nil {
                                 spatialQueryBanner
                                     .transition(.move(edge: .top).combined(with: .opacity))
                             }
@@ -346,6 +360,25 @@ struct ExploreMapView: View {
         }
         .onDisappear {
             stopPlayback()
+        }
+        .alert("全量重刷全局迷雾？", isPresented: $showConfirmRebuild) {
+            Button("取消", role: .cancel) {}
+            Button("开始重刷") {
+                rebuildMessage = nil
+                rebuildIsError = false
+                Task {
+                    do {
+                        let st = try await cloudSync.rebuildGlobalFog()
+                        rebuildIsError = false
+                        rebuildMessage = String(format: "全局迷雾重刷完成：%d 瓦片 · %.2f km²", st.tileCount, st.exploredAreaKm2)
+                    } catch {
+                        rebuildIsError = true
+                        rebuildMessage = error.localizedDescription
+                    }
+                }
+            }
+        } message: {
+            Text("将拉取云端全部 GPSL0 轨迹，在本机通过 Rust 重新光栅化迷雾与行政区划热力并写回云端。轨迹较多时可能需要数十秒。")
         }
     }
 }

@@ -611,7 +611,7 @@ test("connect handshakes real MTU (23, 185, 247), arms default telemetry, and ha
     assert.equal(ble.getMtuSize(), attMtu);
     assert.deepEqual(mock.getTelemetryConfig(), {
       sysinfoIntervalDs: 10,
-      nmeaMask: 0x17,
+      nmeaMask: 0x1f,
       nmeaWakeS: 0
     });
 
@@ -643,7 +643,7 @@ test("telemetry demand pauses 1 Hz SysInfo/NMEA on hidden or non-live tabs and r
   assert.equal(await ble.connect(), true);
   assert.deepEqual(mock.getTelemetryConfig(), {
     sysinfoIntervalDs: 10,
-    nmeaMask: 0x17,
+    nmeaMask: 0x1f,
     nmeaWakeS: 0
   });
 
@@ -668,7 +668,7 @@ test("telemetry demand pauses 1 Hz SysInfo/NMEA on hidden or non-live tabs and r
     await ble.updateTelemetryDemand({ appInForeground: true, liveTabVisible: true });
     assert.deepEqual(mock.getTelemetryConfig(), {
       sysinfoIntervalDs: 10,
-      nmeaMask: 0x17,
+      nmeaMask: 0x1f,
       nmeaWakeS: 0
     });
   } finally {
@@ -695,7 +695,7 @@ test("telemetry demand is remembered across connect and never wakes GPS", async 
     await ble.updateTelemetryDemand({ liveTabVisible: true });
     assert.deepEqual(mock.getTelemetryConfig(), {
       sysinfoIntervalDs: 10,
-      nmeaMask: 0x17,
+      nmeaMask: 0x1f,
       nmeaWakeS: 0
     });
   } finally {

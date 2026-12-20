@@ -79,10 +79,11 @@ final class CloudSyncStore: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastSyncedAt: Date?
     @Published private(set) var activeIngestStage: String?
+    @Published var rebuildStage: String?
     @Published private(set) var ingestingRecordIds: Set<UUID> = []
     @Published var syncError: String?
 
-    private let auth: CloudAuthManager
+    let auth: CloudAuthManager
     private let fm = FileManager.default
     private var cachedFogBytes: Data = .init()
     private var cachedFogEtag: String?
@@ -97,7 +98,7 @@ final class CloudSyncStore: ObservableObject {
         return dir
     }
 
-    private var tracksCacheDir: URL {
+    var tracksCacheDir: URL {
         let dir = cacheDir.appendingPathComponent("tracks", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -121,7 +122,7 @@ final class CloudSyncStore: ObservableObject {
         loadOfflineCache()
     }
 
-    private func rebuildRegionHandle() {
+    func rebuildRegionHandle() {
         regionHandle = RegionRendererHandle(visitedRegions: visitedRegions)
         regionRevision &+= 1
     }
@@ -172,13 +173,13 @@ extension CloudSyncStore {
         syncError = nil
     }
 
-    private func saveBootstrapCache(_ bootstrap: CloudBootstrapResponse) {
+    func saveBootstrapCache(_ bootstrap: CloudBootstrapResponse) {
         if let data = try? JSONEncoder().encode(bootstrap) {
             try? data.write(to: bootstrapFileURL, options: .atomic)
         }
     }
 
-    private func saveFogCache(_ data: Data, etag: String?) {
+    func saveFogCache(_ data: Data, etag: String?) {
         cachedFogBytes = data
         try? data.write(to: fogFileURL, options: .atomic)
         if let etag, !etag.isEmpty {
@@ -462,6 +463,66 @@ extension CloudSyncStore {
 
     func querySpatial(wgsLat: Double, wgsLon: Double, radiusTiles: Int = 1) async throws -> [SpatialQueryMatch] {
         let keys = RustEtlBridge.z15TileKeysAround(lat: wgsLat, lon: wgsLon, radiusTiles: radiusTiles)
+        return try await querySpatialByTileKeys(keys)
+    }
+
+    func querySpatialVerified(wgsLat: Double, wgsLon: Double, radiusMeters: Double = 200.0) async throws -> [SpatialQueryMatch] {
+        let keys = RustEtlBridge.z15TileKeysForPointRadius(lat: wgsLat, lon: wgsLon, radiusMeters: radiusMeters)
+        let candidates = try await querySpatialByTileKeys(keys)
+        guard !candidates.isEmpty else { return [] }
+
+        var verified: [SpatialQueryMatch] = []
+        for cand in candidates {
+            do {
+                let pts = try await loadCloudTrackPoints(trackId: cand.trackId)
+                let match = await Task.detached(priority: .userInitiated) {
+                    RustEtlBridge.verifyPointSpatialMatch(
+                        queryLat: wgsLat,
+                        queryLon: wgsLon,
+                        radiusMeters: radiusMeters,
+                        candidate: cand,
+                        points: pts
+                    )
+                }.value
+                if let match { verified.append(match) }
+            } catch {
+                verified.append(cand)
+            }
+        }
+        return verified.sorted { ($0.closestTs ?? $0.firstTs) > ($1.closestTs ?? $1.firstTs) }
+    }
+
+    func querySpatialBboxVerified(
+        minLat: Double,
+        minLon: Double,
+        maxLat: Double,
+        maxLon: Double
+    ) async throws -> [SpatialQueryMatch] {
+        let keys = RustEtlBridge.z15TileKeysForBbox(minLat: minLat, minLon: minLon, maxLat: maxLat, maxLon: maxLon)
+        let candidates = try await querySpatialByTileKeys(keys)
+        guard !candidates.isEmpty else { return [] }
+
+        var verified: [SpatialQueryMatch] = []
+        for cand in candidates {
+            do {
+                let pts = try await loadCloudTrackPoints(trackId: cand.trackId)
+                let match = await Task.detached(priority: .userInitiated) {
+                    RustEtlBridge.verifyBboxSpatialMatch(
+                        minCorner: (minLat, minLon),
+                        maxCorner: (maxLat, maxLon),
+                        candidate: cand,
+                        points: pts
+                    )
+                }.value
+                if let match { verified.append(match) }
+            } catch {
+                verified.append(cand)
+            }
+        }
+        return verified.sorted { $0.firstTs > $1.firstTs }
+    }
+
+    private func querySpatialByTileKeys(_ keys: [Int]) async throws -> [SpatialQueryMatch] {
         guard !keys.isEmpty else { return [] }
 
         let (baseUrl, _) = try await auth.validAccessToken()
@@ -498,7 +559,7 @@ extension CloudSyncStore {
         return data
     }
 
-    private func fetchRegionsMetaData(baseUrl: String) async -> Data? {
+    func fetchRegionsMetaData(baseUrl: String) async -> Data? {
         if let cached = try? Data(contentsOf: regionsMetaURL), cached.count > 64 {
             return cached
         }
@@ -683,6 +744,29 @@ extension CloudSyncStore {
         )
         stats = nextStats
         saveBootstrapCache(CloudBootstrapResponse(stats: nextStats, tracks: nextTracks, regions: visitedRegions))
+    }
+
+    func applyRebuiltCloudState(visitedRegions nextRegions: [CloudVisitedRegion]?) {
+        if let nextRegions {
+            visitedRegions = nextRegions
+            rebuildRegionHandle()
+        }
+        let dates = tracks.map(\.date).sorted()
+        let nextStats = CloudBootstrapStats(
+            trackCount: tracks.count,
+            totalPoints: tracks.reduce(0) { $0 + $1.point_count },
+            totalDistanceM: tracks.reduce(0) { $0 + $1.distance_m }.rounded(),
+            totalDurationS: tracks.reduce(0) { $0 + $1.duration_s },
+            totalElevGainM: tracks.reduce(0) { $0 + $1.elev_gain_m }.rounded(),
+            firstDate: dates.first,
+            lastDate: dates.last,
+            visitedTilesZ15: Int(fogHandle.stats.tileCount),
+            exploredCellsZ21: Int(fogHandle.stats.totalCells),
+            exploredAreaKm2: fogHandle.stats.exploredAreaKm2
+        )
+        stats = nextStats
+        lastSyncedAt = Date()
+        saveBootstrapCache(CloudBootstrapResponse(stats: nextStats, tracks: tracks, regions: visitedRegions))
     }
 
     private nonisolated static func sanitizeTrackId(_ raw: String) -> String {

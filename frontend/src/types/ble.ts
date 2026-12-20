@@ -69,7 +69,7 @@ export type HelloInfo = {
 export type TelemetryConfig = {
   /** SysInfo push period in deciseconds (10 = 1.0s, 0 = off). */
   sysinfoIntervalDs: number;
-  /** NMEA sentence mask (GSV=1, GGA=2, RMC=4, GSA=8; 0 = off). */
+  /** NMEA sentence mask (GSV=1, GGA=2, RMC=4, GSA=8, PQTMEPE=16; 0 = off). */
   nmeaMask: number;
   /** Active GPS wake lease in seconds (0 = passive mode, never wakes GPS). */
   nmeaWakeS: number;

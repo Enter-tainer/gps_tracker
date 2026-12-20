@@ -2,10 +2,13 @@ package moe.mgt.traceveil.ui.explore
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.PointF
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
@@ -21,13 +24,24 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import moe.mgt.traceveil.core.cloud.CloudVisitedRegion
 import moe.mgt.traceveil.core.track.PreviewCoord
 import org.maplibre.android.MapLibre
@@ -84,6 +98,10 @@ fun TraceveilMapView(
     onLongPressWgs: (Double, Double) -> Unit,
     onStyleLoaded: () -> Unit,
     modifier: Modifier = Modifier,
+    showRailway: Boolean = false,
+    showTerrain: Boolean = false,
+    isDrawingBbox: Boolean = false,
+    onBboxDrawnWgs: (minLat: Double, minLon: Double, maxLat: Double, maxLon: Double) -> Unit = { _, _, _, _ -> },
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current.density
@@ -92,6 +110,9 @@ fun TraceveilMapView(
     val latestZoom by rememberUpdatedState(onZoomChanged)
     val latestLongPress by rememberUpdatedState(onLongPressWgs)
     val latestStyleLoaded by rememberUpdatedState(onStyleLoaded)
+    val latestBboxDrawn by rememberUpdatedState(onBboxDrawnWgs)
+    var dragStart by remember { mutableStateOf<Offset?>(null) }
+    var dragCurrent by remember { mutableStateOf<Offset?>(null) }
 
     val server = remember { OverlayTileServer { z, x, y -> latestMvtFetcher(z, x, y) } }
     val controller =
@@ -117,13 +138,13 @@ fun TraceveilMapView(
         mapView.getMapAsync { map ->
             controller.bind(map)
             mapBound = true
-            controller.setStyleIfNeeded(styleChoice)
+            controller.setStyleIfNeeded(styleChoice, showRailway, showTerrain)
         }
     }
     SideEffect { controller.submitSnapshot(snapshot) }
     LaunchedEffect(snapshot) { controller.submitSnapshot(snapshot) }
-    LaunchedEffect(styleChoice, mapBound) {
-        if (mapBound) controller.setStyleIfNeeded(styleChoice)
+    LaunchedEffect(styleChoice, showRailway, showTerrain, mapBound) {
+        if (mapBound) controller.setStyleIfNeeded(styleChoice, showRailway, showTerrain)
     }
     LaunchedEffect(cameraRequest?.token, mapBound) {
         if (cameraRequest != null) controller.submitCamera(cameraRequest)
@@ -166,6 +187,75 @@ fun TraceveilMapView(
             modifier = Modifier.fillMaxSize(),
             factory = { mapView },
         )
+        if (isDrawingBbox) {
+            Canvas(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    dragStart = start
+                                    dragCurrent = start
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    dragCurrent = change.position
+                                },
+                                onDragCancel = {
+                                    dragStart = null
+                                    dragCurrent = null
+                                },
+                                onDragEnd = {
+                                    val s = dragStart
+                                    val e = dragCurrent
+                                    dragStart = null
+                                    dragCurrent = null
+                                    if (s != null && e != null) {
+                                        val dx = kotlin.math.abs(e.x - s.x)
+                                        val dy = kotlin.math.abs(e.y - s.y)
+                                        if (dx >= 12f && dy >= 12f) {
+                                            val proj = controller.map?.projection
+                                            if (proj != null) {
+                                                val p1 = proj.fromScreenLocation(PointF(min(s.x, e.x), min(s.y, e.y)))
+                                                val p2 = proj.fromScreenLocation(PointF(maxOf(s.x, e.x), maxOf(s.y, e.y)))
+                                                val minLat = min(p1.latitude, p2.latitude)
+                                                val maxLat = maxOf(p1.latitude, p2.latitude)
+                                                val minLon = min(p1.longitude, p2.longitude)
+                                                val maxLon = maxOf(p1.longitude, p2.longitude)
+                                                latestBboxDrawn(minLat, minLon, maxLat, maxLon)
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                        },
+            ) {
+                val s = dragStart
+                val e = dragCurrent
+                if (s != null && e != null) {
+                    val left = min(s.x, e.x)
+                    val top = min(s.y, e.y)
+                    val w = kotlin.math.abs(e.x - s.x)
+                    val h = kotlin.math.abs(e.y - s.y)
+                    drawRect(
+                        color = Color(0x2E6366F1),
+                        topLeft = Offset(left, top),
+                        size = Size(w, h),
+                    )
+                    drawRect(
+                        color = Color(0xFF6366F1),
+                        topLeft = Offset(left, top),
+                        size = Size(w, h),
+                        style =
+                            Stroke(
+                                width = 2.5f * density,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f * density, 8f * density)),
+                            ),
+                    )
+                }
+            }
+        }
         if (!controller.styleReady) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
@@ -190,9 +280,11 @@ private class TraceveilMapController(
     var styleReady by mutableStateOf(false)
         private set
 
-    private var currentStyleChoice: MapStyleChoice? = null
-    private var loadingStyleChoice: MapStyleChoice? = null
+    private var currentStyleKey: String? = null
+    private var loadingStyleKey: String? = null
     private var styleRequestId: Int = 0
+    private val styleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var styleComposeJob: Job? = null
     private var latestSnapshot = MapDataSnapshot()
     private var hasSnapshot = false
     private var latestCamera: MapCameraRequest? = null
@@ -273,41 +365,77 @@ private class TraceveilMapController(
         }
     }
 
-    fun setStyleIfNeeded(choice: MapStyleChoice) {
+    fun setStyleIfNeeded(
+        choice: MapStyleChoice,
+        showRailway: Boolean = false,
+        showTerrain: Boolean = false,
+    ) {
+        val styleKey = "${choice.raw}|r=$showRailway|t=$showTerrain"
         val m =
             map ?: run {
-                currentStyleChoice = choice
+                currentStyleKey = styleKey
                 return
             }
-        if (currentStyleChoice == choice && (style != null || styleReady || loadingStyleChoice == choice)) return
-        currentStyleChoice = choice
-        loadingStyleChoice = choice
+        if (currentStyleKey == styleKey && (style != null || styleReady || loadingStyleKey == styleKey)) return
+        currentStyleKey = styleKey
+        loadingStyleKey = styleKey
         styleReady = false
         style = null
         overlaySourceId = null
         overlayLayerId = null
         overlayTemplate = null
         val requestId = ++styleRequestId
-        val builder =
-            if (choice.url != null) {
-                Style.Builder().fromUrl(choice.url)
-            } else {
-                Style.Builder().fromJson(satelliteStyleJson)
-            }
-        m.setStyle(builder) { loaded ->
-            if (requestId != styleRequestId) return@setStyle
-            loadingStyleChoice = null
-            style = loaded
-            setUpLayers(loaded)
-            applySnapshot(loaded, latestSnapshot, forceOverlay = true)
-            styleReady = true
-            styleCallback()
-            applyCameraIfNeeded()
-            try {
-                zoomCallback(m.cameraPosition.zoom.toDouble())
-            } catch (_: Exception) {
+        styleComposeJob?.cancel()
+
+        fun applyBuilder(builder: Style.Builder) {
+            if (requestId != styleRequestId || map == null) return
+            m.setStyle(builder) { loaded ->
+                if (requestId != styleRequestId) return@setStyle
+                loadingStyleKey = null
+                style = loaded
+                setUpLayers(loaded)
+                applySnapshot(loaded, latestSnapshot, forceOverlay = true)
+                styleReady = true
+                styleCallback()
+                applyCameraIfNeeded()
+                try {
+                    zoomCallback(m.cameraPosition.zoom.toDouble())
+                } catch (_: Exception) {
+                }
             }
         }
+
+        if (!showRailway && !showTerrain) {
+            val builder =
+                if (choice.url != null) {
+                    Style.Builder().fromUrl(choice.url)
+                } else {
+                    Style.Builder().fromJson(satelliteStyleJson)
+                }
+            applyBuilder(builder)
+            return
+        }
+
+        styleComposeJob =
+            styleScope.launch {
+                val composed =
+                    AtlasMapStyleComposer.loadComposedStyleJson(
+                        choice = choice,
+                        satelliteStyleJson = satelliteStyleJson,
+                        showRailway = showRailway,
+                        showTerrain = showTerrain,
+                    )
+                if (requestId != styleRequestId) return@launch
+                val builder =
+                    if (composed != null) {
+                        Style.Builder().fromJson(composed)
+                    } else if (choice.url != null) {
+                        Style.Builder().fromUrl(choice.url)
+                    } else {
+                        Style.Builder().fromJson(satelliteStyleJson)
+                    }
+                applyBuilder(builder)
+            }
     }
 
     private fun setUpLayers(mStyle: Style) {
@@ -323,6 +451,7 @@ private class TraceveilMapController(
         mStyle.addSource(GeoJsonSource(SRC_SELECTED, EMPTY_FC))
         mStyle.addSource(GeoJsonSource(SRC_LIVE_TRAIL, EMPTY_FC))
         mStyle.addSource(GeoJsonSource(SRC_EPE, EMPTY_FC))
+        mStyle.addSource(GeoJsonSource(SRC_SPATIAL_AREA, EMPTY_FC))
         mStyle.addSource(GeoJsonSource(SRC_LIVE, EMPTY_FC))
         mStyle.addSource(GeoJsonSource(SRC_PLAYBACK, EMPTY_FC))
         mStyle.addSource(GeoJsonSource(SRC_PIN, EMPTY_FC))
@@ -377,6 +506,19 @@ private class TraceveilMapController(
                 PropertyFactory.fillColor(0xFF3B82F6.toInt()),
                 PropertyFactory.fillOpacity(0.14f),
                 PropertyFactory.fillOutlineColor(0x803B82F6.toInt()),
+            ),
+        )
+        mStyle.addLayer(
+            FillLayer("tv-spatial-fill", SRC_SPATIAL_AREA).withProperties(
+                PropertyFactory.fillColor(0xFF6366F1.toInt()),
+                PropertyFactory.fillOpacity(0.16f),
+            ),
+        )
+        mStyle.addLayer(
+            LineLayer("tv-spatial-line", SRC_SPATIAL_AREA).withProperties(
+                PropertyFactory.lineColor(0xFF6366F1.toInt()),
+                PropertyFactory.lineWidth(2.2f),
+                PropertyFactory.lineOpacity(0.92f),
             ),
         )
         mStyle.addLayer(
@@ -628,8 +770,41 @@ private class TraceveilMapController(
         mStyle.getSourceAs<GeoJsonSource>(SRC_LIVE)?.setGeoJson(pointFeature(snap.liveCoord?.let(::pt)))
         // Playback marker
         mStyle.getSourceAs<GeoJsonSource>(SRC_PLAYBACK)?.setGeoJson(pointFeature(snap.playbackPoint?.let(::pt)))
-        // Query pin
-        mStyle.getSourceAs<GeoJsonSource>(SRC_PIN)?.setGeoJson(pointFeature(snap.queryPin?.let(::pt)))
+        // Query pin & spatial radius/bbox area
+        val effectivePin =
+            when (val shape = snap.spatialShape) {
+                is SpatialQueryShape.Point -> PreviewCoord(shape.lat, shape.lon)
+                is SpatialQueryShape.Bbox -> null
+                null -> snap.queryPin
+            }
+        mStyle.getSourceAs<GeoJsonSource>(SRC_PIN)?.setGeoJson(pointFeature(effectivePin?.let(::pt)))
+        val spatialAreaJson =
+            when (val shape = snap.spatialShape) {
+                is SpatialQueryShape.Point -> {
+                    polygonFeature(geodesicCircle(LatLng(shape.lat, shape.lon), shape.radiusMeters.coerceIn(10.0, 50_000.0)))
+                }
+
+                is SpatialQueryShape.Bbox -> {
+                    val loLat = min(shape.minLat, shape.maxLat)
+                    val hiLat = maxOf(shape.minLat, shape.maxLat)
+                    val loLon = min(shape.minLon, shape.maxLon)
+                    val hiLon = maxOf(shape.minLon, shape.maxLon)
+                    polygonFeature(
+                        listOf(
+                            LatLng(loLat, loLon),
+                            LatLng(loLat, hiLon),
+                            LatLng(hiLat, hiLon),
+                            LatLng(hiLat, loLon),
+                            LatLng(loLat, loLon),
+                        ),
+                    )
+                }
+
+                null -> {
+                    EMPTY_FC
+                }
+            }
+        mStyle.getSourceAs<GeoJsonSource>(SRC_SPATIAL_AREA)?.setGeoJson(spatialAreaJson)
         // Start / end markers
         mStyle.getSourceAs<GeoJsonSource>(SRC_START)?.setGeoJson(pointFeature(snap.startPoint?.let(::pt)))
         mStyle.getSourceAs<GeoJsonSource>(SRC_END)?.setGeoJson(pointFeature(snap.endPoint?.let(::pt)))
@@ -707,6 +882,8 @@ private class TraceveilMapController(
     }
 
     fun destroy() {
+        styleComposeJob?.cancel()
+        styleScope.cancel()
         map = null
         style = null
     }
@@ -716,6 +893,7 @@ private class TraceveilMapController(
         private const val SRC_SELECTED = "tv-selected-src"
         private const val SRC_LIVE_TRAIL = "tv-live-trail-src"
         private const val SRC_EPE = "tv-epe-src"
+        private const val SRC_SPATIAL_AREA = "tv-spatial-area-src"
         private const val SRC_LIVE = "tv-live-src"
         private const val SRC_PLAYBACK = "tv-playback-src"
         private const val SRC_PIN = "tv-pin-src"

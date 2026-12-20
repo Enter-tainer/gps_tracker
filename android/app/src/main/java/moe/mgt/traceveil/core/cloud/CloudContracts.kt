@@ -47,6 +47,16 @@ interface CloudEtl {
         reqJson: ByteArray,
         trackTilesBin: ByteArray,
     ): TrackRegionClassificationResult
+
+    /**
+     * Full visited-regions rebuild (`tv_rebuild_visited_regions_json`): returns the raw UTF-8 JSON
+     * `{ "visitedRegions": [...], "trackRegions": [[rid, trackId, cellCount, firstTs, lastTs], ...] }`,
+     * which matches the exact request body of `PUT /api/regions/visited`.
+     */
+    suspend fun rebuildVisitedRegionsRaw(
+        reqJson: ByteArray,
+        fogBytes: ByteArray,
+    ): ByteArray = throw CloudEtlException("当前环境未提供全量行政区重刷实现")
 }
 
 class CloudEtlException(

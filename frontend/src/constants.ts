@@ -25,7 +25,7 @@ export const CONSTANTS = {
     RMC: 0x04,
     GSA: 0x08,
     PQTMEPE: 0x10,
-    DEFAULT: 0x17
+    DEFAULT: 0x1f
   },
   SYSINFO_PAYLOAD_LEN: 63,
   DEFAULT_MTU_SIZE: 23,

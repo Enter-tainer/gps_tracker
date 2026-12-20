@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import moe.mgt.traceveil.core.CoordTransform
 import moe.mgt.traceveil.core.track.GpsPoint
 import java.io.ByteArrayOutputStream
 import java.net.URI
@@ -18,9 +19,13 @@ import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.round
 import kotlin.math.tan
 
 // ---------------------------------------------------------------------------
@@ -491,3 +496,213 @@ fun buildClassifyTrackRegionsRequest(
 
 /** UTF-8 decoding lenient for HTTP error snippet logging (replaces malformed bytes). */
 fun ByteArray.utf8Text(): String = String(this, Charsets.UTF_8)
+
+// ---------------------------------------------------------------------------
+// Exact client-side spatial verification (mirrors frontend/src/services/trackCache.ts)
+// ---------------------------------------------------------------------------
+
+/**
+ * Verifies a candidate track against a point + radius query using point and segment distances.
+ * Returns null if the track never comes within [radiusMeters].
+ */
+fun verifyPointSpatialMatch(
+    queryLat: Double,
+    queryLon: Double,
+    radiusMeters: Double,
+    candidate: SpatialQueryMatch,
+    points: List<GpsPoint>,
+): SpatialQueryMatch? {
+    if (points.isEmpty()) return null
+    var minDist = Double.POSITIVE_INFINITY
+    var closestTs = candidate.firstTs
+    var hitCount = 0L
+    var firstHitTs = Long.MAX_VALUE
+    var lastHitTs = 0L
+
+    val degPadLat = (radiusMeters * 1.5) / 111_000.0
+    val degPadLon = (radiusMeters * 1.5) / (111_000.0 * max(0.2, cos((queryLat * PI) / 180.0)))
+
+    for (i in points.indices) {
+        val p = points[i]
+        val lat = p.latitude
+        val lon = p.longitude
+
+        if (abs(lat - queryLat) <= degPadLat * 4.0 && abs(lon - queryLon) <= degPadLon * 4.0) {
+            val dPt = CoordTransform.haversineMeters(queryLat, queryLon, lat, lon)
+            if (dPt < minDist) {
+                minDist = dPt
+                closestTs = p.timestamp
+            }
+            if (dPt <= radiusMeters) {
+                hitCount++
+                if (p.timestamp < firstHitTs) firstHitTs = p.timestamp
+                if (p.timestamp > lastHitTs) lastHitTs = p.timestamp
+            }
+        }
+
+        if (i > 0) {
+            val prev = points[i - 1]
+            val pLat = prev.latitude
+            val pLon = prev.longitude
+            val segMinLat = min(lat, pLat) - degPadLat
+            val segMaxLat = max(lat, pLat) + degPadLat
+            val segMinLon = min(lon, pLon) - degPadLon
+            val segMaxLon = max(lon, pLon) + degPadLon
+
+            if (queryLat in segMinLat..segMaxLat &&
+                queryLon in segMinLon..segMaxLon &&
+                CoordTransform.haversineMeters(pLat, pLon, lat, lon) <= 500.0
+            ) {
+                val dSeg = CoordTransform.pointToSegmentDistanceMeters(queryLat, queryLon, pLat, pLon, lat, lon)
+                if (dSeg < minDist) {
+                    minDist = dSeg
+                    closestTs = (prev.timestamp + p.timestamp) / 2L
+                }
+            }
+        }
+    }
+
+    if (minDist > radiusMeters) return null
+    return SpatialQueryMatch(
+        trackId = candidate.trackId,
+        matchedPoints = max(1L, hitCount),
+        firstTs = if (firstHitTs < Long.MAX_VALUE) firstHitTs else closestTs,
+        lastTs = if (lastHitTs > 0L) lastHitTs else closestTs,
+        minDistanceM = round(minDist * 10.0) / 10.0,
+        closestTs = closestTs,
+    )
+}
+
+/**
+ * Verifies a candidate track against a WGS-84 bounding box. Returns null if no point lies inside.
+ */
+fun verifyBboxSpatialMatch(
+    minLat: Double,
+    minLon: Double,
+    maxLat: Double,
+    maxLon: Double,
+    candidate: SpatialQueryMatch,
+    points: List<GpsPoint>,
+): SpatialQueryMatch? {
+    val loLat = min(minLat, maxLat)
+    val hiLat = max(minLat, maxLat)
+    val loLon = min(minLon, maxLon)
+    val hiLon = max(minLon, maxLon)
+    var hits = 0L
+    var firstHitTs = Long.MAX_VALUE
+    var lastHitTs = 0L
+    for (p in points) {
+        val lat = p.latitude
+        val lon = p.longitude
+        if (lat in loLat..hiLat && lon in loLon..hiLon) {
+            hits++
+            if (p.timestamp < firstHitTs) firstHitTs = p.timestamp
+            if (p.timestamp > lastHitTs) lastHitTs = p.timestamp
+        }
+    }
+    if (hits == 0L) return null
+    return SpatialQueryMatch(
+        trackId = candidate.trackId,
+        matchedPoints = hits,
+        firstTs = firstHitTs,
+        lastTs = lastHitTs,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Full fog & visited-regions rebuild helpers (mirrors frontend clientEtl.ts)
+// ---------------------------------------------------------------------------
+
+/** One track entry decoded from `GET /api/tracks/all-gpsl0`. */
+data class AllGpsl0BundleEntry(
+    val trackId: String,
+    val gpsl0Bytes: ByteArray,
+)
+
+/**
+ * Decodes the binary bundle returned by `GET /api/tracks/all-gpsl0`:
+ * `[count: u32 LE]` followed by `count` entries of `[idLen: u16 LE][id UTF-8][dataLen: u32 LE][blob]`.
+ */
+fun parseAllGpsl0Bundle(bytes: ByteArray): List<AllGpsl0BundleEntry> {
+    if (bytes.size < 4) throw CloudSyncError.InvalidResponse
+    val countLong = CloudBytes.readU32Le(bytes, 0)
+    if (countLong > 100_000L) throw CloudSyncError.InvalidResponse
+    val count = countLong.toInt()
+    val out = ArrayList<AllGpsl0BundleEntry>(count)
+    var off = 4
+    repeat(count) {
+        if (off + 2 > bytes.size) throw CloudSyncError.InvalidResponse
+        val idLen = (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)
+        off += 2
+        if (off + idLen + 4 > bytes.size) throw CloudSyncError.InvalidResponse
+        val trackId = String(bytes, off, idLen, Charsets.UTF_8)
+        off += idLen
+        val dataLenLong = CloudBytes.readU32Le(bytes, off)
+        off += 4
+        if (dataLenLong > bytes.size.toLong() - off.toLong()) throw CloudSyncError.InvalidResponse
+        val dataLen = dataLenLong.toInt()
+        val blob = bytes.copyOfRange(off, off + dataLen)
+        off += dataLen
+        out.add(AllGpsl0BundleEntry(trackId, blob))
+    }
+    return out
+}
+
+/** Input item for `tv_rebuild_visited_regions_json` request construction. */
+data class RebuildTrackPayload(
+    val trackId: String,
+    val date: String,
+    val tiles: List<RasterizedTileHeader>,
+)
+
+/** Builds the request JSON bytes for Rust `tv_rebuild_visited_regions_json`, embedding [metaFileData] verbatim. */
+fun buildRebuildVisitedRegionsRequest(
+    tracks: List<RebuildTrackPayload>,
+    tileKeyToRid: Map<Long, Long>,
+    metaFileData: ByteArray,
+): ByteArray {
+    val sb = StringBuilder(tracks.size * 96 + tileKeyToRid.size * 20 + 64)
+    sb.append("{\"tracks\":[")
+    tracks.forEachIndexed { idx, item ->
+        if (idx > 0) sb.append(',')
+        sb.append("{\"trackId\":")
+        sb.append(Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(item.trackId)))
+        sb.append(",\"date\":")
+        sb.append(Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(item.date)))
+        sb.append(",\"tiles\":[")
+        item.tiles.forEachIndexed { tIdx, t ->
+            if (tIdx > 0) sb.append(',')
+            sb
+                .append("{\"tileKey\":")
+                .append(t.tileKey)
+                .append(",\"pointCount\":")
+                .append(t.pointCount)
+                .append(",\"firstTs\":")
+                .append(t.firstTs)
+                .append(",\"lastTs\":")
+                .append(t.lastTs)
+                .append('}')
+        }
+        sb.append("]}")
+    }
+    sb.append("],\"tileKeyToRid\":[")
+    var firstPair = true
+    for ((key, rid) in tileKeyToRid) {
+        if (!firstPair) sb.append(',')
+        firstPair = false
+        sb
+            .append('[')
+            .append(key)
+            .append(',')
+            .append(rid)
+            .append(']')
+    }
+    sb.append("],\"metaFile\":")
+    val head = sb.toString().toByteArray(Charsets.UTF_8)
+    val tail = "}".toByteArray(Charsets.UTF_8)
+    val out = ByteArrayOutputStream(head.size + metaFileData.size + tail.size)
+    out.write(head)
+    out.write(metaFileData)
+    out.write(tail)
+    return out.toByteArray()
+}
