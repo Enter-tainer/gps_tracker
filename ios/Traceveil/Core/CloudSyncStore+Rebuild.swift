@@ -251,9 +251,8 @@ extension CloudSyncStore {
                 fogData: fogBytes
             )
         }.value
-        guard let rebuiltJson = rebuiltJsonOpt else { return nil }
-
-        guard let url = URL(string: "\(baseUrl)/api/regions/visited") else { return nil }
+        guard let rebuiltJson = rebuiltJsonOpt,
+              let url = URL(string: "\(baseUrl)/api/regions/visited") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
