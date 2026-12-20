@@ -78,6 +78,8 @@ pub static SYSTEM_INFO: Mutex<CriticalSectionRawMutex, SystemInfo> = Mutex::new(
 pub struct DisplayTelemetry {
     pub epe_2d_m: Option<f32>,
     pub epe_3d_m: Option<f32>,
+    /// True while tracking an urban-canyon `Coarse` fallback fix (OLED renders `~FIX`).
+    pub fix_coarse: bool,
     pub sky: GnssDisplaySnapshot,
     /// Last valid UTC timestamp anchor `(unix_secs, monotonic_ms)` retained across GNSS sleep
     /// so auto-brightness still knows day/night when woken indoors during `S2IdleGpsOff`.
@@ -91,6 +93,7 @@ impl DisplayTelemetry {
         Self {
             epe_2d_m: None,
             epe_3d_m: None,
+            fix_coarse: false,
             sky: GnssDisplaySnapshot::empty(),
             last_utc_anchor: None,
             last_coords: None,

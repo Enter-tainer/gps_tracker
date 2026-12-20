@@ -25,7 +25,7 @@ pub enum AgnssProtocol {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrackProfile {
-    /// Default general / car / high-speed rail mode (`$PAIR080,0` Normal, <= 400 km/h).
+    /// Default general / car / high-speed rail / flight mode (`$PAIR080,0` Normal, <= 1200 km/h).
     #[default]
     Auto = 0,
     /// Walking / running / hiking (`$PAIR080,1` Fitness, <= 60 km/h, tight accuracy gate).
@@ -79,9 +79,11 @@ impl TrackProfile {
     }
 
     /// Upper bound on plausible RMC ground speed before samples are dropped as cold-start noise.
+    /// `Auto` uses 1200 km/h (same as `Flight`) so commercial aviation ground speeds do not get
+    /// rejected when the user stays in the default profile.
     pub const fn max_plausible_speed_kmh(self) -> f32 {
         match self {
-            Self::Auto => 400.0,
+            Self::Auto => 1_200.0,
             Self::Walk => 60.0,
             Self::Flight => 1_200.0,
         }
@@ -96,7 +98,7 @@ impl TrackProfile {
         }
     }
 
-    /// Whether Adaptive Low Power (`$PAIR732,1`) is permitted after a stable still fix.
+    /// Whether Adaptive Low Power (`$PAIR732,1`) is permitted after a stable `Fine` fix.
     pub const fn allow_alp(self) -> bool {
         match self {
             Self::Auto | Self::Walk => true,
@@ -104,13 +106,25 @@ impl TrackProfile {
         }
     }
 
-    /// Fix-gate `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` for acquiring or holding a fix.
+    /// Fix-gate `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` for acquiring or holding a fine fix.
     pub const fn fix_budget(self, hold_fix: bool) -> (f32, f32, f32) {
         match (self, hold_fix) {
             (Self::Auto | Self::Walk, false) => (2.0, 3.5, 20.0),
             (Self::Auto | Self::Walk, true) => (3.0, 4.5, 30.0),
             (Self::Flight, false) => (5.0, 6.0, 80.0),
             (Self::Flight, true) => (6.0, 8.0, 100.0),
+        }
+    }
+
+    /// Relaxed `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` budget for urban-canyon `Coarse`
+    /// fallback while moving (after the fine-fix grace period). Logged decimated & distance-gated
+    /// so city walking keeps a clean trail without introducing indoor drift spiderwebs.
+    pub const fn coarse_budget(self, hold_fix: bool) -> (f32, f32, f32) {
+        match (self, hold_fix) {
+            (Self::Auto | Self::Walk, false) => (3.5, 4.0, 60.0),
+            (Self::Auto | Self::Walk, true) => (4.5, 5.0, 80.0),
+            (Self::Flight, false) => (6.0, 8.0, 120.0),
+            (Self::Flight, true) => (8.0, 10.0, 150.0),
         }
     }
 }

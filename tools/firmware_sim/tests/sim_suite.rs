@@ -32,8 +32,9 @@ use firmware_sim::gnss::epo_frame::{
     plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
 };
 use firmware_sim::gnss::nmea_stream::{
-    FixTracker, GsvSnrTracker, PqtmepeParse, SpeedAverage, format_nmea_command,
-    is_fix_quality_good, parse_pair_ack, parse_pqtmepe, parse_pqtmepe_status, verify_nmea_sentence,
+    COARSE_GRACE_SECS, FixGateContext, FixQuality, FixTracker, GsvSnrTracker, PqtmepeParse,
+    SpeedAverage, TrackLogGate, approx_distance_m, format_nmea_command, is_fix_quality_good,
+    parse_pair_ack, parse_pqtmepe, parse_pqtmepe_status, verify_nmea_sentence,
 };
 use firmware_sim::gnss::state_machine::{SleepReason, SmAction, SmCore, SmState};
 use firmware_sim::imu::filter::{MotionEvent, MotionFilter};
@@ -337,8 +338,9 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
         .unwrap();
     assert_eq!(&pbuf[..n_flight], b"$PAIR080,5*2B\r\n");
 
-    // Flight profile: relaxed window-seat EPE (<=80m), 1200 km/h speed cap, ALP disabled, 900s stillness
-    assert_eq!(TrackProfile::Auto.max_plausible_speed_kmh(), 400.0);
+    // Speed ceilings: Auto & Flight both accept commercial aviation speeds (<=1200 km/h)
+    // so users do not have to switch profiles just to pass the firmware speed filter.
+    assert_eq!(TrackProfile::Auto.max_plausible_speed_kmh(), 1200.0);
     assert_eq!(TrackProfile::Walk.max_plausible_speed_kmh(), 60.0);
     assert_eq!(TrackProfile::Flight.max_plausible_speed_kmh(), 1200.0);
     let mut flight_sm = SmCore::new(&LC76G_PA_CAPS);
@@ -537,10 +539,10 @@ fn test_gnss_state_machine_sniff_backoff_and_drivers() {
 }
 
 #[test]
-fn test_gnss_alp_only_after_stable_still_tracking() {
-    // Adaptive Low Power duty-cycles the fix engine (~5.5 mA instead of ~10 mA) but
-    // slows convergence and drops SBAS, so it must never be on while acquiring or
-    // reacquiring. It engages only after a stable fix on a still device.
+fn test_gnss_alp_engages_after_stable_fine_tracking() {
+    // Adaptive Low Power duty-cycles the fix engine (~5.5 mA instead of ~10 mA) during
+    // active and still Fine tracking, but slows convergence and drops SBAS, so it must
+    // stay off during acquisition, reacquisition, Coarse fallback, and degraded high-speed fixes.
     let mut sm = SmCore::new(&LC76G_PA_CAPS);
     assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
     for _ in 0..LC76G_PA_CAPS.acquire_no_signal_s {
@@ -548,32 +550,63 @@ fn test_gnss_alp_only_after_stable_still_tracking() {
         assert!(!sm.alp_desired(), "ALP must stay off while acquiring");
     }
 
-    // A fix on a still device: ALP still waits for the stable-tracking window.
-    assert_eq!(sm.on_motion_change(false), SmAction::None);
-    assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    // Active walking / hiking (`moving == true`, 5 km/h, Fine): ALP waits 30 s then engages!
+    assert_eq!(sm.on_motion_change(true), SmAction::None);
+    assert_eq!(
+        sm.tick_1s_quality(FixQuality::Fine, 5.0, Some(10.0), true, true, false),
+        SmAction::None
+    );
     assert_eq!(sm.state, SmState::S3Tracking);
     for _ in 1..LC76G_PA_CAPS.alp_after_track_s {
-        assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+        assert_eq!(
+            sm.tick_1s_quality(FixQuality::Fine, 5.0, Some(10.0), true, true, false),
+            SmAction::None
+        );
         assert!(!sm.alp_desired());
     }
-    assert_eq!(sm.tick_1s(true, 0.0, true), SmAction::None);
+    assert_eq!(
+        sm.tick_1s_quality(FixQuality::Fine, 5.0, Some(10.0), true, true, false),
+        SmAction::None
+    );
     assert!(sm.alp_desired());
     assert_eq!(sm.stable_track_s, LC76G_PA_CAPS.alp_after_track_s);
 
-    // Losing the fix drops ALP again before the reacquisition window starts.
+    // Degrading from Fine -> Coarse drops ALP immediately so the chip reconverges at full rate.
+    assert_eq!(
+        sm.tick_1s_quality(FixQuality::Coarse, 5.0, Some(38.0), true, true, false),
+        SmAction::None
+    );
+    assert_eq!(sm.state, SmState::S3Tracking);
+    assert!(!sm.alp_desired());
+
+    // Losing the fix completely also keeps ALP off in S4Reacquire.
     assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
     assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
     assert_eq!(sm.state, SmState::S4Reacquire);
     assert!(!sm.alp_desired());
 
-    // A moving fix never engages it, however long it lasts.
+    // High-speed (> 20 km/h) without tight EPE never engages ALP...
     let mut vehicle = SmCore::new(&LC76G_PA_CAPS);
     assert_eq!(vehicle.tick_1s(true, 60.0, true), SmAction::None);
     for _ in 0..(LC76G_PA_CAPS.alp_after_track_s * 2) {
-        assert_eq!(vehicle.tick_1s(true, 60.0, true), SmAction::None);
+        assert_eq!(
+            vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(35.0), true, true, false),
+            SmAction::None
+        );
         assert!(!vehicle.alp_desired());
     }
     assert_eq!(vehicle.state, SmState::S3Tracking);
+
+    // ...while open-sky high-speed with tight EPE (<= 20 m) engages ALP after 30 s,
+    // holds through 25 m hysteresis (<= 30 m), and drops immediately at 35 m.
+    for _ in 0..LC76G_PA_CAPS.alp_after_track_s {
+        let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(12.0), true, true, false);
+    }
+    assert!(vehicle.alp_desired());
+    let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(25.0), true, true, false);
+    assert!(vehicle.alp_desired());
+    let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(35.0), true, true, false);
+    assert!(!vehicle.alp_desired());
 }
 
 #[test]
@@ -910,6 +943,210 @@ fn test_gnss_fix_hysteresis_holds_a_wandering_estimate() {
     fx.feed_line(&buf[..n], 2_000);
     assert!(!fx.is_fresh_fix_ok(2_500, None, 0.0, false));
     assert!(fx.is_fresh_fix_ok(2_500, None, 0.0, true));
+}
+
+#[test]
+fn test_gnss_coarse_fix_urban_canyon_fallback_and_indoor_rejection() {
+    let mut fx = FixTracker::new();
+    let mut buf = [0u8; 128];
+    let n = format_nmea_command(
+        b"GNRMC,040143.000,A,3149.334166,N,11706.941670,E,2.50,0.00,010526,,,D,V",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,12,1.2,10.0,M,0.0,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+
+    let ctx =
+        |epe: f32, prev: FixQuality, imu_moving: bool, moving_s: u32, spd: f32| FixGateContext {
+            now_ms: 1_500,
+            epe_2d_m: Some(epe),
+            avg_speed_kmh: spd,
+            prev_quality: prev,
+            imu_moving,
+            moving_usable_s: moving_s,
+            profile: TrackProfile::Auto,
+        };
+
+    // 1. Indoor stationary (12 sats, HDOP 1.2, EPE 45m): NEVER allowed into Coarse even after 60s.
+    assert_eq!(
+        fx.classify_fix(ctx(45.0, FixQuality::None, false, 60, 0.0)),
+        FixQuality::None
+    );
+
+    // 2. Urban canyon walking (moving = true, EPE 45m):
+    //    Blocked during initial grace period so open-sky cold starts stay crisp...
+    assert_eq!(
+        fx.classify_fix(ctx(
+            45.0,
+            FixQuality::None,
+            true,
+            COARSE_GRACE_SECS - 1,
+            4.0
+        )),
+        FixQuality::None
+    );
+    //    ...and promoted to Coarse once grace period elapses.
+    assert_eq!(
+        fx.classify_fix(ctx(45.0, FixQuality::None, true, COARSE_GRACE_SECS, 4.0)),
+        FixQuality::Coarse
+    );
+    //    Smooth slow vehicle (>5 km/h) also unlocks Coarse even if IMU reads still.
+    assert_eq!(
+        fx.classify_fix(ctx(45.0, FixQuality::None, false, COARSE_GRACE_SECS, 8.0)),
+        FixQuality::Coarse
+    );
+
+    // 3. Coarse acquire vs hold hysteresis (60 m acquire, 80 m hold):
+    assert_eq!(
+        fx.classify_fix(ctx(65.0, FixQuality::None, true, COARSE_GRACE_SECS, 4.0)),
+        FixQuality::None
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(65.0, FixQuality::Coarse, true, 0, 4.0)),
+        FixQuality::Coarse
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(85.0, FixQuality::Coarse, true, 0, 4.0)),
+        FixQuality::None
+    );
+
+    // 4. Smooth Fine -> Coarse degradation when entering urban canyon (no 12s re-wait),
+    //    and strict Fine re-entry (<=20 m) to climb back from Coarse to Fine.
+    assert_eq!(
+        fx.classify_fix(ctx(25.0, FixQuality::Fine, true, 0, 4.0)),
+        FixQuality::Fine
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(40.0, FixQuality::Fine, true, 0, 4.0)),
+        FixQuality::Coarse
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(25.0, FixQuality::Coarse, true, 0, 4.0)),
+        FixQuality::Coarse
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(19.0, FixQuality::Coarse, true, 0, 4.0)),
+        FixQuality::Fine
+    );
+
+    // 5. Fewer than 6 satellites cannot unlock Coarse (prevents marginal 4-sat flukes).
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,05,1.5,10.0,M,0.0,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+    assert_eq!(
+        fx.classify_fix(ctx(35.0, FixQuality::None, true, COARSE_GRACE_SECS, 4.0)),
+        FixQuality::None
+    );
+}
+
+#[test]
+fn test_gnss_track_log_gate_decimates_and_distance_gates_coarse() {
+    let mut gate = TrackLogGate::new();
+    let base_lat = 31.822_236;
+    let base_lon = 117.115_694;
+
+    // 1 deg lat ≈ 111_132 m -> 0.0001 deg ≈ 11.1 m, 0.0003 deg ≈ 33.3 m
+    assert!(
+        (approx_distance_m(base_lat, base_lon, base_lat + 0.0001, base_lon) - 11.1).abs() < 0.2
+    );
+
+    // First Coarse anchor after grace period logs immediately.
+    assert!(gate.should_log(FixQuality::Coarse, 1_000, base_lat, base_lon, Some(40.0)));
+    gate.record_logged(1_000, base_lat, base_lon);
+
+    // Duplicate timestamp is never logged.
+    assert!(!gate.should_log(FixQuality::Fine, 1_000, base_lat, base_lon, Some(5.0)));
+
+    // Coarse: moved 50 m but < 5 s elapsed -> decimated.
+    assert!(!gate.should_log(
+        FixQuality::Coarse,
+        1_004,
+        base_lat + 0.0005,
+        base_lon,
+        Some(40.0)
+    ));
+
+    // Coarse: >= 5 s elapsed, EPE=40 m -> min_dist = 28 m. Moving 11 m is suppressed (anti-jitter).
+    assert!(!gate.should_log(
+        FixQuality::Coarse,
+        1_010,
+        base_lat + 0.0001,
+        base_lon,
+        Some(40.0)
+    ));
+
+    // Coarse: >= 5 s elapsed AND moved 33.3 m (>= 28 m) -> logged!
+    assert!(gate.should_log(
+        FixQuality::Coarse,
+        1_010,
+        base_lat + 0.0003,
+        base_lon,
+        Some(40.0)
+    ));
+    gate.record_logged(1_010, base_lat + 0.0003, base_lon);
+
+    // Switching to Fine resumes full 1 Hz logging immediately.
+    assert!(gate.should_log(
+        FixQuality::Fine,
+        1_011,
+        base_lat + 0.0003,
+        base_lon,
+        Some(10.0)
+    ));
+    gate.record_logged(1_011, base_lat + 0.0003, base_lon);
+
+    // Session reset (after GPS sleep) clears spatial anchor so next Coarse anchor logs immediately,
+    // while still blocking the previous timestamp.
+    gate.reset_session();
+    assert!(!gate.should_log(FixQuality::Coarse, 1_011, base_lat, base_lon, Some(40.0)));
+    assert!(gate.should_log(FixQuality::Coarse, 1_100, base_lat, base_lon, Some(40.0)));
+}
+
+#[test]
+fn test_sm_coarse_fix_tracks_without_alp_and_debounce_preserves_hold_quality() {
+    let mut sm = SmCore::new(&LC76G_PA_CAPS);
+    assert_eq!(
+        sm.tick_1s_quality(FixQuality::None, 0.0, None, true, true, false),
+        SmAction::None
+    );
+    assert_eq!(sm.state, SmState::S1Sniffing);
+
+    // Coarse fix promotes directly into S3Tracking, never enables ALP.
+    assert_eq!(
+        sm.tick_1s_quality(FixQuality::Coarse, 4.0, Some(38.0), true, true, false),
+        SmAction::None
+    );
+    assert_eq!(sm.state, SmState::S3Tracking);
+    assert_eq!(sm.hold_quality(), FixQuality::Coarse);
+
+    // Even if stationary ticks happen with Coarse (defensive check), ALP stays OFF.
+    sm.moving = false;
+    for _ in 0..40 {
+        let _ = sm.tick_1s_quality(FixQuality::Coarse, 0.0, Some(38.0), true, true, false);
+        assert!(!sm.alp_desired(), "ALP must never enable on Coarse fix");
+    }
+
+    // Upgrade to Fine, then verify a 1s glitch preserves `hold_quality() == Fine` during debounce.
+    let _ = sm.tick_1s_quality(FixQuality::Fine, 4.0, Some(10.0), true, true, false);
+    assert_eq!(sm.hold_quality(), FixQuality::Fine);
+
+    let _ = sm.tick_1s_quality(FixQuality::None, 4.0, None, true, true, false);
+    assert_eq!(sm.state, SmState::S3Tracking);
+    assert_eq!(sm.hold_quality(), FixQuality::Fine);
+
+    // 2nd consecutive loss drops to S4Reacquire and clears hold_quality.
+    let _ = sm.tick_1s_quality(FixQuality::None, 4.0, None, true, true, false);
+    assert_eq!(sm.state, SmState::S4Reacquire);
+    assert_eq!(sm.hold_quality(), FixQuality::None);
 }
 
 // =========================================================================
