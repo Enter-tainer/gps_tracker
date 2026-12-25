@@ -265,11 +265,13 @@ function checkAllowedEmail(
 }
 
 function extractJwtAndEmail(request: Request): {
+  cfJwt: string | null;
   jwt: string | null;
   bearerRaw: string | null;
   headerEmail: string | null;
 } {
-  const cfJwt = request.headers.get("Cf-Access-Jwt-Assertion")?.trim() || null;
+  const cfJwtRaw = request.headers.get("Cf-Access-Jwt-Assertion")?.trim() || null;
+  const cfJwt = cfJwtRaw && cfJwtRaw.split(".").length === 3 ? cfJwtRaw : null;
   const authHeader = request.headers.get("Authorization") ?? "";
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   const bearerRaw = match && match[1].trim() ? match[1].trim() : null;
@@ -277,13 +279,10 @@ function extractJwtAndEmail(request: Request): {
     request.headers.get("Cf-Access-Authenticated-User-Email")?.trim() || null;
 
   const jwt =
-    cfJwt && cfJwt.split(".").length === 3
-      ? cfJwt
-      : bearerRaw && bearerRaw.split(".").length === 3
-        ? bearerRaw
-        : null;
+    cfJwt ??
+    (bearerRaw && bearerRaw.split(".").length === 3 ? bearerRaw : null);
 
-  return { jwt, bearerRaw, headerEmail };
+  return { cfJwt, jwt, bearerRaw, headerEmail };
 }
 
 async function verifyAccessJwt(
@@ -446,7 +445,7 @@ export async function authenticateAgentRequest(
     : "";
   const expectedAud = env.CF_ACCESS_AUD?.trim() || null;
   const requestOrigin = new URL(request.url).origin;
-  const { jwt, bearerRaw, headerEmail } = extractJwtAndEmail(request);
+  const { cfJwt, jwt, headerEmail } = extractJwtAndEmail(request);
 
   if (teamOrigin) {
     if (!jwt) {
@@ -467,19 +466,21 @@ export async function authenticateAgentRequest(
   }
 
   // Zero-config mode when sitting behind Cloudflare Access + Managed OAuth:
-  // Cloudflare Access enforces authentication at the edge before invoking the Worker.
-  if (!jwt && !headerEmail && !bearerRaw) {
+  // Cloudflare Access enforces authentication at the edge and injects
+  // Cf-Access-Jwt-Assertion / Cf-Access-Authenticated-User-Email before invoking the Worker.
+  // Never accept an unverified Authorization: Bearer header without a Cloudflare Access identity header.
+  if (!cfJwt && !headerEmail) {
     throw new AccessAuthError(
       "missing_auth",
-      "Missing Cloudflare Access identity headers or Authorization Bearer token",
+      "Missing Cloudflare Access identity headers",
       401
     );
   }
 
   let payload: JwtPayload | null = null;
-  if (jwt) {
+  if (cfJwt) {
     try {
-      payload = decodeJwtSegment<JwtPayload>(jwt.split(".")[1]);
+      payload = decodeJwtSegment<JwtPayload>(cfJwt.split(".")[1]);
     } catch {
       payload = null;
     }

@@ -53,15 +53,16 @@ transparently using `refresh_token` while the grant session remains valid.)*
 | User Question / Intent | Command |
 | --- | --- |
 | Overall stats, total km/hours/elevation, yearly summary | `traceveil stats [--year YYYY \| --month YYYY-MM \| --from YYYY-MM-DD --to YYYY-MM-DD] --json` |
-| List tracks by date range, region, country, title, or distance | `traceveil tracks list [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--region <name\|rid>] [--country CN] [--query <text>] [--min-km N] [--sort date\|distance\|duration\|elev] [--limit 20] --json` |
+| List tracks by date range, region, country, title, or distance | `traceveil tracks list [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--region <name\|rid>] [--country CN] [--query <text>] [--min-km N] [--max-km N] [--sort date\|distance\|duration\|elev] [--asc] [--limit 20] [--offset 0] --json` |
 | Inspect metadata and crossed regions for one track | `traceveil tracks show <track_id> --json` |
 | Trip breakdown: stops/dwell locations, moving segments, speeds, waypoints | `traceveil tracks analyze <track_id> [--stop-radius 100] [--stop-min-min 5] --json` |
 | Where was I at a specific date/time? | `traceveil where --at <ISO-8601-or-unix> [--window-hours 24] --json` |
 | Have I ever been near `(lat, lon)`? When & how close? | `traceveil nearby --lat <lat> --lon <lon> [--radius 500] [--coord wgs84\|gcj02] --exact [--from YYYY-MM-DD] --json` |
-| Tracks inside a geographic bounding box | `traceveil bbox --min-lat S --min-lon W --max-lat N --max-lon E [--coord wgs84\|gcj02] --json` |
-| Which countries / provinces / cities / districts have I visited? | `traceveil regions list [--level 0\|1\|2\|3] [--country CN] [--search <name>] [--sort heat\|days\|area\|recent\|tracks] --json` |
-| Details, parent/child hierarchy, and tracks in a region | `traceveil regions show <rid\|name> [--limit 20] --json` |
+| Tracks inside a geographic bounding box | `traceveil bbox --min-lat S --min-lon W --max-lat N --max-lon E [--coord wgs84\|gcj02] [--exact] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit 20] --json` |
+| Which countries / provinces / cities / districts have I visited? | `traceveil regions list [--level 0\|1\|2\|3] [--country CN] [--search <name>] [--sort heat\|days\|area\|recent\|tracks] [--limit 50] [--offset 0] --json` |
+| Details, parent/child hierarchy, and tracks in a region | `traceveil regions show <rid\|name> [--level 0\|1\|2\|3] [--country CN] [--limit 20] [--offset 0] --json` |
 | Export downsampled points or GPX / GeoJSON file | `traceveil tracks points <track_id> [--from-ts <ts>] [--to-ts <ts>] [--max-points 100] [--format json\|gpx\|geojson] [-o <file>]` |
+| Clear local `.gpsl0` blob cache | `traceveil cache clear [--json]` |
 
 ## 3. Critical Rules & Pitfalls
 
@@ -72,11 +73,14 @@ transparently using `refresh_token` while the grant session remains valid.)*
      Chinese map service (or asks about a Chinese POI looked up on Amap/Tencent),
      pass `--coord gcj02` to `nearby` / `bbox` so the CLI converts them to WGS-84
      automatically.
-2. **Always prefer `--exact` on `nearby` when precision matters**:
-   - Without `--exact`, `nearby` returns coarse Z15 Web Mercator tile candidates
-     (~1.2 km grid). Add `--exact` to download/cache the `.gpsl0` track locally
-     and compute exact minimum distance in meters (`min_distance_m`), closest
-     timestamp (`closest_iso`), and dwell intervals (`visits`).
+2. **Always prefer `--exact` on `nearby` and `bbox` when precision matters**:
+   - Without `--exact`, `nearby` and `bbox` return coarse Z15 Web Mercator tile candidates
+     (~1.2 km grid) or track bounding-box matches that may include false positives.
+     Add `--exact` to download/cache the `.gpsl0` tracks locally (revalidated via ETag)
+     and compute exact minimum distance in meters (`min_distance_m`, sorted closest-first),
+     closest timestamp (`closest_iso`), and dwell intervals (`visits`) for `nearby`,
+     or exact point-in-box counts for `bbox`. Run `traceveil cache clear` to purge
+     locally cached `.gpsl0` blobs if needed.
 3. **Preserve Context Window**:
    - Never dump full-resolution `tracks points` into stdout unless explicitly
      inspecting a small time slice (`--from-ts` / `--to-ts` with `--max-points`).

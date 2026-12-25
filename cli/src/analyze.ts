@@ -237,6 +237,44 @@ export function locateAtTimestamp(
   };
 }
 
+export interface ExactBboxResult {
+  matched_points: number;
+  first_ts: number;
+  last_ts: number;
+  first_iso: string;
+  last_iso: string;
+}
+
+export function computeExactBboxMatch(
+  points: DecodedPoint[],
+  minLat: number,
+  minLon: number,
+  maxLat: number,
+  maxLon: number
+): ExactBboxResult | null {
+  let matched = 0;
+  let firstTs = Number.POSITIVE_INFINITY;
+  let lastTs = 0;
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.lat >= minLat && p.lat <= maxLat && p.lon >= minLon && p.lon <= maxLon) {
+      matched++;
+      if (p.ts < firstTs) firstTs = p.ts;
+      if (p.ts > lastTs) lastTs = p.ts;
+    }
+  }
+
+  if (matched === 0) return null;
+  return {
+    matched_points: matched,
+    first_ts: firstTs,
+    last_ts: lastTs,
+    first_iso: toIso(firstTs),
+    last_iso: toIso(lastTs)
+  };
+}
+
 export function computeExactProximity(
   points: DecodedPoint[],
   targetLat: number,
@@ -258,38 +296,81 @@ export function computeExactProximity(
     min_distance_m: number;
   } | null = null;
 
+  const cosLat = Math.max(0.05, Math.cos((targetLat * Math.PI) / 180));
+  const metersPerDegLat = 111_000;
+  const metersPerDegLon = 111_000 * cosLat;
+  const radiusDegLat = (radiusM * 1.15) / metersPerDegLat;
+  const radiusDegLon = (radiusM * 1.15) / metersPerDegLon;
+
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
-    const dPt = haversineMeters(targetLat, targetLon, p.lat, p.lon);
-    if (dPt < minDist) {
-      minDist = dPt;
-      closestTs = p.ts;
-      closestLat = p.lat;
-      closestLon = p.lon;
+    const boundM = Number.isFinite(minDist)
+      ? Math.max(radiusM, minDist)
+      : Number.POSITIVE_INFINITY;
+    const boundDegLat = Number.isFinite(boundM)
+      ? (boundM * 1.15) / metersPerDegLat
+      : Number.POSITIVE_INFINITY;
+    const boundDegLon = Number.isFinite(boundM)
+      ? (boundM * 1.15) / metersPerDegLon
+      : Number.POSITIVE_INFINITY;
+
+    const dLatAbs = Math.abs(p.lat - targetLat);
+    const dLonAbs = Math.abs(p.lon - targetLon);
+
+    let dPt = Number.POSITIVE_INFINITY;
+    if (dLatAbs <= boundDegLat && dLonAbs <= boundDegLon) {
+      dPt = haversineMeters(targetLat, targetLon, p.lat, p.lon);
+      if (dPt < minDist) {
+        minDist = dPt;
+        closestTs = p.ts;
+        closestLat = p.lat;
+        closestLon = p.lon;
+      }
     }
 
     if (i > 0) {
       const prev = points[i - 1];
-      const segSpan = haversineMeters(prev.lat, prev.lon, p.lat, p.lon);
-      if (segSpan <= 2000) {
-        const dSeg = pointToSegmentDistanceMeters(
-          targetLat,
-          targetLon,
-          prev.lat,
-          prev.lon,
-          p.lat,
-          p.lon
-        );
-        if (dSeg < minDist) {
-          minDist = dSeg;
-          closestTs = Math.round((prev.ts + p.ts) / 2);
-          closestLat = round((prev.lat + p.lat) / 2, 7);
-          closestLon = round((prev.lon + p.lon) / 2, 7);
+      const segBoundM = Math.max(radiusM, minDist);
+      const segPadLat = Number.isFinite(segBoundM)
+        ? (segBoundM * 1.15) / metersPerDegLat
+        : Number.POSITIVE_INFINITY;
+      const segPadLon = Number.isFinite(segBoundM)
+        ? (segBoundM * 1.15) / metersPerDegLon
+        : Number.POSITIVE_INFINITY;
+      const segMinLat = Math.min(prev.lat, p.lat) - segPadLat;
+      const segMaxLat = Math.max(prev.lat, p.lat) + segPadLat;
+      const segMinLon = Math.min(prev.lon, p.lon) - segPadLon;
+      const segMaxLon = Math.max(prev.lon, p.lon) + segPadLon;
+
+      if (
+        targetLat >= segMinLat &&
+        targetLat <= segMaxLat &&
+        targetLon >= segMinLon &&
+        targetLon <= segMaxLon
+      ) {
+        const segSpan = haversineMeters(prev.lat, prev.lon, p.lat, p.lon);
+        if (segSpan <= 2000) {
+          const dSeg = pointToSegmentDistanceMeters(
+            targetLat,
+            targetLon,
+            prev.lat,
+            prev.lon,
+            p.lat,
+            p.lon
+          );
+          if (dSeg < minDist) {
+            minDist = dSeg;
+            closestTs = Math.round((prev.ts + p.ts) / 2);
+            closestLat = round((prev.lat + p.lat) / 2, 7);
+            closestLon = round((prev.lon + p.lon) / 2, 7);
+          }
         }
       }
     }
 
-    if (dPt <= radiusM) {
+    const inRadius =
+      dLatAbs <= radiusDegLat && dLonAbs <= radiusDegLon && dPt <= radiusM;
+    if (inRadius) {
       if (!activeVisit) {
         activeVisit = {
           enter_ts: p.ts,

@@ -154,4 +154,5 @@ export type UploadTrackMetaPayload = {
   tiles: CompactTrackTileTuple[];
   trackRegions?: CompactTrackRegionTuple[];
   visitedRegions?: VisitedRegion[];
+  fogEtag?: string | null;
 };

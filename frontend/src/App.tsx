@@ -3,6 +3,7 @@ import { Loader2 } from "lucide-react";
 
 import { DeviceSyncModal } from "./components/DeviceSyncModal.tsx";
 import { computeTrackStatsAndOverview } from "./services/gpsCodec.ts";
+import { initGpsl0Wasm } from "./services/gpsl0/index.ts";
 import { createEmptyFogPack } from "./services/fogEngine.ts";
 import {
   fetchAndDecodeFog,
@@ -185,7 +186,8 @@ export default function App() {
   );
 
   const handlePreviewLocalTrack = useCallback(
-    (name: string, points: GpsPoint[]) => {
+    async (name: string, points: GpsPoint[]) => {
+      await initGpsl0Wasm();
       const previewId = `preview-${name}`;
       const summary = computeTrackStatsAndOverview(points);
       const previewTrack: TrackMetadata = {

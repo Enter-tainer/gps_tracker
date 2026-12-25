@@ -1,4 +1,5 @@
 import {
+  computeExactBboxMatch,
   computeExactProximity,
   decodeTrackPoints,
   locateAtTimestamp,
@@ -7,6 +8,27 @@ import {
   type ExactProximityResult,
   type TimestampLocationResult
 } from "../analyze.ts";
+
+const BLOB_DOWNLOAD_CONCURRENCY = 6;
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  const runnerCount = Math.min(limit, items.length);
+  const runners = Array.from({ length: runnerCount }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
 import type {
   AgentTrackItem,
   AgentTrackRegionRef,
@@ -219,25 +241,34 @@ export async function runNearbyCommand(
     return 0;
   }
 
-  const exactMatches: Array<
-    SpatialMatchItem & { exact: ExactProximityResult }
-  > = [];
-  for (const m of apiRes.matches) {
-    try {
-      const bytes = await client.getTrackGpsl0(m.trackId, {
-        noCache: flags.noCache
-      });
-      const pts = decodeTrackPoints(bytes);
-      const prox = computeExactProximity(pts, wgsLat, wgsLon, radiusM);
-      if (prox && prox.within_radius) {
-        exactMatches.push({ ...m, exact: prox });
+  const evaluated = await runWithConcurrency(
+    apiRes.matches,
+    BLOB_DOWNLOAD_CONCURRENCY,
+    async (m): Promise<(SpatialMatchItem & { exact: ExactProximityResult }) | null> => {
+      try {
+        const bytes = await client.getTrackGpsl0(m.trackId, {
+          noCache: flags.noCache
+        });
+        const pts = decodeTrackPoints(bytes);
+        const prox = computeExactProximity(pts, wgsLat, wgsLon, radiusM);
+        if (prox && prox.within_radius) {
+          return { ...m, exact: prox };
+        }
+      } catch {
+        // Skip blobs that cannot be decoded
       }
-    } catch {
-      // Skip blobs that cannot be decoded
+      return null;
     }
-  }
+  );
 
-  exactMatches.sort((a, b) => b.firstTs - a.firstTs);
+  const exactMatches = evaluated.filter(
+    (item): item is SpatialMatchItem & { exact: ExactProximityResult } =>
+      item !== null
+  );
+
+  exactMatches.sort(
+    (a, b) => a.exact.min_distance_m - b.exact.min_distance_m || b.firstTs - a.firstTs
+  );
   const sliced = exactMatches.slice(0, limit);
 
   const outObj = {
@@ -280,9 +311,11 @@ export async function runBboxCommand(
     maxLat: number;
     maxLon: number;
     coord?: CoordSystem;
+    exact?: boolean;
     from?: string;
     to?: string;
     limit?: number;
+    noCache?: boolean;
     jsonMode: boolean;
     pretty?: boolean;
   }
@@ -290,32 +323,101 @@ export async function runBboxCommand(
   const coord: CoordSystem = flags.coord ?? "wgs84";
   const [swLat, swLon] = normalizeCoordInput(flags.minLat, flags.minLon, coord);
   const [neLat, neLon] = normalizeCoordInput(flags.maxLat, flags.maxLon, coord);
+  const normMinLat = Math.min(swLat, neLat);
+  const normMaxLat = Math.max(swLat, neLat);
+  const normMinLon = Math.min(swLon, neLon);
+  const normMaxLon = Math.max(swLon, neLon);
+  const limit = flags.limit ?? 20;
+  const apiLimit = flags.exact ? Math.min(100, Math.max(limit * 2, 30)) : limit;
 
   const apiRes = await client.postJson<SpatialApiResponse>(
     "/api/agent/spatial/nearby",
     {
-      min_lat: Math.min(swLat, neLat),
-      min_lon: Math.min(swLon, neLon),
-      max_lat: Math.max(swLat, neLat),
-      max_lon: Math.max(swLon, neLon),
+      min_lat: normMinLat,
+      min_lon: normMinLon,
+      max_lat: normMaxLat,
+      max_lon: normMaxLon,
       ...(flags.from ? { from: flags.from } : {}),
       ...(flags.to ? { to: flags.to } : {}),
-      limit: flags.limit ?? 20
+      limit: apiLimit
     }
   );
 
-  const outObj = { coord, ...apiRes };
+  if (!flags.exact) {
+    const outObj = { coord, ...apiRes };
+    if (flags.jsonMode) {
+      writeJson(outObj, Boolean(flags.pretty));
+      return 0;
+    }
+
+    process.stdout.write(
+      `BBox matches [${apiRes.mode}]: ${apiRes.total} (showing ${apiRes.matches.length})\n`
+    );
+    for (const m of apiRes.matches) {
+      process.stdout.write(
+        `  ${m.track.date}  ${m.trackId}  pts=${m.matchedPoints}  ${m.track.title}\n`
+      );
+    }
+    return 0;
+  }
+
+  const evaluated = await runWithConcurrency(
+    apiRes.matches,
+    BLOB_DOWNLOAD_CONCURRENCY,
+    async (m): Promise<SpatialMatchItem | null> => {
+      try {
+        const bytes = await client.getTrackGpsl0(m.trackId, {
+          noCache: flags.noCache
+        });
+        const pts = decodeTrackPoints(bytes);
+        const exact = computeExactBboxMatch(
+          pts,
+          normMinLat,
+          normMinLon,
+          normMaxLat,
+          normMaxLon
+        );
+        if (!exact) return null;
+        return {
+          ...m,
+          matchedPoints: exact.matched_points,
+          firstTs: exact.first_ts,
+          lastTs: exact.last_ts,
+          first_iso: exact.first_iso,
+          last_iso: exact.last_iso
+        };
+      } catch {
+        return null;
+      }
+    }
+  );
+
+  const exactMatches = evaluated
+    .filter((item): item is SpatialMatchItem => item !== null)
+    .sort((a, b) => b.firstTs - a.firstTs);
+  const sliced = exactMatches.slice(0, limit);
+
+  const outObj = {
+    coord,
+    query: apiRes.query,
+    mode: "exact" as const,
+    coarse_candidates: apiRes.matches.length,
+    total: exactMatches.length,
+    truncated: exactMatches.length > sliced.length,
+    matches: sliced
+  };
+
   if (flags.jsonMode) {
     writeJson(outObj, Boolean(flags.pretty));
     return 0;
   }
 
   process.stdout.write(
-    `BBox matches [${apiRes.mode}]: ${apiRes.total} (showing ${apiRes.matches.length})\n`
+    `BBox exact matches: ${outObj.total} (from ${apiRes.matches.length} coarse candidates, showing ${sliced.length})\n`
   );
-  for (const m of apiRes.matches) {
+  for (const m of sliced) {
     process.stdout.write(
-      `  ${m.track.date}  ${m.trackId}  pts=${m.matchedPoints}  ${m.track.title}\n`
+      `  ${m.track.date}  ${m.trackId}  pts=${m.matchedPoints}  ${m.first_iso ?? "-"}  ${m.track.title}\n`
     );
   }
   return 0;

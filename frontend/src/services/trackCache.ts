@@ -9,6 +9,15 @@ import { decodeGpsl0ToPoints, initGpsl0Wasm } from "./gpsl0/index.ts";
 
 const trackPointsCache = new Map<string, GpsPoint[]>();
 const inflightRequests = new Map<string, Promise<GpsPoint[]>>();
+let latestFogEtag: string | null = null;
+
+export function getKnownFogEtag(): string | null {
+  return latestFogEtag;
+}
+
+export function setKnownFogEtag(etag: string | null): void {
+  latestFogEtag = etag;
+}
 
 export function getCachedTrackPoints(trackId: string): GpsPoint[] | undefined {
   return trackPointsCache.get(trackId);
@@ -51,13 +60,25 @@ export async function fetchAndDecodeTrack(trackId: string): Promise<GpsPoint[]> 
   }
 }
 
-export async function fetchAndDecodeFog(): Promise<FogPackData> {
-  const resp = await fetch("/api/fog");
+export async function fetchAndDecodeFogWithEtag(): Promise<{
+  pack: FogPackData;
+  etag: string | null;
+}> {
+  const resp = await fetch("/api/fog", { cache: "no-cache" });
   if (!resp.ok) {
     throw new Error(`Failed to fetch fog pack: HTTP ${resp.status}`);
   }
+  const etag = resp.headers.get("ETag");
+  if (etag) {
+    latestFogEtag = etag;
+  }
   const buf = await resp.arrayBuffer();
-  return decodeFogPack(buf);
+  return { pack: decodeFogPack(buf), etag };
+}
+
+export async function fetchAndDecodeFog(): Promise<FogPackData> {
+  const { pack } = await fetchAndDecodeFogWithEtag();
+  return pack;
 }
 
 async function runWithConcurrency<T, R>(

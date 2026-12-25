@@ -113,8 +113,17 @@ export function parseGpxXmlToPoints(
   return deduped;
 }
 
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 export function pointsToGpxXml(points: GpsPoint[], name: string): string {
-  const title = name.replace(/\.[^/.]+$/, "");
+  const title = escapeXml(name.replace(/\.[^/.]+$/, ""));
   const startIso =
     points.length > 0
       ? new Date(points[0].timestamp * 1000).toISOString()

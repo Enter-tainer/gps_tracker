@@ -134,27 +134,6 @@ export function getLayout(modelId: number): ModelLayout {
   return { spec, nSlot, nCtx };
 }
 
-export type ChannelStats = { bits: number; points: number };
-function mkStats(): ChannelStats {
-  return { bits: 0, points: 0 };
-}
-export const MODEL_STATS = {
-  enabled: false,
-  total: mkStats(),
-  dt: mkStats(),
-  lat: mkStats(),
-  lon: mkStats(),
-  alt: mkStats(),
-  overheadBytes: 0,
-  reset(): void {
-    for (const key of ["total", "dt", "lat", "lon", "alt"] as const) {
-      this[key].bits = 0;
-      this[key].points = 0;
-    }
-    this.overheadBytes = 0;
-  },
-};
-
 function gcd(a: number, b: number): number {
   let x = Math.abs(a);
   let y = Math.abs(b);

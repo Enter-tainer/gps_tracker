@@ -526,6 +526,11 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   const z15CanvasCacheRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const z10CanvasCacheRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const z10MacroMapRef = useRef<Map<number, Uint8Array>>(new Map());
+  const isSyncingStyleRef = useRef(false);
+  const prevSelectedRegionRef = useRef<{
+    rid: number;
+    level: RegionLevel | null;
+  } | null>(null);
 
   const visitedRegionsMapRef = useRef<Map<number, VisitedRegion>>(new Map());
   useMemo(() => {
@@ -824,6 +829,55 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     spatialMatchIds
   };
 
+  function setRegionSelectedState(
+    map: MapLibreMap,
+    rid: number,
+    level: RegionLevel | null,
+    selected: boolean
+  ): void {
+    const visited = visitedRegionsMapRef.current.get(rid);
+    if (visited) {
+      map.setFeatureState(
+        { source: REGION_SOURCE_ID, sourceLayer: `l${visited.level}`, id: rid },
+        { visited: true, heat: visited.heat, selected }
+      );
+      return;
+    }
+    if (level !== null) {
+      map.setFeatureState(
+        { source: REGION_SOURCE_ID, sourceLayer: `l${level}`, id: rid },
+        { visited: false, selected }
+      );
+      return;
+    }
+    for (const sourceLayer of REGION_SOURCE_LAYERS) {
+      map.setFeatureState(
+        { source: REGION_SOURCE_ID, sourceLayer, id: rid },
+        { visited: false, selected }
+      );
+    }
+  }
+
+  function syncSelectedRegionDiff(
+    map: MapLibreMap,
+    nextRid: number | null
+  ): void {
+    if (!map.getSource(REGION_SOURCE_ID)) return;
+    const prev = prevSelectedRegionRef.current;
+    if (prev && prev.rid === nextRid) return;
+    if (prev) {
+      setRegionSelectedState(map, prev.rid, prev.level, false);
+    }
+    if (nextRid !== null) {
+      const visited = visitedRegionsMapRef.current.get(nextRid);
+      const level = visited ? visited.level : null;
+      setRegionSelectedState(map, nextRid, level, true);
+      prevSelectedRegionRef.current = { rid: nextRid, level };
+    } else {
+      prevSelectedRegionRef.current = null;
+    }
+  }
+
   function syncRegionFeatureStates(map: MapLibreMap): void {
     if (!map.getSource(REGION_SOURCE_ID)) return;
     for (const sourceLayer of REGION_SOURCE_LAYERS) {
@@ -834,26 +888,27 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     const seenVisited = new Set<number>();
     for (const r of list) {
       seenVisited.add(r.rid);
-      const state = {
-        visited: true,
-        heat: r.heat,
-        selected: r.rid === selRid
-      };
-      for (const sourceLayer of REGION_SOURCE_LAYERS) {
-        map.setFeatureState(
-          { source: REGION_SOURCE_ID, sourceLayer, id: r.rid },
-          state
-        );
-      }
+      map.setFeatureState(
+        { source: REGION_SOURCE_ID, sourceLayer: `l${r.level}`, id: r.rid },
+        {
+          visited: true,
+          heat: r.heat,
+          selected: r.rid === selRid
+        }
+      );
     }
 
-    if (selRid !== null && !seenVisited.has(selRid)) {
-      for (const sourceLayer of REGION_SOURCE_LAYERS) {
-        map.setFeatureState(
-          { source: REGION_SOURCE_ID, sourceLayer, id: selRid },
-          { visited: false, selected: true }
-        );
+    if (selRid !== null) {
+      const visited = visitedRegionsMapRef.current.get(selRid);
+      if (!seenVisited.has(selRid)) {
+        setRegionSelectedState(map, selRid, null, true);
       }
+      prevSelectedRegionRef.current = {
+        rid: selRid,
+        level: visited ? visited.level : null
+      };
+    } else {
+      prevSelectedRegionRef.current = null;
     }
   }
 
@@ -938,7 +993,10 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
   }
 
   function syncCustomSourcesAndLayers(map: MapLibreMap): void {
+    if (isSyncingStyleRef.current) return;
     if (!styleReadyRef.current && !isStyleReady(map)) return;
+    isSyncingStyleRef.current = true;
+    try {
     const data = latestDataRef.current;
 
     const ensureGeoJsonSource = (
@@ -1289,6 +1347,9 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
 
     updateAllTracksLayerAppearance(map);
     syncRegionFeatureStates(map);
+    } finally {
+      isSyncingStyleRef.current = false;
+    }
   }
 
   function applyFitBounds(
@@ -1399,14 +1460,17 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       bufCanvas = document.createElement("canvas");
       fogBufferCanvasRef.current = bufCanvas;
     }
-    if (bufCanvas.width !== cssW || bufCanvas.height !== cssH) {
-      bufCanvas.width = cssW;
-      bufCanvas.height = cssH;
+    const bufW = Math.round(cssW * dpr);
+    const bufH = Math.round(cssH * dpr);
+    if (bufCanvas.width !== bufW || bufCanvas.height !== bufH) {
+      bufCanvas.width = bufW;
+      bufCanvas.height = bufH;
     }
     const bufCtx = bufCanvas.getContext("2d");
     if (!bufCtx) return;
 
     // Dark blue-slate shroud over bright vector tiles keeps continents softly legible
+    bufCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     bufCtx.globalCompositeOperation = "source-over";
     bufCtx.globalAlpha = 1;
     bufCtx.clearRect(0, 0, cssW, cssH);
@@ -1581,43 +1645,95 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     const glowPx =
       glow * (useHighRes ? Math.min(8, Math.max(1.2, (zoom - 9) * 0.9)) : 1.5);
 
+    const viewportGridCount = (txMax - txMin + 1) * (tyMax - tyMin + 1);
+
     if (useHighRes) {
       const cache = z15CanvasCacheRef.current;
       const maxCache =
         typeof window !== "undefined" && window.innerWidth < 768 ? 500 : 1600;
-      for (let tx = txMin; tx <= txMax; tx++) {
-        for (let ty = tyMin; ty <= tyMax; ty++) {
-          const key = encodeTileKey(tx, ty);
-          const entry = pack.tiles.get(key);
-          if (!entry) continue;
-
-          let tileCanvas = cache.get(key);
-          if (!tileCanvas) {
-            if (cache.size > maxCache) {
-              const oldest = cache.keys().next().value;
-              if (oldest !== undefined) cache.delete(oldest);
-            }
-            tileCanvas = createBitmaskCanvas(entry.bitmask);
-            cache.set(key, tileCanvas);
+      const renderZ15Tile = (
+        key: number,
+        tx: number,
+        ty: number,
+        bitmask: Uint8Array
+      ) => {
+        let tileCanvas = cache.get(key);
+        if (tileCanvas) {
+          cache.delete(key);
+          cache.set(key, tileCanvas);
+        } else {
+          if (cache.size >= maxCache) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
           }
-          drawTileMask(tileCanvas, tx, ty, glowPx, 0);
+          tileCanvas = createBitmaskCanvas(bitmask);
+          cache.set(key, tileCanvas);
+        }
+        drawTileMask(tileCanvas, tx, ty, glowPx, 0);
+      };
+
+      if (pack.tiles.size <= viewportGridCount) {
+        for (const entry of pack.tiles.values()) {
+          if (
+            entry.tx < txMin ||
+            entry.tx > txMax ||
+            entry.ty < tyMin ||
+            entry.ty > tyMax
+          ) {
+            continue;
+          }
+          renderZ15Tile(entry.tileKey, entry.tx, entry.ty, entry.bitmask);
+        }
+      } else {
+        for (let tx = txMin; tx <= txMax; tx++) {
+          for (let ty = tyMin; ty <= tyMax; ty++) {
+            const key = encodeTileKey(tx, ty);
+            const entry = pack.tiles.get(key);
+            if (!entry) continue;
+            renderZ15Tile(key, tx, ty, entry.bitmask);
+          }
         }
       }
     } else {
       const macroMap = z10MacroMapRef.current;
       const cache = z10CanvasCacheRef.current;
-      for (let tx = txMin; tx <= txMax; tx++) {
-        for (let ty = tyMin; ty <= tyMax; ty++) {
-          const key = encodeTileKey(tx, ty);
-          const mask = macroMap.get(key);
-          if (!mask) continue;
-
-          let tileCanvas = cache.get(key);
-          if (!tileCanvas) {
-            tileCanvas = createBitmaskCanvas(mask);
-            cache.set(key, tileCanvas);
+      const maxZ10Cache = 256;
+      const renderZ10Tile = (
+        key: number,
+        tx: number,
+        ty: number,
+        mask: Uint8Array
+      ) => {
+        let tileCanvas = cache.get(key);
+        if (tileCanvas) {
+          cache.delete(key);
+          cache.set(key, tileCanvas);
+        } else {
+          if (cache.size >= maxZ10Cache) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
           }
-          drawTileMask(tileCanvas, tx, ty, glowPx, 4);
+          tileCanvas = createBitmaskCanvas(mask);
+          cache.set(key, tileCanvas);
+        }
+        drawTileMask(tileCanvas, tx, ty, glowPx, 4);
+      };
+
+      if (macroMap.size <= viewportGridCount) {
+        for (const [key, mask] of macroMap.entries()) {
+          const tx = (key >>> 16) & 0xffff;
+          const ty = key & 0xffff;
+          if (tx < txMin || tx > txMax || ty < tyMin || ty > tyMax) continue;
+          renderZ10Tile(key, tx, ty, mask);
+        }
+      } else {
+        for (let tx = txMin; tx <= txMax; tx++) {
+          for (let ty = tyMin; ty <= tyMax; ty++) {
+            const key = encodeTileKey(tx, ty);
+            const mask = macroMap.get(key);
+            if (!mask) continue;
+            renderZ10Tile(key, tx, ty, mask);
+          }
         }
       }
     }
@@ -1734,8 +1850,13 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
       map.on("load", onStyleReady);
       map.on("style.load", onStyleReady);
       map.on("styledata", () => {
-        if (map && isStyleReady(map)) {
-          styleReadyRef.current = true;
+        if (!map || isSyncingStyleRef.current || !isStyleReady(map)) return;
+        styleReadyRef.current = true;
+        const missingCustomLayer =
+          !map.getSource("all-tracks") ||
+          !map.getLayer("hover-marker-layer") ||
+          (!propsRef.current.disableRegionTiles && !map.getSource(REGION_SOURCE_ID));
+        if (missingCustomLayer) {
           syncCustomSourcesAndLayers(map);
         }
       });
@@ -1983,12 +2104,19 @@ export const FogMapView: React.FC<FogMapViewProps> = ({
     spatialRadiusM
   ]);
 
-  // Sync PMTiles feature-state whenever visited regions or selected region changes
+  // Sync PMTiles feature-state whenever visited regions change
   useEffect(() => {
     const map = mapRef.current;
     if (!map || (!styleReadyRef.current && !isStyleReady(map))) return;
     syncRegionFeatureStates(map);
-  }, [visitedRegions, selectedRegionRid]);
+  }, [visitedRegions]);
+
+  // Diff only previous vs new selectedRegionRid on click instead of wiping/rebuilding all feature states
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || (!styleReadyRef.current && !isStyleReady(map))) return;
+    syncSelectedRegionDiff(map, selectedRegionRid);
+  }, [selectedRegionRid]);
 
   // Fly/fit bounds when requested (also queues if initial style is still fetching)
   useEffect(() => {

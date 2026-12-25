@@ -92,6 +92,13 @@ export async function runRegionsCommand(
     if (!target) throw new Error("Usage: traceveil regions show <rid|name>");
 
     let rid: number;
+    let ambiguousCandidates: Array<{
+      rid: number;
+      level: number;
+      country: string;
+      nameZh: string;
+      nameEn: string;
+    }> = [];
     if (/^\d+$/.test(target.trim())) {
       rid = Number.parseInt(target.trim(), 10);
     } else {
@@ -112,7 +119,19 @@ export async function runRegionsCommand(
         (r) =>
           r.nameZh.toLowerCase() === lower || r.nameEn.toLowerCase() === lower
       );
-      rid = (exact ?? candidates.regions[0]).rid;
+      const chosen = exact ?? candidates.regions[0];
+      rid = chosen.rid;
+      if (candidates.regions.length > 1) {
+        ambiguousCandidates = candidates.regions
+          .filter((r) => r.rid !== chosen.rid)
+          .map((r) => ({
+            rid: r.rid,
+            level: r.level,
+            country: r.country,
+            nameZh: r.nameZh,
+            nameEn: r.nameEn
+          }));
+      }
     }
 
     const params = new URLSearchParams();
@@ -125,7 +144,12 @@ export async function runRegionsCommand(
     );
 
     if (flags.jsonMode) {
-      writeJson(res, Boolean(flags.pretty));
+      writeJson(
+        ambiguousCandidates.length > 0
+          ? { ...res, ambiguous_candidates: ambiguousCandidates }
+          : res,
+        Boolean(flags.pretty)
+      );
       return 0;
     }
 
@@ -140,6 +164,20 @@ export async function runRegionsCommand(
         `Explored   : ${r.exploredAreaKm2.toFixed(3)} / ${r.areaKm2.toFixed(1)} km2 (${(r.coverage_ratio * 100).toFixed(2)}%)\n` +
         `Heat       : ${r.heat.toFixed(3)}\n`
     );
+    if (ambiguousCandidates.length > 0) {
+      process.stdout.write(
+        `Note: "${target}" also matched ${ambiguousCandidates.length} other region(s) (disambiguate with --level, --country, or rid):\n`
+      );
+      for (const alt of ambiguousCandidates) {
+        const altName =
+          alt.nameZh && alt.nameZh !== alt.nameEn
+            ? `${alt.nameZh} (${alt.nameEn})`
+            : alt.nameEn || alt.nameZh;
+        process.stdout.write(
+          `  [L${alt.level} rid=${alt.rid}] ${altName} [${alt.country}]\n`
+        );
+      }
+    }
     if (res.children.length > 0) {
       process.stdout.write(`Visited Children (${res.children.length}):\n`);
       for (const c of res.children) {

@@ -24,7 +24,6 @@ import { loadDataset, loadGpzSizes, totalPoints } from "./lib/dataset.mjs";
 import {
   encodeGpsl0,
   decodeGpsl0,
-  MODEL_STATS,
   DEFAULT_MODEL_ID,
   getLayout,
 } from "../src/services/gpsl0/index.ts";
@@ -114,11 +113,10 @@ let verified = 0;
 let exactTracks = 0;
 const quantumHist = new Map();
 const started = Date.now();
-let statsSnapshot = null;
 
 for (const tr of tracks) {
   const t0 = Date.now();
-  const bytes = encodeGpsl0(tr, { ...encodeOpts, stats: opts.stats });
+  const bytes = encodeGpsl0(tr, encodeOpts);
   const encMs = Date.now() - t0;
   totalEncMs += encMs;
   totalBytes += bytes.length;
@@ -153,17 +151,6 @@ for (const tr of tracks) {
     encMs,
     decMs,
   });
-}
-
-if (opts.stats) {
-  statsSnapshot = {
-    total: { ...MODEL_STATS.total },
-    dt: { ...MODEL_STATS.dt },
-    lat: { ...MODEL_STATS.lat },
-    lon: { ...MODEL_STATS.lon },
-    alt: { ...MODEL_STATS.alt },
-    overheadBytes: MODEL_STATS.overheadBytes,
-  };
 }
 
 let packed = null;
@@ -233,15 +220,6 @@ console.log(
       : "")
 );
 
-if (statsSnapshot) {
-  const p = statsSnapshot;
-  const b = (s) => (s.bits / nPoints).toFixed(3);
-  console.log(
-    `channel b/pt: dt ${b(p.dt)} lat ${b(p.lat)} lon ${b(p.lon)} alt ${b(p.alt)} ` +
-      `| container ${((p.overheadBytes * 8) / nPoints).toFixed(3)}`
-  );
-}
-
 console.log("\nworst tracks (bits/pt):");
 console.log(
   markdownTable(
@@ -285,7 +263,7 @@ if (opts.json) {
   fs.writeFileSync(
     opts.json,
     JSON.stringify(
-      { options: opts, layout: { nCtx: layout.nCtx, nSlot: layout.nSlot }, totals, packed, stats: statsSnapshot, perTrack: rows, worst5, best5 },
+      { options: opts, layout: { nCtx: layout.nCtx, nSlot: layout.nSlot }, totals, packed, perTrack: rows, worst5, best5 },
       null,
       2
     )

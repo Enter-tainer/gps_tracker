@@ -17,6 +17,7 @@ import {
   type AccessAuthEnv,
   type AccessPrincipal
 } from "./accessAuth.ts";
+import { computeBlobHttpEtag, etagsMatch } from "./etag.ts";
 
 export interface AgentApiEnv extends AccessAuthEnv {
   TRACKS_BUCKET: R2Bucket;
@@ -656,6 +657,7 @@ async function handleAgentTrackDetail(
 }
 
 async function handleAgentTrackGpsl0(
+  request: Request,
   env: AgentApiEnv,
   rawId: string
 ): Promise<Response> {
@@ -671,10 +673,22 @@ async function handleAgentTrackGpsl0(
     return jsonResponse({ error: "Track archive not found", id: safeId }, 404);
   }
 
+  const etag = await computeBlobHttpEtag(bytes);
+  if (etagsMatch(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, no-cache"
+      }
+    });
+  }
+
   return new Response(bytes as unknown as BodyInit, {
     headers: {
       "Content-Type": "application/octet-stream",
-      "Cache-Control": "private, max-age=86400"
+      "Cache-Control": "private, no-cache",
+      ETag: etag
     }
   });
 }
@@ -1266,7 +1280,7 @@ export async function handleAgentRequest(
 
   const trackGpsl0Match = pathname.match(/^\/api\/agent\/tracks\/([^/]+)\/gpsl0$/);
   if (trackGpsl0Match && request.method === "GET") {
-    return handleAgentTrackGpsl0(env, trackGpsl0Match[1]);
+    return handleAgentTrackGpsl0(request, env, trackGpsl0Match[1]);
   }
 
   const trackDetailMatch = pathname.match(/^\/api\/agent\/tracks\/([^/]+)$/);

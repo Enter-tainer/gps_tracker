@@ -403,11 +403,29 @@ export default function MapWorkspace({
       });
       if (!resp.ok) return;
       removeTrackFromCache(trackId);
-      setTracks((prev) => prev.filter((t) => t.id !== trackId));
+      setTracks((prev) => {
+        const nextTracks = prev.filter((t) => t.id !== trackId);
+        const dates = nextTracks.map((t) => t.date).sort();
+        setStats((prevStats) => ({
+          ...prevStats,
+          trackCount: nextTracks.length,
+          totalPoints: nextTracks.reduce((s, t) => s + t.point_count, 0),
+          totalDistanceM: Math.round(
+            nextTracks.reduce((s, t) => s + t.distance_m, 0)
+          ),
+          totalDurationS: nextTracks.reduce((s, t) => s + t.duration_s, 0),
+          totalElevGainM: Math.round(
+            nextTracks.reduce((s, t) => s + t.elev_gain_m, 0)
+          ),
+          firstDate: dates[0] ?? null,
+          lastDate: dates[dates.length - 1] ?? null
+        }));
+        return nextTracks;
+      });
       setSelectedTrackIds((prev) => prev.filter((id) => id !== trackId));
       setSpatialMatches((prev) => prev.filter((m) => m.trackId !== trackId));
     },
-    [setSelectedTrackIds, setTracks]
+    [setSelectedTrackIds, setStats, setTracks]
   );
 
   const runPointSpatialQuery = useCallback(

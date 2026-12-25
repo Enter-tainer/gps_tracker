@@ -18,7 +18,17 @@ import type {
   VisitedRegion
 } from "../types/track.ts";
 import { handleAgentRequest } from "./agentApi.ts";
-import type { AccessAuthEnv } from "./accessAuth.ts";
+import {
+  AccessAuthError,
+  authenticateAgentRequest,
+  type AccessAuthEnv
+} from "./accessAuth.ts";
+import {
+  computeBlobHttpEtag,
+  etagsMatch,
+  formatHttpEtag,
+  normalizeEtag
+} from "./etag.ts";
 import { handleRegionTileRequest } from "./regionTiles.ts";
 
 export interface Env extends AccessAuthEnv {
@@ -38,12 +48,17 @@ const EMPTY_FOG_HEADER = new Uint8Array([
   0, 0, 0, 0
 ]);
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store",
+      ...extraHeaders
     }
   });
 }
@@ -278,22 +293,29 @@ async function handleGetFog(request: Request, env: Env): Promise<Response> {
     return new Response(EMPTY_FOG_HEADER, {
       headers: {
         "Content-Type": "application/octet-stream",
-        "Cache-Control": "no-store"
+        "Cache-Control": "private, no-cache"
       }
     });
   }
 
+  const etag = formatHttpEtag(obj.httpEtag || obj.etag);
   const ifNoneMatch = request.headers.get("If-None-Match");
-  if (ifNoneMatch && obj.httpEtag && ifNoneMatch === obj.httpEtag) {
-    return new Response(null, { status: 304 });
+  if (etag && etagsMatch(ifNoneMatch, etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, no-cache"
+      }
+    });
   }
 
   const headers: Record<string, string> = {
     "Content-Type": "application/octet-stream",
-    "Cache-Control": "private, max-age=300"
+    "Cache-Control": "private, no-cache"
   };
-  if (obj.httpEtag) {
-    headers["ETag"] = obj.httpEtag;
+  if (etag) {
+    headers["ETag"] = etag;
   }
 
   const acceptEncoding = request.headers.get("Accept-Encoding") || "";
@@ -446,7 +468,11 @@ function toBlobBytes(raw: unknown): Uint8Array | null {
   return null;
 }
 
-async function handleGetTrackGpsl0(env: Env, id: string): Promise<Response> {
+async function handleGetTrackGpsl0(
+  request: Request,
+  env: Env,
+  id: string
+): Promise<Response> {
   const safeId = decodeURIComponent(id).replace(/[^a-zA-Z0-9_.-]/g, "");
   const row = await env.TRACKS_DB.prepare(
     `SELECT data FROM track_blobs WHERE track_id = ?`
@@ -459,18 +485,61 @@ async function handleGetTrackGpsl0(env: Env, id: string): Promise<Response> {
     return jsonResponse({ error: "Track archive not found" }, 404);
   }
 
+  const etag = await computeBlobHttpEtag(bytes);
+  if (etagsMatch(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, no-cache"
+      }
+    });
+  }
+
   return new Response(bytes as unknown as BodyInit, {
     headers: {
       "Content-Type": "application/octet-stream",
-      "Cache-Control": "private, max-age=86400"
+      "Cache-Control": "private, no-cache",
+      ETag: etag
     }
   });
 }
 
-async function handleGetAllTracksGpsl0(env: Env): Promise<Response> {
-  const { results } = await env.TRACKS_DB.prepare(
-    `SELECT track_id, data FROM track_blobs ORDER BY track_id ASC`
-  ).all<{ track_id: string; data: unknown }>();
+async function handleGetAllTracksGpsl0(
+  env: Env,
+  url: URL
+): Promise<Response> {
+  const offsetRaw = url.searchParams.get("offset");
+  const limitRaw = url.searchParams.get("limit");
+  const isPaginated = offsetRaw !== null || limitRaw !== null;
+
+  let results: Array<{ track_id: string; data: unknown }> | undefined;
+  let totalCount: number | null = null;
+
+  if (isPaginated) {
+    const offset = Math.max(0, Number.parseInt(offsetRaw ?? "0", 10) || 0);
+    const limit = Math.max(
+      1,
+      Math.min(500, Number.parseInt(limitRaw ?? "200", 10) || 200)
+    );
+    const [countRow, pageRes] = await Promise.all([
+      env.TRACKS_DB.prepare(`SELECT COUNT(*) AS cnt FROM track_blobs`).first<{
+        cnt: number;
+      }>(),
+      env.TRACKS_DB.prepare(
+        `SELECT track_id, data FROM track_blobs ORDER BY track_id ASC LIMIT ? OFFSET ?`
+      )
+        .bind(limit, offset)
+        .all<{ track_id: string; data: unknown }>()
+    ]);
+    totalCount = countRow?.cnt ?? 0;
+    results = pageRes.results;
+  } else {
+    const allRes = await env.TRACKS_DB.prepare(
+      `SELECT track_id, data FROM track_blobs ORDER BY track_id ASC`
+    ).all<{ track_id: string; data: unknown }>();
+    results = allRes.results;
+  }
 
   const encoder = new TextEncoder();
   const entries: Array<{ idBytes: Uint8Array; dataBytes: Uint8Array }> = [];
@@ -499,15 +568,34 @@ async function handleGetAllTracksGpsl0(env: Env): Promise<Response> {
     offset += dataBytes.byteLength;
   }
 
-  return new Response(out as unknown as BodyInit, {
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Cache-Control": "no-store"
-    }
-  });
+  const headers: Record<string, string> = {
+    "Content-Type": "application/octet-stream",
+    "Cache-Control": "no-store"
+  };
+  if (totalCount !== null) {
+    headers["X-Total-Count"] = String(totalCount);
+  }
+
+  return new Response(out as unknown as BodyInit, { headers });
 }
 
-async function handlePutFog(request: Request, env: Env): Promise<Response> {
+async function getCurrentFogHttpEtag(env: Env): Promise<string | null> {
+  if (typeof env.TRACKS_BUCKET.head === "function") {
+    const head = await env.TRACKS_BUCKET.head(FOG_KEY);
+    if (head) return formatHttpEtag(head.httpEtag || head.etag);
+    return null;
+  }
+  const obj = await env.TRACKS_BUCKET.get(FOG_KEY, {
+    range: { offset: 0, length: 1 }
+  });
+  return obj ? formatHttpEtag(obj.httpEtag || obj.etag) : null;
+}
+
+async function handlePutFog(
+  request: Request,
+  env: Env,
+  url: URL
+): Promise<Response> {
   const buf = await request.arrayBuffer();
   if (buf.byteLength < 16) {
     return jsonResponse({ error: "Invalid fog binary payload" }, 400);
@@ -522,14 +610,29 @@ async function handlePutFog(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ error: "Invalid FGP1 magic header" }, 400);
   }
 
-  await env.TRACKS_BUCKET.put(FOG_KEY, buf, {
-    httpMetadata: { contentType: "application/octet-stream" }
+  const rawExpected =
+    request.headers.get("If-Match")?.trim() ||
+    url.searchParams.get("fogEtag")?.trim() ||
+    "";
+  const expectedNorm =
+    rawExpected && rawExpected !== "*" ? normalizeEtag(rawExpected) : "";
+
+  const putResult = await env.TRACKS_BUCKET.put(FOG_KEY, buf, {
+    httpMetadata: { contentType: "application/octet-stream" },
+    ...(expectedNorm ? { onlyIf: { etagMatches: expectedNorm } } : {})
   });
 
+  if (!putResult) {
+    const currentEtag = await getCurrentFogHttpEtag(env);
+    return jsonResponse({ error: "fog_conflict", currentEtag }, 409);
+  }
+
+  const fogEtag = formatHttpEtag(putResult.httpEtag || putResult.etag);
   return jsonResponse({
     ok: true,
     visitedTilesZ15: view.getUint32(8, true),
-    exploredCellsZ21: view.getUint32(12, true)
+    exploredCellsZ21: view.getUint32(12, true),
+    ...(fogEtag ? { fogEtag } : {})
   });
 }
 
@@ -672,6 +775,31 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
       ? await (fogEntry as File).arrayBuffer()
       : null;
 
+  const fogEtagFormEntry = form.get("fogEtag");
+  const rawExpectedFogEtag =
+    request.headers.get("If-Match")?.trim() ||
+    (typeof fogEtagFormEntry === "string" ? fogEtagFormEntry.trim() : "") ||
+    (typeof parsedMeta.fogEtag === "string" ? parsedMeta.fogEtag.trim() : "");
+  const expectedFogEtagNorm =
+    rawExpectedFogEtag && rawExpectedFogEtag !== "*"
+      ? normalizeEtag(rawExpectedFogEtag)
+      : "";
+
+  let newFogEtag: string | null = null;
+  if (fogBuf && fogBuf.byteLength >= 16) {
+    const putResult = await env.TRACKS_BUCKET.put(FOG_KEY, fogBuf, {
+      httpMetadata: { contentType: "application/octet-stream" },
+      ...(expectedFogEtagNorm
+        ? { onlyIf: { etagMatches: expectedFogEtagNorm } }
+        : {})
+    });
+    if (!putResult) {
+      const currentEtag = await getCurrentFogHttpEtag(env);
+      return jsonResponse({ error: "fog_conflict", currentEtag }, 409);
+    }
+    newFogEtag = formatHttpEtag(putResult.httpEtag || putResult.etag);
+  }
+
   const stmts: D1PreparedStatement[] = [
     env.TRACKS_DB.prepare(
       `INSERT OR REPLACE INTO tracks (
@@ -751,26 +879,16 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
     );
   }
 
-  const r2Writes: Promise<unknown>[] = [];
-  if (fogBuf && fogBuf.byteLength >= 16) {
-    r2Writes.push(
-      env.TRACKS_BUCKET.put(FOG_KEY, fogBuf, {
-        httpMetadata: { contentType: "application/octet-stream" }
-      })
-    );
+  const STMT_SLICE = 80;
+  for (let i = 0; i < stmts.length; i += STMT_SLICE) {
+    await env.TRACKS_DB.batch(stmts.slice(i, i + STMT_SLICE));
   }
 
-  const STMT_SLICE = 80;
-  await Promise.all([
-    ...r2Writes,
-    (async () => {
-      for (let i = 0; i < stmts.length; i += STMT_SLICE) {
-        await env.TRACKS_DB.batch(stmts.slice(i, i + STMT_SLICE));
-      }
-    })()
-  ]);
-
-  return jsonResponse({ ok: true, track });
+  return jsonResponse({
+    ok: true,
+    track,
+    ...(newFogEtag ? { fogEtag: newFogEtag } : {})
+  });
 }
 
 async function handleDeleteTrack(env: Env, id: string): Promise<Response> {
@@ -804,6 +922,28 @@ export default {
       if (agentResp) return agentResp;
     }
 
+    if (pathname.startsWith("/api/") && env.CF_ACCESS_TEAM_DOMAIN?.trim()) {
+      try {
+        await authenticateAgentRequest(request, env);
+      } catch (err) {
+        if (err instanceof AccessAuthError) {
+          const headers: Record<string, string> = {};
+          if (err.status === 401) {
+            headers["WWW-Authenticate"] = `Bearer error="${err.code}"`;
+          }
+          return jsonResponse(
+            { error: err.code, message: err.message },
+            err.status,
+            headers
+          );
+        }
+        return jsonResponse(
+          { error: "unauthorized", message: "Authentication failed" },
+          401
+        );
+      }
+    }
+
     if (pathname === "/api/bootstrap" && request.method === "GET") {
       return handleBootstrap(env);
     }
@@ -811,7 +951,7 @@ export default {
       return handleGetFog(request, env);
     }
     if (pathname === "/api/fog" && request.method === "PUT") {
-      return handlePutFog(request, env);
+      return handlePutFog(request, env, url);
     }
     if (pathname.startsWith("/api/regions/tiles")) {
       const tileResp = await handleRegionTileRequest(
@@ -834,7 +974,7 @@ export default {
       return handleSpatialQuery(request, env);
     }
     if (pathname === "/api/tracks/all-gpsl0" && request.method === "GET") {
-      return handleGetAllTracksGpsl0(env);
+      return handleGetAllTracksGpsl0(env, url);
     }
     if (pathname === "/api/tracks/upload" && request.method === "POST") {
       return handleUploadTrack(request, env);
@@ -842,7 +982,7 @@ export default {
 
     const gpsl0Match = pathname.match(/^\/api\/tracks\/([^/]+)\/gpsl0$/);
     if (gpsl0Match && request.method === "GET") {
-      return handleGetTrackGpsl0(env, gpsl0Match[1]);
+      return handleGetTrackGpsl0(request, env, gpsl0Match[1]);
     }
 
     const deleteMatch = pathname.match(/^\/api\/tracks\/([^/]+)$/);

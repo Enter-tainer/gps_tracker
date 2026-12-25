@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test:ble": "node --test scripts/test_ble_read_window.mjs",
     "test:epo": "node --test scripts/test_epo_codec.mjs",
+    "test:worker": "node --test scripts/test_worker_and_frontend.mjs",
     "ingest": "node scripts/ingest_downloads.mjs",
     "regions:build": "node scripts/build_regions.mjs",
     "regions:ingest": "node scripts/ingest_regions.mjs",
@@ -24,23 +25,19 @@
   },
   "dependencies": {
     "@atlas-realm/map": "git+https://github.com/Enter-tainer/atlas-realm.git#e79076cf88bdc6e932062f5030e91214b91c2c85",
-    "@mapbox/vector-tile": "^3.0.0",
     "@noble/curves": "^1.8.1",
     "@radix-ui/react-alert-dialog": "^1.0.5",
     "@radix-ui/react-slot": "^1.0.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "gpx_viewer": "^1.1.1",
     "lucide-react": "^0.468.0",
     "maplibre-contour": "^0.1.0",
     "maplibre-gl": "^6.18.0",
-    "pbf": "^5.2.0",
     "pmtiles": "^4.5.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwind-merge": "^2.5.5",
-    "vite-plugin-pwa": "^1.0.2",
-    "workbox-window": "^7.3.0"
+    "vite-plugin-pwa": "^1.0.2"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261114.1",
