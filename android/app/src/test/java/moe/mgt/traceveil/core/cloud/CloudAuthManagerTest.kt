@@ -331,7 +331,8 @@ class CloudAuthManagerTest {
             assertEquals("new-access", b.accessToken)
             assertEquals(1, tokenCalls.get())
             assertEquals(1, engine.countPath("/api/agent/me"))
-            assertEquals(1, store.saves)
+            // Rotated refresh_token is saved immediately before fetchIdentity, then again with identity.
+            assertEquals(2, store.saves)
         }
 
     @Test
@@ -347,7 +348,63 @@ class CloudAuthManagerTest {
         }
 
     @Test
-    fun refreshCredentials_errorBody_throwsTokenExchangeFailedWithErrorText() =
+    fun refreshCredentials_grantNotFound_clearsSessionAndThrowsRefreshFailed() =
+        runBlocking {
+            val store = MemoryCredentialStore(sampleCredentials(expiresAt = fixedNowSec))
+            val engine =
+                FakeEngine { req ->
+                    response(req, 400, """{"error":"invalid_grant","error_description":"grant not found"}""")
+                }
+            val m = manager(store, engine = engine)
+            assertTrue(m.isSignedIn)
+            val e = expectCloudAuthError { m.refreshCredentials() }
+            assertTrue("expected RefreshFailed, got $e", e is CloudAuthError.RefreshFailed)
+            assertFalse("dead session must not remain signed in", m.isSignedIn)
+            assertNull(store.creds)
+            assertEquals(1, store.clears)
+            assertNotNull(m.state.value.authError)
+        }
+
+    @Test
+    fun refreshCredentials_rotatedTokenSavedBeforeIdentityCancel() =
+        runBlocking {
+            val store = MemoryCredentialStore(sampleCredentials(expiresAt = fixedNowSec))
+            val engine =
+                FakeEngine { req ->
+                    when {
+                        req.url.encodedPath.endsWith("/oauth/token") -> {
+                            response(
+                                req,
+                                200,
+                                """{"access_token":"new-access","refresh_token":"rotated-rt","expires_in":3600}""",
+                            )
+                        }
+
+                        req.url.encodedPath.endsWith("/api/agent/me") -> {
+                            throw kotlinx.coroutines.CancellationException("app backgrounded")
+                        }
+
+                        else -> {
+                            error("unexpected ${req.url}")
+                        }
+                    }
+                }
+            val m = manager(store, engine = engine)
+            try {
+                m.refreshCredentials()
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // expected
+            }
+            assertEquals(
+                "rotated refresh_token must be persisted before fetchIdentity can cancel",
+                "rotated-rt",
+                store.creds?.refreshToken,
+            )
+            assertEquals("new-access", store.creds?.accessToken)
+        }
+
+    @Test
+    fun refreshCredentials_errorBody_clearsSessionAndThrowsRefreshFailed() =
         runBlocking {
             val store = MemoryCredentialStore(sampleCredentials(expiresAt = fixedNowSec))
             val engine =
@@ -356,9 +413,11 @@ class CloudAuthManagerTest {
                 }
             val m = manager(store, engine = engine)
             val e = expectCloudAuthError { m.refreshCredentials() }
-            // postFormToken rejects any parsed error before refreshCredentials checks access_token.
-            assertTrue(e is CloudAuthError.TokenExchangeFailed)
-            assertEquals("换取 Token 失败：refresh token expired", e.message)
+            assertTrue(e is CloudAuthError.RefreshFailed)
+            assertTrue(e.message!!.contains("refresh token expired"))
+            assertFalse(m.isSignedIn)
+            assertNull(store.creds)
+            assertEquals(1, store.clears)
         }
 
     @Test
@@ -376,7 +435,7 @@ class CloudAuthManagerTest {
         }
 
     @Test
-    fun refreshCredentials_httpFailure_throwsTokenExchangeFailed() =
+    fun refreshCredentials_httpFailure_clearsSessionOnTerminalGrantError() =
         runBlocking {
             val store = MemoryCredentialStore(sampleCredentials(expiresAt = fixedNowSec))
             val engine =
@@ -385,8 +444,11 @@ class CloudAuthManagerTest {
                 }
             val m = manager(store, engine = engine)
             val e = expectCloudAuthError { m.refreshCredentials() }
-            assertTrue(e is CloudAuthError.TokenExchangeFailed)
-            assertEquals("换取 Token 失败：bad token", e.message)
+            assertTrue(e is CloudAuthError.RefreshFailed)
+            assertTrue(e.message!!.contains("bad token"))
+            assertFalse(m.isSignedIn)
+            assertNull(store.creds)
+            assertEquals(1, store.clears)
         }
 
     // -----------------------------------------------------------------------

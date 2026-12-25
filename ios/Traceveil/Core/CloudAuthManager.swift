@@ -480,6 +480,18 @@ extension CloudAuthManager {
         return (refreshed.url, refreshed.accessToken)
     }
 
+    nonisolated static func isTerminalRefreshGrantError(errorCode: String?, description: String?) -> Bool {
+        if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           code == "invalid_grant" || code == "invalid_client" || code == "unauthorized_client" {
+            return true
+        }
+        guard let desc = description?.lowercased() else { return false }
+        return desc.contains("grant not found")
+            || desc.contains("invalid_grant")
+            || desc.contains("refresh token")
+            || desc.contains("revoked")
+    }
+
     func refreshCredentials() async throws -> CloudCredentials {
         if let existing = inFlightRefresh {
             return try await existing.value
@@ -489,6 +501,7 @@ extension CloudAuthManager {
         }
         if creds.localDev { return creds }
         guard let refreshToken = creds.refreshToken, !refreshToken.isEmpty else {
+            clearExpiredSession(message: "登录会话已失效（缺少 refresh_token），请重新登录")
             throw CloudAuthError.refreshFailed("无 refresh_token，请重新登录")
         }
 
@@ -502,26 +515,42 @@ extension CloudAuthManager {
             if let secret = creds.clientSecret, !secret.isEmpty {
                 pairs.append(("client_secret", secret))
             }
-            let tokens = try await self.postFormToken(endpoint: creds.tokenEndpoint, pairs: pairs)
+            let tokens = try await self.postFormToken(endpoint: creds.tokenEndpoint, pairs: pairs, isRefresh: true)
             guard let newAccess = tokens.access_token, !newAccess.isEmpty else {
                 throw CloudAuthError.refreshFailed(tokens.error_description ?? tokens.error ?? "刷新失败")
             }
+            let clientCtx = OAuthClientContext(
+                baseUrl: creds.url,
+                resource: creds.resource,
+                issuer: creds.issuer,
+                clientId: creds.clientId,
+                clientSecret: creds.clientSecret,
+                authorizationEndpoint: creds.authorizationEndpoint,
+                tokenEndpoint: creds.tokenEndpoint,
+                registrationEndpoint: creds.registrationEndpoint,
+                revocationEndpoint: creds.revocationEndpoint,
+                redirectUri: creds.redirectUri
+            )
+            let nextRefresh = tokens.refresh_token ?? creds.refreshToken
+            let provisional = self.buildCredentials(
+                context: clientCtx,
+                accessToken: newAccess,
+                refreshToken: nextRefresh,
+                expiresIn: tokens.expires_in,
+                identity: (creds.email, creds.sub)
+            )
+            // Persist a newly rotated refresh_token immediately before the optional
+            // /api/agent/me identity probe so background suspension or cancellation
+            // can never strand Keychain on an already-consumed refresh grant.
+            if let rotated = tokens.refresh_token, !rotated.isEmpty, rotated != creds.refreshToken {
+                CloudKeychain.save(provisional)
+                self.credentials = provisional
+            }
             let identity = await self.fetchIdentity(baseUrl: creds.url, accessToken: newAccess)
             return self.buildCredentials(
-                context: OAuthClientContext(
-                    baseUrl: creds.url,
-                    resource: creds.resource,
-                    issuer: creds.issuer,
-                    clientId: creds.clientId,
-                    clientSecret: creds.clientSecret,
-                    authorizationEndpoint: creds.authorizationEndpoint,
-                    tokenEndpoint: creds.tokenEndpoint,
-                    registrationEndpoint: creds.registrationEndpoint,
-                    revocationEndpoint: creds.revocationEndpoint,
-                    redirectUri: creds.redirectUri
-                ),
+                context: clientCtx,
                 accessToken: newAccess,
-                refreshToken: tokens.refresh_token ?? creds.refreshToken,
+                refreshToken: nextRefresh,
                 expiresIn: tokens.expires_in,
                 identity: (identity.email ?? creds.email, identity.sub ?? creds.sub)
             )
@@ -532,7 +561,15 @@ extension CloudAuthManager {
         let updated = try await task.value
         CloudKeychain.save(updated)
         credentials = updated
+        authError = nil
         return updated
+    }
+
+    private func clearExpiredSession(message: String) {
+        CloudKeychain.clear()
+        credentials = nil
+        authStatusMessage = nil
+        authError = message
     }
 
     /// Perform an authenticated URLRequest with automatic 401 refresh retry.
@@ -691,9 +728,15 @@ extension CloudAuthManager {
         return try await postFormToken(endpoint: context.tokenEndpoint, pairs: pairs)
     }
 
-    private func postFormToken(endpoint: String, pairs: [(String, String)]) async throws -> TokenEndpointResponse {
+    private func postFormToken(
+        endpoint: String,
+        pairs: [(String, String)],
+        isRefresh: Bool = false
+    ) async throws -> TokenEndpointResponse {
         guard let url = URL(string: endpoint) else {
-            throw CloudAuthError.tokenExchangeFailed("无效的 token_endpoint")
+            throw isRefresh
+                ? CloudAuthError.refreshFailed("无效的 token_endpoint")
+                : CloudAuthError.tokenExchangeFailed("无效的 token_endpoint")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -704,10 +747,22 @@ extension CloudAuthManager {
         let (data, respAny) = try await URLSession.shared.data(for: req)
         let status = (respAny as? HTTPURLResponse)?.statusCode ?? 0
         guard let parsed = try? JSONDecoder().decode(TokenEndpointResponse.self, from: data) else {
-            throw CloudAuthError.tokenExchangeFailed("HTTP \(status): \(String(bytes: data.prefix(200), encoding: .utf8) ?? "<non-UTF-8>")")
+            let detail = "HTTP \(status): \(String(bytes: data.prefix(200), encoding: .utf8) ?? "<non-UTF-8>")"
+            throw isRefresh
+                ? CloudAuthError.refreshFailed(detail)
+                : CloudAuthError.tokenExchangeFailed(detail)
         }
         if !(200 ..< 300).contains(status) || parsed.error != nil {
-            throw CloudAuthError.tokenExchangeFailed(parsed.error_description ?? parsed.error ?? "HTTP \(status)")
+            let detail = parsed.error_description ?? parsed.error ?? "HTTP \(status)"
+            if isRefresh {
+                if Self.isTerminalRefreshGrantError(errorCode: parsed.error, description: parsed.error_description) {
+                    let message = "登录会话已过期（\(detail)），请重新登录"
+                    clearExpiredSession(message: message)
+                    throw CloudAuthError.refreshFailed(message)
+                }
+                throw CloudAuthError.refreshFailed(detail)
+            }
+            throw CloudAuthError.tokenExchangeFailed(detail)
         }
         return parsed
     }

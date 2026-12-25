@@ -353,4 +353,12 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(parsed[1].trackId, "2026-12-20")
         XCTAssertEqual(parsed[1].gpsl0Bytes, blob2)
     }
+
+    func testTerminalRefreshGrantErrorDetection() {
+        XCTAssertTrue(CloudAuthManager.isTerminalRefreshGrantError(errorCode: "invalid_grant", description: "grant not found"))
+        XCTAssertTrue(CloudAuthManager.isTerminalRefreshGrantError(errorCode: "INVALID_CLIENT", description: nil))
+        XCTAssertTrue(CloudAuthManager.isTerminalRefreshGrantError(errorCode: nil, description: "Grant Not Found"))
+        XCTAssertFalse(CloudAuthManager.isTerminalRefreshGrantError(errorCode: "temporarily_unavailable", description: "try again"))
+        XCTAssertFalse(CloudAuthManager.isTerminalRefreshGrantError(errorCode: nil, description: nil))
+    }
 }

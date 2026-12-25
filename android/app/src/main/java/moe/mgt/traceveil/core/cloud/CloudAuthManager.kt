@@ -946,7 +946,7 @@ class CloudAuthManager internal constructor(
         return try {
             val updated = performRefresh()
             runCatching { credentialStore.save(updated) }
-            _state.update { it.copy(credentials = updated) }
+            _state.update { it.copy(credentials = updated, authError = null) }
             deferred.complete(updated)
             updated
         } catch (t: Throwable) {
@@ -959,11 +959,23 @@ class CloudAuthManager internal constructor(
         }
     }
 
+    private fun clearExpiredSession(message: String) {
+        runCatching { credentialStore.clear() }
+        _state.update {
+            it.copy(
+                credentials = null,
+                authStatusMessage = null,
+                authError = message,
+            )
+        }
+    }
+
     private suspend fun performRefresh(): CloudCredentials {
         val creds = credentials ?: throw CloudAuthError.NotSignedIn
         if (creds.localDev) return creds
         val refreshToken = creds.refreshToken
         if (refreshToken.isNullOrEmpty()) {
+            clearExpiredSession("登录会话已失效（缺少 refresh_token），请重新登录")
             throw CloudAuthError.RefreshFailed("无 refresh_token，请重新登录")
         }
         val pairs =
@@ -977,12 +989,42 @@ class CloudAuthManager internal constructor(
             pairs.add("client_secret" to creds.clientSecret)
         }
         val tokens =
-            postFormToken(creds.tokenEndpoint, pairs) { detail ->
-                CloudAuthError.RefreshFailed(detail)
-            }
+            postFormToken(
+                endpoint = creds.tokenEndpoint,
+                pairs = pairs,
+                isRefresh = true,
+                timeoutError = { detail -> CloudAuthError.RefreshFailed(detail) },
+            )
         val newAccess = tokens.accessToken
         if (newAccess.isNullOrEmpty()) {
             throw CloudAuthError.RefreshFailed(tokens.errorDescription ?: tokens.error ?: "刷新失败")
+        }
+        val nextRefresh = tokens.refreshToken ?: creds.refreshToken
+        // Persist a newly rotated refresh_token immediately before the optional
+        // /api/agent/me identity probe so cancellation/backgrounding cannot strand
+        // storage on an already-consumed refresh grant.
+        if (!tokens.refreshToken.isNullOrEmpty() && tokens.refreshToken != creds.refreshToken) {
+            val provisional =
+                buildCloudCredentials(
+                    baseUrl = creds.url,
+                    resource = creds.resource,
+                    issuer = creds.issuer,
+                    clientId = creds.clientId,
+                    clientSecret = creds.clientSecret,
+                    authorizationEndpoint = creds.authorizationEndpoint,
+                    tokenEndpoint = creds.tokenEndpoint,
+                    registrationEndpoint = creds.registrationEndpoint,
+                    revocationEndpoint = creds.revocationEndpoint,
+                    redirectUri = creds.redirectUri,
+                    accessToken = newAccess,
+                    refreshToken = nextRefresh,
+                    expiresIn = tokens.expiresIn,
+                    identityEmail = creds.email,
+                    identitySub = creds.sub,
+                    nowSec = clock() / 1000L,
+                )
+            runCatching { credentialStore.save(provisional) }
+            _state.update { it.copy(credentials = provisional, authError = null) }
         }
         val identity = fetchIdentity(creds.url, newAccess)
         return buildCloudCredentials(
@@ -997,7 +1039,7 @@ class CloudAuthManager internal constructor(
             revocationEndpoint = creds.revocationEndpoint,
             redirectUri = creds.redirectUri,
             accessToken = newAccess,
-            refreshToken = tokens.refreshToken ?: creds.refreshToken,
+            refreshToken = nextRefresh,
             expiresIn = tokens.expiresIn,
             identityEmail = identity.first ?: creds.email,
             identitySub = identity.second ?: creds.sub,
@@ -1095,13 +1137,18 @@ class CloudAuthManager internal constructor(
     private suspend fun postFormToken(
         endpoint: String,
         pairs: List<Pair<String, String>>,
+        isRefresh: Boolean = false,
         timeoutError: (String) -> CloudAuthError = { detail ->
             CloudAuthError.NetworkError(detail)
         },
     ): TokenEndpointResponse {
         val url =
             endpoint.toHttpUrlOrNull()
-                ?: throw CloudAuthError.TokenExchangeFailed("无效的 token_endpoint")
+                ?: throw if (isRefresh) {
+                    CloudAuthError.RefreshFailed("无效的 token_endpoint")
+                } else {
+                    CloudAuthError.TokenExchangeFailed("无效的 token_endpoint")
+                }
         val request =
             Request
                 .Builder()
@@ -1128,12 +1175,41 @@ class CloudAuthManager internal constructor(
             try {
                 CloudJson.decodeFromString(TokenEndpointResponse.serializer(), text)
             } catch (_: Exception) {
-                throw CloudAuthError.TokenExchangeFailed("HTTP $code: ${text.take(200)}")
+                val detail = "HTTP $code: ${text.take(200)}"
+                throw if (isRefresh) {
+                    CloudAuthError.RefreshFailed(detail)
+                } else {
+                    CloudAuthError.TokenExchangeFailed(detail)
+                }
             }
         if (code !in 200..299 || parsed.error != null) {
-            throw CloudAuthError.TokenExchangeFailed(parsed.errorDescription ?: parsed.error ?: "HTTP $code")
+            val detail = parsed.errorDescription ?: parsed.error ?: "HTTP $code"
+            if (isRefresh) {
+                if (isTerminalRefreshGrantError(parsed.error, parsed.errorDescription)) {
+                    val message = "登录会话已过期（$detail），请重新登录"
+                    clearExpiredSession(message)
+                    throw CloudAuthError.RefreshFailed(message)
+                }
+                throw CloudAuthError.RefreshFailed(detail)
+            }
+            throw CloudAuthError.TokenExchangeFailed(detail)
         }
         return parsed
+    }
+
+    private fun isTerminalRefreshGrantError(
+        errorCode: String?,
+        description: String?,
+    ): Boolean {
+        val code = errorCode?.trim()?.lowercase()
+        if (code == "invalid_grant" || code == "invalid_client" || code == "unauthorized_client") {
+            return true
+        }
+        val desc = description?.lowercase() ?: return false
+        return desc.contains("grant not found") ||
+            desc.contains("invalid_grant") ||
+            desc.contains("refresh token") ||
+            desc.contains("revoked")
     }
 
     // -----------------------------------------------------------------------
