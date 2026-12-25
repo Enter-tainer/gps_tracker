@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::unnecessary_box_pin)]
+
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
