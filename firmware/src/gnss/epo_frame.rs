@@ -750,6 +750,12 @@ pub fn aggregate_pair470_validity(statuses: &[Option<Pair470Status>; 4]) -> (u32
     (final_start, final_expires)
 }
 
+/// Returns `true` if at least one constellation answered `$PAIR470` during a boot probe.
+#[allow(dead_code)]
+pub fn pair470_probe_responded(statuses: &[Option<Pair470Status>; 4]) -> bool {
+    statuses.iter().any(|s| s.is_some())
+}
+
 /// Estimate 4 KiB Flash sectors occupied by one constellation's EPO stream on LC76G.
 #[inline]
 pub const fn flash_epo_sectors_for(sets: u16, svs_per_set: u16, has_header: bool) -> u16 {

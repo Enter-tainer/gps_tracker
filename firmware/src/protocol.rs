@@ -271,7 +271,10 @@ impl ProtocolState {
                     return RpcEffect::None;
                 };
                 let id = profile.as_u8();
-                let _ = storage::write_track_profile(id).await;
+                if !storage::write_track_profile(id).await {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_STORAGE, &mut emit).await;
+                    return RpcEffect::None;
+                }
                 gps::set_track_profile(profile).await;
                 emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
             }
@@ -293,7 +296,10 @@ impl ProtocolState {
                     return RpcEffect::None;
                 };
                 let id = mode.as_u8();
-                let _ = storage::write_display_brightness(id).await;
+                if !storage::write_display_brightness(id).await {
+                    emit_err(CH_RPC, FLAG_RESP, hdr.op, hdr.seq, ERR_STORAGE, &mut emit).await;
+                    return RpcEffect::None;
+                }
                 display::set_brightness_mode(mode);
                 emit_rpc_payload(hdr.op, hdr.seq, &[id], max_payload, &mut emit).await;
             }
@@ -513,8 +519,7 @@ impl ProtocolState {
                 self.up_err = None;
                 let max_chunk = max_payload
                     .saturating_sub(UP_FRAME_OVERHEAD)
-                    .min(LC76G_MAX_CHUNK_BYTES)
-                    .max(16) as u16;
+                    .clamp(16, LC76G_MAX_CHUNK_BYTES) as u16;
                 let mut rsp = [0u8; 7];
                 rsp[0..4].copy_from_slice(&LC76G_INIT_CREDIT_BYTES.to_le_bytes());
                 rsp[4..6].copy_from_slice(&max_chunk.to_le_bytes());

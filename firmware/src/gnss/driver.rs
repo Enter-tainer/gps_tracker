@@ -20,6 +20,22 @@ pub trait GnssProtocol {
         lens: &mut [usize; 8],
     ) -> usize;
 
+    /// Build wake commands given the last `TrackProfile` persisted to the receiver's flash
+    /// (`None` on first wake after MCU boot). Returns `(cmd_count, reboots_module)`.
+    fn build_wake_commands(
+        &self,
+        last_configured_profile: Option<TrackProfile>,
+        profile: TrackProfile,
+        out: &mut [[u8; 64]; 8],
+        lens: &mut [usize; 8],
+    ) -> (usize, bool) {
+        let _ = last_configured_profile;
+        (
+            self.build_init_commands_for_profile(profile, out, lens),
+            false,
+        )
+    }
+
     /// Live command to update the receiver's navigation/dynamic profile without rebooting.
     fn build_profile_cmd(&self, _profile: TrackProfile, _out: &mut [u8; 64]) -> Option<usize> {
         None
@@ -98,6 +114,27 @@ impl GnssProtocol for Lc76gPaProtocol {
         lens[6] = n6;
         lens[7] = n7;
         8
+    }
+
+    fn build_wake_commands(
+        &self,
+        last_configured_profile: Option<TrackProfile>,
+        profile: TrackProfile,
+        out: &mut [[u8; 64]; 8],
+        lens: &mut [usize; 8],
+    ) -> (usize, bool) {
+        if last_configured_profile == Some(profile) {
+            // Persistent settings ($PQTMCFGMSGRATE, $PAIR062, $PAIR080, $PAIR066) are
+            // already saved in LC76G flash by $PAIR513. Re-issue only volatile ALP OFF
+            // so normal wakes avoid unnecessary flash writes and module reboots.
+            let n0 = format_nmea_command(b"PAIR732,0", &mut out[0]).unwrap_or(0);
+            lens[0] = n0;
+            return (1, false);
+        }
+        (
+            self.build_init_commands_for_profile(profile, out, lens),
+            true,
+        )
     }
 
     fn build_profile_cmd(&self, profile: TrackProfile, out: &mut [u8; 64]) -> Option<usize> {

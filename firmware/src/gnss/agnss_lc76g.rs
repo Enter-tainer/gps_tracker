@@ -21,8 +21,9 @@ use super::epo_frame::{
     MSG_ID_EPO_DATA, MSG_ID_EPO_END, MSG_ID_EPO_START, Pair470Status, aggregate_pair470_validity,
     build_sv_bitmask_header, encode_data_frame, encode_end_frame, encode_start_frame,
     flash_epo_sectors_for, format_pair002_power_on, format_pair003_power_off, format_pair470_query,
-    format_pair472_erase, format_pair590_utc, format_pair600_pos, parse_pair470,
-    plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
+    format_pair472_erase, format_pair590_utc, format_pair600_pos, pair470_probe_responded,
+    parse_pair470, plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record,
+    verify_pair470_against_sent,
 };
 use super::nmea_stream::{NmeaLineBuffer, parse_pair_ack};
 use crate::storage;
@@ -191,7 +192,7 @@ pub async fn begin_upload(
         return Err(AGNSS_ERR_LOW_BATTERY);
     }
     if expected_bytes > MAX_EPO_BUNDLE_BYTES
-        || (expected_bytes > 0 && expected_bytes % (EPO_RECORD_BYTES as u32) != 0)
+        || (expected_bytes > 0 && !expected_bytes.is_multiple_of(EPO_RECORD_BYTES as u32))
         || (compressed && expected_bytes == 0)
     {
         return Err(AGNSS_ERR_INVALID_FORMAT);
@@ -497,12 +498,11 @@ pub(super) async fn send_pair_and_wait_ack<U: EpoUart>(
         match select(uart.read(&mut rx), Timer::after(deadline - now)).await {
             Either::First(Ok(n)) if n > 0 => {
                 for &b in &rx[..n] {
-                    if let Some(line) = line_buf.push_byte(b) {
-                        if let Some(ack) = parse_pair_ack(line) {
-                            if ack.cmd_id == expected_cmd_id {
-                                return Some(ack.result);
-                            }
-                        }
+                    if let Some(line) = line_buf.push_byte(b)
+                        && let Some(ack) = parse_pair_ack(line)
+                        && ack.cmd_id == expected_cmd_id
+                    {
+                        return Some(ack.result);
                     }
                 }
             }
@@ -536,12 +536,11 @@ async fn query_pair470<U: EpoUart>(
         match select(uart.read(&mut rx), Timer::after(deadline - now)).await {
             Either::First(Ok(n)) if n > 0 => {
                 for &b in &rx[..n] {
-                    if let Some(line) = line_buf.push_byte(b) {
-                        if let Some(st) = parse_pair470(line) {
-                            if st.system_id == sys.pair470_system_id() {
-                                return Some(st);
-                            }
-                        }
+                    if let Some(line) = line_buf.push_byte(b)
+                        && let Some(st) = parse_pair470(line)
+                        && st.system_id == sys.pair470_system_id()
+                    {
+                        return Some(st);
                     }
                 }
             }
@@ -559,25 +558,25 @@ pub(super) async fn send_ref_aiding<U: EpoUart>(uart: &mut U, line_buf: &mut Nme
     let (utc_opt, pos_opt) = take_ref_aiding(Instant::now().as_millis()).await;
     let mut cmd = [0u8; 96];
 
-    if let Some(utc) = utc_opt {
-        if let Some(len) = format_pair590_utc(utc, &mut cmd) {
-            let ack =
-                send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 590, PAIR_CMD_TIMEOUT_MS).await;
-            defmt::info!("LC76G $PAIR590 utc={} ack={:?}", utc, ack);
-        }
+    if let Some(utc) = utc_opt
+        && let Some(len) = format_pair590_utc(utc, &mut cmd)
+    {
+        let ack =
+            send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 590, PAIR_CMD_TIMEOUT_MS).await;
+        defmt::info!("LC76G $PAIR590 utc={} ack={:?}", utc, ack);
     }
 
-    if let Some((lat_e7, lon_e7, alt_dm, acc_m)) = pos_opt {
-        if let Some(len) = format_pair600_pos(lat_e7, lon_e7, alt_dm, acc_m, &mut cmd) {
-            let ack =
-                send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 600, PAIR_CMD_TIMEOUT_MS).await;
-            defmt::info!(
-                "LC76G $PAIR600 lat_e7={} lon_e7={} ack={:?}",
-                lat_e7,
-                lon_e7,
-                ack
-            );
-        }
+    if let Some((lat_e7, lon_e7, alt_dm, acc_m)) = pos_opt
+        && let Some(len) = format_pair600_pos(lat_e7, lon_e7, alt_dm, acc_m, &mut cmd)
+    {
+        let ack =
+            send_pair_and_wait_ack(uart, line_buf, &cmd[..len], 600, PAIR_CMD_TIMEOUT_MS).await;
+        defmt::info!(
+            "LC76G $PAIR600 lat_e7={} lon_e7={} ack={:?}",
+            lat_e7,
+            lon_e7,
+            ack
+        );
     }
 }
 
@@ -712,6 +711,10 @@ pub(super) async fn probe_once_after_boot<U: EpoUart>(uart: &mut U, line_buf: &m
         }
     }
     let (sets, statuses) = query_all_pair470(uart, line_buf, "boot-probe").await;
+    if !pair470_probe_responded(&statuses) {
+        defmt::warn!("LC76G boot-probe $PAIR470 timed out without response; will retry next wake");
+        return;
+    }
     let (start_utc, expires_utc) = aggregate_pair470_validity(&statuses);
     let mut st = LC76G_AGNSS.lock().await;
     st.probed_since_boot = true;
@@ -820,10 +823,10 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
                             if let Some(prn) = svid_to_bitmask_prn(sys, parsed.svid) {
                                 gal_sv_mask |= 1u64 << (prn - 1);
                             }
-                        } else if sys == EpoConstellation::Bds {
-                            if let Some(prn) = svid_to_bitmask_prn(sys, parsed.svid) {
-                                bds_sv_mask |= 1u64 << (prn - 1);
-                            }
+                        } else if sys == EpoConstellation::Bds
+                            && let Some(prn) = svid_to_bitmask_prn(sys, parsed.svid)
+                        {
+                            bds_sv_mask |= 1u64 << (prn - 1);
                         }
                     }
                     None if parsed.svid == 254 && parsed.gps_hour < 100_000 => {
@@ -844,7 +847,8 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
     let mut svs_per_set = [0u16; 4];
     for i in 0..4 {
         if avail_sets[i] > 0 {
-            svs_per_set[i] = ((avail_recs[i] + avail_sets[i] as u32 - 1) / avail_sets[i] as u32)
+            svs_per_set[i] = avail_recs[i]
+                .div_ceil(avail_sets[i] as u32)
                 .min(u16::MAX as u32) as u16;
         }
     }
@@ -1037,36 +1041,36 @@ pub(super) async fn run_flash_epo_injection<U: EpoUart>(
                         }
                         _ => None,
                     };
-                    if let Some(mask) = synth_mask {
-                        if let Some(hdr_rec) = build_sv_bitmask_header(target_sys, mask) {
-                            let Some(hdr_len) = encode_data_frame(&hdr_rec, &mut scratch.frame_buf)
-                            else {
-                                drop(scratch);
-                                finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
-                                return;
-                            };
-                            let hdr_ack = send_binary_frame_with_retry(
-                                uart,
-                                &mut ack_parser,
-                                &scratch.frame_buf[..hdr_len],
-                                MSG_ID_EPO_DATA,
-                                BINARY_DATA_ACK_TIMEOUT_MS,
-                            )
-                            .await;
-                            defmt::info!(
-                                "LC76G EPO synth header sys={} svs={} mask=0x{:x} ack={:?}",
-                                target_sys.pair470_system_id(),
-                                mask.count_ones(),
-                                mask,
-                                hdr_ack
-                            );
-                            if hdr_ack != Some(0) {
-                                drop(scratch);
-                                finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
-                                return;
-                            }
-                            total_frames = total_frames.saturating_add(1);
+                    if let Some(mask) = synth_mask
+                        && let Some(hdr_rec) = build_sv_bitmask_header(target_sys, mask)
+                    {
+                        let Some(hdr_len) = encode_data_frame(&hdr_rec, &mut scratch.frame_buf)
+                        else {
+                            drop(scratch);
+                            finish_injection_error(AGNSS_ERR_INVALID_FORMAT).await;
+                            return;
+                        };
+                        let hdr_ack = send_binary_frame_with_retry(
+                            uart,
+                            &mut ack_parser,
+                            &scratch.frame_buf[..hdr_len],
+                            MSG_ID_EPO_DATA,
+                            BINARY_DATA_ACK_TIMEOUT_MS,
+                        )
+                        .await;
+                        defmt::info!(
+                            "LC76G EPO synth header sys={} svs={} mask=0x{:x} ack={:?}",
+                            target_sys.pair470_system_id(),
+                            mask.count_ones(),
+                            mask,
+                            hdr_ack
+                        );
+                        if hdr_ack != Some(0) {
+                            drop(scratch);
+                            finish_injection_error(AGNSS_ERR_UART_TIMEOUT).await;
+                            return;
                         }
+                        total_frames = total_frames.saturating_add(1);
                     }
                 }
 

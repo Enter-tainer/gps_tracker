@@ -121,9 +121,26 @@ pub mod calc {
         }
 
         pub fn update(&mut self, voltage_mv: f32) -> bool {
-            if self.low_mv > 0 && voltage_mv < self.low_mv as f32 {
+            self.update_raw_and_filtered(voltage_mv, voltage_mv, false)
+        }
+
+        /// Evaluate low-battery lock using instantaneous `raw_mv` for prompt droop tripping
+        /// (avoiding 0.2 EMA lag) and `filtered_mv` for clean recovery hysteresis.
+        /// While `usb_powered` is true (VBUS detected), never trip or hold low-battery lock.
+        pub fn update_raw_and_filtered(
+            &mut self,
+            raw_mv: f32,
+            filtered_mv: f32,
+            usb_powered: bool,
+        ) -> bool {
+            if usb_powered {
+                self.low = false;
+                return false;
+            }
+            if self.low_mv > 0 && (raw_mv < self.low_mv as f32 || filtered_mv < self.low_mv as f32)
+            {
                 self.low = true;
-            } else if self.recover_mv == 0 || voltage_mv >= self.recover_mv as f32 {
+            } else if self.recover_mv == 0 || filtered_mv >= self.recover_mv as f32 {
                 self.low = false;
             }
             self.low
@@ -154,6 +171,19 @@ mod runtime {
 
     pub fn is_low_battery() -> bool {
         LOW_BATTERY.load(Ordering::Acquire)
+    }
+
+    /// Detect USB power / charging cleanly via nRF52840 `POWER.USBREGSTATUS.VBUSDETECT`.
+    /// On ProMicro nRF52840 (`board-v1` and `board-v2`), `USB+` is wired directly to pin `AD2 (VBUS)`.
+    pub fn is_usb_powered() -> bool {
+        #[cfg(not(feature = "sim"))]
+        {
+            embassy_nrf::pac::POWER.usbregstatus().read().vbusdetect()
+        }
+        #[cfg(feature = "sim")]
+        {
+            false
+        }
     }
 
     async fn sample_vbat_once(
@@ -207,7 +237,8 @@ mod runtime {
         }
         let mut guard =
             LowBatteryGuard::new(BOARD_CAPS.low_batt_mv, BOARD_CAPS.low_batt_recover_mv);
-        let low = guard.update(avg_mv);
+        let usb = is_usb_powered();
+        let low = guard.update_raw_and_filtered(avg_mv, avg_mv, usb);
         LOW_BATTERY.store(low, Ordering::Release);
         let pct = estimate_battery_level(avg_mv).clamp(0.0, 100.0) as u8;
         {
@@ -215,7 +246,13 @@ mod runtime {
             info.battery_voltage = avg_mv / 1000.0;
             info.battery_percent = pct;
         }
-        defmt::info!("Boot VBAT={}mV ({}%), low_batt={}", avg_mv, pct, low);
+        defmt::info!(
+            "Boot VBAT={}mV ({}%), usb={}, low_batt={}",
+            avg_mv,
+            pct,
+            usb,
+            low
+        );
     }
 
     fn notify_low_batt_change(low: bool) {
@@ -276,7 +313,8 @@ mod runtime {
             bare_logged = false;
             let filtered_mv = ema.update(instant_mv);
             let pct = estimate_battery_level(filtered_mv);
-            let low = guard.update(filtered_mv);
+            let usb = is_usb_powered();
+            let low = guard.update_raw_and_filtered(instant_mv, filtered_mv, usb);
             LOW_BATTERY.store(low, Ordering::Release);
 
             if low != last_low {
@@ -315,4 +353,4 @@ mod runtime {
 #[cfg(all(not(feature = "host-test"), feature = "board-v2"))]
 pub use runtime::sample_boot_battery;
 #[cfg(not(feature = "host-test"))]
-pub use runtime::{battery_task, is_low_battery};
+pub use runtime::{battery_task, is_low_battery, is_usb_powered};

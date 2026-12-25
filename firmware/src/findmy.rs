@@ -37,6 +37,9 @@ use crate::system_info::SYSTEM_INFO;
 /// Key rotation interval in seconds (15 minutes).
 const KEY_ROTATION_SECS: u64 = 900;
 
+/// Throttle periodic SK cache flash writes to every 16 slots (4 hours) instead of every 15 min.
+const SK_CACHE_SAVE_INTERVAL_SLOTS: u32 = 16;
+
 /// Maximum plausible counter offset from provisioned epoch (~10 years of 15-min slots).
 /// Guards against corrupt/uninitialized GNSS RTC dates (e.g. LC76G's 2080-01-06 sentinel)
 /// triggering multi-million-iteration SHA-256 loops.
@@ -488,22 +491,50 @@ async fn load_sk_cache_from_sd() {
     }
 }
 
-/// Save current SK cache to SD card.
-async fn save_sk_cache_to_sd() {
+fn cached_sk_counter() -> Option<u32> {
+    SK_CACHE.lock(|cell| {
+        let cache = cell.borrow();
+        cache.valid.then_some(cache.counter)
+    })
+}
+
+/// Decide whether the newly derived SK cache should be persisted to internal KV flash.
+///
+/// - Skips writes while battery is low (preserving flash integrity and avoiding brownout).
+/// - Saves immediately when no cache has been persisted yet (initial catch-up / re-provisioning).
+/// - Throttles periodic updates to every `SK_CACHE_SAVE_INTERVAL_SLOTS` (16 slots = 4 hours).
+fn should_persist_sk_cache(
+    last_persisted_counter: Option<u32>,
+    new_counter: u32,
+    low_battery: bool,
+) -> bool {
+    if low_battery {
+        return false;
+    }
+    match last_persisted_counter {
+        None => true,
+        Some(prev) => new_counter.saturating_sub(prev) >= SK_CACHE_SAVE_INTERVAL_SLOTS,
+    }
+}
+
+/// Save current SK cache to internal KV / SD storage. Returns `true` on success.
+async fn save_sk_cache_to_sd() -> bool {
     let (sk, counter, valid) = SK_CACHE.lock(|cell| {
         let cache = cell.borrow();
         (cache.sk, cache.counter, cache.valid)
     });
     if !valid {
-        return;
+        return false;
     }
     let mut buf = [0u8; storage::FINDMY_SK_CACHE_SIZE];
     buf[..32].copy_from_slice(&sk);
     buf[32..36].copy_from_slice(&counter.to_le_bytes());
     if storage::write_findmy_sk_cache(&buf).await {
-        defmt::info!("FindMy: SK cache saved to SD, counter={}", counter);
+        defmt::info!("FindMy: SK cache saved, counter={}", counter);
+        true
     } else {
-        defmt::warn!("FindMy: failed to save SK cache to SD");
+        defmt::warn!("FindMy: failed to save SK cache");
+        false
     }
 }
 
@@ -642,15 +673,19 @@ pub async fn findmy_task() {
         }
 
         defmt::info!("FindMy: GPS time acquired, counter={}", counter);
-        // Save SK cache after initial derivation
-        save_sk_cache_to_sd().await;
 
         let mut current_counter = counter;
         let mut last_published_counter: Option<(u32, u32)> = None;
+        let mut persisted_key_gen = KEY_GENERATION.load(Ordering::Acquire);
+        let mut last_persisted_counter = cached_sk_counter();
 
         // Main advertising loop
         while is_enabled() {
             let key_gen = KEY_GENERATION.load(Ordering::Acquire);
+            if key_gen != persisted_key_gen {
+                persisted_key_gen = key_gen;
+                last_persisted_counter = None;
+            }
             let unix_ts = match unix_ts_with_fallback(&mut time_anchor).await {
                 Some(ts) => ts,
                 None => {
@@ -686,7 +721,18 @@ pub async fn findmy_task() {
             if new_counter != current_counter {
                 defmt::info!("FindMy: key rotated {} -> {}", current_counter, new_counter);
                 current_counter = new_counter;
-                save_sk_cache_to_sd().await;
+            }
+
+            // Persist SK cache AFTER `adv_data_for_unix()` finishes KDF derivation so initial
+            // catch-up / key provisioning is saved immediately, while steady-state rotations
+            // throttle flash writes to every 16 slots (4 hours) and skip low-battery writes.
+            if should_persist_sk_cache(
+                last_persisted_counter,
+                new_counter,
+                crate::battery::is_low_battery(),
+            ) && save_sk_cache_to_sd().await
+            {
+                last_persisted_counter = Some(new_counter);
             }
 
             if last_published_counter != Some((key_gen, new_counter)) {

@@ -32,6 +32,7 @@ const ASYNC_BIT_BOOT_BLE: u8 = 1 << 0;
 const ASYNC_BIT_GNSS_SLEEP: u8 = 1 << 1;
 const ASYNC_BIT_BAT_ADC: u8 = 1 << 2;
 const ASYNC_BIT_BLE_ADV: u8 = 1 << 3;
+const ASYNC_BIT_FM_KDF: u8 = 1 << 4;
 
 #[cfg(not(feature = "sim"))]
 const DIAG_RAM_ADDR: usize = 0x2000_0400;
@@ -101,6 +102,7 @@ fn async_mask_bit(code: u8) -> u8 {
         GNSS_SLEEP => ASYNC_BIT_GNSS_SLEEP,
         BAT_ADC => ASYNC_BIT_BAT_ADC,
         BLE_ADV => ASYNC_BIT_BLE_ADV,
+        FM_KDF => ASYNC_BIT_FM_KDF,
         _ => 0,
     }
 }
@@ -114,6 +116,8 @@ fn active_async_or_idle() -> u8 {
         GNSS_SLEEP
     } else if mask & ASYNC_BIT_BAT_ADC != 0 {
         BAT_ADC
+    } else if mask & ASYNC_BIT_FM_KDF != 0 {
+        FM_KDF
     } else if mask & ASYNC_BIT_BOOT_BLE != 0 {
         BOOT_BLE
     } else {

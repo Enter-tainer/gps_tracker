@@ -606,6 +606,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
         cfg.sda_pullup = false;
         cfg.scl_pullup = false;
         let mut tx_buf = [0u8; 256];
+        let mut init_failed = false;
 
         {
             let twi = twim::Twim::new(
@@ -628,13 +629,12 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
             }
 
             if !init_ok {
-                defmt::warn!("OLED init failed on TWISPI1 (unpopulated?); backing off 5 s");
+                defmt::warn!(
+                    "OLED init failed on TWISPI1 (unpopulated?); releasing rail & backing off 5 s"
+                );
                 want_on = false;
                 show_logo_on_wake = false;
-                // Back off before the outer loop re-acquires the rail: an absent or
-                // failing panel used to retry every 50 ms, flooding the RTT buffer
-                // and burning CPU. A real panel still comes up on the next attempt.
-                Timer::after_secs(5).await;
+                init_failed = true;
             } else {
                 let mut display_on = true;
                 let mut last_activity = Instant::now();
@@ -694,7 +694,7 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                     }
 
                     {
-                        let mut info_snapshot = { SYSTEM_INFO.lock().await.clone() };
+                        let mut info_snapshot = { *SYSTEM_INFO.lock().await };
                         info_snapshot.keep_alive_remaining_s =
                             crate::gnss::get_keep_alive_remaining_s().await;
                         {
@@ -768,6 +768,11 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
 
         board::release_v2_oled_pins_hi_z(&mut oled_p);
         power::release(RailLease::Oled).await;
+        if init_failed {
+            // Back off AFTER dropping TWIM1 and releasing 3.3V_SW so an absent/failing
+            // panel never holds the switched rail or EasyDMA active for 5 seconds.
+            Timer::after_secs(5).await;
+        }
     }
 }
 
@@ -1169,6 +1174,21 @@ fn draw_top_bar<DI: WriteOnlyDataCommand>(
         let _ = bat_str.push_str("--%");
     }
     let bw_txt = text_width(text_style, &bat_str);
+    if crate::battery::is_usb_powered() {
+        // Subtle 3x7 charging lightning bolt to the left of the battery percentage
+        let lx = 110 - bw_txt - 5;
+        draw_px(display, lx + 2, 2);
+        draw_px(display, lx + 1, 3);
+        draw_px(display, lx, 4);
+        draw_px(display, lx + 1, 4);
+        draw_px(display, lx, 5);
+        draw_px(display, lx + 1, 5);
+        draw_px(display, lx + 2, 5);
+        draw_px(display, lx + 1, 6);
+        draw_px(display, lx + 2, 6);
+        draw_px(display, lx + 1, 7);
+        draw_px(display, lx, 8);
+    }
     let _ = Text::with_text_style(
         &bat_str,
         Point::new(110 - bw_txt, 1),
@@ -1218,13 +1238,43 @@ struct LocalClockParts {
     date_tz: String<12>,
 }
 
-fn compute_local_clock(info: &SystemInfo, tz_cache: &mut TzCache) -> LocalClockParts {
+fn compute_local_clock(
+    info: &SystemInfo,
+    telem: &DisplayTelemetry,
+    tz_cache: &mut TzCache,
+) -> LocalClockParts {
     let mut hm = String::<8>::new();
     let mut sec = String::<4>::new();
     let mut hms = String::<10>::new();
     let mut date_tz = String::<12>::new();
 
-    if !info.date_time_valid {
+    let utc = if info.date_time_valid {
+        Some((
+            info.year,
+            info.month,
+            info.day,
+            info.hour,
+            info.minute,
+            info.second,
+        ))
+    } else if let Some((anchor_ts, anchor_ms)) = telem.last_utc_anchor {
+        let now_ms = Instant::now().as_millis();
+        let est_ts = anchor_ts.saturating_add(now_ms.saturating_sub(anchor_ms) / 1000);
+        chrono::DateTime::from_timestamp(est_ts as i64, 0).map(|dt| {
+            (
+                dt.year() as u16,
+                dt.month() as u8,
+                dt.day() as u8,
+                dt.hour() as u8,
+                dt.minute() as u8,
+                dt.second() as u8,
+            )
+        })
+    } else {
+        None
+    };
+
+    let Some((uy, um, ud, uh, umin, usec)) = utc else {
         let _ = hm.push_str("--:--");
         let _ = sec.push_str(":--");
         let _ = hms.push_str("--:--:--");
@@ -1235,24 +1285,21 @@ fn compute_local_clock(info: &SystemInfo, tz_cache: &mut TzCache) -> LocalClockP
             hms,
             date_tz,
         };
-    }
+    };
 
-    let offset = if info.location_valid {
-        tz_cache.get_offset(
-            info.latitude as f32,
-            info.longitude as f32,
-            info.year,
-            info.month,
-            info.day,
-            info.hour,
-            info.minute,
-            info.second,
-        )
+    let coords = if info.location_valid {
+        Some((info.latitude, info.longitude))
+    } else {
+        telem.last_coords
+    };
+
+    let offset = if let Some((lat, lon)) = coords {
+        tz_cache.get_offset(lat as f32, lon as f32, uy, um, ud, uh, umin, usec)
     } else {
         crate::timezone::UtcOffset::from_minutes(0)
     };
 
-    let utc_min = info.hour as i32 * 60 + info.minute as i32;
+    let utc_min = uh as i32 * 60 + umin as i32;
     let local_min = utc_min + offset.total_minutes as i32;
     let (day_delta, adj_min) = if local_min < 0 {
         (-1i64, local_min + 24 * 60)
@@ -1265,19 +1312,19 @@ fn compute_local_clock(info: &SystemInfo, tz_cache: &mut TzCache) -> LocalClockP
     let lm = (adj_min % 60) as u8;
 
     let _ = write!(hm, "{:02}:{:02}", lh, lm);
-    let _ = write!(sec, ":{:02}", info.second);
-    let _ = write!(hms, "{:02}:{:02}:{:02}", lh, lm, info.second);
+    let _ = write!(sec, ":{:02}", usec);
+    let _ = write!(hms, "{:02}:{:02}:{:02}", lh, lm, usec);
 
     let (disp_month, disp_day) = if let Some(d) =
-        chrono::NaiveDate::from_ymd_opt(info.year as i32, info.month as u32, info.day as u32)
+        chrono::NaiveDate::from_ymd_opt(uy as i32, um as u32, ud as u32)
             .and_then(|base| base.checked_add_signed(chrono::Duration::days(day_delta)))
     {
         (d.month() as u8, d.day() as u8)
     } else {
-        (info.month, info.day)
+        (um, ud)
     };
 
-    if info.location_valid {
+    if coords.is_some() {
         let sign = if offset.is_positive() { '+' } else { '-' };
         let oh = offset.hours().unsigned_abs();
         let om = offset.minutes();
@@ -1326,7 +1373,7 @@ fn render_main_page<DI: WriteOnlyDataCommand>(
     let inv_text = MonoTextStyle::new(text_style.font, BinaryColor::Off);
     let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
     let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
-    let clk = compute_local_clock(info, tz_cache);
+    let clk = compute_local_clock(info, telem, tz_cache);
     let profile = crate::gnss::get_track_profile();
 
     if info.gps_state == GpsState::S2IdleGpsOff {
@@ -1960,8 +2007,11 @@ fn render_findmy_page<DI: WriteOnlyDataCommand>(
 
     let mut time_line = String::<22>::new();
     if info.date_time_valid {
-        let clk = compute_local_clock(info, tz_cache);
+        let clk = compute_local_clock(info, telem, tz_cache);
         let _ = write!(time_line, "T:{}", clk.hms);
+    } else if telem.last_utc_anchor.is_some() {
+        let clk = compute_local_clock(info, telem, tz_cache);
+        let _ = write!(time_line, "T*:{}", clk.hms);
     } else if let Some(unix_ts) = findmy_time.unix_ts {
         let t = format_time_from_unix(unix_ts);
         let _ = write!(

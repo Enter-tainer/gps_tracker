@@ -19,7 +19,7 @@ use littlefs_rust_core::{
 
 const LFS_ERR_OK: i32 = 0;
 
-use super::gpz::{format_year_dir_cpath, format_ym_dir_cpath};
+use super::gpz::{format_track_cpath, format_year_dir_cpath, format_ym_dir_cpath};
 use super::nor_w25q128::{
     FLASH_PAGE_SIZE, FLASH_SECTOR_SIZE, FLASH_TOTAL_BYTES, NorError, NorFlashBus, W25Q128_JEDEC_ID,
     program_bytes,
@@ -28,6 +28,9 @@ use super::nor_w25q128::{
 pub const LFS_BLOCK_COUNT: u32 = FLASH_TOTAL_BYTES / FLASH_SECTOR_SIZE; // 4096 x 4 KiB = 16 MiB
 pub const LFS_CACHE_SIZE: usize = FLASH_PAGE_SIZE; // 256 B
 pub const LFS_LOOKAHEAD_SIZE: usize = 64; // 512 blocks per scan pass
+/// Low-space watermark (512 KiB = 128 x 4 KiB blocks) below which oldest non-active
+/// track files are evicted FIFO to guarantee space for logging, EPO staging, and compaction.
+pub const FIFO_MIN_FREE_BYTES: u32 = 512 * 1024;
 
 /// One visible directory entry: `(is_dir, name, name_len, size)`.
 pub type DirEntryInfo = (bool, [u8; 64], usize, u32);
@@ -250,6 +253,555 @@ fn info_name_slice(info: &LfsInfo) -> &[u8] {
     &info.name[..len]
 }
 
+/// Scoped LittleFS bus session keeping W25Q128 awake and `LfsConfig.context` bound
+/// across compound operations so DPD wake/sleep and SPIM2 setup run only once per batch.
+pub struct LfsSession<'a> {
+    ptr: *mut LfsInner,
+    _marker: core::marker::PhantomData<&'a mut LfsWorkspace>,
+}
+
+impl LfsSession<'_> {
+    #[inline]
+    fn is_write_locked(&self) -> bool {
+        let ctx_ptr = unsafe { (*self.ptr).cfg.context.cast::<BusCtx<'_>>() };
+        !ctx_ptr.is_null() && unsafe { (*ctx_ptr).bus.is_write_locked() }
+    }
+
+    #[inline]
+    fn check_write_unlocked(&self) -> Result<(), NorError> {
+        if self.is_write_locked() {
+            Err(NorError::LowBatteryWriteLocked)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn map_err(&self, err: i32) -> NorError {
+        map_lfs_err(err, self.is_write_locked())
+    }
+
+    pub fn ensure_ym_dirs(&mut self, year: u16, month: u8) -> Result<(), NorError> {
+        self.check_write_unlocked()?;
+        let mut y_buf = [0u8; 8];
+        let mut ym_buf = [0u8; 10];
+        format_year_dir_cpath(year, &mut y_buf);
+        format_ym_dir_cpath(year, month, &mut ym_buf);
+
+        unsafe {
+            let e1 = lfs_mkdir(&raw mut (*self.ptr).lfs, y_buf.as_ptr());
+            if e1 != LFS_ERR_OK && e1 != LFS_ERR_EXIST {
+                return Err(self.map_err(e1));
+            }
+            let e2 = lfs_mkdir(&raw mut (*self.ptr).lfs, ym_buf.as_ptr());
+            if e2 != LFS_ERR_OK && e2 != LFS_ERR_EXIST {
+                return Err(self.map_err(e2));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn append_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
+        ensure_cstr(path_cstr)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.check_write_unlocked()?;
+        unsafe {
+            let flags = lfs_open_flags::LFS_O_WRONLY
+                | lfs_open_flags::LFS_O_CREAT
+                | lfs_open_flags::LFS_O_APPEND;
+            let e = open_file_a(self.ptr, path_cstr, flags);
+            if e != LFS_ERR_OK {
+                return Err(self.map_err(e));
+            }
+            let w = lfs_file_write(
+                &raw mut (*self.ptr).lfs,
+                &raw mut (*self.ptr).file_a,
+                data.as_ptr().cast(),
+                data.len() as u32,
+            );
+            let ce = close_file_a(self.ptr);
+            if w < 0 {
+                return Err(self.map_err(w));
+            }
+            if ce != LFS_ERR_OK {
+                return Err(self.map_err(ce));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_new_file(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
+        ensure_cstr(path_cstr)?;
+        self.check_write_unlocked()?;
+        unsafe {
+            let flags = lfs_open_flags::LFS_O_WRONLY
+                | lfs_open_flags::LFS_O_CREAT
+                | lfs_open_flags::LFS_O_TRUNC;
+            let e = open_file_a(self.ptr, path_cstr, flags);
+            if e != LFS_ERR_OK {
+                return Err(self.map_err(e));
+            }
+            let mut w = 0i32;
+            if !data.is_empty() {
+                w = lfs_file_write(
+                    &raw mut (*self.ptr).lfs,
+                    &raw mut (*self.ptr).file_a,
+                    data.as_ptr().cast(),
+                    data.len() as u32,
+                );
+            }
+            let ce = close_file_a(self.ptr);
+            if w < 0 {
+                return Err(self.map_err(w));
+            }
+            if ce != LFS_ERR_OK {
+                return Err(self.map_err(ce));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_file_atomic(
+        &mut self,
+        final_cstr: &[u8],
+        tmp_cstr: &[u8],
+        data: &[u8],
+    ) -> Result<(), NorError> {
+        self.write_new_file(tmp_cstr, data)?;
+        self.rename_path(tmp_cstr, final_cstr)
+    }
+
+    pub fn read_file_chunk(
+        &mut self,
+        path_cstr: &[u8],
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<usize, NorError> {
+        ensure_cstr(path_cstr)?;
+        unsafe {
+            let e = open_file_a(self.ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
+            if e != LFS_ERR_OK {
+                return Err(self.map_err(e));
+            }
+            let s = if offset > 0 {
+                lfs_file_seek(
+                    &raw mut (*self.ptr).lfs,
+                    &raw mut (*self.ptr).file_a,
+                    offset as i32,
+                    lfs_whence_flags::LFS_SEEK_SET,
+                )
+            } else {
+                0
+            };
+            let r = if s >= 0 {
+                lfs_file_read(
+                    &raw mut (*self.ptr).lfs,
+                    &raw mut (*self.ptr).file_a,
+                    out.as_mut_ptr().cast(),
+                    out.len() as u32,
+                )
+            } else {
+                s
+            };
+            let ce = close_file_a(self.ptr);
+            if r < 0 {
+                return Err(self.map_err(r));
+            }
+            if ce != LFS_ERR_OK {
+                return Err(self.map_err(ce));
+            }
+            Ok(r as usize)
+        }
+    }
+
+    pub fn file_size(&mut self, path_cstr: &[u8]) -> Option<u32> {
+        ensure_cstr(path_cstr).ok()?;
+        unsafe {
+            let e = open_file_a(self.ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
+            if e != LFS_ERR_OK {
+                return None;
+            }
+            let sz = lfs_file_size(&raw mut (*self.ptr).lfs, &raw mut (*self.ptr).file_a);
+            let ce = close_file_a(self.ptr);
+            if sz < 0 || ce != LFS_ERR_OK {
+                None
+            } else {
+                Some(sz as u32)
+            }
+        }
+    }
+
+    pub fn free_bytes(&mut self) -> Result<u32, NorError> {
+        unsafe {
+            let used = lfs_fs_size(&raw mut (*self.ptr).lfs);
+            if used < 0 {
+                return Err(self.map_err(used));
+            }
+            let free_blocks = LFS_BLOCK_COUNT.saturating_sub(used as u32);
+            Ok(free_blocks.saturating_mul(FLASH_SECTOR_SIZE))
+        }
+    }
+
+    pub fn exists(&mut self, path_cstr: &[u8]) -> bool {
+        if ensure_cstr(path_cstr).is_err() {
+            return false;
+        }
+        unsafe {
+            lfs_stat(
+                &raw mut (*self.ptr).lfs,
+                path_cstr.as_ptr(),
+                &raw mut (*self.ptr).info,
+            ) == LFS_ERR_OK
+        }
+    }
+
+    pub fn is_dir(&mut self, path_cstr: &[u8]) -> Result<bool, NorError> {
+        ensure_cstr(path_cstr)?;
+        unsafe {
+            let e = lfs_stat(
+                &raw mut (*self.ptr).lfs,
+                path_cstr.as_ptr(),
+                &raw mut (*self.ptr).info,
+            );
+            if e == LFS_ERR_OK {
+                Ok(((*self.ptr).info.type_ as u32) == lfs_type::LFS_TYPE_DIR)
+            } else {
+                Err(self.map_err(e))
+            }
+        }
+    }
+
+    pub fn remove_path(&mut self, path_cstr: &[u8]) -> Result<(), NorError> {
+        ensure_cstr(path_cstr)?;
+        self.check_write_unlocked()?;
+        unsafe {
+            let e = lfs_remove(&raw mut (*self.ptr).lfs, path_cstr.as_ptr());
+            if e == LFS_ERR_OK {
+                Ok(())
+            } else {
+                Err(self.map_err(e))
+            }
+        }
+    }
+
+    pub fn rename_path(&mut self, old_cstr: &[u8], new_cstr: &[u8]) -> Result<(), NorError> {
+        ensure_cstr(old_cstr)?;
+        ensure_cstr(new_cstr)?;
+        self.check_write_unlocked()?;
+        unsafe {
+            let e = lfs_rename(
+                &raw mut (*self.ptr).lfs,
+                old_cstr.as_ptr(),
+                new_cstr.as_ptr(),
+            );
+            if e == LFS_ERR_OK {
+                Ok(())
+            } else {
+                Err(self.map_err(e))
+            }
+        }
+    }
+
+    pub fn list_dir_at(
+        &mut self,
+        dir_cstr: &[u8],
+        target_idx: usize,
+    ) -> Result<Option<DirEntryInfo>, NorError> {
+        ensure_cstr(dir_cstr)?;
+        unsafe {
+            let e = lfs_dir_open(
+                &raw mut (*self.ptr).lfs,
+                &raw mut (*self.ptr).dir,
+                dir_cstr.as_ptr(),
+            );
+            if e != LFS_ERR_OK {
+                return Err(self.map_err(e));
+            }
+            let mut visible = 0usize;
+            let mut found = None;
+            let mut read_err = 0i32;
+            loop {
+                let r = lfs_dir_read(
+                    &raw mut (*self.ptr).lfs,
+                    &raw mut (*self.ptr).dir,
+                    &raw mut (*self.ptr).info,
+                );
+                if r < 0 {
+                    read_err = r;
+                    break;
+                }
+                if r == 0 {
+                    break;
+                }
+                let name = info_name_slice(&(*self.ptr).info);
+                if name == b"." || name == b".." || name.first() == Some(&b'_') {
+                    continue;
+                }
+                if visible == target_idx {
+                    let is_dir = ((*self.ptr).info.type_ as u32) == lfs_type::LFS_TYPE_DIR;
+                    let mut out = [0u8; 64];
+                    let copy = name.len().min(64);
+                    out[..copy].copy_from_slice(&name[..copy]);
+                    found = Some((is_dir, out, copy, (*self.ptr).info.size));
+                    break;
+                }
+                visible += 1;
+            }
+            let ce = lfs_dir_close(&raw mut (*self.ptr).lfs, &raw mut (*self.ptr).dir);
+            if read_err < 0 {
+                return Err(self.map_err(read_err));
+            }
+            if ce != LFS_ERR_OK {
+                return Err(self.map_err(ce));
+            }
+            Ok(found)
+        }
+    }
+
+    fn collect_year_dirs(&mut self, out: &mut [u16; 16]) -> usize {
+        let mut count = 0usize;
+        unsafe {
+            if lfs_dir_open(
+                &raw mut (*self.ptr).lfs,
+                &raw mut (*self.ptr).dir,
+                c"/".as_ptr().cast(),
+            ) != LFS_ERR_OK
+            {
+                return 0;
+            }
+            loop {
+                let r = lfs_dir_read(
+                    &raw mut (*self.ptr).lfs,
+                    &raw mut (*self.ptr).dir,
+                    &raw mut (*self.ptr).info,
+                );
+                if r <= 0 || count >= out.len() {
+                    break;
+                }
+                if ((*self.ptr).info.type_ as u32) != lfs_type::LFS_TYPE_DIR {
+                    continue;
+                }
+                let name = info_name_slice(&(*self.ptr).info);
+                if name.len() == 4
+                    && let Some(y) = parse_u16_digits(name)
+                {
+                    out[count] = y;
+                    count += 1;
+                }
+            }
+            let _ = lfs_dir_close(&raw mut (*self.ptr).lfs, &raw mut (*self.ptr).dir);
+        }
+        count
+    }
+
+    fn collect_month_dirs(&mut self, year: u16, out: &mut [u8; 16]) -> usize {
+        let mut y_cstr = [0u8; 8];
+        format_year_dir_cpath(year, &mut y_cstr);
+        let mut count = 0usize;
+        unsafe {
+            if lfs_dir_open(
+                &raw mut (*self.ptr).lfs,
+                &raw mut (*self.ptr).dir,
+                y_cstr.as_ptr(),
+            ) != LFS_ERR_OK
+            {
+                return 0;
+            }
+            loop {
+                let r = lfs_dir_read(
+                    &raw mut (*self.ptr).lfs,
+                    &raw mut (*self.ptr).dir,
+                    &raw mut (*self.ptr).info,
+                );
+                if r <= 0 || count >= out.len() {
+                    break;
+                }
+                if ((*self.ptr).info.type_ as u32) != lfs_type::LFS_TYPE_DIR {
+                    continue;
+                }
+                let name = info_name_slice(&(*self.ptr).info);
+                if name.len() == 2
+                    && let Some(m) = parse_u16_digits(name)
+                    && (1..=12).contains(&m)
+                {
+                    out[count] = m as u8;
+                    count += 1;
+                }
+            }
+            let _ = lfs_dir_close(&raw mut (*self.ptr).lfs, &raw mut (*self.ptr).dir);
+        }
+        count
+    }
+
+    pub fn find_oldest_pending_gpz(
+        &mut self,
+        today_ymd: (u16, u8, u8),
+        skip_open: Option<(u16, u8, u8)>,
+        after_ymd: Option<(u16, u8, u8)>,
+    ) -> Option<(u16, u8, u8)> {
+        let mut years = [0u16; 16];
+        let n_years = self.collect_year_dirs(&mut years);
+        let mut best: Option<(u16, u8, u8)> = None;
+
+        for &y in &years[..n_years] {
+            if y > today_ymd.0 || after_ymd.is_some_and(|a| y < a.0) {
+                continue;
+            }
+            let mut months = [0u8; 16];
+            let n_months = self.collect_month_dirs(y, &mut months);
+            for &m in &months[..n_months] {
+                if (y, m) > (today_ymd.0, today_ymd.1)
+                    || after_ymd.is_some_and(|a| (y, m) < (a.0, a.1))
+                {
+                    continue;
+                }
+                let mut ym_cstr = [0u8; 10];
+                format_ym_dir_cpath(y, m, &mut ym_cstr);
+
+                unsafe {
+                    if lfs_dir_open(
+                        &raw mut (*self.ptr).lfs,
+                        &raw mut (*self.ptr).dir,
+                        ym_cstr.as_ptr(),
+                    ) != LFS_ERR_OK
+                    {
+                        continue;
+                    }
+                    loop {
+                        let r = lfs_dir_read(
+                            &raw mut (*self.ptr).lfs,
+                            &raw mut (*self.ptr).dir,
+                            &raw mut (*self.ptr).info,
+                        );
+                        if r <= 0 {
+                            break;
+                        }
+                        if ((*self.ptr).info.type_ as u32) != lfs_type::LFS_TYPE_REG {
+                            continue;
+                        }
+                        let name = info_name_slice(&(*self.ptr).info);
+                        if let Some((fy, fm, fd)) = parse_gpz_name(name) {
+                            let ymd = (fy, fm, fd);
+                            if ymd < today_ymd
+                                && Some(ymd) != skip_open
+                                && after_ymd.is_none_or(|a| ymd > a)
+                                && best.is_none_or(|cur| ymd < cur)
+                            {
+                                best = Some(ymd);
+                            }
+                        }
+                    }
+                    let _ = lfs_dir_close(&raw mut (*self.ptr).lfs, &raw mut (*self.ptr).dir);
+                }
+            }
+        }
+
+        best
+    }
+
+    fn find_oldest_evictable_track(
+        &mut self,
+        protect_ymds: &[Option<(u16, u8, u8)>],
+    ) -> Option<((u16, u8, u8), bool)> {
+        let mut years = [0u16; 16];
+        let n_years = self.collect_year_dirs(&mut years);
+        let mut best: Option<((u16, u8, u8), bool)> = None;
+
+        for &y in &years[..n_years] {
+            if let Some((best_ymd, _)) = best
+                && y > best_ymd.0
+            {
+                continue;
+            }
+            let mut months = [0u8; 16];
+            let n_months = self.collect_month_dirs(y, &mut months);
+            for &m in &months[..n_months] {
+                if let Some((best_ymd, _)) = best
+                    && (y, m) > (best_ymd.0, best_ymd.1)
+                {
+                    continue;
+                }
+                let mut ym_cstr = [0u8; 10];
+                format_ym_dir_cpath(y, m, &mut ym_cstr);
+
+                unsafe {
+                    if lfs_dir_open(
+                        &raw mut (*self.ptr).lfs,
+                        &raw mut (*self.ptr).dir,
+                        ym_cstr.as_ptr(),
+                    ) != LFS_ERR_OK
+                    {
+                        continue;
+                    }
+                    loop {
+                        let r = lfs_dir_read(
+                            &raw mut (*self.ptr).lfs,
+                            &raw mut (*self.ptr).dir,
+                            &raw mut (*self.ptr).info,
+                        );
+                        if r <= 0 {
+                            break;
+                        }
+                        if ((*self.ptr).info.type_ as u32) != lfs_type::LFS_TYPE_REG {
+                            continue;
+                        }
+                        let name = info_name_slice(&(*self.ptr).info);
+                        if let Some((ymd, is_gpsl0)) = parse_track_name(name) {
+                            if protect_ymds.contains(&Some(ymd)) {
+                                continue;
+                            }
+                            if best.is_none_or(|(cur_ymd, _)| ymd < cur_ymd) {
+                                best = Some((ymd, is_gpsl0));
+                            }
+                        }
+                    }
+                    let _ = lfs_dir_close(&raw mut (*self.ptr).lfs, &raw mut (*self.ptr).dir);
+                }
+            }
+        }
+
+        best
+    }
+
+    /// Delete oldest non-protected track files under `/YYYY/MM/` (FIFO) until free space is at
+    /// least `min_free_bytes` or no evictable track files remain.
+    /// Returns `Ok((evicted_file_count, resulting_free_bytes))`.
+    pub fn evict_oldest_tracks_until_free(
+        &mut self,
+        min_free_bytes: u32,
+        protect_ymds: &[Option<(u16, u8, u8)>],
+    ) -> Result<(u32, u32), NorError> {
+        self.check_write_unlocked()?;
+        let mut free = self.free_bytes()?;
+        let mut evicted = 0u32;
+
+        while free < min_free_bytes {
+            let Some(((y, m, d), is_gpsl0)) = self.find_oldest_evictable_track(protect_ymds) else {
+                break;
+            };
+            let ext: &[u8] = if is_gpsl0 { b"gpsl0" } else { b"gpz" };
+            let mut cpath = [0u8; 36];
+            let clen = format_track_cpath(y, m, d, ext, &mut cpath);
+            self.remove_path(&cpath[..clen + 1])?;
+
+            // Best-effort prune now-empty `/YYYY/MM` and `/YYYY` directories.
+            let mut ym_cstr = [0u8; 10];
+            format_ym_dir_cpath(y, m, &mut ym_cstr);
+            let _ = self.remove_path(&ym_cstr);
+            let mut y_cstr = [0u8; 8];
+            format_year_dir_cpath(y, &mut y_cstr);
+            let _ = self.remove_path(&y_cstr);
+
+            evicted = evicted.saturating_add(1);
+            free = self.free_bytes()?;
+        }
+
+        Ok((evicted, free))
+    }
+}
+
 impl LfsWorkspace {
     /// Zero-initialized workspace suitable for `.bss` / `ConstStaticCell` placement (~2.5 KiB).
     pub const fn new_zeroed() -> Self {
@@ -267,10 +819,11 @@ impl LfsWorkspace {
         unsafe { (*self.inner.get()).mounted }
     }
 
-    fn with_bus<T>(
+    /// Wake W25Q128 once, run a compound LittleFS transaction inside `LfsSession`, then return to DPD.
+    pub fn with_session<T>(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        f: impl FnOnce(*mut LfsInner) -> Result<T, NorError>,
+        f: impl FnOnce(&mut LfsSession<'_>) -> Result<T, NorError>,
     ) -> Result<T, NorError> {
         let ptr = self.inner.get();
         if unsafe { !(*ptr).mounted } {
@@ -283,26 +836,14 @@ impl LfsWorkspace {
                 (*ptr).cfg.context = (&raw mut ctx).cast::<c_void>();
             }
             let _guard = CtxClearGuard(unsafe { &raw mut (*ptr).cfg });
-            f(ptr)
+            let mut session = LfsSession {
+                ptr,
+                _marker: core::marker::PhantomData,
+            };
+            f(&mut session)
         };
         let _ = ctx.bus.enter_dpd();
         res
-    }
-
-    fn with_write_bus<T>(
-        self: Pin<&mut Self>,
-        bus: &mut dyn NorFlashBus,
-        f: impl FnOnce(*mut LfsInner) -> Result<T, NorError>,
-    ) -> Result<T, NorError> {
-        if bus.is_write_locked() {
-            return Err(NorError::LowBatteryWriteLocked);
-        }
-        match self.with_bus(bus, f) {
-            Err(NorError::BusError) if bus.is_write_locked() => {
-                Err(NorError::LowBatteryWriteLocked)
-            }
-            other => other,
-        }
     }
 
     pub fn mount_or_format(
@@ -391,22 +932,7 @@ impl LfsWorkspace {
         year: u16,
         month: u8,
     ) -> Result<(), NorError> {
-        let mut y_buf = [0u8; 8];
-        let mut ym_buf = [0u8; 10];
-        format_year_dir_cpath(year, &mut y_buf);
-        format_ym_dir_cpath(year, month, &mut ym_buf);
-
-        self.with_write_bus(bus, |ptr| unsafe {
-            let e1 = lfs_mkdir(&raw mut (*ptr).lfs, y_buf.as_ptr());
-            if e1 != LFS_ERR_OK && e1 != LFS_ERR_EXIST {
-                return Err(map_lfs_err(e1, false));
-            }
-            let e2 = lfs_mkdir(&raw mut (*ptr).lfs, ym_buf.as_ptr());
-            if e2 != LFS_ERR_OK && e2 != LFS_ERR_EXIST {
-                return Err(map_lfs_err(e2, false));
-            }
-            Ok(())
-        })
+        self.with_session(bus, |s| s.ensure_ym_dirs(year, month))
     }
 
     pub fn append_bytes(
@@ -415,33 +941,7 @@ impl LfsWorkspace {
         path_cstr: &[u8],
         data: &[u8],
     ) -> Result<(), NorError> {
-        ensure_cstr(path_cstr)?;
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.with_write_bus(bus, |ptr| unsafe {
-            let flags = lfs_open_flags::LFS_O_WRONLY
-                | lfs_open_flags::LFS_O_CREAT
-                | lfs_open_flags::LFS_O_APPEND;
-            let e = open_file_a(ptr, path_cstr, flags);
-            if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, false));
-            }
-            let w = lfs_file_write(
-                &raw mut (*ptr).lfs,
-                &raw mut (*ptr).file_a,
-                data.as_ptr().cast(),
-                data.len() as u32,
-            );
-            let ce = close_file_a(ptr);
-            if w < 0 {
-                return Err(map_lfs_err(w, false));
-            }
-            if ce != LFS_ERR_OK {
-                return Err(map_lfs_err(ce, false));
-            }
-            Ok(())
-        })
+        self.with_session(bus, |s| s.append_bytes(path_cstr, data))
     }
 
     pub fn write_new_file(
@@ -450,46 +950,17 @@ impl LfsWorkspace {
         path_cstr: &[u8],
         data: &[u8],
     ) -> Result<(), NorError> {
-        ensure_cstr(path_cstr)?;
-        self.with_write_bus(bus, |ptr| unsafe {
-            let flags = lfs_open_flags::LFS_O_WRONLY
-                | lfs_open_flags::LFS_O_CREAT
-                | lfs_open_flags::LFS_O_TRUNC;
-            let e = open_file_a(ptr, path_cstr, flags);
-            if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, false));
-            }
-            let mut w = 0i32;
-            if !data.is_empty() {
-                w = lfs_file_write(
-                    &raw mut (*ptr).lfs,
-                    &raw mut (*ptr).file_a,
-                    data.as_ptr().cast(),
-                    data.len() as u32,
-                );
-            }
-            let ce = close_file_a(ptr);
-            if w < 0 {
-                return Err(map_lfs_err(w, false));
-            }
-            if ce != LFS_ERR_OK {
-                return Err(map_lfs_err(ce, false));
-            }
-            Ok(())
-        })
+        self.with_session(bus, |s| s.write_new_file(path_cstr, data))
     }
 
     pub fn write_file_atomic(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
         final_cstr: &[u8],
         tmp_cstr: &[u8],
         data: &[u8],
     ) -> Result<(), NorError> {
-        ensure_cstr(final_cstr)?;
-        ensure_cstr(tmp_cstr)?;
-        self.as_mut().write_new_file(bus, tmp_cstr, data)?;
-        self.rename_path(bus, tmp_cstr, final_cstr)
+        self.with_session(bus, |s| s.write_file_atomic(final_cstr, tmp_cstr, data))
     }
 
     pub fn read_file_chunk(
@@ -499,41 +970,7 @@ impl LfsWorkspace {
         offset: u32,
         out: &mut [u8],
     ) -> Result<usize, NorError> {
-        ensure_cstr(path_cstr)?;
-        self.with_bus(bus, |ptr| unsafe {
-            let e = open_file_a(ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
-            if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, false));
-            }
-            let s = if offset > 0 {
-                lfs_file_seek(
-                    &raw mut (*ptr).lfs,
-                    &raw mut (*ptr).file_a,
-                    offset as i32,
-                    lfs_whence_flags::LFS_SEEK_SET,
-                )
-            } else {
-                0
-            };
-            let r = if s >= 0 {
-                lfs_file_read(
-                    &raw mut (*ptr).lfs,
-                    &raw mut (*ptr).file_a,
-                    out.as_mut_ptr().cast(),
-                    out.len() as u32,
-                )
-            } else {
-                s
-            };
-            let ce = close_file_a(ptr);
-            if r < 0 {
-                return Err(map_lfs_err(r, false));
-            }
-            if ce != LFS_ERR_OK {
-                return Err(map_lfs_err(ce, false));
-            }
-            Ok(r as usize)
-        })
+        self.with_session(bus, |s| s.read_file_chunk(path_cstr, offset, out))
     }
 
     pub fn file_size(
@@ -541,53 +978,18 @@ impl LfsWorkspace {
         bus: &mut dyn NorFlashBus,
         path_cstr: &[u8],
     ) -> Option<u32> {
-        ensure_cstr(path_cstr).ok()?;
-        let res = self.with_bus(bus, |ptr| unsafe {
-            let e = open_file_a(ptr, path_cstr, lfs_open_flags::LFS_O_RDONLY);
-            if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, false));
-            }
-            let sz = lfs_file_size(&raw mut (*ptr).lfs, &raw mut (*ptr).file_a);
-            let ce = close_file_a(ptr);
-            if sz < 0 {
-                Err(map_lfs_err(sz, false))
-            } else if ce != LFS_ERR_OK {
-                Err(map_lfs_err(ce, false))
-            } else {
-                Ok(sz as u32)
-            }
-        });
-        res.ok()
+        self.with_session(bus, |s| Ok(s.file_size(path_cstr)))
+            .ok()
+            .flatten()
     }
 
     pub fn free_bytes(self: Pin<&mut Self>, bus: &mut dyn NorFlashBus) -> Result<u32, NorError> {
-        self.with_bus(bus, |ptr| unsafe {
-            let used = lfs_fs_size(&raw mut (*ptr).lfs);
-            if used < 0 {
-                return Err(map_lfs_err(used, false));
-            }
-            let free_blocks = LFS_BLOCK_COUNT.saturating_sub(used as u32);
-            Ok(free_blocks.saturating_mul(FLASH_SECTOR_SIZE))
-        })
+        self.with_session(bus, |s| s.free_bytes())
     }
 
     pub fn exists(self: Pin<&mut Self>, bus: &mut dyn NorFlashBus, path_cstr: &[u8]) -> bool {
-        if ensure_cstr(path_cstr).is_err() {
-            return false;
-        }
-        self.with_bus(bus, |ptr| unsafe {
-            let e = lfs_stat(
-                &raw mut (*ptr).lfs,
-                path_cstr.as_ptr(),
-                &raw mut (*ptr).info,
-            );
-            if e == LFS_ERR_OK {
-                Ok(())
-            } else {
-                Err(map_lfs_err(e, false))
-            }
-        })
-        .is_ok()
+        self.with_session(bus, |s| Ok(s.exists(path_cstr)))
+            .unwrap_or(false)
     }
 
     pub fn is_dir(
@@ -595,19 +997,7 @@ impl LfsWorkspace {
         bus: &mut dyn NorFlashBus,
         path_cstr: &[u8],
     ) -> Result<bool, NorError> {
-        ensure_cstr(path_cstr)?;
-        self.with_bus(bus, |ptr| unsafe {
-            let e = lfs_stat(
-                &raw mut (*ptr).lfs,
-                path_cstr.as_ptr(),
-                &raw mut (*ptr).info,
-            );
-            if e == LFS_ERR_OK {
-                Ok(((*ptr).info.type_ as u32) == lfs_type::LFS_TYPE_DIR)
-            } else {
-                Err(map_lfs_err(e, false))
-            }
-        })
+        self.with_session(bus, |s| s.is_dir(path_cstr))
     }
 
     pub fn remove_path(
@@ -615,15 +1005,7 @@ impl LfsWorkspace {
         bus: &mut dyn NorFlashBus,
         path_cstr: &[u8],
     ) -> Result<(), NorError> {
-        ensure_cstr(path_cstr)?;
-        self.with_write_bus(bus, |ptr| unsafe {
-            let e = lfs_remove(&raw mut (*ptr).lfs, path_cstr.as_ptr());
-            if e == LFS_ERR_OK {
-                Ok(())
-            } else {
-                Err(map_lfs_err(e, false))
-            }
-        })
+        self.with_session(bus, |s| s.remove_path(path_cstr))
     }
 
     pub fn rename_path(
@@ -632,16 +1014,7 @@ impl LfsWorkspace {
         old_cstr: &[u8],
         new_cstr: &[u8],
     ) -> Result<(), NorError> {
-        ensure_cstr(old_cstr)?;
-        ensure_cstr(new_cstr)?;
-        self.with_write_bus(bus, |ptr| unsafe {
-            let e = lfs_rename(&raw mut (*ptr).lfs, old_cstr.as_ptr(), new_cstr.as_ptr());
-            if e == LFS_ERR_OK {
-                Ok(())
-            } else {
-                Err(map_lfs_err(e, false))
-            }
-        })
+        self.with_session(bus, |s| s.rename_path(old_cstr, new_cstr))
     }
 
     /// Return the `target_idx`-th visible entry inside `dir_cstr` (skips `.`, `..`, and `_`-prefixed internal files).
@@ -651,200 +1024,36 @@ impl LfsWorkspace {
         dir_cstr: &[u8],
         target_idx: usize,
     ) -> Result<Option<DirEntryInfo>, NorError> {
-        ensure_cstr(dir_cstr)?;
-        self.with_bus(bus, |ptr| unsafe {
-            let e = lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, dir_cstr.as_ptr());
-            if e != LFS_ERR_OK {
-                return Err(map_lfs_err(e, false));
-            }
-            let mut visible = 0usize;
-            let mut found = None;
-            let mut read_err = 0i32;
-            loop {
-                let r = lfs_dir_read(
-                    &raw mut (*ptr).lfs,
-                    &raw mut (*ptr).dir,
-                    &raw mut (*ptr).info,
-                );
-                if r < 0 {
-                    read_err = r;
-                    break;
-                }
-                if r == 0 {
-                    break;
-                }
-                let name = info_name_slice(&(*ptr).info);
-                if name == b"." || name == b".." || name.first() == Some(&b'_') {
-                    continue;
-                }
-                if visible == target_idx {
-                    let is_dir = ((*ptr).info.type_ as u32) == lfs_type::LFS_TYPE_DIR;
-                    let mut out = [0u8; 64];
-                    let copy = name.len().min(64);
-                    out[..copy].copy_from_slice(&name[..copy]);
-                    found = Some((is_dir, out, copy, (*ptr).info.size));
-                    break;
-                }
-                visible += 1;
-            }
-            let ce = lfs_dir_close(&raw mut (*ptr).lfs, &raw mut (*ptr).dir);
-            if read_err < 0 {
-                return Err(map_lfs_err(read_err, false));
-            }
-            if ce != LFS_ERR_OK {
-                return Err(map_lfs_err(ce, false));
-            }
-            Ok(found)
-        })
+        self.with_session(bus, |s| s.list_dir_at(dir_cstr, target_idx))
     }
 
     /// Find oldest prior-day `.gpz` file strictly before `today_ymd`, skipping `skip_open`
     /// and anything `<= after_ymd` so failed poison files never cause infinite retries.
     pub fn find_oldest_pending_gpz(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
         today_ymd: (u16, u8, u8),
         skip_open: Option<(u16, u8, u8)>,
         after_ymd: Option<(u16, u8, u8)>,
     ) -> Option<(u16, u8, u8)> {
-        let mut years = [0u16; 16];
-        let n_years = self.as_mut().collect_year_dirs(bus, &mut years);
-        let mut best: Option<(u16, u8, u8)> = None;
-
-        for &y in &years[..n_years] {
-            if y > today_ymd.0 || after_ymd.is_some_and(|a| y < a.0) {
-                continue;
-            }
-            let mut months = [0u8; 16];
-            let n_months = self.as_mut().collect_month_dirs(bus, y, &mut months);
-            for &m in &months[..n_months] {
-                if (y, m) > (today_ymd.0, today_ymd.1)
-                    || after_ymd.is_some_and(|a| (y, m) < (a.0, a.1))
-                {
-                    continue;
-                }
-                let mut ym_cstr = [0u8; 10];
-                format_ym_dir_cpath(y, m, &mut ym_cstr);
-
-                let _ = self.as_mut().with_bus(bus, |ptr| unsafe {
-                    if lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, ym_cstr.as_ptr())
-                        != LFS_ERR_OK
-                    {
-                        return Ok(());
-                    }
-                    loop {
-                        let r = lfs_dir_read(
-                            &raw mut (*ptr).lfs,
-                            &raw mut (*ptr).dir,
-                            &raw mut (*ptr).info,
-                        );
-                        if r <= 0 {
-                            break;
-                        }
-                        if ((*ptr).info.type_ as u32) != lfs_type::LFS_TYPE_REG {
-                            continue;
-                        }
-                        let name = info_name_slice(&(*ptr).info);
-                        if let Some((fy, fm, fd)) = parse_gpz_name(name) {
-                            let ymd = (fy, fm, fd);
-                            if ymd < today_ymd
-                                && Some(ymd) != skip_open
-                                && after_ymd.is_none_or(|a| ymd > a)
-                                && best.is_none_or(|cur| ymd < cur)
-                            {
-                                best = Some(ymd);
-                            }
-                        }
-                    }
-                    let _ = lfs_dir_close(&raw mut (*ptr).lfs, &raw mut (*ptr).dir);
-                    Ok(())
-                });
-            }
-        }
-
-        best
+        self.with_session(bus, |s| {
+            Ok(s.find_oldest_pending_gpz(today_ymd, skip_open, after_ymd))
+        })
+        .ok()
+        .flatten()
     }
 
-    fn collect_year_dirs(
+    /// Evict oldest non-protected track files under `/YYYY/MM/` (FIFO) in a single DPD session
+    /// until free space is at least `min_free_bytes`.
+    pub fn evict_oldest_tracks_until_free(
         self: Pin<&mut Self>,
         bus: &mut dyn NorFlashBus,
-        out: &mut [u16; 16],
-    ) -> usize {
-        let mut count = 0usize;
-        let _ = self.with_bus(bus, |ptr| unsafe {
-            if lfs_dir_open(
-                &raw mut (*ptr).lfs,
-                &raw mut (*ptr).dir,
-                c"/".as_ptr().cast(),
-            ) != LFS_ERR_OK
-            {
-                return Ok(());
-            }
-            loop {
-                let r = lfs_dir_read(
-                    &raw mut (*ptr).lfs,
-                    &raw mut (*ptr).dir,
-                    &raw mut (*ptr).info,
-                );
-                if r <= 0 || count >= out.len() {
-                    break;
-                }
-                if ((*ptr).info.type_ as u32) != lfs_type::LFS_TYPE_DIR {
-                    continue;
-                }
-                let name = info_name_slice(&(*ptr).info);
-                if name.len() == 4
-                    && let Some(y) = parse_u16_digits(name)
-                {
-                    out[count] = y;
-                    count += 1;
-                }
-            }
-            let _ = lfs_dir_close(&raw mut (*ptr).lfs, &raw mut (*ptr).dir);
-            Ok(())
-        });
-        count
-    }
-
-    fn collect_month_dirs(
-        self: Pin<&mut Self>,
-        bus: &mut dyn NorFlashBus,
-        year: u16,
-        out: &mut [u8; 16],
-    ) -> usize {
-        let mut y_cstr = [0u8; 8];
-        format_year_dir_cpath(year, &mut y_cstr);
-        let mut count = 0usize;
-        let _ = self.with_bus(bus, |ptr| unsafe {
-            if lfs_dir_open(&raw mut (*ptr).lfs, &raw mut (*ptr).dir, y_cstr.as_ptr()) != LFS_ERR_OK
-            {
-                return Ok(());
-            }
-            loop {
-                let r = lfs_dir_read(
-                    &raw mut (*ptr).lfs,
-                    &raw mut (*ptr).dir,
-                    &raw mut (*ptr).info,
-                );
-                if r <= 0 || count >= out.len() {
-                    break;
-                }
-                if ((*ptr).info.type_ as u32) != lfs_type::LFS_TYPE_DIR {
-                    continue;
-                }
-                let name = info_name_slice(&(*ptr).info);
-                if name.len() == 2
-                    && let Some(m) = parse_u16_digits(name)
-                    && (1..=12).contains(&m)
-                {
-                    out[count] = m as u8;
-                    count += 1;
-                }
-            }
-            let _ = lfs_dir_close(&raw mut (*ptr).lfs, &raw mut (*ptr).dir);
-            Ok(())
-        });
-        count
+        min_free_bytes: u32,
+        protect_ymds: &[Option<(u16, u8, u8)>],
+    ) -> Result<(u32, u32), NorError> {
+        self.with_session(bus, |s| {
+            s.evict_oldest_tracks_until_free(min_free_bytes, protect_ymds)
+        })
     }
 }
 
@@ -865,4 +1074,19 @@ fn parse_gpz_name(name: &[u8]) -> Option<(u16, u8, u8)> {
     let m = parse_u16_digits(&name[4..6])? as u8;
     let d = parse_u16_digits(&name[6..8])? as u8;
     Some((y, m, d))
+}
+
+#[inline]
+fn parse_track_name(name: &[u8]) -> Option<((u16, u8, u8), bool)> {
+    let is_gpsl0 = if name.len() == 12 && name[8..].eq_ignore_ascii_case(b".gpz") {
+        false
+    } else if name.len() == 14 && name[8..].eq_ignore_ascii_case(b".gpsl0") {
+        true
+    } else {
+        return None;
+    };
+    let y = parse_u16_digits(&name[0..4])?;
+    let m = parse_u16_digits(&name[4..6])? as u8;
+    let d = parse_u16_digits(&name[6..8])? as u8;
+    Some(((y, m, d), is_gpsl0))
 }
