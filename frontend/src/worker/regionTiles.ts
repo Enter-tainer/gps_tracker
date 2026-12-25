@@ -44,11 +44,11 @@ export function archiveVersion(etag: string): string {
 }
 
 // Versioned URLs (?v=<archiveVersion>) match an exact archive upload and are cached
-// as immutable for 1 year; mismatched or unversioned URLs stay short-lived.
+// as immutable for 1 year; mismatched, unknown-current, or unversioned URLs stay short-lived.
 export function tileCacheControl(url: URL, current?: string): string {
   const asked = url.searchParams.get("v");
   if (asked === null) return "public, max-age=86400";
-  if (current !== undefined && asked !== current) return "public, max-age=300";
+  if (!current || asked !== current) return "public, max-age=300";
   return "public, max-age=31536000, immutable";
 }
 
@@ -251,14 +251,20 @@ export async function handleRegionTileRequest(
     return { latest, cacheControl, keep };
   };
 
-  const noTile = async (status: number) =>
-    new Response(null, {
+  const noTile = async (status: number) => {
+    const { cacheControl, keep } = await resolveCaching();
+    const resp = new Response(null, {
       status,
       headers: {
-        "Cache-Control": (await resolveCaching()).cacheControl,
+        "Cache-Control": cacheControl,
         "Access-Control-Allow-Origin": "*"
       }
     });
+    if (edgeCache && keep && request.method === "GET") {
+      ctx.waitUntil(edgeCache.put(request.url, resp.clone()));
+    }
+    return resp;
+  };
 
   if (z < header.minZoom || z > header.maxZoom) {
     return noTile(404);

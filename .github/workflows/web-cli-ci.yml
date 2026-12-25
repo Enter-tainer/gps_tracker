@@ -1,0 +1,96 @@
+name: Web & CLI CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - "frontend/**"
+      - "cli/**"
+      - "gpsl0/**"
+      - ".github/workflows/web-cli-ci.yml"
+  pull_request:
+    paths:
+      - "frontend/**"
+      - "cli/**"
+      - "gpsl0/**"
+      - ".github/workflows/web-cli-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: BLE, EPO & Worker unit tests
+        run: |
+          npm run test:ble
+          npm run test:epo
+          npm run test:worker
+
+      # Note: `npm run gpsl0:selftest` loads private gitignored tracks from
+      # `frontend/local-data/r2/tracks/*.gpz`, which do not exist in CI.
+      # GPSL0 codec roundtrips are covered by `gpsl0` Rust tests (rust-lint.yml)
+      # and the WASM roundtrip test in the `cli` job below.
+      - name: GPSL0 self-test (when local dataset is present)
+        run: |
+          if [ -d local-data/r2/tracks ]; then
+            npm run gpsl0:selftest
+          else
+            echo "Skipping gpsl0:selftest: frontend/local-data/r2/tracks is absent (gitignored private dataset)."
+          fi
+
+      - name: Build production bundle
+        run: npm run build
+
+  cli:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: cli
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "cli/package-lock.json"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test

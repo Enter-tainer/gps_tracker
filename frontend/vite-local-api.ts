@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -18,6 +19,7 @@ import {
   parseRegionTilePath,
   tileCacheControl
 } from "./src/worker/regionTiles.ts";
+import { etagsMatch, normalizeEtag } from "./src/worker/etag.ts";
 import { getZ15TilesForBbox } from "./src/utils/coordTransform.ts";
 import type {
   BootstrapStats,
@@ -61,6 +63,17 @@ function readRequestBody(req: IncomingMessage): Promise<Buffer> {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+function computeBufferHttpEtag(buf: Buffer): string {
+  const hex = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 32);
+  return `"${hex}"`;
+}
+
+function getHeaderSingle(req: IncomingMessage, name: string): string | null {
+  const val = req.headers[name.toLowerCase()];
+  if (Array.isArray(val)) return val.join(", ");
+  return typeof val === "string" ? val : null;
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -823,10 +836,20 @@ async function handleLocalAgentApi(
       sendJson(res, 404, { error: "Track archive not found", id: safeId });
       return true;
     }
+    const buf = fs.readFileSync(gpsl0Path);
+    const etag = computeBufferHttpEtag(buf);
+    if (etagsMatch(getHeaderSingle(req, "if-none-match"), etag)) {
+      res.statusCode = 304;
+      res.setHeader("ETag", etag);
+      res.setHeader("Cache-Control", "private, no-cache");
+      res.end();
+      return true;
+    }
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/octet-stream");
-    res.setHeader("Cache-Control", "private, max-age=86400");
-    res.end(fs.readFileSync(gpsl0Path));
+    res.setHeader("Cache-Control", "private, no-cache");
+    res.setHeader("ETag", etag);
+    res.end(buf);
     return true;
   }
 
@@ -1069,18 +1092,30 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
           if (!fs.existsSync(fogPath)) {
             res.statusCode = 200;
             res.setHeader("Content-Type", "application/octet-stream");
+            res.setHeader("Cache-Control", "private, no-cache");
             res.end(EMPTY_FOG_HEADER);
+            return;
+          }
+
+          const rawBuf = fs.readFileSync(fogPath);
+          const etag = computeBufferHttpEtag(rawBuf);
+          if (etagsMatch(getHeaderSingle(req, "if-none-match"), etag)) {
+            res.statusCode = 304;
+            res.setHeader("ETag", etag);
+            res.setHeader("Cache-Control", "private, no-cache");
+            res.end();
             return;
           }
 
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/octet-stream");
-          res.setHeader("Cache-Control", "no-store");
+          res.setHeader("Cache-Control", "private, no-cache");
+          res.setHeader("ETag", etag);
           if (acceptEncoding.includes("gzip") && fs.existsSync(fogGzPath)) {
             res.setHeader("Content-Encoding", "gzip");
             res.end(fs.readFileSync(fogGzPath));
           } else {
-            res.end(fs.readFileSync(fogPath));
+            res.end(rawBuf);
           }
           return;
         }
@@ -1098,12 +1133,28 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
             return;
           }
           const fogDir = path.join(dataDir, "r2", "fog");
+          const fogPath = path.join(fogDir, "global-fog.bin");
+          const rawExpected =
+            getHeaderSingle(req, "if-match")?.trim() ||
+            parsedUrl.searchParams.get("fogEtag")?.trim() ||
+            "";
+          if (rawExpected && rawExpected !== "*") {
+            const currentEtag = fs.existsSync(fogPath)
+              ? computeBufferHttpEtag(fs.readFileSync(fogPath))
+              : null;
+            if (!currentEtag || normalizeEtag(rawExpected) !== normalizeEtag(currentEtag)) {
+              sendJson(res, 409, { error: "fog_conflict", currentEtag });
+              return;
+            }
+          }
+
           fs.mkdirSync(fogDir, { recursive: true });
-          fs.writeFileSync(path.join(fogDir, "global-fog.bin"), fogBuf);
+          fs.writeFileSync(fogPath, fogBuf);
           fs.writeFileSync(
             path.join(fogDir, "global-fog.bin.gz"),
             zlib.gzipSync(fogBuf, { level: 9 })
           );
+          const fogEtag = computeBufferHttpEtag(fogBuf);
           const tileCount = fogBuf.readUInt32LE(8);
           const totalCells = fogBuf.readUInt32LE(12);
           const exploredAreaKm2 = Math.round(totalCells * 0.00026 * 1000) / 1000;
@@ -1118,16 +1169,29 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
           sendJson(res, 200, {
             ok: true,
             visitedTilesZ15: tileCount,
-            exploredCellsZ21: totalCells
+            exploredCellsZ21: totalCells,
+            fogEtag
           });
           return;
         }
 
         if (urlPath === "/api/tracks/all-gpsl0" && req.method === "GET") {
           const tracksDir = path.join(dataDir, "r2", "tracks-gpsl0");
-          const files = fs.existsSync(tracksDir)
+          const allFiles = fs.existsSync(tracksDir)
             ? fs.readdirSync(tracksDir).filter((f) => f.endsWith(".gpsl0")).sort()
             : [];
+          const offsetRaw = parsedUrl.searchParams.get("offset");
+          const limitRaw = parsedUrl.searchParams.get("limit");
+          const isPaginated = offsetRaw !== null || limitRaw !== null;
+          let files = allFiles;
+          if (isPaginated) {
+            const offset = Math.max(0, Number.parseInt(offsetRaw ?? "0", 10) || 0);
+            const limit = Math.max(
+              1,
+              Math.min(500, Number.parseInt(limitRaw ?? "200", 10) || 200)
+            );
+            files = allFiles.slice(offset, offset + limit);
+          }
           const chunks: Buffer[] = [];
           const countBuf = Buffer.allocUnsafe(4);
           countBuf.writeUInt32LE(files.length, 0);
@@ -1144,6 +1208,9 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/octet-stream");
           res.setHeader("Cache-Control", "no-store");
+          if (isPaginated) {
+            res.setHeader("X-Total-Count", String(allFiles.length));
+          }
           res.end(Buffer.concat(chunks));
           return;
         }
@@ -1164,10 +1231,20 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
             sendJson(res, 404, { error: "Track archive not found" });
             return;
           }
+          const buf = fs.readFileSync(gpsl0File);
+          const etag = computeBufferHttpEtag(buf);
+          if (etagsMatch(getHeaderSingle(req, "if-none-match"), etag)) {
+            res.statusCode = 304;
+            res.setHeader("ETag", etag);
+            res.setHeader("Cache-Control", "private, no-cache");
+            res.end();
+            return;
+          }
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/octet-stream");
-          res.setHeader("Cache-Control", "private, max-age=86400");
-          res.end(fs.readFileSync(gpsl0File));
+          res.setHeader("Cache-Control", "private, no-cache");
+          res.setHeader("ETag", etag);
+          res.end(buf);
           return;
         }
 
@@ -1275,6 +1352,34 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
 
           const tracksDir = path.join(dataDir, "r2", "tracks-gpsl0");
           const fogDir = path.join(dataDir, "r2", "fog");
+          const fogPath = path.join(fogDir, "global-fog.bin");
+          const fogEtagEntry = form.get("fogEtag");
+          const rawExpectedFogEtag =
+            getHeaderSingle(req, "if-match")?.trim() ||
+            (typeof fogEtagEntry === "string" ? fogEtagEntry.trim() : "") ||
+            (typeof parsedMeta.fogEtag === "string" ? parsedMeta.fogEtag.trim() : "");
+
+          let fogBufToWrite: Buffer | null = null;
+          let newFogEtag: string | null = null;
+          if (fogEntry && typeof fogEntry !== "string") {
+            const candidateBuf = Buffer.from(await (fogEntry as File).arrayBuffer());
+            if (candidateBuf.byteLength >= 16) {
+              if (rawExpectedFogEtag && rawExpectedFogEtag !== "*") {
+                const currentEtag = fs.existsSync(fogPath)
+                  ? computeBufferHttpEtag(fs.readFileSync(fogPath))
+                  : null;
+                if (
+                  !currentEtag ||
+                  normalizeEtag(rawExpectedFogEtag) !== normalizeEtag(currentEtag)
+                ) {
+                  sendJson(res, 409, { error: "fog_conflict", currentEtag });
+                  return;
+                }
+              }
+              fogBufToWrite = candidateBuf;
+            }
+          }
+
           fs.mkdirSync(tracksDir, { recursive: true });
           fs.mkdirSync(fogDir, { recursive: true });
 
@@ -1286,18 +1391,16 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
           let totalCells = idx.stats.exploredCellsZ21;
           let exploredAreaKm2 = idx.stats.exploredAreaKm2;
 
-          if (fogEntry && typeof fogEntry !== "string") {
-            const fogBuf = Buffer.from(await (fogEntry as File).arrayBuffer());
-            if (fogBuf.byteLength >= 16) {
-              fs.writeFileSync(path.join(fogDir, "global-fog.bin"), fogBuf);
-              fs.writeFileSync(
-                path.join(fogDir, "global-fog.bin.gz"),
-                zlib.gzipSync(fogBuf, { level: 9 })
-              );
-              tileCount = fogBuf.readUInt32LE(8);
-              totalCells = fogBuf.readUInt32LE(12);
-              exploredAreaKm2 = Math.round(totalCells * 0.00026 * 1000) / 1000;
-            }
+          if (fogBufToWrite) {
+            fs.writeFileSync(fogPath, fogBufToWrite);
+            fs.writeFileSync(
+              path.join(fogDir, "global-fog.bin.gz"),
+              zlib.gzipSync(fogBufToWrite, { level: 9 })
+            );
+            newFogEtag = computeBufferHttpEtag(fogBufToWrite);
+            tileCount = fogBufToWrite.readUInt32LE(8);
+            totalCells = fogBufToWrite.readUInt32LE(12);
+            exploredAreaKm2 = Math.round(totalCells * 0.00026 * 1000) / 1000;
           }
 
           for (const key of Object.keys(idx.tileIndex)) {
@@ -1355,7 +1458,11 @@ export function localTrackApiPlugin(frontendRoot: string): Plugin {
             });
           }
 
-          sendJson(res, 200, { ok: true, track });
+          sendJson(res, 200, {
+            ok: true,
+            track,
+            ...(newFogEtag ? { fogEtag: newFogEtag } : {})
+          });
           return;
         }
 

@@ -34,14 +34,16 @@ import {
   CAP_TRACK_PROFILE
 } from "../services/bleMux.ts";
 import { createBleService } from "../services/bleService.ts";
-import { createMockBleService } from "../services/mockBleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
 import {
   cloneFogPack,
+  putFogPackWithRetry,
   rebuildGlobalFogInBrowser,
   runBrowserTrackEtl,
-  uploadPreparedTrackToServer
+  uploadPreparedTrackToServer,
+  uploadPreparedTrackWithFogRetry
 } from "../services/clientEtl.ts";
+import type { RasterizedTrackTile } from "../services/fogEngine.ts";
 import { createFileService } from "../services/fileService.ts";
 import {
   exportKeysAsJson,
@@ -517,42 +519,55 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       setStatusMessage("Web Bluetooth is not supported in this browser.");
     }
 
-    const bleService =
-      useMock || mockOld
-        ? createMockBleService(logger, { nmea: useMock })
-        : createBleService(logger);
-    bleService.onConnectionChanged((connected, name) => {
-      setIsConnected(connected);
-      setDeviceName(name ?? null);
-      setMtuSize(connected ? bleService.getMtuSize() : null);
-      setStatusMessage(connected ? `Connected to ${name ?? "device"}` : "Disconnected");
-      if (!connected) {
-        didAutoRenewSessionRef.current = false;
-        sysInfoRef.current = null;
-        setSysInfo(null);
-        setAgnssInfo(null);
-        setAgnssStatus(null);
-        setTrackProfile(null);
-        setDisplayBrightness(null);
-        setFileEntries([]);
-        setCurrentPath("/");
-      }
-    });
-    const unsubscribeSysInfo = bleService.onSysInfo((info) => {
-      sysInfoRef.current = info;
-      setSysInfo(info);
-      setSysInfoError(null);
-    });
-    bleServiceRef.current = bleService;
+    let cancelled = false;
+    let activeBleService: ReturnType<typeof createBleService> | null = null;
+    let unsubscribeSysInfo: (() => void) | null = null;
 
-    fileServiceRef.current = createFileService(bleService, logger, {
-      onStatus: setStatusMessage
-    });
+    const attachBleService = (bleService: ReturnType<typeof createBleService>) => {
+      if (cancelled) return;
+      activeBleService = bleService;
+      bleService.onConnectionChanged((connected, name) => {
+        setIsConnected(connected);
+        setDeviceName(name ?? null);
+        setMtuSize(connected ? bleService.getMtuSize() : null);
+        setStatusMessage(connected ? `Connected to ${name ?? "device"}` : "Disconnected");
+        if (!connected) {
+          didAutoRenewSessionRef.current = false;
+          sysInfoRef.current = null;
+          setSysInfo(null);
+          setAgnssInfo(null);
+          setAgnssStatus(null);
+          setTrackProfile(null);
+          setDisplayBrightness(null);
+          setFileEntries([]);
+          setCurrentPath("/");
+        }
+      });
+      unsubscribeSysInfo = bleService.onSysInfo((info) => {
+        sysInfoRef.current = info;
+        setSysInfo(info);
+        setSysInfoError(null);
+      });
+      bleServiceRef.current = bleService;
+
+      fileServiceRef.current = createFileService(bleService, logger, {
+        onStatus: setStatusMessage
+      });
+    };
+
+    if (useMock || mockOld) {
+      void import("../services/mockBleService.ts").then(({ createMockBleService }) => {
+        attachBleService(createMockBleService(logger, { nmea: useMock }));
+      });
+    } else {
+      attachBleService(createBleService(logger));
+    }
 
     return () => {
-      unsubscribeSysInfo();
-      if (bleService.isConnected()) {
-        bleService.disconnect();
+      cancelled = true;
+      unsubscribeSysInfo?.();
+      if (activeBleService?.isConnected()) {
+        activeBleService.disconnect();
       }
     };
   }, [logger]);
@@ -598,6 +613,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         );
       };
 
+      const pendingFogTiles: Array<Map<number, RasterizedTrackTile>> = [];
+      let fogFlushed = false;
+
       for (let i = 0; i < list.length; i++) {
         const f = list[i];
         try {
@@ -617,18 +635,39 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
               : `上传预计算 GPSL0 (${(etl.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB) + ${etl.tiles.length} 个空间瓦片...`
           );
 
-          const savedTrack = await uploadPreparedTrackToServer({
-            track: etl.track,
-            gpsl0Bytes: etl.gpsl0Bytes,
-            tiles: etl.tiles,
-            fogBytes: etl.fogBytes,
-            trackRegions: etl.trackRegions,
-            visitedRegions: etl.visitedRegions
-          });
+          let savedTrack: TrackMetadata;
+          let updatedFogPack = etl.fogPack;
+          if (isFinal) {
+            const batchTiles = [...pendingFogTiles, etl.trackTiles];
+            const res = await uploadPreparedTrackWithFogRetry({
+              track: etl.track,
+              gpsl0Bytes: etl.gpsl0Bytes,
+              tiles: etl.tiles,
+              fogPack: etl.fogPack,
+              fogBytes: etl.fogBytes,
+              pendingTrackTiles: batchTiles,
+              trackRegions: etl.trackRegions,
+              visitedRegions: etl.visitedRegions
+            });
+            savedTrack = res.track;
+            updatedFogPack = res.fogPack;
+            fogFlushed = true;
+          } else {
+            const res = await uploadPreparedTrackToServer({
+              track: etl.track,
+              gpsl0Bytes: etl.gpsl0Bytes,
+              tiles: etl.tiles,
+              trackRegions: etl.trackRegions,
+              visitedRegions: etl.visitedRegions
+            });
+            savedTrack = res.track;
+            fogFlushed = false;
+          }
 
-          workingPack = etl.fogPack;
+          pendingFogTiles.push(etl.trackTiles);
+          workingPack = updatedFogPack;
           if (etl.visitedRegions) workingRegions = etl.visitedRegions;
-          onTrackUploaded(savedTrack, etl.points, etl.fogPack, etl.visitedRegions);
+          onTrackUploaded(savedTrack, etl.points, updatedFogPack, etl.visitedRegions);
           logger.success(
             `浏览器 ETL 入库成功: ${f.name} (${savedTrack.point_count} 点 · ${(etl.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0 · ${etl.tiles.length} 瓦片)`
           );
@@ -643,6 +682,17 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           setItemStatus(i, `失败: ${msg}`, false);
         }
       }
+
+      if (pendingFogTiles.length > 0 && !fogFlushed) {
+        try {
+          const flushedPack = await putFogPackWithRetry(pendingFogTiles, workingPack);
+          onFogRebuilt?.(flushedPack, workingRegions ?? undefined);
+          logger.log(`已为批量入库成功的 ${pendingFogTiles.length} 条轨迹补写全局迷雾`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.error(`补写全局迷雾失败: ${msg}`);
+        }
+      }
       setIsUploading(false);
     },
     [
@@ -651,6 +701,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       existingVisitedRegions,
       fogPack,
       logger,
+      onFogRebuilt,
       onTrackUploaded
     ]
   );
@@ -1212,15 +1263,17 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           onStage: (stage) => setStatusMessage(`${fileName}: ${stage}`)
         });
         setStatusMessage(`Uploading pre-computed ${fileName} to R2 & D1...`);
-        const savedTrack = await uploadPreparedTrackToServer({
+        const res = await uploadPreparedTrackWithFogRetry({
           track: etl.track,
           gpsl0Bytes: etl.gpsl0Bytes,
           tiles: etl.tiles,
+          fogPack: etl.fogPack,
           fogBytes: etl.fogBytes,
+          pendingTrackTiles: [etl.trackTiles],
           trackRegions: etl.trackRegions,
           visitedRegions: etl.visitedRegions
         });
-        onTrackUploaded(savedTrack, etl.points, etl.fogPack, etl.visitedRegions);
+        onTrackUploaded(res.track, etl.points, res.fogPack, etl.visitedRegions);
         logger.success(`Synced ${fileName} to Cloud R2 + D1!`);
         setStatusMessage(`Synced ${fileName}`);
       } catch (err) {
@@ -1254,9 +1307,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.name,
           entry.size
         );
+        await initGpsl0Wasm();
         let pts;
         if (isGpsl0Buffer(rawBuf) || /\.(gpsl0|gl0)$/i.test(entry.name)) {
-          await initGpsl0Wasm();
           pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
         } else {
           pts = createGpsDecoder().decode(rawBuf);
@@ -1288,9 +1341,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
           entry.name,
           entry.size
         );
+        await initGpsl0Wasm();
         let pts;
         if (isGpsl0Buffer(rawBuf) || /\.(gpsl0|gl0)$/i.test(entry.name)) {
-          await initGpsl0Wasm();
           pts = decodeGpsl0ToPoints(new Uint8Array(rawBuf));
         } else {
           pts = createGpsDecoder().decode(rawBuf);

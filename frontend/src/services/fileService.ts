@@ -123,8 +123,10 @@ export function createFileService(
       a.download = saveName;
       document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(downloadUrl);
-      a.remove();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(downloadUrl);
+      }, 1000);
       logger.log(`Raw file "${saveName}" saved.`);
       updateStatus(`Saved ${saveName}`);
     } catch (error) {
@@ -141,9 +143,9 @@ export function createFileService(
     try {
       updateStatus(`Downloading ${fileName} for GPX conversion...`);
       const rawFileBuffer = await downloadFileCore(filePath, fileName, expectedSize);
+      await initGpsl0Wasm();
       let points;
       if (isGpsl0Buffer(rawFileBuffer) || /\.(gpsl0|gl0)$/i.test(fileName)) {
-        await initGpsl0Wasm();
         points = decodeGpsl0ToPoints(new Uint8Array(rawFileBuffer));
       } else {
         points = gpsDecoder.decode(rawFileBuffer);

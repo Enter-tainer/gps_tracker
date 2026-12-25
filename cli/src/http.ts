@@ -56,7 +56,6 @@ function rawRequest(
       {
         method: init.method ?? "GET",
         headers,
-        family: 4,
         timeout: timeoutMs
       },
       (res) => {
@@ -93,6 +92,24 @@ function rawRequest(
   });
 }
 
+function stripCrossOriginSensitiveHeaders(
+  headers: Record<string, string>
+): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (
+      lower === "authorization" ||
+      lower === "cookie" ||
+      lower.startsWith("cf-access-")
+    ) {
+      continue;
+    }
+    cleaned[k] = v;
+  }
+  return cleaned;
+}
+
 export async function httpRequest(
   url: string,
   init: HttpRequestInit = {}
@@ -106,9 +123,10 @@ export async function httpRequest(
       let currentUrl = url;
       let currentMethod = (init.method ?? "GET").toUpperCase();
       let currentBody = init.body;
+      let currentHeaders: Record<string, string> = { ...(init.headers ?? {}) };
       let res = await rawRequest(
         currentUrl,
-        { ...init, method: currentMethod, body: currentBody },
+        { ...init, method: currentMethod, headers: currentHeaders, body: currentBody },
         timeoutMs
       );
 
@@ -117,7 +135,12 @@ export async function httpRequest(
         while ([301, 302, 303, 307, 308].includes(res.status) && hops++ < 5) {
           const loc = res.headers.get("location");
           if (!loc) break;
-          currentUrl = new URL(loc, currentUrl).toString();
+          const prevOrigin = new URL(currentUrl).origin;
+          const nextUrlObj = new URL(loc, currentUrl);
+          currentUrl = nextUrlObj.toString();
+          if (nextUrlObj.origin !== prevOrigin) {
+            currentHeaders = stripCrossOriginSensitiveHeaders(currentHeaders);
+          }
           if (
             res.status === 303 ||
             ((res.status === 301 || res.status === 302) && currentMethod === "GET")
@@ -127,7 +150,7 @@ export async function httpRequest(
           }
           res = await rawRequest(
             currentUrl,
-            { ...init, method: currentMethod, body: currentBody },
+            { ...init, method: currentMethod, headers: currentHeaders, body: currentBody },
             timeoutMs
           );
         }

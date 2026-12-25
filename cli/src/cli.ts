@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 
 import type { CoordSystem } from "./analyze.ts";
-import { ApiError, AuthRequiredError, TraceveilClient } from "./api.ts";
+import { ApiError, AuthRequiredError, clearBlobCache, TraceveilClient } from "./api.ts";
 import { runAuthCommand } from "./commands/auth.ts";
 import { runRegionsCommand } from "./commands/regions.ts";
 import {
@@ -11,7 +11,7 @@ import {
 } from "./commands/spatial.ts";
 import { runStatsCommand } from "./commands/stats.ts";
 import { runTracksCommand } from "./commands/tracks.ts";
-import { isJsonOutput, printError } from "./output.ts";
+import { isJsonOutput, printError, writeJson } from "./output.ts";
 
 const HELP_TEXT = `traceveil - Agent-friendly CLI for querying Traceveil GPS tracks
 
@@ -39,7 +39,8 @@ Query Commands:
   traceveil nearby --lat <lat> --lon <lon> [--radius 500] [--coord wgs84|gcj02] [--exact]
                    [--from] [--to] [--limit 20]
   traceveil bbox --min-lat <n> --min-lon <n> --max-lat <n> --max-lon <n>
-                 [--coord wgs84|gcj02] [--from] [--to] [--limit 20]
+                 [--coord wgs84|gcj02] [--exact] [--from] [--to] [--limit 20]
+  traceveil cache clear
 
 Global Options:
   --url <url>      Override Traceveil base URL (or env TRACEVEIL_URL)
@@ -190,6 +191,21 @@ async function main(): Promise<number> {
       });
     }
 
+    if (cmd === "cache") {
+      if (subcmd === "clear") {
+        const res = clearBlobCache();
+        if (jsonMode) {
+          writeJson({ ok: true, ...res }, Boolean(values.pretty));
+        } else {
+          process.stdout.write(
+            `Cleared ${res.removed_files} cached file(s) from ${res.cache_dir}\n`
+          );
+        }
+        return 0;
+      }
+      throw new Error("Usage: traceveil cache clear");
+    }
+
     const client = new TraceveilClient({
       url: values.url,
       token: values.token
@@ -289,9 +305,11 @@ async function main(): Promise<number> {
         maxLat: parseRequiredNumber(values["max-lat"], "max-lat"),
         maxLon: parseRequiredNumber(values["max-lon"], "max-lon"),
         coord: parseCoordOpt(values.coord),
+        exact: values.exact,
         from: values.from,
         to: values.to,
         limit: parseOptInt(values.limit, "limit"),
+        noCache: values["no-cache"],
         jsonMode,
         pretty: values.pretty
       });

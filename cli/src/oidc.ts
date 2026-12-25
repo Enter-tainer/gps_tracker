@@ -353,7 +353,7 @@ function waitForCallbackCode(
         return;
       }
 
-      if (state && expectedState && state !== expectedState) {
+      if (expectedState && state !== expectedState) {
         sendHtml(400, "<h2>OAuth state mismatch</h2>");
         if (!settled) {
           settled = true;
@@ -612,7 +612,7 @@ export async function loginWithManagedOAuth(opts: {
           );
         }
         const cbState = cb.searchParams.get("state");
-        if (cbState && cbState !== state) {
+        if (state && cbState !== state) {
           throw new Error("Callback state mismatch");
         }
         code = cb.searchParams.get("code") || "";

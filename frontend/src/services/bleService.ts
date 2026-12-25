@@ -939,16 +939,27 @@ export function createBleService(logger: Logger) {
           resolve();
           return;
         }
+        let settled = false;
+        const removeWaiter = () => {
+          const idx = up.waiters.indexOf(wake);
+          if (idx >= 0) up.waiters.splice(idx, 1);
+        };
         const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          removeWaiter();
           reject(new Error("Timeout waiting for UP_CREDIT from device"));
         }, 15000);
         const wake = () => {
+          if (settled) return;
           if (up.error) {
+            settled = true;
             clearTimeout(timer);
             reject(up.error);
             return;
           }
           if (up.credit >= needBytes) {
+            settled = true;
             clearTimeout(timer);
             resolve();
             return;

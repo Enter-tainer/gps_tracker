@@ -3,6 +3,15 @@ import type { GpsPoint } from "./gpsDecoder";
 
 export type GpxPreviewer = (gpxString: string, fileName: string) => void;
 
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 export function createGpxConverter(logger: Logger, previewer?: GpxPreviewer) {
   function pointsToGpxString(points: GpsPoint[], fileName: string) {
     if (!points || points.length === 0) {
@@ -10,7 +19,7 @@ export function createGpxConverter(logger: Logger, previewer?: GpxPreviewer) {
       return null;
     }
 
-    const title = fileName.replace(/\.[^/.]+$/, "");
+    const title = escapeXml(fileName.replace(/\.[^/.]+$/, ""));
 
     let gpx = `<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n`;
     gpx += `<gpx xmlns="http://www.topografix.com/GPX/1/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"\n`;

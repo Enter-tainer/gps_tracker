@@ -9,7 +9,6 @@
 import { loadDataset, loadGpzSizes, totalPoints } from "./lib/dataset.mjs";
 import {
   encodeGpsl0,
-  MODEL_STATS,
   getLayout,
 } from "../src/services/gpsl0/index.ts";
 import { bitsPerPoint, formatBytes, markdownTable } from "./lib/metrics.mjs";
@@ -91,32 +90,18 @@ const MATRICES = {
 };
 
 function run(opts) {
-  MODEL_STATS.reset();
-  MODEL_STATS.enabled = true;
   let bytes = 0;
   const merged = { ...BASE, ...opts };
   const t0 = Date.now();
   for (const tr of tracks) {
-    bytes += encodeGpsl0(tr, { ...merged, stats: true }).length;
+    bytes += encodeGpsl0(tr, merged).length;
   }
   const ms = Date.now() - t0;
-  const pts = MODEL_STATS.total.points || nPoints;
   return {
     bytes,
-    bitsPerPoint: bitsPerPoint(bytes, pts),
+    bitsPerPoint: bitsPerPoint(bytes, nPoints),
     gpzRatio: gpzBytes / bytes,
     encMs: ms,
-    dt: MODEL_STATS.dt.bits / pts,
-    lat: MODEL_STATS.lat.bits / pts,
-    lon: MODEL_STATS.lon.bits / pts,
-    alt: MODEL_STATS.alt.bits / pts,
-    modelBits:
-      (MODEL_STATS.dt.bits +
-        MODEL_STATS.lat.bits +
-        MODEL_STATS.lon.bits +
-        MODEL_STATS.alt.bits) /
-      pts,
-    overheadBitsPerPoint: (MODEL_STATS.overheadBytes * 8) / pts,
   };
 }
 
@@ -133,26 +118,19 @@ for (const entry of matrix) {
   console.log(
     `${entry.label.padEnd(44)} ${formatBytes(r.bytes).padStart(9)} ` +
       `${r.bitsPerPoint.toFixed(3).padStart(7)} b/pt ${r.gpzRatio.toFixed(2).padStart(6)}x | ` +
-      `dt ${r.dt.toFixed(2).padStart(5)} lat ${r.lat.toFixed(2).padStart(5)} ` +
-      `lon ${r.lon.toFixed(2).padStart(5)} alt ${r.alt.toFixed(2).padStart(5)} | ` +
-      `hdr ${r.overheadBitsPerPoint.toFixed(3)} | ${String(r.encMs).padStart(4)}ms`
+      `${String(r.encMs).padStart(4)}ms`
   );
 }
 
 console.log(
   "\n" +
     markdownTable(
-      ["config", "bytes", "b/pt", "vs GPZ", "dt", "lat", "lon", "alt", "hdr", "enc"],
+      ["config", "bytes", "b/pt", "vs GPZ", "enc"],
       results.map((r) => [
         r.label,
         formatBytes(r.bytes),
         r.bitsPerPoint.toFixed(3),
         r.gpzRatio.toFixed(2) + "x",
-        r.dt.toFixed(2),
-        r.lat.toFixed(2),
-        r.lon.toFixed(2),
-        r.alt.toFixed(2),
-        r.overheadBitsPerPoint.toFixed(3),
         r.encMs + "ms",
       ])
     )

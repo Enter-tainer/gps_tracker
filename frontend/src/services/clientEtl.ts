@@ -30,7 +30,22 @@ import {
   classifyUploadedTrackRegions,
   rebuildVisitedRegionsInBrowser
 } from "./regionClassifier.ts";
-import { setTrackPointsInCache } from "./trackCache.ts";
+import {
+  fetchAndDecodeFogWithEtag,
+  getKnownFogEtag,
+  setKnownFogEtag,
+  setTrackPointsInCache
+} from "./trackCache.ts";
+
+export class FogConflictError extends Error {
+  readonly currentEtag: string | null;
+
+  constructor(currentEtag: string | null, message = "Fog state changed concurrently (409 Conflict)") {
+    super(message);
+    this.name = "FogConflictError";
+    this.currentEtag = currentEtag;
+  }
+}
 
 export type BrowserEtlInputFile =
   | File
@@ -256,16 +271,25 @@ export async function uploadPreparedTrackToServer(params: {
   gpsl0Bytes: Uint8Array;
   tiles: CompactTrackTileTuple[];
   fogBytes?: Uint8Array;
+  fogEtag?: string | null;
   trackRegions?: CompactTrackRegionTuple[];
   visitedRegions?: VisitedRegion[];
-}): Promise<TrackMetadata> {
+}): Promise<{ track: TrackMetadata; fogEtag: string | null }> {
   const { track, gpsl0Bytes, tiles, fogBytes, trackRegions, visitedRegions } =
     params;
+  const expectedFogEtag =
+    fogBytes !== undefined
+      ? params.fogEtag !== undefined
+        ? params.fogEtag
+        : getKnownFogEtag()
+      : null;
+
   const meta: UploadTrackMetaPayload = {
     track,
     tiles,
     ...(trackRegions ? { trackRegions } : {}),
-    ...(visitedRegions ? { visitedRegions } : {})
+    ...(visitedRegions ? { visitedRegions } : {}),
+    ...(expectedFogEtag ? { fogEtag: expectedFogEtag } : {})
   };
 
   const form = new FormData();
@@ -281,21 +305,134 @@ export async function uploadPreparedTrackToServer(params: {
       new Blob([toArrayBuffer(fogBytes)], { type: "application/octet-stream" }),
       "global-fog.bin"
     );
+    if (expectedFogEtag) {
+      form.append("fogEtag", expectedFogEtag);
+    }
+  }
+
+  const headers: Record<string, string> = {};
+  if (fogBytes && expectedFogEtag) {
+    headers["If-Match"] = expectedFogEtag;
   }
 
   const resp = await fetch("/api/tracks/upload", {
     method: "POST",
+    headers,
     body: form
   });
   const json = (await resp.json()) as {
     ok?: boolean;
     track?: TrackMetadata;
+    fogEtag?: string | null;
+    currentEtag?: string | null;
     error?: string;
   };
+  if (resp.status === 409 && json.error === "fog_conflict") {
+    throw new FogConflictError(json.currentEtag ?? null);
+  }
   if (!resp.ok || !json.track) {
     throw new Error(json.error || `HTTP ${resp.status}`);
   }
-  return json.track;
+  if (json.fogEtag) {
+    setKnownFogEtag(json.fogEtag);
+  }
+  return { track: json.track, fogEtag: json.fogEtag ?? null };
+}
+
+export async function uploadPreparedTrackWithFogRetry(params: {
+  track: TrackMetadata;
+  gpsl0Bytes: Uint8Array;
+  tiles: CompactTrackTileTuple[];
+  fogPack: FogPackData;
+  fogBytes?: Uint8Array;
+  pendingTrackTiles: Array<Map<number, RasterizedTrackTile>>;
+  trackRegions?: CompactTrackRegionTuple[];
+  visitedRegions?: VisitedRegion[];
+  maxRetries?: number;
+}): Promise<{ track: TrackMetadata; fogPack: FogPackData; fogEtag: string | null }> {
+  const maxRetries = params.maxRetries ?? 3;
+  let workingPack = params.fogPack;
+  let fogBytes = params.fogBytes;
+  let fogEtag = getKnownFogEtag();
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await uploadPreparedTrackToServer({
+        track: params.track,
+        gpsl0Bytes: params.gpsl0Bytes,
+        tiles: params.tiles,
+        fogBytes,
+        fogEtag,
+        trackRegions: params.trackRegions,
+        visitedRegions: params.visitedRegions
+      });
+      return { track: res.track, fogPack: workingPack, fogEtag: res.fogEtag };
+    } catch (err) {
+      if (!(err instanceof FogConflictError) || !fogBytes || attempt >= maxRetries) {
+        throw err;
+      }
+      const latest = await fetchAndDecodeFogWithEtag();
+      const merged = cloneFogPack(latest.pack);
+      for (const trackTiles of params.pendingTrackTiles) {
+        mergeTrackTilesIntoFogPack(merged, trackTiles, true);
+      }
+      workingPack = merged;
+      fogBytes = encodeFogPack(merged);
+      fogEtag = latest.etag;
+    }
+  }
+  throw new Error("Exhausted fog conflict retries");
+}
+
+export async function putFogPackWithRetry(
+  pendingTrackTiles: Array<Map<number, RasterizedTrackTile>>,
+  initialPack: FogPackData,
+  maxRetries = 3
+): Promise<FogPackData> {
+  let workingPack = initialPack;
+  let fogEtag = getKnownFogEtag();
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const fogBytes = encodeFogPack(workingPack);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream"
+    };
+    if (fogEtag) {
+      headers["If-Match"] = fogEtag;
+    }
+    const resp = await fetch("/api/fog", {
+      method: "PUT",
+      headers,
+      body: toArrayBuffer(fogBytes)
+    });
+    const json = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      fogEtag?: string | null;
+      currentEtag?: string | null;
+      error?: string;
+    };
+    if (resp.status === 409 && json.error === "fog_conflict") {
+      if (attempt >= maxRetries) {
+        throw new FogConflictError(json.currentEtag ?? null);
+      }
+      const latest = await fetchAndDecodeFogWithEtag();
+      const merged = cloneFogPack(latest.pack);
+      for (const trackTiles of pendingTrackTiles) {
+        mergeTrackTilesIntoFogPack(merged, trackTiles, true);
+      }
+      workingPack = merged;
+      fogEtag = latest.etag;
+      continue;
+    }
+    if (!resp.ok) {
+      throw new Error(json.error || `PUT /api/fog failed: HTTP ${resp.status}`);
+    }
+    if (json.fogEtag) {
+      setKnownFogEtag(json.fogEtag);
+    }
+    return workingPack;
+  }
+  throw new Error("Exhausted fog conflict retries");
 }
 
 /**
@@ -374,6 +511,12 @@ export async function rebuildGlobalFogInBrowser(
   });
   if (!putResp.ok) {
     throw new Error(`PUT /api/fog failed: HTTP ${putResp.status}`);
+  }
+  const putJson = (await putResp.json().catch(() => ({}))) as {
+    fogEtag?: string | null;
+  };
+  if (putJson.fogEtag) {
+    setKnownFogEtag(putJson.fogEtag);
   }
 
   try {

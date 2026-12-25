@@ -318,15 +318,28 @@ export class TraceveilClient {
   ): Promise<Uint8Array> {
     const safeId = trackId.replace(/[^a-zA-Z0-9_.-]/g, "");
     const cacheFile = path.join(getBlobCacheDir(), `${safeId}.gpsl0`);
-    if (!opts?.noCache && fs.existsSync(cacheFile)) {
-      const buf = fs.readFileSync(cacheFile);
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const etagFile = `${cacheFile}.etag`;
+    const hasCachedBlob = !opts?.noCache && fs.existsSync(cacheFile);
+    const cachedEtag =
+      hasCachedBlob && fs.existsSync(etagFile)
+        ? fs.readFileSync(etagFile, "utf8").trim()
+        : "";
+
+    const reqHeaders: Record<string, string> = {
+      Accept: "application/octet-stream, application/json"
+    };
+    if (hasCachedBlob && cachedEtag) {
+      reqHeaders["If-None-Match"] = cachedEtag;
     }
 
     const resp = await this.fetchAuthed(
       `/api/agent/tracks/${encodeURIComponent(safeId)}/gpsl0`,
-      { headers: { Accept: "application/octet-stream, application/json" } }
+      { headers: reqHeaders }
     );
+    if (resp.status === 304 && hasCachedBlob) {
+      const buf = fs.readFileSync(cacheFile);
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
     if (!resp.ok) {
       let msg = `Failed to download GPSL0 for ${safeId} (${resp.status})`;
       try {
@@ -344,7 +357,34 @@ export class TraceveilClient {
     if (!opts?.noCache) {
       fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
       fs.writeFileSync(cacheFile, bytes);
+      const respEtag = resp.headers.get("etag")?.trim();
+      if (respEtag) {
+        fs.writeFileSync(etagFile, respEtag, "utf8");
+      } else if (fs.existsSync(etagFile)) {
+        fs.unlinkSync(etagFile);
+      }
     }
     return bytes;
   }
+}
+
+export function clearBlobCache(): { cache_dir: string; removed_files: number } {
+  const dir = getBlobCacheDir();
+  if (!fs.existsSync(dir)) {
+    return { cache_dir: dir, removed_files: 0 };
+  }
+  let removed = 0;
+  for (const entry of fs.readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    try {
+      const stat = fs.statSync(full);
+      if (stat.isFile()) {
+        fs.unlinkSync(full);
+        removed++;
+      }
+    } catch {
+      // Ignore individual file errors
+    }
+  }
+  return { cache_dir: dir, removed_files: removed };
 }
