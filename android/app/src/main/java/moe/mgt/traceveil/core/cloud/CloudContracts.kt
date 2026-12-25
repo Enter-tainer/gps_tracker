@@ -14,7 +14,7 @@ import moe.mgt.traceveil.core.track.GpsPoint
  *   decode error (GPZ decoding is prefix-tolerant and should return the decoded prefix);
  *   an empty file/array -> empty list.
  * - [encodeGpsl0V3]: default v3 write settings (`version=2`, `model_id=22`,
- *   `block_points=32768`, `sync_blocks=0`, `coord_quantum=Auto`, `alt_quantum=Auto`).
+ *   `block_points=32768`, `sync_blocks=0`, `coord_quantum=Auto`, `alt_quantum=Fixed(10)`).
  * - [computeSummary]: JSON from `tv_compute_summary_json` decoded as [RustTrackSummary].
  * - [rasterizeTrackFogBin]: `tv_rasterize_track_fog` TrackTiles binary (528 B stride).
  * - [mergeFogPack]: `tv_merge_fog_pack`; empty base -> new pack; output is FGP1.
