@@ -51,7 +51,7 @@
 | `0x05` | `OP_DELETE_FILE` | `[path UTF-8]` | 空或 `ERR` |
 | `0x06` | `OP_GPS_WAKEUP` | 空 | 空 |
 | `0x07` | `OP_GPS_KEEP_ALIVE` | `[minutes:u16]`（0=取消） | 空 |
-| `0x08` | `OP_GET_AGNSS_INFO` | 空 | 16 B `AgnssInfo` |
+| `0x08` | `OP_GET_AGNSS_INFO` | 空 | 24 B `AgnssInfo` V2：`[version:u8][protocol:u8][state:u8][last_error:u8][total_records:u16][sent_records:u16][verified_sets:u16×4][start_utc:u32][expires_utc:u32]` |
 | `0x09` | `OP_WRITE_FINDMY_KEYS` | 68 B 密钥材料（自动分片） | 空或 `ERR` |
 | `0x0A` | `OP_READ_FINDMY_KEYS` | 空 | 68 B 密钥材料或 `ERR(NOT_FOUND)` |
 | `0x0B` | `OP_GET_FINDMY_STATUS` | 空 | `[enabled:u8]` |
@@ -63,7 +63,7 @@
 - `OP_HELLO.caps`：`bit0` Board v2、`bit1` LC76G Flash EPO、`bit2` EPOC v1 压缩、`bit3` Find My、`bit4` NMEA Tap、`bit5` GPSL0 下载压缩、`bit6` 导航模式 Profile 切换、`bit7` OLED 亮度模式控制（含自动日夜亮度 + 息屏前渐暗）。
 - `OP_SET_TELEMETRY`：
   - `sysinfo_ds`：0.1 s 单位（`0` 关闭，非零钳制 `5..=100`，默认 `10` = 1.0 s）。
-  - `nmea_mask`：`bit0` GSV (`0x01`)、`bit1` GGA (`0x02`)、`bit2` RMC (`0x04`)、`bit3` GSA (`0x08`)、`bit4` PQTMEPE (`0x10`)（`0` 关闭；前端默认 `0x17` = GSV + GGA + RMC + PQTMEPE）。
+  - `nmea_mask`：`bit0` GSV (`0x01`)、`bit1` GGA (`0x02`)、`bit2` RMC (`0x04`)、`bit3` GSA (`0x08`)、`bit4` PQTMEPE (`0x10`)（`0` 关闭；前端默认 `0x1F` = GSV + GGA + RMC + GSA + PQTMEPE）。
   - `nmea_wake_s`：`0` = **被动模式**（仅在 GPS 已醒着时转发，绝不唤醒 GPS）；`>0` = 强制唤醒并保持 `clamp(1..=600)` 秒，到期自动退回被动模式。
 
 ### 3.2 `CH_BULK_DOWN (1)` — 滑动信用文件下载 (`seq = xfer_id`)

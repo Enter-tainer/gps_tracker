@@ -53,19 +53,19 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🛠️ 完整开源硬件 · Slim / 21700 双形态</h3>
+      <h3>🛠️ 完整开源硬件 · v1 / v2.1 双代 × Slim / 21700 双形态</h3>
       <ul>
-        <li><strong>95 × 30 mm 双层板</strong>：ProMicro nRF52840 + Quectel L76K + 25 mm 陶瓷天线 + LIS3DHTR + BMP280 + 0.96" OLED + microSD，共 13 项精选 BOM。</li>
-        <li><strong>两种可打印外壳</strong>：<strong>Slim 轻薄版</strong>配背面软包薄锂电（接 <code>CN2</code>），<strong>21700 续航版</strong>配板载 <code>U8</code> 电池座装单节 21700 大电芯。</li>
-        <li><strong>工程源文件全公开</strong>：立创 EDA Pro 可编辑源工程（<code>.eprj3</code> 文件夹格式）、AP214 彩色 3D STEP 模型与两套外壳 <code>.3mf</code> / <code>.stl</code>。</li>
+        <li><strong>v1（95 × 30 mm 4 层板）</strong>：ProMicro nRF52840 + Quectel L76K + <strong>20 × 20 × 4 mm</strong> 陶瓷天线 + LIS3DHTR + BMP280 + 0.96" OLED + microSD（<code>GND</code> / <code>3V3</code> 内电层，13 项 BOM）。</li>
+        <li><strong>v2.1 深度低功耗改版（4 层 L2/L3 完整 GND）</strong>：升级 <strong>Quectel LC76G (PA)</strong> + <strong>W25Q128</strong> LittleFS NOR Flash + <strong>LIS2DW12TR</strong> + 双电源域（<code>3.3V_AON</code> / <code>3.3V_SW</code>），实测深睡低至 ~23 µA，详见 <a href="docs/design-v2.1-final.md">v2.1 设计文档</a>。</li>
+        <li><strong>双外壳 &amp; 工程全公开</strong>：<strong>Slim 轻薄版</strong>（软包薄锂电）与 <strong>21700 续航版</strong>，提供立创 EDA Pro 源工程（<code>.eprj3</code>）、3D STEP 与两套外壳 <code>.3mf</code> / <code>.stl</code>。</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🦀 纯 Rust <code>no_std</code> 异步固件</h3>
+      <h3>🦀 纯 Rust <code>no_std</code> 异步固件 &amp; 全平台生态</h3>
       <ul>
-        <li><strong>6 态智能功耗状态机</strong>：静止 60 s 后彻底切断 L76K 供电（<code>GPSEN</code> 拉低），周级别便携续航；支持 A-GNSS 星历注入冷启加速。</li>
-        <li><strong>Apple Find My 离线查找</strong>：默认启用 P-224 ANSI X9.63 15 分钟滚动密钥广播，通过优先级调度器与主 BLE 轮替，丢失可借全球 iPhone 网络回溯。</li>
-        <li><strong>三模极简交互</strong>：短按切屏、长按快广播刷盘、超长按秒变 USB U 盘直读 TF 卡；内置离线 IANA 时区库，OLED 直接显示本地时间。</li>
+        <li><strong>6 态智能功耗状态机</strong>：静止 60 s 后自动断电/进 Backup 休眠，支持 A-GNSS / LC76G Flash EPO 星历注入、1 Hz 高精度记录与 <code>Auto / Walk / Flight</code> 导航模式切换。</li>
+        <li><strong>Apple Find My 离线查找</strong>：默认启用 P-224 ANSI X9.63 15 分钟滚动密钥广播，密钥安全存于 nRF52840 内部 Flash KV（<code>0xEA000..0xF4000</code>，跨 UF2 升级保留）。</li>
+        <li><strong>BLE Mux v2 &amp; 多端同步</strong>：单一 NUS 服务 4 通道多路复用（支持滑动信用并发传输、GPSL0 压缩下载与实时 NMEA 遥测），配套 Web PWA、原生 <strong>iOS</strong>、原生 <strong>Android</strong> 与 AI Agent CLI。</li>
       </ul>
     </td>
   </tr>
@@ -75,7 +75,7 @@
       <ul>
         <li><strong>4 大空间视图</strong>：世界迷雾（Z15/Z21 街道擦除）、足迹热力、全部轨迹、点/框选空间反查，叠加 OpenRailwayMap 铁路与 Mapterhorn 3D 地形。</li>
         <li><strong>全球 5 级区划 LOD</strong>：缩放自适应切换「国家 → 省/州 → 地市 → 区县 → 街道」，Worker 端动态切片 MVT 矢量瓦片。</li>
-        <li><strong>GPSL0 无损压缩</strong>：面向归档的二阶运动学预测 + 11-bit Range Coder，在 202 万真实点上压至 <strong>4.63 bits/pt</strong>（比 GPZ 小 <strong>8.77×</strong>，比 GPX 小 <strong>~220×</strong>）。</li>
+        <li><strong>GPSL0 无损压缩</strong>：独立 Rust Workspace（<code>gpsl0/</code>，含 <code>no_std</code> 核心、WASM 与移动 FFI，支持流式 GPSL0 v3 压缩），在 202 万真实点上压至 <strong>4.63 bits/pt</strong>（比 GPZ 小 <strong>8.77×</strong>，比 GPX 小 <strong>~220×</strong>）。</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -100,7 +100,7 @@
   <tr>
     <td align="center" width="50%">
       <img src="hardware/pcb/preview.webp" alt="PCB 2D 布局预览" width="420" /><br />
-      <sub><strong>2 层 PCB 布局（EasyEDA Pro）</strong> · 95.0 × 30.0 mm · 13 项物料</sub>
+      <sub><strong>4 层 PCB 布局（EasyEDA Pro · v1）</strong> · 95.0 × 30.0 mm · 13 项物料</sub>
     </td>
     <td align="center" width="50%">
       <img src="hardware/pcb/preview-3d.png" alt="PCB 3D STEP 装配渲染" width="420" /><br />
@@ -130,18 +130,17 @@
 | **外壳文件** | [`case-slim-v1.3mf`](hardware/enclosure/case-slim-v1.3mf) + `part-{1,2,3}.stl` | [`case-21700-v1.3mf`](hardware/enclosure/case-21700-v1.3mf) + [`case-21700-v1.stl`](hardware/enclosure/case-21700-v1.stl) |
 | **适用场景** | 贴身背包、骑行挂袋、极简轻薄携带 | 车载常驻、长途自驾、周级别超长待机 |
 
-### 核心硬件规格
+### 核心硬件规格（v1 与 v2.1）
 
-| 模块 | 选型与核心参数 | 硬件文档 |
-| --- | --- | --- |
-| **主控 MCU** | ProMicro nRF52840 核心板（Cortex-M4F，1 MB Flash / 256 KB RAM，板载 USB-C 充放电 & UF2） | [pinout.md](docs/hardware/pinout.md) |
-| **GNSS 定位** | Quectel L76K（GPS/BDS，CASIC 二进制 115200 / 5 Hz，A-GNSS 注入，`GPSEN` 硬断电） | [casic_agnss.md](docs/casic_agnss.md) |
-| **板载天线** | `25 × 25 × 4 mm` 陶瓷贴片天线直焊 PCB（无 SMA 座，天线下方严格净空） | [hardware/pcb/README.md](hardware/pcb/README.md) |
-| **传感器** | `LIS3DHTR` 三轴加速度计（I2C `0x18`，运动检测）· `BMP280` 气压/温度（I2C `0x76`） | [hardware/pcb/BOM.csv](hardware/pcb/BOM.csv) |
-| **显示与存储** | 0.96" 128×64 OLED（I2C `0x3C`）· microSD / TF 卡座（SPI3，FAT32 存储 `.gpz`） | [assembly.md](docs/hardware/assembly.md) |
-| **电量检测** | `200 kΩ` / `300 kΩ` 精密分压接 12-bit SAADC（`Vbat = Vadc × 5/3`） | [firmware/src/battery.rs](firmware/src/battery.rs) |
-| **设计源工程** | EasyEDA Pro [
-rf52840 gps tracker.eprj3](hardware/pcb/nrf52840 gps tracker/nrf52840 gps tracker.eprj3) · 3D 模型 [`gps-tracker-nrf52840-v1.step`](hardware/pcb/gps-tracker-nrf52840-v1.step) | [hardware/README.md](hardware/README.md) |
+| 模块 | v1（已量产验证，microSD） | v2.1（低功耗改版，NOR Flash） | 文档 |
+| --- | --- | --- | --- |
+| **主控 MCU** | ProMicro nRF52840（Cortex-M4F，1 MB Flash / 256 KB RAM，USB-C） | 同（26 pad 机械兼容，沿用同一外壳） | [pinout.md](docs/hardware/pinout.md) |
+| **GNSS 定位** | Quectel L76K（GPS/BDS，CASIC 115200，A-GNSS 注入，`GPSEN` 硬断电） | **Quectel LC76G (PA)**（`$PAIR` / EASY / Flash EPO，ALP ~5.5 mA，`3.3V_SW` 断电 + `V_BCKP` 13 µA 备份） | [casic_agnss.md](docs/casic_agnss.md) · [design-v2.1-final.md](docs/design-v2.1-final.md) |
+| **板载天线** | **`20 × 20 × 4 mm`** 陶瓷贴片天线直焊 PCB（EasyEDA 库封装名遗留 `25*25*4` 字样） | 同（`20 × 20 × 4 mm`，50 Ω 0.35 mm 微带直连） | [hardware/pcb/README.md](hardware/pcb/README.md) |
+| **传感器** | `LIS3DHTR`（I2C `0x18`）· `BMP280` 气压/温度（I2C `0x76`） | **`LIS2DW12TR`**（`U2A` 贴装，`U2B` LIS3DH DNP，I2C `0x19`，LP1 0.38 µA） | [hardware/pcb/BOM.csv](hardware/pcb/BOM.csv) |
+| **显示与存储** | 0.96" OLED（I2C `0x3C`）· microSD / TF 卡座（`SPI2`，FAT32 存储 `.gpz`） | 0.96" OLED（独立 `TWISPI1`）· **`W25Q128`** 16 MB NOR（`SPI2`，LittleFS + DPD 1 µA） | [assembly.md](docs/hardware/assembly.md) |
+| **PCB & 电量检测** | **4 层板**（`GND` / `3V3` 内电层）· `200 kΩ / 300 kΩ` 分压（`Vbat = Vadc × 5/3`） | **4 层板**（JLC04161H-7628，L2 & L3 完整 `GND`）· `1 MΩ / 1 MΩ` 常接分压（`Vbat = Vadc × 2`） | [firmware/src/battery.rs](firmware/src/battery.rs) |
+| **设计源工程** | EasyEDA Pro [`nrf52840 gps tracker.eprj3`](hardware/pcb/nrf52840%20gps%20tracker/nrf52840%20gps%20tracker.eprj3) · 3D 模型 [`gps-tracker-nrf52840-v1.step`](hardware/pcb/gps-tracker-nrf52840-v1.step) | 同工程内 `sch/TraceveilV2/` + `pcb/PCB1.epcb2`（已布线投板验证） | [hardware/README.md](hardware/README.md) |
 
 ---
 
@@ -151,23 +150,23 @@ rf52840 gps tracker.eprj3](hardware/pcb/nrf52840 gps tracker/nrf52840 gps tracke
 
 ```mermaid
 flowchart LR
-  subgraph HW["1. 开源硬件 · nRF52840"]
-    ACC["LIS3DHTR 运动检测"]
-    GPS["L76K GNSS · GPSEN 硬断电"]
-    MEM["microSD FAT32 · GPZ V1/V2"]
+  subgraph HW["1. 开源硬件 · nRF52840 (v1 / v2.1)"]
+    ACC["LIS3DH / LIS2DW12 运动检测"]
+    GPS["L76K / LC76G-PA · 断电/Backup"]
+    MEM["microSD FAT32 / W25Q128 LittleFS"]
     DISP["0.96 OLED · IANA 本地时间"]
   end
 
   subgraph FW["2. Rust Embassy 固件"]
     SM["6 态功耗状态机 S0-S5"]
-    BLE["BLE NUS 分包协议 0x01-0x0E"]
-    FM["Find My P-224 滚动密钥调度"]
-    USB["USB MSC U 盘模式"]
+    BLE["BLE Mux v2 四通道协议"]
+    FM["Find My P-224 · 内部 Flash KV"]
+    USB["USB MSC U 盘模式 (v1)"]
   end
 
-  subgraph APP["3. Traceveil PWA & 边缘云"]
-    CON["Web Bluetooth 控制台 /"]
-    CODEC["GPSL0 4.63 b/pt 编解码"]
+  subgraph APP["3. Traceveil 多端 & 边缘云"]
+    CON["Web PWA / iOS / Android 同步"]
+    CODEC["gpsl0 Rust/WASM/FFI (v1-v3)"]
     CF["Cloudflare Worker · D1 + R2"]
     MAP["MapLibre 世界迷雾 /map"]
   end
@@ -189,28 +188,28 @@ flowchart LR
 
 ### GPS 6 态智能功耗状态机
 
-> 完整转换条件与阈值见 [docs/state_spec.md](docs/state_spec.md)，固件实现见 [firmware/src/gps/state_machine.rs](firmware/src/gps/state_machine.rs)。
+> 完整转换条件与阈值见 [docs/state_spec.md](docs/state_spec.md)，固件实现见 [firmware/src/gnss/state_machine.rs](firmware/src/gnss/state_machine.rs)。
 
 ```mermaid
 stateDiagram-v2
   [*] --> S0
   state "S0 初始化外设与时区表" as S0
-  state "S1 搜星定位中 (冷启 90s / 重捕 30s)" as S1
-  state "S2 休眠 · L76K 整段断电" as S2
-  state "S3 活动追踪 · 10s 采样写入 GPZ" as S3
+  state "S1 搜星定位中 (GSV 天空探测 + 退避)" as S1
+  state "S2 休眠 · GNSS 断电/Backup" as S2
+  state "S3 活动追踪 · 1 Hz 采样写入 GPZ" as S3
   state "S4 静止分析 (60s < 0.1g & 速度 < 5km/h)" as S4
-  state "S5 A-GNSS 星历注入 (≤ 70 条)" as S5
+  state "S5 A-GNSS / EPO 星历注入" as S5
 
   S0 --> S1: 初始化完成
-  S1 --> S3: 获取有效 Fix (HDOP < 2.0)
+  S1 --> S3: 获取有效 Fix (HDOP / EPE 门控)
   S1 --> S2: 搜星超时 · 断电休眠
   S3 --> S4: 持续静止 < 0.1g 达 60s
-  S3 --> S1: 信号丢失 · 30s 重捕获
+  S3 --> S1: 信号丢失 · 重捕获
   S4 --> S3: 检测到移动或车速 ≥ 5km/h
   S4 --> S2: 确认驻停 · 关闭 GPS 电源
-  S2 --> S1: 加速度唤醒 / BLE 指令 0x0A
-  S1 --> S5: 收到 BLE A-GNSS 数据
-  S2 --> S5: 收到 BLE A-GNSS 数据
+  S2 --> S1: 加速度唤醒 / BLE OP_GPS_WAKEUP
+  S1 --> S5: 收到 BLE A-GNSS / EPO 数据
+  S2 --> S5: 收到 BLE A-GNSS / EPO 数据
   S5 --> S1: 星历注入完成 · 加速冷启
 ```
 
@@ -226,7 +225,7 @@ stateDiagram-v2
 
 ## GPSL0 信息论级轨迹压缩
 
-设备端实时写入紧凑的流式 **GPZ V1/V2** 格式（`no_std` 无堆，ZigZag + LEB128 一阶差分 + 64 点全量帧），同步至浏览器或云端时再由 **GPSL0**（[`frontend/src/services/gpsl0/`](frontend/src/services/gpsl0/)）完成面向归档的极限压缩。
+设备端实时写入紧凑的流式 **GPZ V1/V2** 格式（`no_std` 无堆，ZigZag + LEB128 一阶差分 + 64 点全量帧），并可在 BLE 下载或归档入库时通过统一 Rust 编解码器 **GPSL0**（[`gpsl0/`](gpsl0/) workspace：`gpsl0-core` `no_std` + `gpsl0-wasm` + `gpsl0-ffi` + `traceveil-etl`，支持面向设备端/流式压缩的 **GPSL0 v3**，Web 端经 [`frontend/src/services/gpsl0/`](frontend/src/services/gpsl0/) 调用 WASM）完成极限压缩。
 
 GPSL0 利用宏观轨迹的牛顿惯性特性：**时间归一化二阶运动学预测** + **6 档速度域上下文建模** + **11-bit 纯整数 LZMA 风格二值 Range Coder** + **块索引 Seek/Sync 解耦预热**。
 
@@ -303,7 +302,7 @@ traceveil tracks analyze <track_id> --json
 
 - **滚动密钥与匿名性**：基于 P-224 曲线与 ANSI X9.63 KDF，根据 GPS 授时每 **15 分钟**轮换一次广播公钥，旁观者无法追踪，仅持有 68 字节主密钥的用户可解码历史报告。
 - **双广播并发**：BLE 栈已从 S140 SoftDevice 迁移到 nrf-sdc + TrouBLE，两个扩展广播集让可连接主 BLE 服务（固定 FICR MAC）与不可连接 Find My 广播（每 15 分钟轮换 MAC）**同时**播发，GATT 连接期间 Find My 不中断。
-- **浏览器配对 & 工具查询**：在网页端一键生成并下发密钥至设备 SD 卡 `/FINDMY.KEY`（记得导出 JSON 备份），配合 `anisette-v3-server` 使用 `uv run gt findmy fetch` 或 `gt fetch` 拉取解密并导出 GPX。
+- **浏览器/移动端配对 & 工具查询**：在 Web / iOS / Android 端一键生成并经 BLE Mux v2（`OP_WRITE_FINDMY_KEYS`）下发 68 字节密钥至设备 **nRF52840 内部 Flash KV 分区**（`0xEA000..0xF4000`，40 KiB `DFU_APP_DATA_RESERVED`，不存 SD 卡 `/FINDMY.KEY` 且跨 UF2 升级保留，记得导出 JSON 备份），配合 `anisette-v3-server` 使用 `uv run gt findmy fetch` 拉取解密并导出 GPX。
 
 ---
 
@@ -313,26 +312,29 @@ traceveil tracks analyze <track_id> --json
 gps_tracker/
 ├── hardware/                    # ★ 开源硬件设计（CERN-OHL-S-2.0 / CC BY 4.0）
 │   ├── pcb/
-│   │   ├── nrf52840 gps tracker/        # EasyEDA Pro 源工程（.eprj3 文件夹格式，含 v1/v2.1 原理图 + PCB + 器件库）
+│   │   ├── nrf52840 gps tracker/        # EasyEDA Pro 源工程（.eprj3 文件夹格式，含 v1 4层板 + v2.1 4层板原理图/PCB/库）
 │   │   ├── gps-tracker-nrf52840-v1.step    # AP214 彩色 3D PCB STEP 模型
-│   │   ├── BOM.csv                         # 13 项物料清单
+│   │   ├── BOM.csv                         # v1 13 项物料清单（v2.1 见 docs/design-v2.1-final.md）
 │   │   ├── preview.webp / preview-3d.png   # 2D 布局图 & 3D STEP 渲染图
-│   │   └── README.md                       # 打样参数、导出步骤与网络表
+│   │   └── README.md                       # 打样参数、v2.1 进度与 PCBA 注意事项
 │   └── enclosure/
 │       ├── case-slim-v1.3mf / part-*.stl   # Slim 轻薄版外壳（配软包薄电池）+ preview.png
 │       ├── case-21700-v1.3mf / .stl        # 21700 续航版外壳（配 21700 电池）+ preview-21700.png
 │       └── README.md                       # 双版本外壳尺寸、打印参数与装壳说明
-├── firmware/                    # ★ Rust no_std 异步固件（Embassy + nrf-sdc + TrouBLE）
-│   ├── src/                     # 状态机 / GPS / CASIC / GPZ 存储 / BLE / Find My / USB MSC / 时区
+├── firmware/                    # ★ Rust no_std 异步固件（Embassy + nrf-sdc + TrouBLE，支持 v1 & v2.1）
+│   ├── src/                     # board / gnss / storage (FAT32+LittleFS+KV+GPSL0) / imu / power / ble_mux / findmy / display / timezone
 │   └── data/                    # 预生成 IANA 离线时区栅格表
+├── gpsl0/                       # ★ GPSL0 独立 Rust Workspace（gpsl0-core no_std / traceveil-etl / gpsl0-wasm / gpsl0-ffi，含 v3 流式编解码）
 ├── frontend/                    # ★ Traceveil PWA 上位机 + Cloudflare Worker/D1/R2 后端
-│   ├── src/services/gpsl0/      # GPSL0 信息论级轨迹压缩编解码器
+│   ├── src/services/gpsl0/      # GPSL0 WASM 封装与编解码接口
 │   ├── src/worker/              # Workers API、Access OIDC 校验、Worker 端 MVT 切片
-│   └── scripts/                 # ETL 导入、区划构建、GPSL0 基准测试与 Cloudflare 同步
+│   └── scripts/                 # ETL 导入、区划构建、BLE/EPO/GPSL0 测试与 Cloudflare 同步
+├── ios/                         # ★ 原生 iOS 客户端（SwiftUI + CoreBluetooth + Gpsl0FFI.xcframework）
+├── android/                     # ★ 原生 Android 客户端（Kotlin + Jetpack Compose，moe.mgt.traceveil）
 ├── cli/                         # ★ traceveil AI Agent CLI（Cloudflare Access Managed OAuth）
 ├── skills/traceveil/            # ★ 可直接装入 Coding Agent 的迹线查询 Skill
-├── tools/                       # ★ uv 管理的 Python 工具包（gt CLI：uf2 / findmy / casic / gps）
-├── docs/                        # ★ 协议规范、状态机、硬件引脚与装配、GPSL0 论文级报告、部署指南
+├── tools/                       # ★ uv 管理的 Python 工具包（gt CLI）+ ble_sim / firmware_sim / LabWired 仿真器 / timezone_tests
+├── docs/                        # ★ v2.1 设计文档、BLE Mux v2 协议、状态机、硬件引脚与装配、GPSL0 报告、部署指南
 ├── scripts/                     # 时区表与 OLED 图标生成脚本
 └── uf2conv.py / uf2families.json # Microsoft UF2 工具（tools 的 `gt uf2` 调用，勿删）
 ```
@@ -343,7 +345,7 @@ gps_tracker/
 
 ### 1. 硬件打样与打印
 
-1. **PCB 打样**：用 [嘉立创 EDA 专业版](https://pro.lceda.cn/) 打开 [hardware/pcb/nrf52840 gps tracker](hardware/pcb/nrf52840 gps tracker/nrf52840 gps tracker.eprj3) 导出 Gerber（板厚 1.6 mm，2 层 `95 × 30 mm`，**勿勾阻抗控制**，确认陶瓷天线下方净空无铺铜），按 [`BOM.csv`](hardware/pcb/BOM.csv) 备齐 13 项物料。
+1. **PCB 打样**：用 [嘉立创 EDA 专业版](https://pro.lceda.cn/) 打开 [hardware/pcb/nrf52840 gps tracker](hardware/pcb/nrf52840%20gps%20tracker/nrf52840%20gps%20tracker.eprj3) 导出 Gerber（板厚 1.6 mm，**4 层** `95 × 30 mm`，**勿勾阻抗控制**；v1 为 `GND`/`3V3` 内电层，v2.1 为 JLC04161H-7628 L2/L3 完整 `GND`，均采用 **20 × 20 × 4 mm** 陶瓷天线，详见 [hardware/pcb/README.md](hardware/pcb/README.md)），v1 按 [`BOM.csv`](hardware/pcb/BOM.csv) 备料，v2.1 按 [`docs/design-v2.1-final.md`](docs/design-v2.1-final.md) §2 备料。
 2. **二选一外壳打印**：
    - 要极简轻薄 → 打印 [`case-slim-v1.3mf`](hardware/enclosure/case-slim-v1.3mf)，PCB 上**不焊 `U8`**，软包薄电池接 `CN2`；
    - 要周级超长续航 → 打印 [`case-21700-v1.3mf`](hardware/enclosure/case-21700-v1.3mf)，PCB 上**焊接 `U8`** 装 21700 电芯。
@@ -351,7 +353,7 @@ gps_tracker/
 
 ### 2. 编译或刷入固件
 
-> **懒人方式**：仓库已配置 GitHub Actions 自动构建，可直接到 [Build Firmware UF2](https://github.com/Enter-tainer/gps_tracker/actions/workflows/build-firmware-uf2.yml) 下载最新 `gps-tracker.uf2`，**双击设备复位键进入 UF2 U 盘模式拖入即可**（镜像只含 `0x27000` 起的应用区，不动 MBR / bootloader / 旧 S140 区）。
+> **懒人方式**：仓库已配置 GitHub Actions 自动构建，可直接到 [Build Firmware UF2](https://github.com/Enter-tainer/gps_tracker/actions/workflows/build-firmware-uf2.yml) 下载最新 `gps-tracker.uf2`（v1）或 `gps-tracker-v2.uf2`（v2.1），**双击设备复位键进入 UF2 U 盘模式拖入即可**（`nosd` 布局：应用区从 `0x1000` 起至 `0xEA000`，不动 MBR / 40 KiB 内部 KV 分区 / Adafruit UF2 bootloader）。
 
 本地构建 UF2 或通过 SWD 调试烧录：
 
@@ -360,18 +362,18 @@ gps_tracker/
 rustup target add thumbv7em-none-eabihf
 cargo install flip-link probe-rs-tools
 
-# 方式 A：构建应用 UF2（不再打包 SoftDevice）
+# 方式 A：构建应用 UF2（v1 与 v2.1 均可）
 cd tools
-uv run gt uf2 build
-# 产物：firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
+uv run gt uf2 build               # v1 → firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
+uv run gt uf2 build --board v2    # v2.1 → firmware/target/thumbv7em-none-eabihf/release/gps-tracker-v2.uf2
 
 # 方式 B：SWD 直接烧录并实时查看 defmt RTT 日志
 cd ../firmware
-DEFMT_LOG=info cargo run --release
+DEFMT_LOG=info cargo run --release                                                          # v1
+DEFMT_LOG=info cargo run --release --no-default-features --features "board-v2,gps-lc76g-pa,i2c-spi,findmy"  # v2.1
 ```
 
-> BLE 栈已从 S140 SoftDevice 换成 nrf-sdc，镜像里不再需要 Nordic 协议栈二进制。
-> 应用链接在 `0x27000`，因此 UF2 只写应用区；还在用裸芯片（应用区之外还没有 MBR / bootloader / 旧 S140）时，先用方式 B 烧一次。
+> BLE 栈已从 S140 SoftDevice 迁移至 nrf-sdc + TrouBLE，采用 **`nosd` Flash 布局**（`0x00001000..0x000EA000` 应用区 + `0x000EA000..0x000F4000` 40 KiB 内部 KV 配置/Find My 密钥区 + `0x000F4000..0x00100000` Adafruit UF2 Bootloader），不再占用 `0x27000` 之前的 SoftDevice 空间。若使用刚换下来的裸芯片，需先刷入 Adafruit nRF52 `nosd` UF2 bootloader 或通过方式 B 烧录。
 
 ### 3. 启动 Traceveil 网页上位机 / 部署私有云
 
@@ -411,7 +413,7 @@ uv run gt casic --help    # CASIC 协议抓包解析
 
 1. **蓝牙连机**：Chrome 打开 Traceveil 首页 `/` → 点击连接 `GPS Tracker`（或长按设备键 2 s 触发快速广播）。
 2. **灌入 A-GNSS 星历（强烈推荐）**：在控制台拉取星历经 BLE 写入设备，大幅缩短室外冷启动搜星时间。
-3. **随身记录**：插好 FAT32 TF 卡直接带走——静止 60 s 自动切入 `S2` 彻底断电省电，移动后自动唤醒恢复 `10 s` 采样。
+3. **随身记录**：插好 FAT32 TF 卡（v1）或使用板载 16 MB NOR Flash（v2.1）直接带走——静止 60 s 自动切入 `S2` 断电/Backup 省电，移动后自动唤醒恢复 **1 Hz** 采样。
 4. **同步入库与点亮迷雾**：回家后在浏览器中下载 `.gpz` 文件，本地自动解码为高精度点迹并编码为 **GPSL0** 写入个人 D1/R2 档案库，同时刷新全球迷雾位图与行政区划成就；大批量导出也可长按 5 s 切到 **USB U 盘模式**高速拷贝。
 
 ---
@@ -428,10 +430,11 @@ uv run gt casic --help    # CASIC 协议抓包解析
 
 | 文档 | 内容 |
 | --- | --- |
-| [hardware/README.md](hardware/README.md) · [pcb/](hardware/pcb/README.md) · [enclosure/](hardware/enclosure/README.md) | 硬件总览、打样参数、Slim / 21700 双形态外壳尺寸与打印指南 |
-| [docs/hardware/pinout.md](docs/hardware/pinout.md) · [assembly.md](docs/hardware/assembly.md) | MCU 引脚 / 模块焊盘 / I2C 地址对照、完整焊接装配与自检清单 |
+| [hardware/README.md](hardware/README.md) · [pcb/](hardware/pcb/README.md) · [enclosure/](hardware/enclosure/README.md) | 硬件总览、v1/v2.1 4 层板打样参数、Slim / 21700 双形态外壳尺寸与打印指南 |
+| [docs/design-v2.1-final.md](docs/design-v2.1-final.md) | v2.1 完整硬件设计（LC76G-PA + W25Q128 + LIS2DW12TR + 双电源域 + 首板实测） |
+| [docs/hardware/pinout.md](docs/hardware/pinout.md) · [assembly.md](docs/hardware/assembly.md) | v1 / v2.1 MCU 引脚对照、I2C 地址、完整焊接装配与自检清单 |
 | [docs/state_spec.md](docs/state_spec.md) | GPS 6 态功耗状态机 `S0–S5` 完整转移条件与阈值 |
-| [docs/uart_file_proto.md](docs/uart_file_proto.md) · [protocol_parity_spec.md](docs/protocol_parity_spec.md) | BLE NUS 二进制协议（`0x01–0x0E`）与前后端一致性规范 |
+| [docs/uart_file_proto.md](docs/uart_file_proto.md) | Traceveil BLE Mux v2 四通道多路复用协议（`CH_RPC` / `CH_BULK_DOWN` / `CH_BULK_UP` / `CH_TELEM`） |
 | [docs/casic_agnss.md](docs/casic_agnss.md) | CASIC 二进制协议与 A-GNSS 星历注入流程 |
 | [docs/delta_compress_gpx.md](docs/delta_compress_gpx.md) | 设备端 GPZ V1/V2 增量压缩二进制格式 |
 | [docs/gpsl0_design.md](docs/gpsl0_design.md) · [gpsl0_format.md](docs/gpsl0_format.md) · [gpsl0_impl_report.md](docs/gpsl0_impl_report.md) | GPSL0 信息论级轨迹压缩格式设计、规范与 200 万点实测报告 |
@@ -507,19 +510,22 @@ uv run gt casic --help    # CASIC 协议抓包解析
 
 ## English Summary
 
-**GPS Tracker · Traceveil** is a fully open, end-to-end personal GPS logging and spatial geo-archive platform built around **nRF52840 + Quectel L76K**:
+**GPS Tracker · Traceveil** is a fully open, end-to-end personal GPS logging and spatial geo-archive platform built around **nRF52840** (v1 `L76K + microSD` and v2.1 `LC76G-PA + W25Q128 LittleFS + LIS2DW12`):
 
-- **Open Hardware (`hardware/`)**: 2-layer `95 × 30 mm` PCB (EasyEDA Pro `.eprj3`, AP214 full-color 3D `.step`, 13-item BOM) with **two printable enclosures** — **`case-slim-v1`** (`99.7 × 21.9 × 33.2 mm`, flat LiPo pouch cell via `CN2`, omit `U8`) and **`case-21700-v1`** (`97.2 × 37.8 × 33.2 mm`, single 21700 cell in onboard holder `U8`).
-- **Rust `no_std` Firmware (`firmware/`)**: Embassy async runtime + nrf-sdc controller + TrouBLE host; 6-state motion-gated GPS power state machine (`S0–S5`) that hard-cuts power to L76K while stationary; CASIC A-GNSS injection; streaming delta-compressed `GPZ` logging to FAT32 microSD; USB Mass Storage mode; offline IANA timezone lookup; and optional **Apple Find My** P-224 15-minute rolling key offline finding.
-- **GPSL0 Archive Codec (`frontend/src/services/gpsl0/`)**: Time-normalized 2nd-order kinematics predictor + 6-regime context model + 11-bit binary range coder. Benchmarks across **123 real tracks / 2,022,295 points** shrink `257.50 MB` GPX XML (`10.28 MB` GPZ V2) down to **`1.17 MB` (`4.63 bits/pt`, `8.77×` vs GPZ V2)** with **123/123 bit-exact lat/lon reconstruction**.
-- **Traceveil Web App & Edge Cloud (`frontend/`)**: Offline-capable Web Bluetooth console (`/`) + lazy-loaded MapLibre workspace (`/map`) featuring Fog-of-War, heatmaps, spatial proximity search, 5-tier global administrative LOD (`Country → Province → City → District → Z15/Z21 street fog`), OpenRailwayMap & 3D terrain overlays (`@atlas-realm/map`), deployable to a single **Cloudflare Worker + D1 + R2** behind Cloudflare Access.
-- **AI Agent CLI & Skill (`cli/`, `skills/traceveil/`, `tools/`)**: `traceveil` CLI authenticates via **Cloudflare Access Managed OAuth** (PKCE, zero bypass rules) to query travel stats, visited regions, dwell stops, and WGS-84/GCJ-02 spatial proximity; `gt` (`uv`-managed Python CLI) handles UF2 image assembly, Find My report decryption, and CASIC/GPZ inspection.
+- **Open Hardware (`hardware/`)**:
+  - **v1**: 4-layer `95 × 30 mm` PCB (`GND` & `3V3` inner planes, `20 × 20 × 4 mm` ceramic patch antenna, EasyEDA Pro `.eprj3`, AP214 full-color 3D `.step`, 13-item BOM) with **two printable enclosures** — **`case-slim-v1`** (`99.7 × 21.9 × 33.2 mm`, flat LiPo pouch cell via `CN2`, omit `U8`) and **`case-21700-v1`** (`97.2 × 37.8 × 33.2 mm`, single 21700 cell in onboard holder `U8`).
+  - **v2.1** ([`docs/design-v2.1-final.md`](docs/design-v2.1-final.md)): 4-layer `95 × 30 mm` PCB (JLC04161H-7628, solid `GND` on L2 & L3, same enclosure envelope) upgrading to **Quectel LC76G (PA)**, **W25Q128** NOR Flash (LittleFS), **LIS2DW12TR**, and dual power domains (`3.3V_AON` / `3.3V_SW`) for ~23 µA deep sleep.
+- **Rust `no_std` Firmware (`firmware/`)**: Embassy async runtime + nrf-sdc controller + TrouBLE host using a `nosd` flash layout (`0x1000..0xEA000` app + `0xEA000..0xF4000` 40 KiB internal KV for Find My keys & settings); 6-state motion-gated GPS power state machine (`S0–S5`) with 1 Hz tracking; CASIC A-GNSS & LC76G Flash EPO injection; **BLE Mux v2** 4-channel protocol with sliding-credit transfers & GPSL0 compressed downloads; offline IANA timezone lookup; and **Apple Find My** P-224 15-minute rolling key offline finding.
+- **GPSL0 Archive Codec (`gpsl0/`, `frontend/src/services/gpsl0/`)**: Standalone Rust workspace (`gpsl0-core` `no_std`, `traceveil-etl`, `gpsl0-wasm`, `gpsl0-ffi`) supporting streaming **GPSL0 v3** plus v1/v2 archive formats. Time-normalized 2nd-order kinematics predictor + 6-regime context model + 11-bit binary range coder shrinks `257.50 MB` GPX XML (`10.28 MB` GPZ V2) down to **`1.17 MB` (`4.63 bits/pt`, `8.77×` vs GPZ V2)** with **123/123 bit-exact lat/lon reconstruction**.
+- **Traceveil Web, Mobile & Edge Cloud (`frontend/`, `ios/`, `android/`)**: Offline-capable Web Bluetooth PWA (`/`) + lazy-loaded MapLibre workspace (`/map`), native **iOS** (`ios/`, SwiftUI + `Gpsl0FFI.xcframework`) and **Android** (`android/`, Kotlin + Jetpack Compose) apps, deployable to a single **Cloudflare Worker + D1 + R2** behind Cloudflare Access.
+- **AI Agent CLI & Skill (`cli/`, `skills/traceveil/`, `tools/`)**: `traceveil` CLI authenticates via **Cloudflare Access Managed OAuth** (PKCE, zero bypass rules) to query travel stats, visited regions, dwell stops, and WGS-84/GCJ-02 spatial proximity; `gt` (`uv`-managed Python CLI) handles v1/v2 UF2 image assembly, Find My report decryption, and CASIC/GPZ inspection.
 
 **Quick build**:
 ```bash
-cd tools && uv run gt uf2 build          # Build the app-only UF2 image
-cd ../frontend && npm install && npm run dev   # Start Traceveil Web Bluetooth console + local UI
-cd ../cli && npm install && npm run build      # Build traceveil AI Agent CLI
+cd tools && uv run gt uf2 build              # Build v1 app-only UF2 image
+cd tools && uv run gt uf2 build --board v2   # Build v2.1 app-only UF2 image
+cd ../frontend && npm install && npm run dev # Start Traceveil Web Bluetooth console + local UI
+cd ../cli && npm install && npm run build    # Build traceveil AI Agent CLI
 ```
 
 **License**: Code [Apache-2.0](LICENSE) · Hardware [CERN-OHL-S-2.0](hardware/LICENSE-CERN-OHL-S-2.0.txt) · Docs [CC BY 4.0](hardware/LICENSE-CC-BY-4.0.txt).

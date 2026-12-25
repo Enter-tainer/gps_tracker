@@ -101,6 +101,37 @@ jobs:
         working-directory: ${{ matrix.dir }}
         run: cargo clippy ${{ matrix.args }} -- -D warnings
 
+  # Host-side unit tests not already covered by build-firmware-uf2.yml.
+  test-host:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gpsl0
+            dir: gpsl0
+            args: --workspace --locked
+          - name: timezone-tests
+            dir: tools/timezone_tests
+            args: --locked
+
+    name: test (${{ matrix.name }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }} -> ${{ matrix.dir }}/target
+
+      - name: Run unit tests
+        working-directory: ${{ matrix.dir }}
+        run: cargo test ${{ matrix.args }}
+
   # Bare-metal crates: each has a `.cargo/config.toml` selecting thumbv7em.
   # No `--all-targets`: `#[test]` targets cannot build for a no_std target.
   clippy-embedded:
@@ -111,12 +142,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: firmware
+          - name: firmware (v1)
             dir: firmware
+            args: --locked
           - name: power-off-bench
             dir: bench/power-off
+            args: --locked
           - name: probe-rtc
             dir: tools/firmware_sim/labwired/probe-rtc
+            args: --locked
 
     name: clippy (${{ matrix.name }})
     steps:
@@ -136,4 +170,4 @@ jobs:
 
       - name: Run clippy
         working-directory: ${{ matrix.dir }}
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy ${{ matrix.args }} -- -D warnings

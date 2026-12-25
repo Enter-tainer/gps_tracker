@@ -27,13 +27,32 @@ DEFAULT_UF2 = TARGET_DIR / "gps-tracker.uf2"
 UF2CONV = ROOT / "uf2conv.py"
 UF2_FAMILY_ID = "0xADA52840"
 
+BOARD_CARGO_ARGS: dict[str, list[str]] = {
+    "v1": [],
+    "v2": [
+        "--no-default-features",
+        "--features",
+        "board-v2,gps-lc76g-pa,i2c-spi,findmy",
+    ],
+}
+
+
+def board_artifact_paths(board: str) -> tuple[Path, Path, Path]:
+    if board == "v1":
+        return DEFAULT_APP_HEX, DEFAULT_IMAGE_HEX, DEFAULT_UF2
+    return (
+        TARGET_DIR / f"gps-tracker-firmware-{board}.hex",
+        TARGET_DIR / f"gps-tracker-{board}.hex",
+        TARGET_DIR / f"gps-tracker-{board}.uf2",
+    )
+
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
     print("+", " ".join(str(c) for c in cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
-def build_firmware() -> None:
+def build_firmware(cargo_args: list[str] | None = None) -> None:
     run(
         [
             "cargo",
@@ -43,16 +62,19 @@ def build_firmware() -> None:
             "--release",
             "--target",
             TARGET,
-            # firmware/ has a second [[bin]] (the bare-board dual-advertising
-            # test), so name the release binary explicitly.
+            # firmware/ has additional [[bin]] targets (diagnostic/test bins),
+            # so name the release binary explicitly.
             "--bin",
             DEFAULT_ELF.name,
+            *(cargo_args or []),
         ],
         cwd=FIRMWARE_DIR,
     )
 
 
-def objcopy_to_hex(elf: Path, out_hex: Path) -> None:
+def objcopy_to_hex(
+    elf: Path, out_hex: Path, cargo_args: list[str] | None = None
+) -> None:
     out_hex.parent.mkdir(parents=True, exist_ok=True)
     attempts = [
         [
@@ -65,6 +87,7 @@ def objcopy_to_hex(elf: Path, out_hex: Path) -> None:
             TARGET,
             "--bin",
             elf.name,
+            *(cargo_args or []),
             "--",
             "-O",
             "ihex",
@@ -240,12 +263,15 @@ def convert_to_uf2(in_hex: Path, out_uf2: Path) -> None:
 
 
 def cmd_build(args) -> int:
-    app_hex = args.app_hex or DEFAULT_APP_HEX
-    image_hex = DEFAULT_IMAGE_HEX
+    board = args.board
+    cargo_args = BOARD_CARGO_ARGS[board]
+    default_app_hex, image_hex, default_uf2 = board_artifact_paths(board)
+    app_hex = args.app_hex or default_app_hex
+    out_uf2 = args.out or default_uf2
 
     if not args.no_build and args.app_hex is None:
-        build_firmware()
-        objcopy_to_hex(args.elf, app_hex)
+        build_firmware(cargo_args)
+        objcopy_to_hex(args.elf, app_hex, cargo_args)
 
     if not app_hex.is_file():
         raise FileNotFoundError(
@@ -259,8 +285,8 @@ def cmd_build(args) -> int:
         )
 
     merge_hex(app_hex, sd_hex, image_hex)
-    convert_to_uf2(image_hex, args.out)
-    print(f"UF2 ready: {args.out}")
+    convert_to_uf2(image_hex, out_uf2)
+    print(f"UF2 ready ({board}): {out_uf2}")
     return 0
 
 
@@ -274,6 +300,12 @@ def add_subcommands(subparsers) -> None:
     p = subparsers.add_parser(
         "build",
         help="Build the firmware and generate a UF2 image (app only)",
+    )
+    p.add_argument(
+        "--board",
+        choices=tuple(BOARD_CARGO_ARGS.keys()),
+        default="v1",
+        help="Target hardware revision: v1 (default, L76K+SD) or v2 (LC76G-PA+W25Q128+LIS2DW12).",
     )
     p.add_argument(
         "--no-build",
@@ -301,8 +333,8 @@ def add_subcommands(subparsers) -> None:
     p.add_argument(
         "--out",
         type=Path,
-        default=DEFAULT_UF2,
-        help="Output UF2 file path.",
+        default=None,
+        help="Output UF2 file path (defaults to gps-tracker.uf2 for v1, gps-tracker-v2.uf2 for v2).",
     )
     p.set_defaults(func=cmd_build)
 
