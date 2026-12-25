@@ -56,23 +56,30 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Build app UF2
-        run: cd tools && uv run gt uf2 build
+      - name: Build app UF2 (v1 & v2)
+        run: |
+          cd tools
+          uv run gt uf2 build
+          uv run gt uf2 build --board v2
 
       - name: Show artifacts & verify stack headroom
         run: |
-          ls -lh firmware/target/thumbv7em-none-eabihf/release/gps-tracker.hex
-          ls -lh firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
-          sha256sum firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
-          python3 -c '
+          for base in gps-tracker gps-tracker-v2; do
+            hex="firmware/target/thumbv7em-none-eabihf/release/${base}.hex"
+            uf2="firmware/target/thumbv7em-none-eabihf/release/${base}.uf2"
+            ls -lh "$hex" "$uf2"
+            sha256sum "$uf2"
+            python3 - "$uf2" <<'PY'
           import struct, sys
-          data = open("firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2", "rb").read()
+          path = sys.argv[1]
+          data = open(path, "rb").read()
           sp, reset = struct.unpack("<2I", data[32:40])
           stack_bytes = sp - 0x20000500
-          print(f"UF2 vector table: SP=0x{sp:08x} ({stack_bytes} B stack above diag RAM), Reset=0x{reset:08x}")
+          print(f"{path} vector table: SP=0x{sp:08x} ({stack_bytes} B stack above diag RAM), Reset=0x{reset:08x}")
           if stack_bytes < 32768:
-              sys.exit(f"ERROR: stack headroom {stack_bytes} B < 32768 B (flip-link boot overflow risk)")
-          '
+              sys.exit(f"ERROR: {path} stack headroom {stack_bytes} B < 32768 B (flip-link boot overflow risk)")
+          PY
+          done
 
       - name: Upload UF2 artifacts
         uses: actions/upload-artifact@v4
@@ -81,6 +88,8 @@ jobs:
           path: |
             firmware/target/thumbv7em-none-eabihf/release/gps-tracker.hex
             firmware/target/thumbv7em-none-eabihf/release/gps-tracker.uf2
+            firmware/target/thumbv7em-none-eabihf/release/gps-tracker-v2.hex
+            firmware/target/thumbv7em-none-eabihf/release/gps-tracker-v2.uf2
           if-no-files-found: error
 
   ble-sim-tests:

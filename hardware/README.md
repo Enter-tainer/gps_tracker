@@ -12,7 +12,7 @@ nRF52840 GPS 轨迹记录器的完整硬件资料：PCB（EasyEDA Pro 源工程�
 | --- | --- |
 | 主控 | ProMicro nRF52840 核心板模块（nRF52840，Cortex-M4F，1 MB Flash / 256 KB RAM，板载 USB-C） |
 | 定位 | Quectel L76K GNSS 模块（GPS/BDS，CASIC 私有协议，支持 A-GNSS 星历注入加速定位） |
-| 天线 | 25 × 25 × 4 mm 陶瓷贴片天线，直接焊在 PCB 上（无 SMA 座） |
+| 天线 | 20 × 20 × 4 mm 陶瓷贴片天线，直接焊在 PCB 上（无 SMA 座；EasyEDA 库封装名遗留 `25*25*4GPS陶瓷天线`，实测丝印与物理尺寸为 20 × 20 mm） |
 | 运动检测 | LIS3DHTR 三轴加速度计（I2C `0x18`） |
 | 气压 / 温度 | BMP280（I2C `0x76`，SDO 接地） |
 | 显示 | 0.96" 128×64 OLED，4P I2C 模块（I2C `0x3C`） |
@@ -21,7 +21,7 @@ nRF52840 GPS 轨迹记录器的完整硬件资料：PCB（EasyEDA Pro 源工程�
 | 电量检测 | 200 kΩ / 300 kΩ 分压到 ADC：`Vbat = Vadc × 5/3` |
 | 按键 | 复位键 `URST`（接模块 RST）、用户键 `UUSR`（接 `P1.00`，短/长/超长按） |
 | 烧录 / 调试 | USB（UF2 bootloader）或 SWD（`probe-rs`） |
-| PCB | 2 层，95.0 × 30.0 mm，四角 R2 圆角，工程版本 REV 1.0（含 EasyEDA Pro 源工程 + 3D STEP） |
+| PCB | **4 层**（Top / `GND` / `3V3` / Bottom），95.0 × 30.0 mm，四角 R2 圆角，工程版本 REV 1.0（同工程内另含 v2.1 4 层改版，见 [`docs/design-v2.1-final.md`](../docs/design-v2.1-final.md)） |
 | 外壳 | 3D 打印双版本：**Slim 轻薄版**（`case-slim-v1`，配软包薄电池） / **21700 续航版**（`case-21700-v1`，配 21700 电池） |
 
 > 工程设计文件内的 Board / Schematic 名称仍为早期模板名 `meshtastic nrf52840 prototype`，
@@ -76,13 +76,13 @@ hardware/
 
 - **GPS 断电省电**：`GPSEN`（`P0.24`）直接控制 L76K 的电源使能，S2 空闲态整段断电。
 - **I2C 总线共用**：OLED、BMP280、LIS3DHTR 挂在同一组 `SDA`/`SCL` 上，固件用 `BlockingMutex` 串行化访问。
-- **无 RTC 备用电池**：设备每次上电靠 GPS 授时，Find My 滚动密钥也需要 GPS 时间才能推进。
+- **无 RTC 备用电池（v1）**：v1 每次上电靠 GPS 授时，Find My 滚动密钥也需要 GPS 时间才能推进（密钥保存在 nRF52840 内部 Flash KV 分区，跨 UF2 升级保留）。v2.1 改版已为 GNSS 增加 `3.3V_AON` 常供电 `V_BCKP` 备份域以支持热启动与离线星历保持。
 
 ## 与固件 / 文档的对应关系
 
 | 内容 | 位置 |
 | --- | --- |
-| 引脚映射（MCU 侧权威定义） | [`firmware/src/board.rs`](../firmware/src/board.rs)，整理版见 [docs/hardware/pinout.md](../docs/hardware/pinout.md) |
+| 引脚映射（MCU 侧权威定义） | [`firmware/src/board/`](../firmware/src/board/mod.rs)（`v1.rs` / `v2.rs`），整理版见 [docs/hardware/pinout.md](../docs/hardware/pinout.md) |
 | 电池电压换算与电量曲线 | [`firmware/src/battery.rs`](../firmware/src/battery.rs) |
 | GPS 功耗状态机 | [docs/state_spec.md](../docs/state_spec.md) |
 | 轨迹存储格式 GPZ | [docs/delta_compress_gpx.md](../docs/delta_compress_gpx.md) |

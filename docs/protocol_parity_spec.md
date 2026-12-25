@@ -1,3 +1,8 @@
+> [!WARNING]
+> **已废弃（DEPRECATED — Legacy v1 BLE UART 协议）**
+> 本文档仅作为历史参考，记录已被删除的旧版 Legacy v1 BLE UART 字节流协议（命令 `0x01–0x0E`）。
+> 当前固件、Web、iOS、Android 与仿真测试均已迁移至 **Traceveil BLE 多路复用协议 v2（Mux v2）**，请以 [`docs/uart_file_proto.md`](uart_file_proto.md) 以及 `firmware/src/ble_mux.rs` / `firmware/src/protocol.rs` 为准。
+
 # Protocol Parity Spec (Legacy BLE UART)
 
 Scope: 1:1 behavior for the file transfer protocol originally implemented by

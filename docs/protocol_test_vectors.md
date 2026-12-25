@@ -1,3 +1,8 @@
+> [!WARNING]
+> **已废弃（DEPRECATED — Legacy v1 BLE UART 协议测试向量）**
+> 本文档仅作为历史参考，对应已被删除的旧版 Legacy v1 BLE UART 字节流协议。
+> 当前协议已迁移至 **Traceveil BLE 多路复用协议 v2（Mux v2）**，规范见 [`docs/uart_file_proto.md`](uart_file_proto.md)，现行协议测试见 `tools/ble_sim/` 与 `frontend/scripts/test_ble_read_window.mjs`。
+
 # Protocol Test Vectors (Initial)
 
 These vectors are derived from `src/file_transfer_protocol.*` and are intended

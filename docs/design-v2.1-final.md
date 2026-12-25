@@ -102,7 +102,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 
 **首板验收判据**（µA 表）：
 - AON 支路 S_deep **16~18µA** 正常；**≈26µA** ⇒ Flash 停在 ICC1（没进 DPD）；**>300µA** ⇒ 有引脚被驱动低。
-- 3.3V_SW 在 P0.13 拉低后 **<100mV** 且保持 ≥100ms。
+- 3.3V_SW 在 P0.13 拉低后 **<100mV** 且保持 **≥1000ms（1 s）**（LC76G 硬件设计手册 §3.5；对应固件 `firmware/src/board/caps.rs` `sw_rail_min_off_ms = 1000`）。
 
 ---
 
@@ -213,7 +213,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 | 25 | D1 / P0.06 | GPS_TX | → R14(1kΩ) → U4.RXD（跨电源域防倒灌限流） |
 | 26 | B− | GND | 电池负 |
 
-> 不出排针的模块脚：P0.13（VCC 门控）、P0.15（板载 LED）、P0.04 上的模块内部电池分压（电阻 NC）。
+> 不出排针的模块脚：P0.13（VCC 门控）、P0.15（板载 LED）、P0.04 上的模块内部电池分压（电阻 NC）；此外模块板载 `VBUS`（`USB+`）直连 nRF52840 的 **`AD2`（VBUS）引脚**，因此固件可直接读取 `POWER.USBREGSTATUS.VBUSDETECT` 判断是否插上 USB 供电。
 
 ### 3.2 U1 — RT9080N-33GJ5（TSOT-23-5）
 
@@ -374,7 +374,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
    - 上电（或非 DPD 下软复位）后默认待机 10µA；**DPD 中 66h/99h 被忽略，复位不能退出 DPD**；DPD 跨 MCU 复位存活 → 驱动初始化第一步无条件发 `0xAB`；
    - **只允许 1-1-1 标准指令**（本硬件 Dual 也不可能：SPIM 的 MOSI/MISO 单向）。禁止 `32h`/`6Bh`/`EBh`/`77h`/`94h`/`3Bh`/`BBh`/`92h`。QE 固定=1 意味着器件侧接受这些指令，而 IO2/IO3 未接 MCU 又被 10k 拉高 → 发 `32h` 会写坏一半数据位，属静默坏数据；
    - **JEDEC ID = `EF 40 18`**（JVSIQ/JQ）；JVSIM/JM 是 `EF 70 18`。
-5. **进深睡前**：SPI 引脚置高阻（R10 已保证 /CS 为高）；写完再睡，擦写中途断电会损坏扇区。
+5. **进深睡前**：由于 `W25Q128` 挂在 `3.3V_AON` 且 `CLK`/`DI` 无外部上下拉，**`SPI_SCK`（`P0.17`）与 `SPI_MOSI`（`P0.20`）必须驱动为 `Output LOW`**（禁止置高阻，否则 CMOS 输入漂移至中点额外漏电 `110~160µA`，见 §9.3 #3 与 `firmware/src/board/mod.rs` `release_v2_flash_pins_hi_z`）；`SPI_MISO`（`P0.22`）与 `SPI_CS`（`P1.06`）置高阻（R10 10kΩ 上拉保证 `/CS` 为高）；写完再睡，擦写中途断电会损坏扇区。
 6. **加速度计（U2A / U2B 二选一，首板为 U2A LIS2DW12TR）**：两颗地址都是 `0x19`，用 `WHO_AM_I` 区分（LIS2DW12 = 0x44，LIS3DH = 0x33）。
    - `P1.15`(INT1) 与 `P0.10`(INT2) **禁止开内部上拉**（传感器推挽输出，开 13k 会灌 254µA）；latched 中断睡前必须清 latch，否则 DETECT 常有效 → 唤醒风暴；睡前关掉其它脚的 sense（PORT/DETECT 是整端口 OR）。
    - `LIS2DW12TR` 需禁用 single-data-conversion-on-demand，并确认 `P0.10` 已通过 UICR `NFCT_PINS_AS_GPIO` 切为普通 GPIO。
@@ -385,9 +385,9 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 9. **LC76G (PA) 实测确认项**：实测 `$PAIR650,0*25` 后断 `3.3V_SW` 时 `V_BCKP` 电流（标称 ~13µA）以及 `3.3V_SW` 维持开启时的 Backup 电流（仅若回退 L76K 时才存在 WAKEUP 内部上拉灌流 50~600µA）。
 10. **待机策略**：屏灭一律直接关 `P0.13`（先发 `$PAIR650,0*25`）；仅在亮屏操作且不定位时发 `$PAIR650,0*25`（或 `$PAIR003*39`）让 LC76G 休眠，`GPS_EN` 恒高阻。
 11. **电量采样**：常接 `1MΩ / 1MΩ + 100nF` 分压，无需使能脚与等待建立时间；分压系数 **2.0**；SAADC 用 `0.6V` 内参 / `GAIN1_6`（`P0.31` 数字输入缓冲保持断开），采样周期 ≥30s 或唤醒/上传前采即可。
-12. **GNSS 断电泄放时序（无泄放电阻）**：确保模块完全掉电复位，要求 `VCC` 掉到 `<100mV` 并保持 `≥100ms`。
+12. **GNSS 断电泄放时序（无泄放电阻）**：按 LC76G 硬件设计手册 §3.5，确保模块完全掉电复位要求 `VCC` 掉到 `<100mV` 并保持 **`≥1000ms`（1 s）**（固件对应 `firmware/src/board/caps.rs` `sw_rail_min_off_ms = 1000`）。
     - 轨上 11~21µF 靠漏电放完要 **3.5~127s**（断轨 1s 后仍在 2.4~3.2V）；
-    - **正确做法**：先完成 `$PAIR650,0*25` 再拉低 `P0.13` 断轨，随后仅将 `OLED_SCL/SDA` 驱动为低约 **200ms**（模块 10k 上拉与 R8/R9 并联构成泄放路径，将 `3.3V_SW` 放至 `<100mV`），**泄放完成后在进入深睡前切回高阻（`Dir=Input` + `Input=Disconnect` + `Pull=Disabled`）**；`GPS_EN`/`GPS_RST`/`GPS_TX`/`GPS_RX` 全程保持高阻，避免若内部上拉挂在 `V_BCKP` 域时倒拉 `3.3V_AON` 漏电；
+    - **正确做法**：先完成 `$PAIR650,0*25` 再拉低 `P0.13` 断轨，随后仅将 `OLED_SCL/SDA` 驱动为低约 **200ms**（模块 10k 上拉与 R8/R9 并联构成泄放路径，将 `3.3V_SW` 放至 `<100mV`），**泄放完成后在进入深睡前切回高阻（`Dir=Input` + `Input=Disconnect` + `Pull=Disabled`）**，并保证下次重新拉高 `P0.13` 前 `3.3V_SW` 保持关断至少 **1000ms**；`GPS_EN`/`GPS_RST`/`GPS_TX`/`GPS_RX` 全程保持高阻，避免若内部上拉挂在 `V_BCKP` 域时倒拉 `3.3V_AON` 漏电；
     - 唤醒后先确保 I²C 引脚处于高阻释放态再拉高 `P0.13`，并在 I²C 初始化前做 9 时钟 bus-clear。
 13. **外设实例互斥**：本设计需 2×TWIM + 1×SPI。`SPIM0/TWIM0`、`SPIM1/TWIM1` 是同一实例 → W25Q128 只能用 **SPIM2（推荐，8MHz ≈ 1MB/s）** 或 SPIM3（32MHz ≈ 4MB/s，但需 Errata 198 workaround，且 Errata 195 与深睡预算冲突）。**QSPI 物理不可用**（模块未引出 P0.19/21/23）。v1 的 `SPI3` 不能照搬。
 14. **睡前把相关引脚设成高阻**（`Dir=Input` + `Input=Disconnect` + `Pull=Disabled`）：
@@ -410,7 +410,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 
 ### 6.1 叠层（4 层）
 
-嘉立创 **JLC04161H-7628**（1.6mm）：L1 信号+器件 / **L2 完整 GND** / L3 电源+少量走线 / L4 信号+GND。
+嘉立创 **JLC04161H-7628**（1.6mm）：**实际布线与首板投板（`PCB1.epcb2`，376 根走线 / 72 个过孔）采用 L1 信号+器件 / L2 完整 `GND` / L3 完整 `GND` / L4 信号+电源+GND**（未在 L3 分割电源平面，避免跨分割参考面问题）。
 
 | 项 | 值 |
 | --- | --- |
@@ -418,9 +418,9 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 | L1→L2 介质 | 0.21mm（7628×1 prepreg） |
 | εr | 4.4~4.6 |
 | **50Ω 微带线宽** | **0.35mm**（≈13.75mil） |
-| 2 层对照 | 1.6mm 厚时 50Ω 需约 2.9mm，远宽于 U4 (LC76G/L76K) RF_IN 焊盘（pitch 1.1mm） |
+| 理论 2 层对照 | 若降为 2 层 1.6mm，50Ω 需约 2.9mm，远宽于 U4 (LC76G/L76K) RF_IN 焊盘（pitch 1.1mm）；**注：v1 本身亦为 4 层板（内层 `GND` + `3V3`）** |
 
-用 4 层的理由：50Ω 线宽可与 RF_IN 焊盘同量级过渡；L2 连续地给 RF 提供参考面；陶瓷贴片需要不被分割的完整地；SOIC-8 208mil + 4mm 陶瓷块需要板刚性。
+沿用 4 层的理由：50Ω 线宽可与 RF_IN 焊盘同量级过渡；L2/L3 双完整地给 RF 与数字回流提供连续参考面；20×20×4 陶瓷贴片需要不被分割的完整地；SOIC-8 208mil + 4mm 陶瓷块需要板刚性。
 
 ### 6.2 机械与外形（沿用 v1，外壳不改）
 
@@ -453,7 +453,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 4. **U3**：C6/C13 紧贴 VCC，GND 回流到 pin4（与 pin8 对角）。
 5. **U1**：C1/C2 紧贴 VIN/VOUT，地端就近打过孔；SNS 走线接负载端。
 6. **3.3V_SW**：GPS 与 OLED 分两路走，GPS 支路先经 C7 再进 U4.VCC。
-7. **电源线宽**：VBAT（充电 300mA）0.5~1.0mm，3.3V_SW 0.5mm，每段 ≥2 个 0.3mm 过孔；L3 平面按 3.3V_AON / 3.3V_SW / VBAT 三区分割，分割缝不跨 RF/时钟/SPI 走线。
+7. **电源线宽与内层平面**：VBAT（充电 300mA）0.5~1.0mm，3.3V_SW 0.5mm，每段 ≥2 个 0.3mm 过孔；**实际 `PCB1.epcb2` 中 L2 与 L3 均为完整 `GND` 内电层**（未做 L3 电源分割），电源轨直接在 L1/L4 宽线走通，彻底避免任何信号跨分割缝。
 8. **压差**：3.3V_AON 由 U1 供（25mA 时压差约 15mV，电池 ~3.32V 以下开始跌）；3.3V_SW 由模块 LDO 供（VBAT 2.8V 时轨约 2.74~2.77V，远高于 LC76G PA 的 2.55V 下限，低电余量较 L76K 的 2.7V 明显更充裕）。
 9. **测试点**：3.3V_AON、3.3V_SW、VBAT、GPS_RST、ACC_INT1、GND 各留焊盘。
 
@@ -488,7 +488,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 5. **Quectel LC76G (PA)**：VCC 2.55–3.6V（typ 3.3V）、V_BCKP 1.65–3.6V（typ 13µA，**不得晚于 VCC 上电**）；连续追踪 10mA、ALP 低功耗 5.5mA；默认 115200 bps，`$PAIR` 协议；Pin 5 为 RESERVED（禁止驱动，仅 L76K 为 WAKEUP）；无 WAKEUP 脚，通过 `$PAIR650,0*25` 进 Backup、`RESET_N` 拉低 ≥100ms 唤醒；支持离线 3 天 EASY™ 与 EPO（MediaTek EPO 服务器需向移远申请 vendor/project/device_id 凭证）；外圈 18 脚与 L76K Pin-to-Pin 兼容（L76K 备选：VCC 2.7–3.4V、29mA、backup 8µA）。
 6. **模块板载 LDO（丝印 `S2TK`）**：`S2` 是 **ME6211C33M5G** 的丝印前缀（`S2` + 两位批号，如 S2WI/S2TK），**不是**参考图上标的 ME6217。两者 SOT23-5 引脚相同（1=VIN 2=GND 3=EN 4=NC 5=VOUT）；Iq 分别是 ≈30~55µA（ME6211）与 100µA typ / 130µA max（ME6217）。**已实测确认：P0.13 拉低后 3V3 焊盘为 0V，LDO 确实关断** → 50µA 不是 LDO 的，来源见 §9.3。
 7. **ME6217 / TP4054 / BAT60B**：ME6217 Iq **100µA typ / 130µA max**（关断 0.1/1.0µA，CE 禁止悬空），**无主动输出放电**（仅内部几百 kΩ 被动泄放）；TP4054 无 VBUS 时 BAT 睡眠电流 **3µA typ / 5µA max**；BAT60B 反漏在 VBUS 浮空时被自限到 nA~亚µA，**但给 VBUS 加下拉会变成 5~15µA（高温数百 µA）**。
-8. **ProMicro（nologo）**：P0.13 低 → 关断 3.3V/VCC；BOOST 短接 → 充电 100→300mA（电池须 >500mAh）；待机 ~20µA；电池接口 B+/B−。
+8. **ProMicro（nologo）**：P0.13 低 → 关断 3.3V/VCC；BOOST 短接 → 充电 100→300mA（电池须 >500mAh）；待机 ~20µA；电池接口 B+/B−；板载 `VBUS`（`USB+`）已连至 nRF52840 `AD2`（VBUS）脚，支持通过 `POWER.USBREGSTATUS.VBUSDETECT` 检测 USB 接入。
 
 ---
 
@@ -516,7 +516,7 @@ GPS_RST (M1.P0.02) ──→ U4.pin9 RESET_N（LC76G 退出 Backup 唤醒脚，�
 | 1 | **U1 输出** | VOUT 3.23~3.37V；pin4↔pin5 通断 <几 Ω（§3.2） |
 | 2 | **nRF `VDD` 电压（已实测 OK）** | 已实测模块 RST = 3.3V，确认芯片 `VDD = 3.3V`，U1 沿用 3.3V 档（`RT9080(N)-33GJ5`）即可；低电量段（`VBAT < 3.4V`）时顺带复测低压压差 |
 | 3 | **AON 深睡电流（2026-12 首板实测闭环）** | 实测 `R1 (100Ω)` 压降 `1.5mV` ⇒ `LC76G V_BCKP = 15µA`（OK）；`W25Q128` 进 `0xB9` DPD 省 `7µA`（OK）；**关键固件要求：`3.3V_AON` 上的 `W25Q128` `SCK (P0.17)` / `MOSI (P0.20)` 无外部上下拉，睡眠期必须驱动 `Output LOW` 而非 Hi-Z**（悬空漂移至中点会额外漏 `110~160µA`）。首板淘宝假 `RT9080`（`Iq ≈ 65µA`）测得 System OFF `85µA` / Embassy 空载 `87µA`；**2026-12-19 换正品 LDO 后 `power-breakdown`（3.7 V，µA 档）实测：真 `System OFF = 17µA`、纯底噪 + Embassy `RTC1` = `21µA`、+ 睡眠 IMU/WDT/MPSL 空载 = `23µA`、+ BLE 双广播（`REG1_DCDC=1` 已实测可用）= `23 ↔ ~120µA`（均值 ~50µA）**，优于理论账本 `23.9µA` |
-| 4 | **3.3V_SW 关断** | P0.13 拉低且 OLED SCL/SDA 拉低 200ms 后 <100mV 且保持 ≥100ms |
+| 4 | **3.3V_SW 关断** | P0.13 拉低且 OLED SCL/SDA 拉低 200ms 后 `<100mV`，且断电保持 **≥1000ms（1 s）**（LC76G 手册 §3.5 / `caps.rs` `sw_rail_min_off_ms = 1000`） |
 | 4b | **P0.13 门控有效性（已验证 OK）** | 实测：P0.13 拉低后 **3V3 焊盘 = 0V**，模块 LDO 确实关断。本设计的 3.3V_SW 门控成立，无需在载板另加 load switch |
 | 5 | **P0.13 门控语义** | ① 焊盘 5 是否真到 0V/高阻 ② MCU 是否仍活（SWD/BLE）③ 整模块静电流 ④ 复位默认态轨道通断 |
 | 6 | **模块 LDO Iq** | `S2TK` 实测确认（ME6211 ~30~55µA vs 参考图 ME6217 100µA，直接影响亮屏 S_on） |

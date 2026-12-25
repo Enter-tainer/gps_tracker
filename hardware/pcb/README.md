@@ -2,7 +2,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `nrf52840 gps tracker/` | **EasyEDA Pro 工程（`.eprj3` 文件夹格式）**，含 v1 原理图与 PCB（`sch/v1-meshtastic-nrf52840/` + `pcb/PCB_meshtastic nrf52840 prototype.epcb2`）以及 v2.1 四页原理图。用 EDA 直接打开这个目录 |
+| `nrf52840 gps tracker/` | **EasyEDA Pro 工程（`.eprj3` 文件夹格式）**，含 v1 原理图与 4 层 PCB（`sch/v1-meshtastic-nrf52840/` + `pcb/PCB_meshtastic nrf52840 prototype.epcb2`）以及 v2.1 四页原理图与 4 层 PCB（`sch/TraceveilV2/` + `pcb/PCB1.epcb2`）。用 EDA 直接打开这个目录 |
 | `gps-tracker-nrf52840-v1.step` | v1 的 3D PCB 模型（AP214 STEP，含板体、铜皮/焊盘、各器件 3D 装配，用于 CAD 外壳设计与干涉检查） |
 | `BOM.csv` | **v1 的** 13 项物料清单（v2.1 见 `docs/design-v2.1-final.md` §2） |
 | `preview.webp` | v1 的 2D PCB 布局预览图 |
@@ -32,7 +32,7 @@
 
 | 项目 | 值 | 来源 |
 | --- | --- | --- |
-| 层数 | **2 层**（Top / Bottom，无内层） | 工程内只有 L1/L2 走线 |
+| 层数 | **4 层**（Top / 内层 `GND` / 内层 `3V3` / Bottom） | 源工程包含 `GND` 与 `3V3` 两个内电层（`layerType: PLANE`） |
 | 尺寸 | **95.0 × 30.0 mm**，四角 **R2** 圆角 | 板框 `polyType: BOARD_OUTLINE`（3740.16 × 1181.10 mil，圆角 78.74 mil） |
 | 走线宽度 | 常规 **10 mil（0.254 mm）** | 布线记录 |
 | 过孔 | **24 / 12 mil（0.61 / 0.30 mm）**，共 73 个 | 过孔记录 |
@@ -40,7 +40,7 @@
 
 下单时**不要勾选「阻抗控制」**（无用信号的阻抗要求），并注意：
 
-- 陶瓷天线区域（`ANT`，25×25 mm）正下方与四周需要净空，不要铺铜、不要放过孔；打样厂如果默认全局铺铜，请在工程里确认该区域已挖空后再导出。
+- 陶瓷天线区域（`ANT`，**20×20×4 mm**；注意 EasyEDA 库封装名遗留 `25*25*4GPS陶瓷天线` 字样，实测丝印与物理尺寸为 20×20 mm）正下方保留完整地平面参考、四周净空不放高元件与无关走线；ProMicro 板载蓝牙天线区域下方须完全挖空。
 - 21700 电池座的焊盘面积较大，建议回流焊或热风 + 烙铁补焊。
 
 ## 装配注意（PCB 侧）
@@ -92,13 +92,14 @@ v1（已打样验证）保留作对照，**不再修改**：其原理图与 PCB 
 | 项 | v1 | v2.1 |
 | --- | --- | --- |
 | 主控 | ProMicro nRF52840 | 同（沿用 26 pad 符号） |
-| 存储 | microSD（TF 卡座） | **W25Q128 NOR**（SPI，深度休眠 1µA） |
-| 加速度计 | LIS3DHTR | **LIS2DW12**（I²C，地址 0x19） |
+| GNSS | Quectel L76K | **Quectel LC76G (PA)**（Pin-to-Pin 兼容 L76K，连续 ~10 mA / ALP ~5.5 mA） |
+| 存储 | microSD（TF 卡座） | **W25Q128 NOR**（SPI2 + LittleFS，深度休眠 1µA） |
+| 加速度计 | LIS3DHTR | **LIS2DW12TR**（`U2A` 主选贴装，`U2B` LIS3DH DNP 备选；I²C 地址 0x19） |
 | 气压计 | BMP280 | 取消 |
-| 供电 | 单轨 3V3 | **双域**：3.3V_AON（RT9080 常开）+ 3.3V_SW（P0.13 门控） |
-| GPS 省电 | GPSEN 控模块 ON/OFF 脚 | **GPS_EN 控 L76K.WAKEUP**（standby 20µA） |
-| 电池 | 21700 / 软包 | 1500mAh 软包 |
-| PCB | 2 层 | **4 层**（JLC04161H-7628） |
+| 供电 | 单轨 3V3 | **双域**：`3.3V_AON`（常开 LDO）+ `3.3V_SW`（`P0.13` 门控） |
+| GPS 省电 | `GPSEN` 硬断电 | `$PAIR650,0*25` 进 Backup（`V_BCKP` 13µA）后拉低 `P0.13` 关 `3.3V_SW`，`GPS_RST (P0.02)` 唤醒（`GPS_EN` 恒高阻 RESERVED） |
+| 电池 | 21700 / 软包 | 1500mAh 软包（`J1`） |
+| PCB | **4 层**（`GND` / `3V3` 内电层） | **4 层**（JLC04161H-7628，**L2 & L3 完整 GND**） |
 
 ### 可编辑工程（`.eprj3` 文件夹格式）
 
@@ -114,8 +115,8 @@ hardware/pcb/nrf52840 gps tracker/
 │       ├── SW.esch2             # 开关域（Flash / GPS）
 │       └── MCU.esch2            # 主控 / OLED / 按键
 ├── pcb/
-│   ├── PCB_meshtastic nrf52840 prototype.epcb2   # v1 PCB
-│   └── PCB1.epcb2                                # v2.1 PCB（待布局）
+│   ├── PCB_meshtastic nrf52840 prototype.epcb2   # v1 PCB（4 层：Top/GND/3V3/Bottom）
+│   └── PCB1.epcb2                                # v2.1 PCB（已布线投板：376 走线 / 72 过孔，4 层 L2 & L3 完整 GND）
 └── eprj3-intro.md
 ```
 
@@ -128,30 +129,31 @@ hardware/pcb/nrf52840 gps tracker/
 & 'C:\Program Files\lceda-pro\lceda-pro.exe' open --path 'C:/Users/mgt/Desktop/proj/gps_tracker/hardware/pcb/nrf52840 gps tracker/nrf52840 gps tracker.eprj3'
 ```
 
-### v2.1 原理图进度
+### v2.1 原理图与 PCB 进度
 
-按 `docs/design-v2.1-final.md` 分 4 页重画：
+按 `docs/design-v2.1-final.md` 分 4 页重画，已完成布线并完成首板打样实测验证：
 
 | 页 | 内容 | 状态 |
 | --- | --- | --- |
-| PWR | J1、U1 RT9080N（SNS→VOUT）、C1/C2（10µF 0805）、R5/R6 **1MΩ 常接分压**、C9 | ✅ 已画并网表验证 |
-| AON | U2A LIS2DW12 + U2B LIS3DHTR 双焊盘（U2A 为 DNP 备选）、R2/R3、C5/C10/C13 | ✅ 已画并网表验证 |
-| SW | U3 W25Q128 + R10-R12、U4 L76K + R1/C3/C4/C6-C8/C11-C13、**R14 1kΩ（UART 跨域串阻）**、ANT1 | ✅ 已画并网表验证 |
+| PWR | J1、U1 3.3V AON LDO（首选 `ME6214C33M5G` 或立创自营正品 `RT9080-33GJ5`，pin4→VOUT）、C1/C2（10µF 0805）、R5/R6 **1MΩ 常接分压**、C9 | ✅ 已画并网表验证 |
+| AON | `U2A` **LIS2DW12TR（首板贴装）** + `U2B` **LIS3DHTR（DNP 备选）**双焊盘、R2/R3、C5/C10 | ✅ 已画并网表验证 |
+| SW | `U3` **W25Q128** + R10–R12、`U4` **LC76G (PA)**（Pin-to-Pin 兼容 L76K）+ R1/C3/C4/C6–C8/C11–C13、**R14 1kΩ（UART 跨域串阻）**、ANT1（20×20×4 mm） | ✅ 已画并网表验证 |
 | MCU | M1（真实 ProMicro 器件）、J2 OLED、SW2/SW3（**4 焊盘**）、R8/R9 | ✅ 已画并网表验证 |
 
-全工程 **35 器件 / 26 网络 / 零匿名网络**，DNP 仅 `U2A`。已知取舍与首板实测清单见 `docs/design-v2.1-final.md` §9。
+全工程 **35 器件 / 26 网络 / 零匿名网络**（设计 DNP 仅 `U2B`）。已知取舍与首板实测闭环见 `docs/design-v2.1-final.md` §9。
 
-`PCB1.epcb2` 已从原理图导入全部 35 个元件（封装 / 网络与原理图逐 pad 校验一致，0 不一致），
-`ANT1` 天线孔已由 1.5mm 改为 **0.9mm（焊盘 1.8mm）**，与 v1 实测孔径一致。
+> **⚠ 导出 PCBA BOM / 贴片坐标（CPL）前必读警告**：
+> 当前 EasyEDA Pro 原理图源文件（`sch/TraceveilV2/`）里的器件 BOM 属性尚未同步到最新实装清单，直接从 EDA 导出的 BOM/CPL **不可直接下单**，须先手动修正以下三项：
+> 1. **`U2A` / `U2B` DNP 标志相反**：`AON.esch2` 中当前 `U2A`（`LIS2DW12TR`）为 `Add into BOM = no`、`U2B`（`LIS3DHTR`）为 `Add into BOM = yes`；实际首板方案为 **`U2A` 贴装、`U2B` DNP**，导出前务必对调（两颗同址 `0x19`，**绝不可同时贴装**）。
+> 2. **`U4` 仍标为 `L76K`**：`SW.esch2` 中 `U4` 器件仍为 `L76K`，实际下料与贴片请改为 **`Quectel LC76G (PA)`**（外圈 18 脚 Pin-to-Pin 兼容；务必选 `PA` 3.3V 低功耗后缀）。
+> 3. **`U1` 仍标为 `RT9080-33GJ5`**：`PWR.esch2` 中 `U1` 标为 `RT9080-33GJ5`，淘宝散片假料 `Iq ≈ 65µA`，下料首选 **`ME6214C33M5G`**（Pin-to-Pin 直替，`Iq = 0.7µA`）或立创自营正品 `RT9080-33GJ5`（`C841192`，详见 `docs/design-v2.1-final.md` §3.2）。
 
-**布局进度**：板框已按 v1 机械基准画出（95×30mm、四角 R2、坐标 x 0..3740 / y −1181..0 mil，
-与 v1 STEP 里 `Board` 实体 94.98×29.97mm 完全对得上）；8 个机械锚点已按 v1 坐标落位
-（模块 640,−591 / GPS 2500,−810 / 天线 1790,−675 / OLED 2815,−70 / 电池座 3370,−555 /
-复位键 3560,−250 / 用户键 3560,−940 / 加速度计 2605,−365），其余 27 个元件按功能块就近摆放，
-148 个焊盘全部在板框内、无相互重叠。**布线尚未开始。**
+**PCB 布局与布线状态（`PCB1.epcb2`）**：
+- 已从原理图导入全部 35 个元件并逐 pad 校验一致（0 处网络不符）；`ANT1` 天线馈电孔已按 v1 实测调整为 **0.9 mm（焊盘 1.8 mm）**。
+- 板框沿用 v1 机械基准（95.0 × 30.0 mm、四角 R2、坐标 x 0..3740 / y −1181..0 mil，与 v1 外壳直接兼容），8 个机械锚点与 v1 一致。
+- **已完成布线并投板验证**：共 **376 根走线、72 个过孔**；采用 4 层板（JLC04161H-7628），**L2（Inner1）与 L3（Inner2）均为完整 `GND` 铺地平面**，电源走线布置在 L1/L4。
 
-画图用 [`scripts/eda-step.js`](scripts/eda-step.js) 单步驱动（见该目录 README），
-每画完一块跑一次网表自检（无匿名网络、无单脚网络）。
+画图脚本见 [`scripts/eda-step.js`](scripts/eda-step.js)（每画完一块跑一次网表自检：无匿名网络、无单脚网络）。
 
 ### 注意
 
