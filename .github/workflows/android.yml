@@ -7,10 +7,14 @@ on:
       - main
     paths:
       - "android/**"
+      - "gpsl0/**"
+      - "scripts/build-android-rust.sh"
       - ".github/workflows/android.yml"
   pull_request:
     paths:
       - "android/**"
+      - "gpsl0/**"
+      - "scripts/build-android-rust.sh"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
@@ -52,11 +56,43 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpsl0 -> gpsl0/target
+
+      - name: Build host gpsl0-ffi native library
+        working-directory: .
+        run: bash scripts/build-android-rust.sh --host
+
+      - name: Prepare JNA desktop dispatcher
+        run: |
+          jna_version=$(sed -nE 's/^jna[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' gradle/libs.versions.toml)
+          test -n "$jna_version"
+          jna_jar="${RUNNER_TEMP}/jna-${jna_version}.jar"
+          mkdir -p "${RUNNER_TEMP}/jna-boot"
+          curl -fsSLo "$jna_jar" \
+            "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${jna_version}/jna-${jna_version}.jar"
+          unzip -jo "$jna_jar" com/sun/jna/linux-x86-64/libjnidispatch.so -d "${RUNNER_TEMP}/jna-boot"
+          test -f "${RUNNER_TEMP}/jna-boot/libjnidispatch.so"
+
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        env:
+          TRACEVEIL_NATIVE_LIB: ${{ github.workspace }}/gpsl0/target/release/libgpsl0_ffi.so
+          TRACEVEIL_JNA_BOOT_PATH: ${{ runner.temp }}/jna-boot
+        run: |
+          ./gradlew :app:testDebugUnitTest --stacktrace
+          xml="app/build/test-results/testDebugUnitTest/TEST-moe.mgt.traceveil.core.etl.RustNativeIntegrationTest.xml"
+          test -f "$xml"
+          head -n 2 "$xml"
+          grep -Eq 'tests="[1-9][0-9]*"' "$xml"
+          grep -Fq 'skipped="0"' "$xml"
 
       - name: Run Android Lint
         # Unit tests, lint and the APK build are three independent gates:

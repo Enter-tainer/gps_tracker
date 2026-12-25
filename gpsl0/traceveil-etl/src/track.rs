@@ -1,6 +1,6 @@
 //! GPZ (V1/V2) & GPSL0 codec helpers, track statistics, RDP overview simplification, and point series.
 
-use gpsl0_core::{decode as gpsl0_decode, encode as gpsl0_encode, EncodeOptions, QuantumSpec};
+use gpsl0_core::{decode as gpsl0_decode, encode as gpsl0_encode, EncodeOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::coord::haversine_meters;
@@ -368,16 +368,7 @@ pub fn encode_gpsl0_default(points: &[GpsPoint]) -> Result<Vec<u8>, String> {
         lon.push(p.lon_1e7);
         alt.push(p.alt_1e1);
     }
-    let opts = EncodeOptions {
-        version: 2,
-        model_id: Some(22),
-        coord_quantum: QuantumSpec::Auto,
-        alt_quantum: QuantumSpec::Auto,
-        block_points: None,
-        sync_blocks: 0,
-        alt_mode: None,
-        coord_mode: None,
-    };
+    let opts = EncodeOptions::default();
     gpsl0_encode(&t, &lat, &lon, &alt, &opts).map_err(|e| e.to_string())
 }
 

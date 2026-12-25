@@ -8,3 +8,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.gpsl0-wasm]
+opt-level = "z"

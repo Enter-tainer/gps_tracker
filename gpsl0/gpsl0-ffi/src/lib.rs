@@ -6,9 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use core::ffi::c_void;
-use gpsl0_core::{
-    decode, encode, inspect_header, DecodedTrack, EncodeOptions, Gpsl0Meta, QuantumSpec,
-};
+use gpsl0_core::{decode, encode, inspect_header, DecodedTrack, EncodeOptions, Gpsl0Meta};
 use std::collections::HashMap;
 use traceveil_etl::fog::{decode_fog_pack, render_fog_tile_rgba, FogPack};
 use traceveil_etl::mvt::render_region_mvt_tile_rgba;
@@ -172,16 +170,7 @@ pub extern "C" fn gpsl0_encode_v3(
         (Ok(t), Ok(lat), Ok(lon), Ok(alt)) => (t, lat, lon, alt),
         _ => return make_error_buf("GPSL0: null input pointer"),
     };
-    let opts = EncodeOptions {
-        version: 2,
-        model_id: Some(22),
-        coord_quantum: QuantumSpec::Auto,
-        alt_quantum: QuantumSpec::Auto,
-        block_points: None,
-        sync_blocks: 0,
-        alt_mode: None,
-        coord_mode: None,
-    };
+    let opts = EncodeOptions::default();
     match encode(t, lat, lon, alt, &opts) {
         Ok(bytes) => make_bytes_ok(&bytes),
         Err(e) => make_error_buf(&e.to_string()),
@@ -550,4 +539,79 @@ pub extern "C" fn tv_render_region_mvt_tile(
         out_size as usize,
     );
     make_bytes_ok(&rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take_ok_bytes(ptr: *mut u8) -> Vec<u8> {
+        assert!(!ptr.is_null(), "FFI returned null pointer");
+        let out = unsafe {
+            let total = u32::from_le_bytes(*ptr.cast::<[u8; 4]>()) as usize;
+            let buf = core::slice::from_raw_parts(ptr, total);
+            let status = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            let payload_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+            assert_eq!(
+                status,
+                0,
+                "FFI returned error: {}",
+                core::str::from_utf8(&buf[12..12 + payload_len]).unwrap_or("<non-utf8>")
+            );
+            buf[12..12 + payload_len].to_vec()
+        };
+        gpsl0_free_result(ptr);
+        out
+    }
+
+    #[test]
+    fn gpsl0_encode_v3_matches_core_default_byte_for_byte() {
+        // Realistic GNSS track with 0.1 m altitude resolution (non-multiples of 10):
+        // QuantumSpec::Auto would pick alt_quantum=1 (0.1 m), inflating the stream,
+        // whereas gpsl0-core EncodeOptions::default() uses alt_quantum=Fixed(10) (1 m).
+        let n = 200usize;
+        let t: Vec<i32> = (0..n).map(|i| 1_710_000_000 + (i as i32) * 2).collect();
+        let lat: Vec<i32> = (0..n)
+            .map(|i| 312_304_000 + (i as i32) * 800 + ((i * 3) as i32 % 7) * 10)
+            .collect();
+        let lon: Vec<i32> = (0..n)
+            .map(|i| 1_214_737_000 + (i as i32) * 600 - ((i * 5) as i32 % 11) * 10)
+            .collect();
+        let alt: Vec<i32> = (0..n)
+            .map(|i| 150 + (i as i32) * 3 + ((i * 7) as i32 % 9) - 4)
+            .collect();
+
+        let core_bytes = encode(&t, &lat, &lon, &alt, &EncodeOptions::default()).unwrap();
+        let ffi_ptr = gpsl0_encode_v3(
+            t.as_ptr(),
+            lat.as_ptr(),
+            lon.as_ptr(),
+            alt.as_ptr(),
+            n as u32,
+        );
+        let ffi_bytes = take_ok_bytes(ffi_ptr);
+
+        let core_meta = inspect_header(&core_bytes).unwrap();
+        let ffi_meta = inspect_header(&ffi_bytes).unwrap();
+
+        assert_eq!(
+            ffi_meta.alt_quantum,
+            core_meta.alt_quantum,
+            "alt_quantum mismatch: ffi={} ({} B) vs core={} ({} B, delta={:+} B / {:+.1}%)",
+            ffi_meta.alt_quantum,
+            ffi_bytes.len(),
+            core_meta.alt_quantum,
+            core_bytes.len(),
+            ffi_bytes.len() as isize - core_bytes.len() as isize,
+            (ffi_bytes.len() as f64 - core_bytes.len() as f64) * 100.0 / core_bytes.len() as f64
+        );
+        assert_eq!(ffi_meta.alt_quantum, 10);
+        assert_eq!(
+            ffi_bytes,
+            core_bytes,
+            "encoded bytes differ: ffi={} B vs core={} B",
+            ffi_bytes.len(),
+            core_bytes.len()
+        );
+    }
 }
