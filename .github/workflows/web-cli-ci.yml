@@ -81,9 +81,15 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: "cli/package-lock.json"
+          cache-dependency-path: |
+            cli/package-lock.json
+            frontend/package-lock.json
 
-      - name: Install dependencies
+      - name: Install frontend dependencies (needed by cli/test/e2e.test.ts worker import)
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install CLI dependencies
         run: npm ci
 
       - name: Typecheck
