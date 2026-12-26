@@ -62,6 +62,7 @@ transparently using `refresh_token` while the grant session remains valid.)*
 | Which countries / provinces / cities / districts have I visited? | `traceveil regions list [--level 0\|1\|2\|3] [--country CN] [--search <name>] [--sort heat\|days\|area\|recent\|tracks] [--limit 50] [--offset 0] --json` |
 | Details, parent/child hierarchy, and tracks in a region | `traceveil regions show <rid\|name> [--level 0\|1\|2\|3] [--country CN] [--limit 20] [--offset 0] --json` |
 | Export downsampled points or GPX / GeoJSON file | `traceveil tracks points <track_id> [--from-ts <ts>] [--to-ts <ts>] [--max-points 100] [--format json\|gpx\|geojson] [-o <file>]` |
+| Geotag RAW/JPEG photos from online tracks (or local `--gpx`) | `traceveil geotag <dir-or-file...> [--gpx <file>] [--filter "<expr>"] [--tz +08:00] [--time-offset 0] [--max-gap 300] [--max-nearest 60] [--force] [--dry-run] --json` |
 | Clear local `.gpsl0` blob cache | `traceveil cache clear [--json]` |
 
 ## 3. Critical Rules & Pitfalls

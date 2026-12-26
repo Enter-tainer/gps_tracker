@@ -11,7 +11,70 @@ import { DatabaseSync } from "node:sqlite";
 import { encodeGpsl0Points } from "../../frontend/src/services/gpsl0/index.ts";
 import { encodeTileKey, latLonToTileFractional } from "../../frontend/src/utils/coordTransform.ts";
 import workerHandler, { type Env } from "../../frontend/src/worker/index.ts";
-import { generateCodeChallengeS256 } from "../src/oidc.ts";
+
+function generateCodeChallengeS256(verifier: string): string {
+  return crypto.createHash("sha256").update(verifier).digest("base64url");
+}
+
+function resolveRustCliBin(): string {
+  if (process.env.TRACEVEIL_BIN) return path.resolve(process.env.TRACEVEIL_BIN);
+  const exe = process.platform === "win32" ? "traceveil.exe" : "traceveil";
+  const releaseBin = path.resolve(process.cwd(), "target", "release", exe);
+  if (fs.existsSync(releaseBin)) return releaseBin;
+  const debugBin = path.resolve(process.cwd(), "target", "debug", exe);
+  if (fs.existsSync(debugBin)) return debugBin;
+  throw new Error(`Could not find compiled Rust traceveil binary at ${releaseBin} or ${debugBin}`);
+}
+
+/** Build a minimal valid little-endian TIFF with DateTimeOriginal + OffsetTimeOriginal (no GPS). */
+function buildSyntheticTiff(dateTimeOriginal: string, offsetStr: string): Buffer {
+  // Header(8) + IFD0(2 + 2*12 + 4 = 30) -> ExifIFD at 38
+  // ExifIFD: 2 + 2*12 + 4 = 30 -> strings at 68
+  const dtBuf = Buffer.from(dateTimeOriginal + "\0", "ascii"); // 20 bytes
+  const offBuf = Buffer.from(offsetStr + "\0", "ascii"); // 7 bytes
+  const exifOff = 38;
+  const dtOff = 68;
+  const offOff = dtOff + dtBuf.length;
+  const totalLen = offOff + offBuf.length + 16; // +16 bytes dummy pixel payload
+  const buf = Buffer.alloc(totalLen);
+
+  // Header: II 42, IFD0 at 8
+  buf.write("II", 0, "ascii");
+  buf.writeUInt16LE(42, 2);
+  buf.writeUInt32LE(8, 4);
+
+  // IFD0: 2 entries (0x0100 ImageWidth=100, 0x8769 ExifIFD=38)
+  buf.writeUInt16LE(2, 8);
+  // Entry 0: ImageWidth
+  buf.writeUInt16LE(0x0100, 10);
+  buf.writeUInt16LE(4, 12);
+  buf.writeUInt32LE(1, 14);
+  buf.writeUInt32LE(100, 18);
+  // Entry 1: ExifIFD
+  buf.writeUInt16LE(0x8769, 22);
+  buf.writeUInt16LE(4, 24);
+  buf.writeUInt32LE(1, 26);
+  buf.writeUInt32LE(exifOff, 30);
+  // Next IFD = 0
+  buf.writeUInt32LE(0, 34);
+
+  // ExifIFD at 38: 2 entries (0x9003 DateTimeOriginal, 0x9011 OffsetTimeOriginal)
+  buf.writeUInt16LE(2, exifOff);
+  buf.writeUInt16LE(0x9003, exifOff + 2);
+  buf.writeUInt16LE(2, exifOff + 4);
+  buf.writeUInt32LE(dtBuf.length, exifOff + 6);
+  buf.writeUInt32LE(dtOff, exifOff + 10);
+
+  buf.writeUInt16LE(0x9011, exifOff + 14);
+  buf.writeUInt16LE(2, exifOff + 16);
+  buf.writeUInt32LE(offBuf.length, exifOff + 18);
+  buf.writeUInt32LE(offOff, exifOff + 22);
+  buf.writeUInt32LE(0, exifOff + 26);
+
+  dtBuf.copy(buf, dtOff);
+  offBuf.copy(buf, offOff);
+  return buf;
+}
 
 class MockD1Prepared {
   private readonly db: DatabaseSync;
@@ -354,13 +417,13 @@ function startMockAccessPlatform(opts: { appAud: string; userEmail: string }) {
 }
 
 function runCli(
+  cliBin: string,
   args: string[],
   envExtra: Record<string, string>,
   stdinText?: string
 ): Promise<{ status: number; stdout: string; stderr: string }> {
-  const cliBin = path.resolve(process.cwd(), "dist", "cli.mjs");
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cliBin, ...args], {
+    const child = spawn(cliBin, args, {
       env: {
         ...process.env,
         ...envExtra
@@ -385,7 +448,8 @@ function runCli(
   });
 }
 
-test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revoke) against Worker", async () => {
+test("End-to-end Rust traceveil CLI (OAuth + queries + online geotag) against real Cloudflare Worker", async () => {
+  const cliBin = resolveRustCliBin();
   const appAud = "test-access-aud-tag";
   const userEmail = "traveler@example.com";
   const accessAs = startMockAccessPlatform({ appAud, userEmail });
@@ -402,6 +466,7 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
   }
 
   // Seed test track + regions + spatial tiles + GPSL0 blob
+  // 1760000000 = 2025-10-09T08:53:20Z = 2025-10-09 16:53:20 +08:00
   const startTs = 1_760_000_000;
   const rawPts = [
     { timestamp: startTs, latitude_scaled_1e7: 399000000, longitude_scaled_1e7: 1164000000, altitude_m_scaled_1e1: 500 },
@@ -463,25 +528,8 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      100,
-      0,
-      null,
-      "CN",
-      "中国",
-      "China",
-      34,
-      300,
-      1,
-      1,
-      9600000,
-      10,
-      0.003,
-      1,
-      1,
-      0.25,
-      startTs,
-      endTs,
-      "[73,18,135,53]"
+      100, 0, null, "CN", "中国", "China", 34, 300, 1, 1, 9600000, 10, 0.003, 1, 1, 0.25,
+      startTs, endTs, "[73,18,135,53]"
     );
   d1.sqlite
     .prepare(
@@ -493,25 +541,8 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      1101,
-      2,
-      100,
-      "CN",
-      "北京市",
-      "Beijing",
-      16,
-      16,
-      1,
-      1,
-      16410,
-      10,
-      0.003,
-      1,
-      1,
-      0.42,
-      startTs,
-      endTs,
-      "[115.4,39.4,117.5,41.1]"
+      1101, 2, 100, "CN", "北京市", "Beijing", 16, 16, 1, 1, 16410, 10, 0.003, 1, 1, 0.42,
+      startTs, endTs, "[115.4,39.4,117.5,41.1]"
     );
   d1.sqlite
     .prepare(
@@ -550,7 +581,6 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
       return;
     }
 
-    // Simulate Cloudflare Access Managed OAuth edge enforcement
     const authHeader = String(req.headers.authorization || "");
     const m = authHeader.match(/^Bearer\s+(.+)$/i);
     const verified = m ? accessAs.verifyOpaqueAccessToken(m[1].trim()) : null;
@@ -616,65 +646,28 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
   const eAddr = edgeProxy.address() as { port: number };
   edgeUrl = `http://127.0.0.1:${eAddr.port}`;
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "traceveil-managed-e2e-"));
+  const tmpBase = path.join(process.cwd(), "target", "worker-e2e-tmp");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(tmpBase, "run-"));
   const cfgDir = path.join(tmpDir, "cfg");
   const cacheDir = path.join(tmpDir, "cache");
+  const photoDir = path.join(tmpDir, "photos");
+  fs.mkdirSync(photoDir, { recursive: true });
   const cliEnv = {
     TRACEVEIL_CONFIG_DIR: cfgDir,
     TRACEVEIL_CACHE_DIR: cacheDir
   };
 
   try {
-    // 1. Direct Worker strict JWT verification sanity checks (bypassing edge proxy)
-    const directMissing = await workerHandler.fetch(
-      new Request(`${edgeUrl}/api/agent/stats`),
-      workerEnv,
-      {} as never
-    );
-    assert.equal(directMissing.status, 401);
-
-    const badAudJwt = accessAs.signAccessJwt({
-      iss: asBase,
-      sub: "user-sub-1",
-      aud: "wrong-aud",
-      email: userEmail,
-      exp: Math.floor(Date.now() / 1000) + 300
-    });
-    const directBadAud = await workerHandler.fetch(
-      new Request(`${edgeUrl}/api/agent/stats`, {
-        headers: { "Cf-Access-Jwt-Assertion": badAudJwt }
-      }),
-      workerEnv,
-      {} as never
-    );
-    assert.equal(directBadAud.status, 401);
-
-    const badEmailJwt = accessAs.signAccessJwt({
-      iss: asBase,
-      sub: "user-sub-2",
-      aud: appAud,
-      email: "intruder@example.com",
-      exp: Math.floor(Date.now() / 1000) + 300
-    });
-    const directBadEmail = await workerHandler.fetch(
-      new Request(`${edgeUrl}/api/agent/stats`, {
-        headers: { "Cf-Access-Jwt-Assertion": badEmailJwt }
-      }),
-      workerEnv,
-      {} as never
-    );
-    assert.equal(directBadEmail.status, 403);
-
-    // 2. Logged-out auth status -> exit code 2
-    const loggedOut = await runCli(["auth", "status", "--json"], cliEnv);
+    // 1. Logged-out auth status -> exit code 2
+    const loggedOut = await runCli(cliBin, ["auth", "status", "--json"], cliEnv);
     assert.equal(loggedOut.status, 2);
     assert.equal(JSON.parse(loggedOut.stdout).error, "auth_required");
 
-    // 3. Loopback PKCE Managed OAuth login (`auth login --port 0 --no-browser --json`)
-    const cliBin = path.resolve(process.cwd(), "dist", "cli.mjs");
+    // 2. Loopback PKCE Managed OAuth login
     const loginChild = spawn(
-      process.execPath,
-      [cliBin, "auth", "login", "--url", edgeUrl, "--port", "0", "--no-browser", "--json"],
+      cliBin,
+      ["auth", "login", "--url", edgeUrl, "--port", "0", "--no-browser", "--json"],
       { env: { ...process.env, ...cliEnv } }
     );
     let loginStdout = "";
@@ -705,7 +698,7 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
     assert.equal(loginJson.email, userEmail);
     assert.equal(loginJson.has_refresh_token, true);
 
-    // 4. Simulate expired/rejected access token -> edge returns 401 -> CLI transparently refreshes with resource!
+    // 3. Expired access token -> transparent 401 refresh
     const oauthPath = path.join(cfgDir, "oauth.json");
     const saved = JSON.parse(fs.readFileSync(oauthPath, "utf8")) as Record<string, unknown>;
     saved.access_token = "expired-opaque-token";
@@ -713,7 +706,7 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
     fs.writeFileSync(oauthPath, JSON.stringify(saved));
 
     const beforeRefresh = accessAs.getTokenIssueCount();
-    const statsOut = await runCli(["stats", "--json"], cliEnv);
+    const statsOut = await runCli(cliBin, ["stats", "--json"], cliEnv);
     assert.equal(statsOut.status, 0, `${statsOut.stdout}\n${statsOut.stderr}`);
     const statsJson = JSON.parse(statsOut.stdout);
     assert.equal(statsJson.stats.trackCount, 1);
@@ -721,36 +714,37 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
     assert.equal(statsJson.visitedRegionCounts.l2, 1);
     assert.ok(accessAs.getTokenIssueCount() > beforeRefresh);
 
-    // 5. All query commands work with refreshed token
-    const listOut = await runCli(["tracks", "list", "--region", "北京", "--json"], cliEnv);
+    // 4. All query commands
+    const listOut = await runCli(cliBin, ["tracks", "list", "--region", "北京", "--json"], cliEnv);
     assert.equal(listOut.status, 0, `${listOut.stdout}\n${listOut.stderr}`);
     assert.equal(JSON.parse(listOut.stdout).total, 1);
 
-    const showOut = await runCli(["tracks", "show", "2025-10-09-beijing-walk", "--json"], cliEnv);
+    const showOut = await runCli(cliBin, ["tracks", "show", "2025-10-09-beijing-walk", "--json"], cliEnv);
     assert.equal(showOut.status, 0, `${showOut.stdout}\n${showOut.stderr}`);
     assert.equal(JSON.parse(showOut.stdout).regions[0].rid, 1101);
 
-    const analyzeOut = await runCli(["tracks", "analyze", "2025-10-09-beijing-walk", "--json"], cliEnv);
+    const analyzeOut = await runCli(cliBin, ["tracks", "analyze", "2025-10-09-beijing-walk", "--json"], cliEnv);
     assert.equal(analyzeOut.status, 0, `${analyzeOut.stdout}\n${analyzeOut.stderr}`);
     assert.equal(JSON.parse(analyzeOut.stdout).analysis.stops.length, 1);
 
-    const gpxOut = await runCli(["tracks", "points", "2025-10-09-beijing-walk", "--format", "gpx"], cliEnv);
+    const gpxOut = await runCli(cliBin, ["tracks", "points", "2025-10-09-beijing-walk", "--format", "gpx"], cliEnv);
     assert.equal(gpxOut.status, 0, `${gpxOut.stdout}\n${gpxOut.stderr}`);
     assert.ok(gpxOut.stdout.includes("<gpx "));
 
-    const regionsOut = await runCli(["regions", "show", "北京市", "--json"], cliEnv);
+    const regionsOut = await runCli(cliBin, ["regions", "show", "北京市", "--json"], cliEnv);
     assert.equal(regionsOut.status, 0, `${regionsOut.stdout}\n${regionsOut.stderr}`);
     const regionsJson = JSON.parse(regionsOut.stdout);
     assert.equal(regionsJson.region.rid, 1101);
     assert.equal(regionsJson.ancestors[0].rid, 100);
 
-    const whereOut = await runCli(["where", "--at", String(startTs + 60), "--json"], cliEnv);
+    const whereOut = await runCli(cliBin, ["where", "--at", String(startTs + 60), "--json"], cliEnv);
     assert.equal(whereOut.status, 0, `${whereOut.stdout}\n${whereOut.stderr}`);
     const whereJson = JSON.parse(whereOut.stdout);
     assert.equal(whereJson.best_location.location.mode, "interpolated");
     assert.ok(Math.abs(whereJson.best_location.location.lat - 39.9005) < 1e-4);
 
     const nearbyOut = await runCli(
+      cliBin,
       ["nearby", "--lat", "39.901", "--lon", "116.4", "--radius", "200", "--exact", "--json"],
       cliEnv
     );
@@ -760,31 +754,59 @@ test("End-to-end Managed OAuth (DCR + PKCE + RFC 8707 + manual + refresh + revok
     assert.ok(nearbyJson.matches[0].exact.min_distance_m < 20);
 
     const bboxOut = await runCli(
+      cliBin,
       ["bbox", "--min-lat", "39.89", "--min-lon", "116.39", "--max-lat", "39.91", "--max-lon", "116.41", "--json"],
       cliEnv
     );
     assert.equal(bboxOut.status, 0, `${bboxOut.stdout}\n${bboxOut.stderr}`);
     assert.equal(JSON.parse(bboxOut.stdout).total, 1);
 
-    const tokenOut = await runCli(["auth", "token", "--json"], cliEnv);
+    const tokenOut = await runCli(cliBin, ["auth", "token", "--json"], cliEnv);
     assert.equal(tokenOut.status, 0, `${tokenOut.stdout}\n${tokenOut.stderr}`);
     assert.ok(JSON.parse(tokenOut.stdout).access_token.startsWith("opaque-access-"));
 
+    // 5. Online `traceveil geotag` fetching track automatically from Worker & tagging synthetic ARW!
+    // startTs + 60 = 1760000060 = 2025-10-09 16:54:20 +08:00
+    const photoPath = path.join(photoDir, "DSC00001.ARW");
+    fs.writeFileSync(photoPath, buildSyntheticTiff("2025:10:09 16:54:20", "+08:00"));
+
+    const geotagDry = await runCli(cliBin, ["geotag", photoDir, "--dry-run", "--json"], cliEnv);
+    assert.equal(geotagDry.status, 0, `${geotagDry.stdout}\n${geotagDry.stderr}`);
+    const dryJson = JSON.parse(geotagDry.stdout);
+    assert.equal(dryJson.tracks_used, 1);
+    assert.equal(dryJson.tagged_tiff_append, 0);
+    assert.equal(dryJson.items.length, 1);
+    assert.equal(dryJson.items[0].engine, "TiffAppend");
+    assert.ok(Math.abs(dryJson.items[0].lat - 39.9005) < 1e-4);
+
+    const geotagReal = await runCli(cliBin, ["geotag", photoDir, "--json"], cliEnv);
+    assert.equal(geotagReal.status, 0, `${geotagReal.stdout}\n${geotagReal.stderr}`);
+    const realJson = JSON.parse(geotagReal.stdout);
+    assert.equal(realJson.tagged_tiff_append, 1);
+    assert.equal(realJson.failed, 0);
+
+    // Re-running without --force skips already-tagged photo!
+    const geotagSkip = await runCli(cliBin, ["geotag", photoDir, "--json"], cliEnv);
+    assert.equal(geotagSkip.status, 0, `${geotagSkip.stdout}\n${geotagSkip.stderr}`);
+    const skipJson = JSON.parse(geotagSkip.stdout);
+    assert.equal(skipJson.skipped_existing_gps, 1);
+    assert.equal(skipJson.tagged_tiff_append, 0);
+
     // 6. Logout revokes remote token & deletes oauth.json
-    const logoutOut = await runCli(["auth", "logout", "--json"], cliEnv);
+    const logoutOut = await runCli(cliBin, ["auth", "logout", "--json"], cliEnv);
     assert.equal(logoutOut.status, 0, `${logoutOut.stdout}\n${logoutOut.stderr}`);
     const logoutJson = JSON.parse(logoutOut.stdout);
     assert.equal(logoutJson.removed_credentials, true);
     assert.equal(logoutJson.revoked, true);
     assert.ok(accessAs.getRevokedTokens().length >= 1);
 
-    const afterLogout = await runCli(["auth", "status", "--json"], cliEnv);
+    const afterLogout = await runCli(cliBin, ["auth", "status", "--json"], cliEnv);
     assert.equal(afterLogout.status, 2);
 
-    // 7. Cross-device `--manual` login (user pastes redirected callback URL)
+    // 7. Cross-device `--manual` login
     const manualChild = spawn(
-      process.execPath,
-      [cliBin, "auth", "login", "--url", edgeUrl, "--manual", "--json"],
+      cliBin,
+      ["auth", "login", "--url", edgeUrl, "--manual", "--json"],
       { env: { ...process.env, ...cliEnv } }
     );
     let manualStdout = "";

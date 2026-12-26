@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Low-power nRF52840 GPS tracker & Traceveil spatial geo-archive ecosystem spanning two hardware revisions and multi-platform clients:
 - **Hardware v1 (`board-v1`)**: 4-layer PCB (`GND` & `3V3` inner planes), ProMicro nRF52840, Quectel L76K (CASIC), 20×20×4 mm ceramic antenna, LIS3DHTR, BMP280, SSD1306 OLED, microSD (FAT32 over `SPI2`), USB MSC.
 - **Hardware v2.1 (`board-v2`, `docs/design-v2.1-final.md`)**: 4-layer PCB (JLC04161H-7628, L2 & L3 solid `GND`), ProMicro nRF52840, Quectel LC76G (PA) (`$PAIR` / EASY / Flash EPO), 20×20×4 mm ceramic antenna, LIS2DW12TR (`U2A`, `U2B` LIS3DH DNP), W25Q128 16 MB NOR Flash (LittleFS over `SPI2`), SSD1306 OLED (`TWISPI1`), dual power domains (`3.3V_AON` + `P0.13`-gated `3.3V_SW`).
-- **Workspace stack**: `firmware/` (Rust `no_std` Embassy), `gpsl0/` (Rust workspace: `gpsl0-core`, `traceveil-etl`, `gpsl0-wasm`, `gpsl0-ffi`), `frontend/` (React/Vite PWA + Cloudflare Worker/D1/R2), `cli/` (`traceveil` Agent CLI), `ios/` (SwiftUI + `Gpsl0FFI.xcframework`), `android/` (Kotlin + Jetpack Compose), `tools/` (`gt` Python CLI + host/emulator test harnesses).
+- **Workspace stack**: `firmware/` (Rust `no_std` Embassy), `gpsl0/` (Rust workspace: `gpsl0-core`, `traceveil-etl`, `gpsl0-wasm`, `gpsl0-ffi`), `frontend/` (React/Vite PWA + Cloudflare Worker/D1/R2), `cli/` (`traceveil` native Rust CLI), `ios/` (SwiftUI + `Gpsl0FFI.xcframework`), `android/` (Kotlin + Jetpack Compose), `tools/` (`gt` Python CLI + host/emulator test harnesses).
 
 ## Development Commands
 
@@ -75,12 +75,13 @@ npm run test:worker  # Worker API & frontend helper tests
 npm run dev          # Vite dev server (localhost:3000)
 npm run build        # Production build to dist/
 
-# Agent CLI (build before test — e2e test invokes dist/cli.mjs)
+# Native Rust CLI (`traceveil`: queries, Managed OAuth, zero-copy RAW/JPEG geotagging)
 cd cli
-npm ci
-npm run typecheck
-npm run build
-npm test
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release
+node tests/run_worker_e2e.mjs   # End-to-end test against real Cloudflare Worker
 
 # Native Android (Kotlin + Jetpack Compose, minSdk 26 / targetSdk 37)
 cd android
