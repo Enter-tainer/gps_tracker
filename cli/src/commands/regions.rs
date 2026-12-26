@@ -1,28 +1,42 @@
+use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{AgentRegionItem, AgentTrackItem, TraceveilClient};
+use crate::commands::GlobalOpts;
 use crate::error::{CliError, Result};
 use crate::output::{format_duration_human, write_json};
 
-#[derive(Debug, Clone, Default)]
-pub struct RegionsCmdFlags {
-    pub level: Option<i64>,
-    pub country: Option<String>,
-    pub parent: Option<i64>,
-    pub search: Option<String>,
-    pub sort: Option<String>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-    pub json_mode: bool,
-    pub pretty: bool,
-}
-
-pub type RegionsFlags = RegionsCmdFlags;
-
-impl From<&RegionsCmdFlags> for RegionsCmdFlags {
-    fn from(value: &RegionsCmdFlags) -> Self {
-        value.clone()
-    }
+#[derive(Debug, Clone, Subcommand)]
+pub enum RegionsSubcmd {
+    /// List visited regions
+    List {
+        #[arg(long)]
+        level: Option<i64>,
+        #[arg(long)]
+        country: Option<String>,
+        #[arg(long)]
+        parent: Option<i64>,
+        #[arg(short = 'q', long, alias = "query")]
+        search: Option<String>,
+        #[arg(long)]
+        sort: Option<String>,
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        offset: Option<i64>,
+    },
+    /// Show details, hierarchy, and tracks for a visited region
+    Show {
+        target: String,
+        #[arg(long)]
+        level: Option<i64>,
+        #[arg(long)]
+        country: Option<String>,
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        offset: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -151,204 +165,206 @@ pub fn select_region_candidate(
     Some((chosen.clone(), ambiguous))
 }
 
-pub fn run_regions_command<F: Into<RegionsCmdFlags>>(
-    client: &TraceveilClient,
-    subcmd: &str,
-    pos_args: &[String],
-    flags: F,
-) -> Result<i32> {
-    let flags = flags.into();
-    let pretty = flags.pretty;
+pub fn run(client: &TraceveilClient, cmd: &RegionsSubcmd, global: &GlobalOpts) -> Result<i32> {
+    let json_mode = global.json_mode();
+    let pretty = global.pretty;
 
-    if subcmd == "list" {
-        let mut params = url::form_urlencoded::Serializer::new(String::new());
-        if let Some(level) = flags.level {
-            params.append_pair("level", &level.to_string());
-        }
-        if let Some(country) = flags.country.as_deref().filter(|s| !s.is_empty()) {
-            params.append_pair("country", country);
-        }
-        if let Some(parent) = flags.parent {
-            params.append_pair("parent_id", &parent.to_string());
-        }
-        if let Some(search) = flags.search.as_deref().filter(|s| !s.is_empty()) {
-            params.append_pair("q", search);
-        }
-        if let Some(sort) = flags.sort.as_deref().filter(|s| !s.is_empty()) {
-            params.append_pair("sort", sort_alias(sort));
-        }
-        if let Some(limit) = flags.limit {
-            params.append_pair("limit", &limit.to_string());
-        }
-        if let Some(offset) = flags.offset {
-            params.append_pair("offset", &offset.to_string());
-        }
-        let qs = params.finish();
-        let res = client.get_json::<RegionsListResponse>(&format!("/api/agent/regions?{qs}"))?;
+    match cmd {
+        RegionsSubcmd::List {
+            level,
+            country,
+            parent,
+            search,
+            sort,
+            limit,
+            offset,
+        } => {
+            let mut params = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(level) = level {
+                params.append_pair("level", &level.to_string());
+            }
+            if let Some(country) = country.as_deref().filter(|s| !s.is_empty()) {
+                params.append_pair("country", country);
+            }
+            if let Some(parent) = parent {
+                params.append_pair("parent_id", &parent.to_string());
+            }
+            if let Some(search) = search.as_deref().filter(|s| !s.is_empty()) {
+                params.append_pair("q", search);
+            }
+            if let Some(sort) = sort.as_deref().filter(|s| !s.is_empty()) {
+                params.append_pair("sort", sort_alias(sort));
+            }
+            if let Some(limit) = limit {
+                params.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = offset {
+                params.append_pair("offset", &offset.to_string());
+            }
+            let qs = params.finish();
+            let res =
+                client.get_json::<RegionsListResponse>(&format!("/api/agent/regions?{qs}"))?;
 
-        if flags.json_mode {
-            write_json(&res, pretty)?;
-            return Ok(0);
-        }
+            if json_mode {
+                write_json(&res, pretty)?;
+                return Ok(0);
+            }
 
-        println!("Visited Regions ({} of {}):", res.regions.len(), res.total);
-        for r in &res.regions {
+            println!("Visited Regions ({} of {}):", res.regions.len(), res.total);
+            for r in &res.regions {
+                println!(
+                    "  [L{} rid={:<8}] {} [{}]  days={}  tracks={}  area={:.3}/{:.1} km2  heat={:.3}",
+                    r.level,
+                    r.rid,
+                    region_display_name(r),
+                    r.country,
+                    r.visit_days,
+                    r.track_count,
+                    r.explored_area_km2,
+                    r.area_km2,
+                    r.heat
+                );
+            }
+            Ok(0)
+        }
+        RegionsSubcmd::Show {
+            target,
+            level,
+            country,
+            limit,
+            offset,
+        } => {
+            let rid: i64;
+            let mut ambiguous_candidates: Vec<AmbiguousCandidate> = Vec::new();
+            let trimmed = target.trim();
+            let numeric = !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit());
+            if numeric {
+                rid = trimmed.parse::<i64>().map_err(|e| {
+                    CliError::Message(format!("Invalid region rid \"{trimmed}\": {e}"))
+                })?;
+            } else {
+                let mut search_params = url::form_urlencoded::Serializer::new(String::new());
+                search_params.append_pair("q", trimmed);
+                search_params.append_pair("limit", "10");
+                if let Some(level) = level {
+                    search_params.append_pair("level", &level.to_string());
+                }
+                if let Some(country) = country.as_deref().filter(|s| !s.is_empty()) {
+                    search_params.append_pair("country", country);
+                }
+                let search_qs = search_params.finish();
+                let candidates = client
+                    .get_json::<RegionsListResponse>(&format!("/api/agent/regions?{search_qs}"))?;
+                let Some((chosen, ambiguous)) =
+                    select_region_candidate(&candidates.regions, target)
+                else {
+                    return Err(CliError::Message(format!(
+                        "No visited region matching \"{target}\""
+                    )));
+                };
+                rid = chosen.rid;
+                ambiguous_candidates = ambiguous;
+            }
+
+            let mut params = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(limit) = limit {
+                params.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = offset {
+                params.append_pair("offset", &offset.to_string());
+            }
+            let qs = params.finish();
+            let path = if qs.is_empty() {
+                format!("/api/agent/regions/{rid}")
+            } else {
+                format!("/api/agent/regions/{rid}?{qs}")
+            };
+            let res = client.get_json::<RegionDetailResponse>(&path)?;
+
+            if json_mode {
+                if ambiguous_candidates.is_empty() {
+                    write_json(&res, pretty)?;
+                } else {
+                    write_json(
+                        &RegionDetailWithAmbiguity {
+                            detail: &res,
+                            ambiguous_candidates: Some(&ambiguous_candidates),
+                        },
+                        pretty,
+                    )?;
+                }
+                return Ok(0);
+            }
+
+            let r = &res.region;
+            let chain = res
+                .ancestors
+                .iter()
+                .chain(std::iter::once(r))
+                .map(region_short_name)
+                .collect::<Vec<_>>()
+                .join(" > ");
             println!(
-                "  [L{} rid={:<8}] {} [{}]  days={}  tracks={}  area={:.3}/{:.1} km2  heat={:.3}",
+                "Region     : {} (L{}, rid={}, {})\nVisit Days : {} ({} .. {})\nTracks     : {}\nExplored   : {:.3} / {:.1} km2 ({:.2}%)\nHeat       : {:.3}",
+                chain,
                 r.level,
                 r.rid,
-                region_display_name(r),
                 r.country,
                 r.visit_days,
+                r.first_iso.as_deref().unwrap_or("-"),
+                r.last_iso.as_deref().unwrap_or("-"),
                 r.track_count,
                 r.explored_area_km2,
                 r.area_km2,
+                r.coverage_ratio * 100.0,
                 r.heat
             );
+            if !ambiguous_candidates.is_empty() {
+                println!(
+                    "Note: \"{}\" also matched {} other region(s) (disambiguate with --level, --country, or rid):",
+                    target,
+                    ambiguous_candidates.len()
+                );
+                for alt in &ambiguous_candidates {
+                    println!(
+                        "  [L{} rid={}] {} [{}]",
+                        alt.level,
+                        alt.rid,
+                        candidate_display_name(alt),
+                        alt.country
+                    );
+                }
+            }
+            if !res.children.is_empty() {
+                println!("Visited Children ({}):", res.children.len());
+                for c in &res.children {
+                    println!(
+                        "  [L{} rid={}] {} ({}d, {} tracks)",
+                        c.level,
+                        c.rid,
+                        region_short_name(c),
+                        c.visit_days,
+                        c.track_count
+                    );
+                }
+            }
+            if !res.tracks.is_empty() {
+                println!("Tracks ({} of {}):", res.tracks.len(), res.tracks_total);
+                for t in &res.tracks {
+                    let track = &t.track;
+                    println!(
+                        "  {}  {}  {:.2} km  {}  {}",
+                        track.date,
+                        track.id,
+                        track.distance_km,
+                        format_duration_human(track.duration_s),
+                        track.title
+                    );
+                }
+            }
+            Ok(0)
         }
-        return Ok(0);
     }
-
-    if subcmd == "show" {
-        let Some(target) = pos_args.first() else {
-            return Err(CliError::Message(
-                "Usage: traceveil regions show <rid|name>".to_string(),
-            ));
-        };
-
-        let rid: i64;
-        let mut ambiguous_candidates: Vec<AmbiguousCandidate> = Vec::new();
-        let trimmed = target.trim();
-        let numeric = !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit());
-        if numeric {
-            rid = trimmed
-                .parse::<i64>()
-                .map_err(|e| CliError::Message(format!("Invalid region rid \"{trimmed}\": {e}")))?;
-        } else {
-            let mut search_params = url::form_urlencoded::Serializer::new(String::new());
-            search_params.append_pair("q", trimmed);
-            search_params.append_pair("limit", "10");
-            if let Some(level) = flags.level {
-                search_params.append_pair("level", &level.to_string());
-            }
-            if let Some(country) = flags.country.as_deref().filter(|s| !s.is_empty()) {
-                search_params.append_pair("country", country);
-            }
-            let search_qs = search_params.finish();
-            let candidates = client
-                .get_json::<RegionsListResponse>(&format!("/api/agent/regions?{search_qs}"))?;
-            let Some((chosen, ambiguous)) = select_region_candidate(&candidates.regions, target)
-            else {
-                return Err(CliError::Message(format!(
-                    "No visited region matching \"{target}\""
-                )));
-            };
-            rid = chosen.rid;
-            ambiguous_candidates = ambiguous;
-        }
-
-        let mut params = url::form_urlencoded::Serializer::new(String::new());
-        if let Some(limit) = flags.limit {
-            params.append_pair("limit", &limit.to_string());
-        }
-        if let Some(offset) = flags.offset {
-            params.append_pair("offset", &offset.to_string());
-        }
-        let qs = params.finish();
-        let path = if qs.is_empty() {
-            format!("/api/agent/regions/{rid}")
-        } else {
-            format!("/api/agent/regions/{rid}?{qs}")
-        };
-        let res = client.get_json::<RegionDetailResponse>(&path)?;
-
-        if flags.json_mode {
-            if ambiguous_candidates.is_empty() {
-                write_json(&res, pretty)?;
-            } else {
-                write_json(
-                    &RegionDetailWithAmbiguity {
-                        detail: &res,
-                        ambiguous_candidates: Some(&ambiguous_candidates),
-                    },
-                    pretty,
-                )?;
-            }
-            return Ok(0);
-        }
-
-        let r = &res.region;
-        let chain = res
-            .ancestors
-            .iter()
-            .chain(std::iter::once(r))
-            .map(region_short_name)
-            .collect::<Vec<_>>()
-            .join(" > ");
-        println!(
-            "Region     : {} (L{}, rid={}, {})\nVisit Days : {} ({} .. {})\nTracks     : {}\nExplored   : {:.3} / {:.1} km2 ({:.2}%)\nHeat       : {:.3}",
-            chain,
-            r.level,
-            r.rid,
-            r.country,
-            r.visit_days,
-            r.first_iso.as_deref().unwrap_or("-"),
-            r.last_iso.as_deref().unwrap_or("-"),
-            r.track_count,
-            r.explored_area_km2,
-            r.area_km2,
-            r.coverage_ratio * 100.0,
-            r.heat
-        );
-        if !ambiguous_candidates.is_empty() {
-            println!(
-                "Note: \"{}\" also matched {} other region(s) (disambiguate with --level, --country, or rid):",
-                target,
-                ambiguous_candidates.len()
-            );
-            for alt in &ambiguous_candidates {
-                println!(
-                    "  [L{} rid={}] {} [{}]",
-                    alt.level,
-                    alt.rid,
-                    candidate_display_name(alt),
-                    alt.country
-                );
-            }
-        }
-        if !res.children.is_empty() {
-            println!("Visited Children ({}):", res.children.len());
-            for c in &res.children {
-                println!(
-                    "  [L{} rid={}] {} ({}d, {} tracks)",
-                    c.level,
-                    c.rid,
-                    region_short_name(c),
-                    c.visit_days,
-                    c.track_count
-                );
-            }
-        }
-        if !res.tracks.is_empty() {
-            println!("Tracks ({} of {}):", res.tracks.len(), res.tracks_total);
-            for t in &res.tracks {
-                let track = &t.track;
-                println!(
-                    "  {}  {}  {:.2} km  {}  {}",
-                    track.date,
-                    track.id,
-                    track.distance_km,
-                    format_duration_human(track.duration_s),
-                    track.title
-                );
-            }
-        }
-        return Ok(0);
-    }
-
-    Err(CliError::Message(format!(
-        "Unknown regions subcommand: {subcmd}. Expected list | show."
-    )))
 }
 
 #[cfg(test)]

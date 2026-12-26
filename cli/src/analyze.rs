@@ -1,3 +1,4 @@
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use traceveil_etl::coord::{gcj02_to_wgs84, haversine_meters};
 
@@ -5,9 +6,10 @@ use crate::api::AgentTrackItem;
 use crate::error::{CliError, Result};
 use crate::output::to_iso_utc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CoordSystem {
+    #[default]
     Wgs84,
     Gcj02,
 }

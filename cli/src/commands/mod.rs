@@ -1,3 +1,7 @@
+use clap::Args;
+
+use crate::output::is_json_output;
+
 pub mod auth;
 pub mod geotag;
 pub mod regions;
@@ -5,12 +9,31 @@ pub mod spatial;
 pub mod stats;
 pub mod tracks;
 
-pub use auth::{run_auth_command, AuthCmdFlags, AuthFlags};
-pub use geotag::{run_geotag_command, GeotagCmdFlags};
-pub use regions::{run_regions_command, RegionsCmdFlags, RegionsFlags};
-pub use spatial::{
-    run_bbox_command, run_nearby_command, run_where_command, BboxCmdFlags, BboxFlags,
-    NearbyCmdFlags, NearbyFlags, WhereCmdFlags, WhereFlags,
-};
-pub use stats::{run_stats_command, StatsCmdFlags, StatsFlags};
-pub use tracks::{run_tracks_command, TracksCmdFlags, TracksFlags};
+#[derive(Debug, Clone, Default, Args)]
+pub struct GlobalOpts {
+    /// Override Traceveil base URL (or env TRACEVEIL_URL)
+    #[arg(long, global = true)]
+    pub url: Option<String>,
+
+    /// Override Bearer token (or env TRACEVEIL_TOKEN)
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+
+    /// Force compact JSON output (automatic when stdout is not a TTY)
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Force human-readable output even when piped
+    #[arg(long, global = true)]
+    pub pretty: bool,
+
+    /// Bypass local GPSL0 blob cache
+    #[arg(long = "no-cache", global = true)]
+    pub no_cache: bool,
+}
+
+impl GlobalOpts {
+    pub fn json_mode(&self) -> bool {
+        is_json_output(self.json, self.pretty)
+    }
+}

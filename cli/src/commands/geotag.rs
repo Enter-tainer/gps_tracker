@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::str::FromStr;
 
-use chrono::{DateTime, Duration, Local, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, Utc};
+use clap::Args;
 use rayon::prelude::*;
 
 use crate::analyze::decode_track_points;
 use crate::api::{AgentTrackItem, TraceveilClient};
 use crate::commands::tracks::TracksListResponse;
+use crate::commands::GlobalOpts;
 use crate::error::{CliError, Result};
 use crate::geotag::{
     run_geotag, FetchedTrack, GeotagOptions, GeotagReport, TrackPoint, TrackSource,
@@ -17,66 +20,94 @@ use crate::output::write_json;
 const MAX_TRACK_LIST_PAGES: usize = 50;
 const TRACK_LIST_PAGE_LIMIT: usize = 100;
 
-#[derive(Debug, Clone)]
-pub struct GeotagCmdFlags {
-    pub inputs: Vec<PathBuf>,
-    pub gpx_files: Vec<PathBuf>,
-    pub filter: Option<String>,
-    pub tz: Option<String>,
-    pub time_offset: f64,
-    pub max_gap: i64,
-    pub max_nearest: i64,
-    pub force: bool,
-    pub dry_run: bool,
-    pub no_fallback: bool,
-    pub no_preserve_mtime: bool,
-    pub concurrency: usize,
-    pub no_cache: bool,
-    pub json_mode: bool,
-    pub pretty: bool,
+fn parse_fixed_offset(raw: &str) -> std::result::Result<FixedOffset, String> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("Z") || s.eq_ignore_ascii_case("UTC") {
+        return Ok(FixedOffset::east_opt(0).unwrap());
+    }
+    if let Ok(off) = FixedOffset::from_str(s) {
+        return Ok(off);
+    }
+    // Also accept compact "+0800" / "-0500" or "+8" / "-5"
+    if let Ok(hours) = s.parse::<i32>() {
+        if (-14..=14).contains(&hours) {
+            return FixedOffset::east_opt(hours * 3600)
+                .ok_or_else(|| format!("Timezone offset out of range: \"{s}\""));
+        }
+    }
+    if s.len() == 5 && (s.starts_with('+') || s.starts_with('-')) {
+        let with_colon = format!("{}:{}", &s[..3], &s[3..]);
+        if let Ok(off) = FixedOffset::from_str(&with_colon) {
+            return Ok(off);
+        }
+    }
+    Err(format!(
+        "Invalid timezone offset \"{s}\". Expected e.g. +08:00, -05:00, +0900, or Z."
+    ))
 }
 
-pub fn parse_tz_offset_arg(raw: Option<&str>) -> Result<i32> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(Local::now().offset().local_minus_utc());
-    };
-    if s.eq_ignore_ascii_case("Z") || s.eq_ignore_ascii_case("UTC") {
-        return Ok(0);
-    }
-    let bytes = s.as_bytes();
-    let sign = match bytes.first().copied() {
-        Some(b'+') => 1,
-        Some(b'-') => -1,
-        _ => {
-            return Err(CliError::InvalidArgs(format!(
-                "Invalid --tz \"{s}\". Expected format like +08:00, -05:00, +0900, or Z."
-            )));
-        }
-    };
-    let rest = &s[1..];
-    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
-        (h, m)
-    } else if rest.len() == 4 {
-        (&rest[0..2], &rest[2..4])
-    } else if rest.len() == 1 || rest.len() == 2 {
-        (rest, "0")
-    } else {
-        return Err(CliError::InvalidArgs(format!(
-            "Invalid --tz \"{s}\". Expected format like +08:00, -05:00, or Z."
-        )));
-    };
-    let hours: i32 = h_str
-        .parse()
-        .map_err(|_| CliError::InvalidArgs(format!("Invalid --tz hours in \"{s}\"")))?;
-    let mins: i32 = m_str
-        .parse()
-        .map_err(|_| CliError::InvalidArgs(format!("Invalid --tz minutes in \"{s}\"")))?;
-    if !(0..=14).contains(&hours) || !(0..=59).contains(&mins) {
-        return Err(CliError::InvalidArgs(format!(
-            "Timezone offset out of range in --tz \"{s}\""
-        )));
-    }
-    Ok(sign * (hours * 3600 + mins * 60))
+#[derive(Debug, Clone, Args)]
+pub struct GeotagArgs {
+    /// Photo directories or individual photo files to geotag
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Additional directories to scan (compatible with legacy geotag CLI)
+    #[arg(long = "dirs", alias = "directories", num_args = 1..)]
+    pub dirs: Vec<PathBuf>,
+
+    /// Local GPX / GPZ / GPSL0 track files (if omitted, tracks are fetched automatically from Traceveil)
+    #[arg(long = "gpx", alias = "gpx-files", num_args = 1..)]
+    pub gpx: Vec<PathBuf>,
+
+    /// Optional EXIF capture-date filter expression, e.g. "date >= 2026-01-01 and date < 2026-02-01"
+    #[arg(long = "filter", alias = "date-expression")]
+    pub filter: Option<String>,
+
+    /// Fallback timezone offset when EXIF lacks OffsetTimeOriginal (e.g. +08:00, -05:00, Z; default: local TZ)
+    #[arg(long, value_parser = parse_fixed_offset, allow_hyphen_values = true)]
+    pub tz: Option<FixedOffset>,
+
+    /// Camera clock correction in seconds (added to photo capture time, e.g. -3 or 3600)
+    #[arg(
+        long = "time-offset",
+        default_value_t = 0.0,
+        allow_hyphen_values = true
+    )]
+    pub time_offset: f64,
+
+    /// Maximum gap in seconds between consecutive track points for linear interpolation
+    #[arg(long = "max-gap", default_value_t = 300)]
+    pub max_gap: i64,
+
+    /// Maximum time delta in seconds to snap to nearest track point outside max-gap or track bounds (0 disables snapping)
+    #[arg(long = "max-nearest", default_value_t = 60)]
+    pub max_nearest: i64,
+
+    /// Overwrite existing GPS tags (by default photos that already have GPS are skipped)
+    #[arg(long)]
+    pub force: bool,
+
+    /// Preview matched locations and write engines without modifying any files
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Disable ExifTool fallback for unsupported file formats
+    #[arg(long = "no-fallback")]
+    pub no_fallback: bool,
+
+    /// Do not restore original file mtime after tagging
+    #[arg(long = "no-preserve-mtime")]
+    pub no_preserve_mtime: bool,
+
+    /// Worker thread count (0 = automatic)
+    #[arg(
+        short = 't',
+        long = "threads",
+        alias = "concurrency",
+        default_value_t = 0
+    )]
+    pub concurrency: usize,
 }
 
 struct TraceveilTrackSource<'a> {
@@ -246,51 +277,53 @@ fn print_human_report(report: &GeotagReport, dry_run: bool) {
     }
 }
 
-pub fn run_geotag_command(client: Option<&TraceveilClient>, flags: GeotagCmdFlags) -> Result<i32> {
-    if flags.inputs.is_empty() {
+pub fn run(args: &GeotagArgs, global: &GlobalOpts) -> Result<i32> {
+    let mut inputs = args.paths.clone();
+    inputs.extend(args.dirs.iter().cloned());
+    if inputs.is_empty() {
         return Err(CliError::InvalidArgs(
             "Provide at least one photo directory or file path (e.g. `traceveil geotag ./photos`)."
                 .to_string(),
         ));
     }
 
-    let fallback_tz_offset_sec = parse_tz_offset_arg(flags.tz.as_deref())?;
+    let json_mode = global.json_mode();
+    let fallback_tz_offset_sec = args
+        .tz
+        .map(|o| o.local_minus_utc())
+        .unwrap_or_else(|| Local::now().offset().local_minus_utc());
 
     let opts = GeotagOptions {
-        inputs: flags.inputs,
-        gpx_files: flags.gpx_files,
-        filter_expr: flags.filter,
+        inputs,
+        gpx_files: args.gpx.clone(),
+        filter_expr: args.filter.clone(),
         fallback_tz_offset_sec,
-        time_offset_s: flags.time_offset,
-        max_gap_s: flags.max_gap,
-        max_nearest_s: flags.max_nearest,
-        force: flags.force,
-        dry_run: flags.dry_run,
-        allow_fallback: !flags.no_fallback,
-        preserve_mtime: !flags.no_preserve_mtime,
-        concurrency: flags.concurrency,
-        show_progress: !flags.json_mode && io::stderr().is_terminal(),
+        time_offset_s: args.time_offset,
+        max_gap_s: args.max_gap,
+        max_nearest_s: args.max_nearest,
+        force: args.force,
+        dry_run: args.dry_run,
+        allow_fallback: !args.no_fallback,
+        preserve_mtime: !args.no_preserve_mtime,
+        concurrency: args.concurrency,
+        show_progress: !json_mode && io::stderr().is_terminal(),
     };
 
     let report = if opts.gpx_files.is_empty() {
-        let Some(c) = client else {
-            return Err(CliError::auth_required(
-                "Not logged in and no local --gpx files provided. Run `traceveil auth login --url https://<your-host>` first.",
-            ));
-        };
+        let client = TraceveilClient::new(global.url.as_deref(), global.token.as_deref())?;
         let src = TraceveilTrackSource {
-            client: c,
-            no_cache: flags.no_cache,
+            client: &client,
+            no_cache: global.no_cache,
         };
         run_geotag(Some(&src), &opts)?
     } else {
         run_geotag(None, &opts)?
     };
 
-    if flags.json_mode {
-        write_json(&report, flags.pretty)?;
+    if json_mode {
+        write_json(&report, global.pretty)?;
     } else {
-        print_human_report(&report, flags.dry_run);
+        print_human_report(&report, args.dry_run);
     }
 
     Ok(if report.failed > 0 { 1 } else { 0 })

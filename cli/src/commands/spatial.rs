@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use clap::Args;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,73 +10,60 @@ use crate::analyze::{
     normalize_coord_input, CoordSystem, ExactProximityResult, TimestampLocationResult,
 };
 use crate::api::{AgentTrackItem, AgentTrackRegionRef, SpatialMatchItem, TraceveilClient};
+use crate::commands::GlobalOpts;
 use crate::error::Result;
 use crate::output::{parse_timestamp_flag, write_json};
 
 const BLOB_DOWNLOAD_CONCURRENCY: usize = 6;
 
-#[derive(Debug, Clone, Default)]
-pub struct WhereCmdFlags {
+#[derive(Debug, Clone, Args)]
+pub struct WhereArgs {
+    #[arg(long)]
     pub at: String,
-    pub window_hours: Option<f64>,
-    pub no_cache: bool,
-    pub json_mode: bool,
-    pub pretty: bool,
+    #[arg(long = "window-hours", default_value_t = 24.0)]
+    pub window_hours: f64,
 }
 
-pub type WhereFlags = WhereCmdFlags;
-
-impl From<&WhereCmdFlags> for WhereCmdFlags {
-    fn from(value: &WhereCmdFlags) -> Self {
-        value.clone()
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct NearbyCmdFlags {
+#[derive(Debug, Clone, Args)]
+pub struct NearbyArgs {
+    #[arg(long, allow_hyphen_values = true)]
     pub lat: f64,
+    #[arg(long, allow_hyphen_values = true)]
     pub lon: f64,
-    pub radius: Option<f64>,
-    pub coord: Option<CoordSystem>,
+    #[arg(long, default_value_t = 500.0)]
+    pub radius: f64,
+    #[arg(long, value_enum, default_value_t = CoordSystem::Wgs84)]
+    pub coord: CoordSystem,
+    #[arg(long)]
     pub exact: bool,
+    #[arg(long)]
     pub from: Option<String>,
+    #[arg(long)]
     pub to: Option<String>,
-    pub limit: Option<i64>,
-    pub no_cache: bool,
-    pub json_mode: bool,
-    pub pretty: bool,
+    #[arg(long, default_value_t = 20)]
+    pub limit: i64,
 }
 
-pub type NearbyFlags = NearbyCmdFlags;
-
-impl From<&NearbyCmdFlags> for NearbyCmdFlags {
-    fn from(value: &NearbyCmdFlags) -> Self {
-        value.clone()
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct BboxCmdFlags {
+#[derive(Debug, Clone, Args)]
+pub struct BboxArgs {
+    #[arg(long = "min-lat", allow_hyphen_values = true)]
     pub min_lat: f64,
+    #[arg(long = "min-lon", allow_hyphen_values = true)]
     pub min_lon: f64,
+    #[arg(long = "max-lat", allow_hyphen_values = true)]
     pub max_lat: f64,
+    #[arg(long = "max-lon", allow_hyphen_values = true)]
     pub max_lon: f64,
-    pub coord: Option<CoordSystem>,
+    #[arg(long, value_enum, default_value_t = CoordSystem::Wgs84)]
+    pub coord: CoordSystem,
+    #[arg(long)]
     pub exact: bool,
+    #[arg(long)]
     pub from: Option<String>,
+    #[arg(long)]
     pub to: Option<String>,
-    pub limit: Option<i64>,
-    pub no_cache: bool,
-    pub json_mode: bool,
-    pub pretty: bool,
-}
-
-pub type BboxFlags = BboxCmdFlags;
-
-impl From<&BboxCmdFlags> for BboxCmdFlags {
-    fn from(value: &BboxCmdFlags) -> Self {
-        value.clone()
-    }
+    #[arg(long, default_value_t = 20)]
+    pub limit: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -263,14 +251,9 @@ pub fn sort_bbox_exact_matches(matches: &mut [SpatialMatchItem]) {
     matches.sort_by_key(|m| std::cmp::Reverse(m.first_ts));
 }
 
-pub fn run_where_command<F: Into<WhereCmdFlags>>(
-    client: &TraceveilClient,
-    flags: F,
-) -> Result<i32> {
-    let flags = flags.into();
-    let at_ts = parse_timestamp_flag(&flags.at)?;
-    let window_s =
-        ((flags.window_hours.unwrap_or(24.0) * 3600.0).round() as i64).clamp(60, 604_800);
+pub fn run_where(client: &TraceveilClient, args: &WhereArgs, global: &GlobalOpts) -> Result<i32> {
+    let at_ts = parse_timestamp_flag(&args.at)?;
+    let window_s = ((args.window_hours * 3600.0).round() as i64).clamp(60, 604_800);
 
     let api_res = client.get_json::<WhereApiResponse>(&format!(
         "/api/agent/where?at={at_ts}&window_s={window_s}"
@@ -285,7 +268,7 @@ pub fn run_where_command<F: Into<WhereCmdFlags>>(
     let mut resolved_locations: Vec<ResolvedWhereItem> = Vec::new();
     for item in &candidates {
         let mut location: Option<TimestampLocationResult> = None;
-        if let Ok(bytes) = client.get_track_gpsl0(&item.track.id, flags.no_cache) {
+        if let Ok(bytes) = client.get_track_gpsl0(&item.track.id, global.no_cache) {
             if let Ok(points) = decode_track_points(&bytes) {
                 location = Some(locate_at_timestamp(&points, at_ts));
             }
@@ -366,8 +349,8 @@ pub fn run_where_command<F: Into<WhereCmdFlags>>(
         nearest_tracks,
     };
 
-    if flags.json_mode {
-        write_json(&out_obj, flags.pretty)?;
+    if global.json_mode() {
+        write_json(&out_obj, global.pretty)?;
         return Ok(0);
     }
 
@@ -452,19 +435,15 @@ fn evaluate_nearby_exact(
     }
 }
 
-pub fn run_nearby_command<F: Into<NearbyCmdFlags>>(
-    client: &TraceveilClient,
-    flags: F,
-) -> Result<i32> {
-    let flags = flags.into();
-    let coord = flags.coord.unwrap_or(CoordSystem::Wgs84);
-    let (wgs_lat, wgs_lon) = normalize_coord_input(flags.lat, flags.lon, coord);
-    let radius_m = flags.radius.unwrap_or(500.0);
-    let limit = flags.limit.unwrap_or(20);
-    let api_limit = compute_api_limit(limit, flags.exact);
+pub fn run_nearby(client: &TraceveilClient, args: &NearbyArgs, global: &GlobalOpts) -> Result<i32> {
+    let coord = args.coord;
+    let (wgs_lat, wgs_lon) = normalize_coord_input(args.lat, args.lon, coord);
+    let radius_m = args.radius;
+    let limit = args.limit;
+    let api_limit = compute_api_limit(limit, args.exact);
 
-    let from = flags.from.as_deref().filter(|s| !s.is_empty());
-    let to = flags.to.as_deref().filter(|s| !s.is_empty());
+    let from = args.from.as_deref().filter(|s| !s.is_empty());
+    let to = args.to.as_deref().filter(|s| !s.is_empty());
     let body = NearbyQueryBody {
         lat: wgs_lat,
         lon: wgs_lon,
@@ -476,21 +455,21 @@ pub fn run_nearby_command<F: Into<NearbyCmdFlags>>(
     let api_res = client.post_json::<SpatialApiResponse, _>("/api/agent/spatial/nearby", &body)?;
 
     let input = NearbyInput {
-        lat: flags.lat,
-        lon: flags.lon,
+        lat: args.lat,
+        lon: args.lon,
         coord,
         wgs84_lat: wgs_lat,
         wgs84_lon: wgs_lon,
         radius_m,
     };
 
-    if !flags.exact {
+    if !args.exact {
         let out_obj = NearbyCoarseOutput {
             input,
             api: &api_res,
         };
-        if flags.json_mode {
-            write_json(&out_obj, flags.pretty)?;
+        if global.json_mode() {
+            write_json(&out_obj, global.pretty)?;
             return Ok(0);
         }
         println!(
@@ -516,7 +495,7 @@ pub fn run_nearby_command<F: Into<NearbyCmdFlags>>(
         wgs_lat,
         wgs_lon,
         radius_m,
-        flags.no_cache,
+        global.no_cache,
     );
     sort_nearby_exact_matches(&mut exact_matches);
     let total = exact_matches.len();
@@ -531,8 +510,8 @@ pub fn run_nearby_command<F: Into<NearbyCmdFlags>>(
         matches: sliced,
     };
 
-    if flags.json_mode {
-        write_json(&out_obj, flags.pretty)?;
+    if global.json_mode() {
+        write_json(&out_obj, global.pretty)?;
         return Ok(0);
     }
 
@@ -592,20 +571,19 @@ fn evaluate_bbox_exact(
     }
 }
 
-pub fn run_bbox_command<F: Into<BboxCmdFlags>>(client: &TraceveilClient, flags: F) -> Result<i32> {
-    let flags = flags.into();
-    let coord = flags.coord.unwrap_or(CoordSystem::Wgs84);
-    let (sw_lat, sw_lon) = normalize_coord_input(flags.min_lat, flags.min_lon, coord);
-    let (ne_lat, ne_lon) = normalize_coord_input(flags.max_lat, flags.max_lon, coord);
+pub fn run_bbox(client: &TraceveilClient, args: &BboxArgs, global: &GlobalOpts) -> Result<i32> {
+    let coord = args.coord;
+    let (sw_lat, sw_lon) = normalize_coord_input(args.min_lat, args.min_lon, coord);
+    let (ne_lat, ne_lon) = normalize_coord_input(args.max_lat, args.max_lon, coord);
     let norm_min_lat = sw_lat.min(ne_lat);
     let norm_max_lat = sw_lat.max(ne_lat);
     let norm_min_lon = sw_lon.min(ne_lon);
     let norm_max_lon = sw_lon.max(ne_lon);
-    let limit = flags.limit.unwrap_or(20);
-    let api_limit = compute_api_limit(limit, flags.exact);
+    let limit = args.limit;
+    let api_limit = compute_api_limit(limit, args.exact);
 
-    let from = flags.from.as_deref().filter(|s| !s.is_empty());
-    let to = flags.to.as_deref().filter(|s| !s.is_empty());
+    let from = args.from.as_deref().filter(|s| !s.is_empty());
+    let to = args.to.as_deref().filter(|s| !s.is_empty());
     let body = BboxQueryBody {
         min_lat: norm_min_lat,
         min_lon: norm_min_lon,
@@ -617,13 +595,13 @@ pub fn run_bbox_command<F: Into<BboxCmdFlags>>(client: &TraceveilClient, flags: 
     };
     let api_res = client.post_json::<SpatialApiResponse, _>("/api/agent/spatial/nearby", &body)?;
 
-    if !flags.exact {
+    if !args.exact {
         let out_obj = BboxCoarseOutput {
             coord,
             api: &api_res,
         };
-        if flags.json_mode {
-            write_json(&out_obj, flags.pretty)?;
+        if global.json_mode() {
+            write_json(&out_obj, global.pretty)?;
             return Ok(0);
         }
         println!(
@@ -648,7 +626,7 @@ pub fn run_bbox_command<F: Into<BboxCmdFlags>>(client: &TraceveilClient, flags: 
         norm_min_lon,
         norm_max_lat,
         norm_max_lon,
-        flags.no_cache,
+        global.no_cache,
     );
     sort_bbox_exact_matches(&mut exact_matches);
     let total = exact_matches.len();
@@ -664,8 +642,8 @@ pub fn run_bbox_command<F: Into<BboxCmdFlags>>(client: &TraceveilClient, flags: 
         matches: sliced,
     };
 
-    if flags.json_mode {
-        write_json(&out_obj, flags.pretty)?;
+    if global.json_mode() {
+        write_json(&out_obj, global.pretty)?;
         return Ok(0);
     }
 

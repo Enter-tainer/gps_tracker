@@ -1,25 +1,21 @@
+use clap::Args;
 use serde::{Deserialize, Serialize};
 
 use crate::api::TraceveilClient;
+use crate::commands::GlobalOpts;
 use crate::error::Result;
 use crate::output::{format_duration_human, write_json};
 
-#[derive(Debug, Clone, Default)]
-pub struct StatsCmdFlags {
+#[derive(Debug, Clone, Default, Args)]
+pub struct StatsArgs {
+    #[arg(long)]
     pub year: Option<String>,
+    #[arg(long)]
     pub month: Option<String>,
+    #[arg(long)]
     pub from: Option<String>,
+    #[arg(long)]
     pub to: Option<String>,
-    pub json_mode: bool,
-    pub pretty: bool,
-}
-
-pub type StatsFlags = StatsCmdFlags;
-
-impl From<&StatsCmdFlags> for StatsCmdFlags {
-    fn from(value: &StatsCmdFlags) -> Self {
-        value.clone()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -92,22 +88,18 @@ pub struct StatsResponse {
     pub by_year: Vec<StatsByYear>,
 }
 
-pub fn run_stats_command<F: Into<StatsCmdFlags>>(
-    client: &TraceveilClient,
-    flags: F,
-) -> Result<i32> {
-    let flags = flags.into();
+pub fn run(client: &TraceveilClient, args: &StatsArgs, global: &GlobalOpts) -> Result<i32> {
     let mut params = url::form_urlencoded::Serializer::new(String::new());
-    if let Some(year) = flags.year.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(year) = args.year.as_deref().filter(|s| !s.is_empty()) {
         params.append_pair("year", year);
     }
-    if let Some(month) = flags.month.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(month) = args.month.as_deref().filter(|s| !s.is_empty()) {
         params.append_pair("month", month);
     }
-    if let Some(from) = flags.from.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(from) = args.from.as_deref().filter(|s| !s.is_empty()) {
         params.append_pair("from", from);
     }
-    if let Some(to) = flags.to.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(to) = args.to.as_deref().filter(|s| !s.is_empty()) {
         params.append_pair("to", to);
     }
     let qs = params.finish();
@@ -118,8 +110,8 @@ pub fn run_stats_command<F: Into<StatsCmdFlags>>(
     };
     let res = client.get_json::<StatsResponse>(&path)?;
 
-    if flags.json_mode {
-        write_json(&res, flags.pretty)?;
+    if global.json_mode() {
+        write_json(&res, global.pretty)?;
         return Ok(0);
     }
 
