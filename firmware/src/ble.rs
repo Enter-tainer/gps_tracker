@@ -98,8 +98,21 @@ static RPC_REASM: Mutex<CriticalSectionRawMutex, RpcReassembler<256>> =
     Mutex::new(RpcReassembler::new());
 static READ_WINDOW_BUF: Mutex<CriticalSectionRawMutex, [u8; 4096]> = Mutex::new([0u8; 4096]);
 
+#[derive(Clone, Copy)]
+struct PendingDownOpen {
+    xfer_id: u8,
+    path: [u8; crate::storage::MAX_PATH_LENGTH],
+    path_len: usize,
+    start_offset: u32,
+    initial_credit: u32,
+    prefer_compressed: bool,
+    aborted: bool,
+}
+
 static DOWN_STATE: BlockingMutex<CriticalSectionRawMutex, RefCell<BulkDownState>> =
     BlockingMutex::new(RefCell::new(BulkDownState::idle()));
+static DOWN_PENDING_OPEN: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<PendingDownOpen>>> =
+    BlockingMutex::new(RefCell::new(None));
 static DOWN_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 static SYSINFO_INTERVAL_DS: AtomicU8 = AtomicU8::new(0);
@@ -498,6 +511,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         let bulk_down_fut = async {
             loop {
                 DOWN_WAKE.wait().await;
+                process_pending_down_open().await;
                 run_bulk_down_step(&gatt_conn).await;
             }
         };
@@ -841,6 +855,9 @@ async fn reset_connection_state() {
     DOWN_STATE.lock(|cell| {
         cell.borrow_mut().clear();
     });
+    DOWN_PENDING_OPEN.lock(|cell| {
+        *cell.borrow_mut() = None;
+    });
     BULK_DOWN_ACTIVE.store(false, Ordering::Release);
     BULK_UP_ACTIVE.store(false, Ordering::Release);
     CONN_PROFILE_WAKE.reset();
@@ -947,7 +964,21 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
                 }
                 return;
             };
-            let already_active = DOWN_STATE.lock(|cell| cell.borrow().active);
+            if req.path.len() > crate::storage::MAX_PATH_LENGTH {
+                if let Some(n) = encode_err_frame(
+                    CH_BULK_DOWN,
+                    FLAG_RESP,
+                    DOWN_OPEN,
+                    hdr.seq,
+                    ERR_INVALID_ARG,
+                    &mut frame,
+                ) {
+                    push_ctrl(&frame[..n]).await;
+                }
+                return;
+            }
+            let already_active = DOWN_STATE.lock(|cell| cell.borrow().active)
+                || DOWN_PENDING_OPEN.lock(|cell| cell.borrow().is_some());
             if already_active {
                 if let Some(n) = encode_err_frame(
                     CH_BULK_DOWN,
@@ -961,50 +992,25 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
                 }
                 return;
             }
+            // Hand file open / on-demand compression off to `bulk_down_fut` so `rx_fut`
+            // never blocks during compaction and remains responsive to RPCs & `DOWN_ABORT`.
+            let mut path = [0u8; crate::storage::MAX_PATH_LENGTH];
+            let path_len = req.path.len();
+            path[..path_len].copy_from_slice(req.path);
+            DOWN_PENDING_OPEN.lock(|cell| {
+                *cell.borrow_mut() = Some(PendingDownOpen {
+                    xfer_id: hdr.seq,
+                    path,
+                    path_len,
+                    start_offset: req.start_offset,
+                    initial_credit: req.initial_credit,
+                    prefer_compressed: req.prefer_compressed,
+                    aborted: false,
+                });
+            });
             // Switch BLE to ConnProfile::Fast *before* opening / on-demand compressing
             // so connection-parameter negotiation overlaps with compression for free.
             set_bulk_down_active(true);
-            let opened = if req.prefer_compressed {
-                crate::storage::open_file_compressed(req.path).await
-            } else {
-                crate::storage::open_file(req.path)
-                    .await
-                    .map(|sz| (sz, false))
-            };
-            let Some((total_size, is_compressed)) = opened else {
-                set_bulk_down_active(false);
-                if let Some(n) = encode_err_frame(
-                    CH_BULK_DOWN,
-                    FLAG_RESP,
-                    DOWN_OPEN,
-                    hdr.seq,
-                    ERR_NOT_FOUND,
-                    &mut frame,
-                ) {
-                    push_ctrl(&frame[..n]).await;
-                }
-                return;
-            };
-
-            let mut rsp = [0u8; 5];
-            rsp[0..4].copy_from_slice(&total_size.to_le_bytes());
-            rsp[4] = if is_compressed {
-                DOWN_FLAG_PREFER_COMPRESSED
-            } else {
-                0
-            };
-            if let Some(n) = encode_frame(
-                FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_OPEN, hdr.seq),
-                &rsp,
-                &mut frame,
-            ) {
-                push_ctrl(&frame[..n]).await;
-            }
-
-            DOWN_STATE.lock(|cell| {
-                cell.borrow_mut()
-                    .start(hdr.seq, req.start_offset, total_size, req.initial_credit);
-            });
             DOWN_WAKE.signal(());
         }
         DOWN_CREDIT => {
@@ -1017,6 +1023,20 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
             }
         }
         DOWN_ABORT => {
+            let aborted_pending = DOWN_PENDING_OPEN.lock(|cell| {
+                if let Some(ref mut pending) = *cell.borrow_mut()
+                    && pending.xfer_id == hdr.seq
+                {
+                    pending.aborted = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if aborted_pending {
+                DOWN_WAKE.signal(());
+                return;
+            }
             let was_active = DOWN_STATE.lock(|cell| cell.borrow_mut().request_abort(hdr.seq));
             if was_active {
                 DOWN_WAKE.signal(());
@@ -1044,6 +1064,94 @@ async fn handle_bulk_down_cmd(hdr: FrameHeader, payload: &[u8]) {
             }
         }
     }
+}
+
+async fn process_pending_down_open() {
+    let Some(pending) = DOWN_PENDING_OPEN.lock(|cell| *cell.borrow()) else {
+        return;
+    };
+    let mut frame = [0u8; MAX_GATT_PAYLOAD];
+    if pending.aborted {
+        DOWN_PENDING_OPEN.lock(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        set_bulk_down_active(false);
+        if let Some(n) = encode_frame(
+            FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_ABORT, pending.xfer_id),
+            &[],
+            &mut frame,
+        ) {
+            push_ctrl(&frame[..n]).await;
+        }
+        return;
+    }
+
+    let path = &pending.path[..pending.path_len];
+    let opened = if pending.prefer_compressed {
+        crate::storage::open_file_compressed(path).await
+    } else {
+        crate::storage::open_file(path).await.map(|sz| (sz, false))
+    };
+
+    let aborted_during_open = DOWN_PENDING_OPEN.lock(|cell| {
+        let was_aborted = cell.borrow().as_ref().is_some_and(|p| p.aborted);
+        *cell.borrow_mut() = None;
+        was_aborted
+    });
+
+    if aborted_during_open {
+        if opened.is_some() {
+            let _ = crate::storage::close_file().await;
+        }
+        set_bulk_down_active(false);
+        if let Some(n) = encode_frame(
+            FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_ABORT, pending.xfer_id),
+            &[],
+            &mut frame,
+        ) {
+            push_ctrl(&frame[..n]).await;
+        }
+        return;
+    }
+
+    let Some((total_size, is_compressed)) = opened else {
+        set_bulk_down_active(false);
+        if let Some(n) = encode_err_frame(
+            CH_BULK_DOWN,
+            FLAG_RESP,
+            DOWN_OPEN,
+            pending.xfer_id,
+            ERR_NOT_FOUND,
+            &mut frame,
+        ) {
+            push_ctrl(&frame[..n]).await;
+        }
+        return;
+    };
+
+    let mut rsp = [0u8; 5];
+    rsp[0..4].copy_from_slice(&total_size.to_le_bytes());
+    rsp[4] = if is_compressed {
+        DOWN_FLAG_PREFER_COMPRESSED
+    } else {
+        0
+    };
+    if let Some(n) = encode_frame(
+        FrameHeader::new(CH_BULK_DOWN, FLAG_RESP, DOWN_OPEN, pending.xfer_id),
+        &rsp,
+        &mut frame,
+    ) {
+        push_ctrl(&frame[..n]).await;
+    }
+
+    DOWN_STATE.lock(|cell| {
+        cell.borrow_mut().start(
+            pending.xfer_id,
+            pending.start_offset,
+            total_size,
+            pending.initial_credit,
+        );
+    });
 }
 
 async fn run_bulk_down_step(gatt_conn: &GattConnection<'_, '_, DefaultPacketPool>) {

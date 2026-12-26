@@ -790,9 +790,79 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
     core::future::pending::<()>().await
 }
 
+/// Clean up unused GPIOs and bootloader-touched peripherals on `board-v2` before
+/// configuring active board pins and starting MPSL / Embassy tasks.
+/// Carefully avoids touching `RTC0` (MPSL), `RTC1` (Embassy time driver), `LFCLK`, or `POWER.DCDC`.
+#[cfg(feature = "board-v2")]
+fn cleanup_v2_bootloader_state() {
+    #[cfg(not(feature = "sim"))]
+    {
+        use nrf_pac::gpio::vals::{Dir, Drive, Input as PacInput, Pull as PacPull, Sense};
+
+        // Disable bootloader-touched & unused peripherals (QSPI, PWM0..3, PDM, SPIM3, UARTE1,
+        // and not-yet-started board peripherals) before tasks claim them.
+        for addr in [
+            0x4000_2500usize, // UARTE0
+            0x4002_8500,      // UARTE1
+            0x4000_3500,      // TWIM0/SPIM0
+            0x4000_4500,      // TWIM1/SPIM1
+            0x4000_7500,      // SAADC
+            0x4001_C500,      // PWM0 (bootloader RGB/LED)
+            0x4002_1500,      // PWM1
+            0x4002_2500,      // PWM2
+            0x4002_D500,      // PWM3
+            0x4001_D500,      // PDM
+            0x4002_9500,      // QSPI (bootloader external flash)
+            0x4002_3500,      // SPIM2
+            0x4002_F500,      // SPIM3
+        ] {
+            unsafe {
+                core::ptr::write_volatile(addr as *mut u32, 0);
+            }
+        }
+        // Stop/shutdown TIMER0..4 before MPSL and GNSS start (never touch RTC0/RTC1).
+        for base in [
+            0x4000_8000usize,
+            0x4000_9000,
+            0x4000_A000,
+            0x4001_A000,
+            0x4001_B000,
+        ] {
+            unsafe {
+                core::ptr::write_volatile((base + 0x004) as *mut u32, 1); // TASKS_STOP
+                core::ptr::write_volatile((base + 0x00C) as *mut u32, 1); // TASKS_SHUTDOWN
+            }
+        }
+        // Disconnect all GPIOs to analog Hi-Z before `configure_safe_boot_pins()` sets active
+        // v2 pins, preventing floating/driven leakage on unused pins left over from UF2 bootloader.
+        for n in 0..32 {
+            nrf_pac::P0.pin_cnf(n).write(|w| {
+                w.set_dir(Dir::Input);
+                w.set_input(PacInput::Disconnect);
+                w.set_pull(PacPull::Disabled);
+                w.set_drive(Drive::S0s1);
+                w.set_sense(Sense::Disabled);
+            });
+        }
+        for n in 0..16 {
+            nrf_pac::P1.pin_cnf(n).write(|w| {
+                w.set_dir(Dir::Input);
+                w.set_input(PacInput::Disconnect);
+                w.set_pull(PacPull::Disabled);
+                w.set_drive(Drive::S0s1);
+                w.set_sense(Sense::Disabled);
+            });
+        }
+        // Clear Errata 89 EasyDMA latches on UARTE0 & TWIM0 (TWIM1/SPIM2 cleared by safe boot pins).
+        board::power_cycle_easydma_reg(0x4000_2FFC);
+        board::power_cycle_twim0();
+    }
+}
+
 #[cfg(feature = "board-v2")]
 async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
     disable_usbd_after_bootloader();
+    cleanup_v2_bootloader_state();
 
     let mut board = board::Board::new(p);
     board::configure_safe_boot_pins(&mut board);
@@ -842,7 +912,7 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
     spawner.spawn(unwrap!(gnss::gnss_task(board.gps)));
     spawner.spawn(unwrap!(storage::compaction_task()));
 
-    drop((board.unused_p0_29, board.unused_p0_09));
+    let _ = (board.unused_p0_29, board.unused_p0_09);
 
     core::future::pending::<()>().await
 }

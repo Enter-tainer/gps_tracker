@@ -535,6 +535,9 @@ impl SmCore {
                     self.stable_track_s = 0;
                     return SmAction::None;
                 }
+                if !self.moving && self.stillness_elapsed_s >= stillness_limit_s && !keep_awake {
+                    return self.enter_sleep(SleepReason::Stillness, false);
+                }
                 self.phase_elapsed_s += 1;
                 // Give up when the sky stayed empty for the whole budget, or when the
                 // hard ceiling is reached even though satellites were visible (a window
@@ -604,6 +607,9 @@ impl SmCore {
                 if keep_awake {
                     // Stay acquiring instead of sleeping while keep-alive or AGNSS is active
                     return SmAction::None;
+                }
+                if !self.moving && self.stillness_elapsed_s >= stillness_limit_s {
+                    return self.enter_sleep(SleepReason::Stillness, false);
                 }
                 self.phase_elapsed_s += 1;
                 if self.no_signal_elapsed_s >= self.caps.reacquire_no_signal_s

@@ -522,18 +522,16 @@ mod v2_imu {
                                                         if mag2 > 0.25
                                                             && mag2 < 2.25
                                                             && offset_changed
-                                                        {
-                                                            if let Ok(true) = dev
+                                                            && let Ok(true) = dev
                                                                 .configure_sleep_interrupts_with_baseline(
                                                                     Some(new_b),
                                                                 )
                                                                 .await
-                                                            {
-                                                                sleep_baseline = Some(new_b);
-                                                                Timer::after_millis(100).await;
-                                                                let _ = dev.arm_sleep_int1().await;
-                                                                defmt::debug!("LIS2DW12 sleep baseline refreshed after rejected wakeup");
-                                                            }
+                                                        {
+                                                            sleep_baseline = Some(new_b);
+                                                            Timer::after_millis(100).await;
+                                                            let _ = dev.arm_sleep_int1().await;
+                                                            defmt::debug!("LIS2DW12 sleep baseline refreshed after rejected wakeup");
                                                         }
                                                     }
                                                     let _ = dev.read_interrupt_sources().await;
@@ -610,15 +608,27 @@ mod v2_imu {
                 let mut next_sample_at = Instant::now();
 
                 while !should_sleep() {
+                    let mut int1_stuck = false;
                     if int1.is_high() {
-                        if let Ok(src) = dev.read_interrupt_sources().await {
-                            if src.double_tap {
-                                defmt::info!("LIS2DW12 double-tap IRQ -> short press");
-                                button::trigger_short_press_from_imu().await;
+                        match dev.read_interrupt_sources().await {
+                            Ok(src) => {
+                                if src.double_tap {
+                                    defmt::info!("LIS2DW12 double-tap IRQ -> short press");
+                                    button::trigger_short_press_from_imu().await;
+                                }
+                                if src.freefall {
+                                    defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
+                                    ble::request_fast_advertising();
+                                }
+                                if int1.is_high() {
+                                    // INT1 stayed high after clearing latches (e.g. persistent
+                                    // condition or bus glitch); back off instead of busy-looping.
+                                    int1_stuck = true;
+                                }
                             }
-                            if src.freefall {
-                                defmt::info!("LIS2DW12 freefall IRQ -> fast BLE adv");
-                                ble::request_fast_advertising();
+                            Err(_) => {
+                                defmt::warn!("LIS2DW12 active IRQ read error; backing off INT1");
+                                int1_stuck = true;
                             }
                         }
                     }
@@ -646,15 +656,30 @@ mod v2_imu {
                         }
 
                         temp_div = temp_div.wrapping_add(1);
-                        if temp_div % 200 == 0 {
-                            if let Ok(temp_c) = dev.read_temperature_c().await {
-                                let mut info = SYSTEM_INFO.lock().await;
-                                info.temperature_c = temp_c;
-                            }
+                        if temp_div.is_multiple_of(200)
+                            && let Ok(temp_c) = dev.read_temperature_c().await
+                        {
+                            let mut info = SYSTEM_INFO.lock().await;
+                            info.temperature_c = temp_c;
                         }
                     }
 
-                    let _ = select(int1.wait_for_high(), Timer::at(next_sample_at)).await;
+                    IMU_MODE_CHANGE.reset();
+                    if should_sleep() {
+                        break;
+                    }
+                    if int1_stuck {
+                        let backoff_until =
+                            next_sample_at.max(Instant::now() + Duration::from_millis(20));
+                        let _ = select(IMU_MODE_CHANGE.wait(), Timer::at(backoff_until)).await;
+                    } else {
+                        let _ = select3(
+                            int1.wait_for_high(),
+                            IMU_MODE_CHANGE.wait(),
+                            Timer::at(next_sample_at),
+                        )
+                        .await;
+                    }
                 }
             }
             board::power_cycle_twim0();

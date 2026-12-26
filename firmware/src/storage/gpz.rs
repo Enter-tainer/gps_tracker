@@ -394,3 +394,48 @@ pub fn unix_to_date(timestamp: u32) -> Option<(u16, u8, u8)> {
     let dt = DateTime::from_timestamp(timestamp as i64, 0)?;
     Some((dt.year() as u16, dt.month() as u8, dt.day() as u8))
 }
+
+pub const MAX_TIMESTAMP_JUMP_SECS: i64 = 3600;
+pub const MIN_VALID_TRACK_YEAR: u16 = 2025;
+pub const MAX_VALID_TRACK_YEAR: u16 = 2079;
+
+/// Guards `append_gpx_point` against glitched GPS dates/timestamps (e.g. cold-boot
+/// 2080 sentinel or sudden multi-day jump) so `TODAY_YMD_PACKED` is never prematurely
+/// ratcheted forward to trigger compaction of today's live file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimestampSanityGuard {
+    last_gps_ts: u32,
+    last_mono_sec: u32,
+}
+
+impl TimestampSanityGuard {
+    pub const fn new() -> Self {
+        Self {
+            last_gps_ts: 0,
+            last_mono_sec: 0,
+        }
+    }
+
+    /// Validate `gps_ts` against plausible calendar bounds (`2025..=2079`) and monotonic
+    /// elapsed seconds (`|(gps_diff - mono_diff)| <= 3600 s`).
+    /// Returns `Some((year, month, day))` and updates the anchor when valid; `None` if rejected.
+    pub fn check_and_record(&mut self, gps_ts: u32, mono_sec: u32) -> Option<(u16, u8, u8)> {
+        if gps_ts == 0 {
+            return None;
+        }
+        let ymd = unix_to_date(gps_ts)?;
+        if ymd.0 < MIN_VALID_TRACK_YEAR || ymd.0 > MAX_VALID_TRACK_YEAR {
+            return None;
+        }
+        if self.last_gps_ts != 0 {
+            let gps_diff = gps_ts as i64 - self.last_gps_ts as i64;
+            let mono_diff = mono_sec as i64 - self.last_mono_sec as i64;
+            if mono_diff >= 0 && (gps_diff - mono_diff).abs() > MAX_TIMESTAMP_JUMP_SECS {
+                return None;
+            }
+        }
+        self.last_gps_ts = gps_ts;
+        self.last_mono_sec = mono_sec;
+        Some(ymd)
+    }
+}

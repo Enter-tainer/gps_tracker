@@ -104,19 +104,27 @@ impl<F: NorFlash + MultiwriteNorFlash> KvStore<F> {
             return Ok(());
         }
         let mut buf = AlignedBuf::new();
-        if let Ok(Some(slice)) = self
+        match self
             .map
             .fetch_item::<&[u8]>(&mut buf.0, &KEY_FORMAT_MAGIC)
             .await
-            && slice == FORMAT_MAGIC
         {
-            self.formatted = true;
-            return Ok(());
+            Ok(Some(slice)) if slice == FORMAT_MAGIC => {
+                self.formatted = true;
+                return Ok(());
+            }
+            Ok(None) | Ok(Some(_)) | Err(sequential_storage::Error::Corrupted { .. }) => {
+                // Either blank flash, foreign data (e.g. factory LittleFS/FDS in
+                // DFU_APP_DATA_RESERVED), or corrupted KV header. Erase the whole KV window
+                // so sequential-storage never mistakes foreign non-0xFF headers for a
+                // PartialOpen page.
+            }
+            Err(e) => {
+                // Never wipe existing keys/config on transient NVMC/MPSL Storage errors.
+                return Err(e.into());
+            }
         }
 
-        // Either blank flash or foreign data (e.g. factory LittleFS/FDS in
-        // DFU_APP_DATA_RESERVED). Erase the whole KV window so sequential-storage
-        // never mistakes foreign non-0xFF headers for a PartialOpen page.
         self.map.erase_all().await?;
         let magic: &[u8] = &FORMAT_MAGIC;
         self.map

@@ -131,15 +131,15 @@ pub async fn trigger_short_press_from_imu() {
     handle_short_press().await;
 }
 
-/// Short press: toggle display + wake GNSS & clear indoor backoff
+/// Short press / IMU double-tap: control OLED only (do not wake indoor GNSS)
 async fn handle_short_press() {
-    gnss::trigger_user_wake().await;
     send_command(DisplayCommand::ResetTimeout);
     send_command(DisplayCommand::Toggle);
 }
 
-/// Long press (~2s): BLE broadcast + flush track cache
+/// Long press (~2s): BLE fast broadcast + flush track cache + explicit GNSS user wake
 async fn handle_long_press() {
+    gnss::trigger_user_wake().await;
     ble::request_fast_advertising();
 
     if storage::flush_sd_cache().await {

@@ -57,13 +57,13 @@ pub fn init(v3v3_sw_en: Peri<'static, peripherals::P0_13>, audit_pins: V2AuditPi
     let mut st = defmt::unwrap!(RAIL_MUTEX.try_lock());
     st.pin = Some(pin);
     st.audit_pins = Some(audit_pins);
-    if BOARD_CAPS.oled_discharge_ms > 0 {
-        if let Some(audit) = st.audit_pins {
-            audit.release_cross_rail_hi_z();
-            audit.drive_oled_low_for_discharge();
-            cortex_m::asm::delay(64_000 * 50); // ~50 ms discharge of warm-boot charge
-            audit.release_oled_hi_z();
-        }
+    if BOARD_CAPS.oled_discharge_ms > 0
+        && let Some(audit) = st.audit_pins
+    {
+        audit.release_cross_rail_hi_z();
+        audit.drive_oled_low_for_discharge();
+        cortex_m::asm::delay(64_000 * 50); // ~50 ms discharge of warm-boot charge
+        audit.release_oled_hi_z();
     }
     st.core.record_off_timestamp(Instant::now().as_millis());
 }

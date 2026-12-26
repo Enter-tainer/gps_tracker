@@ -185,7 +185,7 @@ pub(super) fn notify_agnss_pending() {
 pub async fn get_agnss_info_snapshot() -> AgnssInfoSnapshot {
     #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
     {
-        return agnss_lc76g::get_info_snapshot().await;
+        agnss_lc76g::get_info_snapshot().await
     }
     #[cfg(feature = "gps-l76k")]
     {
@@ -251,6 +251,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
     lc76g_pa::ensure_safe_idle_pins(&mut hw);
 
     let mut log_gate = TrackLogGate::new();
+    let mut last_configured_profile: Option<TrackProfile> = None;
 
     loop {
         if !sm.is_awake() {
@@ -362,6 +363,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
         let mut last_epe: Option<(PqtmEpe, Instant)> = None;
         // Mirrors the module's ALP state; the init commands leave it OFF.
         let mut alp_on = false;
+        let mut had_nav_update = false;
 
         {
             #[cfg(not(feature = "sim"))]
@@ -414,110 +416,108 @@ pub async fn gnss_task(mut hw: GnssHw) {
             // generous window (Flash EPO loads can delay the first 1 Hz NMEA tick past 600 ms).
             // Only perform the one-time 115200 -> 921600 upgrade if 115200 actually responds.
             #[cfg(all(not(feature = "sim"), feature = "board-v2", feature = "gps-lc76g-pa"))]
-            if proto.caps().uses_pair_cmds {
-                if proto.caps().target_baud != proto.caps().default_baud {
-                    let mut probe_ok = wait_for_valid_nmea(
+            if proto.caps().uses_pair_cmds && proto.caps().target_baud != proto.caps().default_baud
+            {
+                let mut probe_ok = wait_for_valid_nmea(
+                    &mut uart,
+                    &mut line_buf,
+                    &mut gsv_tracker,
+                    &mut fix_tracker,
+                    450,
+                )
+                .await;
+                if !probe_ok {
+                    uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                    probe_ok = wait_for_valid_nmea(
                         &mut uart,
                         &mut line_buf,
                         &mut gsv_tracker,
                         &mut fix_tracker,
-                        450,
+                        1_400,
                     )
                     .await;
-                    if !probe_ok {
-                        uart.write_all(b"$PQTMVERNO*58\r\n").await;
-                        probe_ok = wait_for_valid_nmea(
-                            &mut uart,
-                            &mut line_buf,
-                            &mut gsv_tracker,
-                            &mut fix_tracker,
-                            1_400,
-                        )
-                        .await;
-                    }
-                    if !probe_ok {
-                        uart.set_baudrate(proto.caps().default_baud);
-                        line_buf.reset();
-                        uart.write_all(b"$PQTMVERNO*58\r\n").await;
-                        let alive_115200 = wait_for_valid_nmea(
-                            &mut uart,
-                            &mut line_buf,
-                            &mut gsv_tracker,
-                            &mut fix_tracker,
-                            LC76G_BOOT_WAIT_TIMEOUT_MS,
-                        )
-                        .await;
-                        if alive_115200 {
-                            let mut cmd_buf = [0u8; 32];
-                            if let Some(len) = epo_frame::format_pair864_baud(
+                }
+                if !probe_ok {
+                    uart.set_baudrate(proto.caps().default_baud);
+                    line_buf.reset();
+                    uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                    let alive_115200 = wait_for_valid_nmea(
+                        &mut uart,
+                        &mut line_buf,
+                        &mut gsv_tracker,
+                        &mut fix_tracker,
+                        LC76G_BOOT_WAIT_TIMEOUT_MS,
+                    )
+                    .await;
+                    if alive_115200 {
+                        let mut cmd_buf = [0u8; 32];
+                        if let Some(len) =
+                            epo_frame::format_pair864_baud(proto.caps().target_baud, &mut cmd_buf)
+                        {
+                            let ack = agnss_lc76g::send_pair_and_wait_ack(
+                                &mut uart,
+                                &mut line_buf,
+                                &cmd_buf[..len],
+                                864,
+                                350,
+                            )
+                            .await;
+                            defmt::info!(
+                                "LC76G $PAIR864 baud={} ack={:?}",
                                 proto.caps().target_baud,
-                                &mut cmd_buf,
-                            ) {
-                                let ack = agnss_lc76g::send_pair_and_wait_ack(
-                                    &mut uart,
-                                    &mut line_buf,
-                                    &cmd_buf[..len],
-                                    864,
-                                    350,
-                                )
-                                .await;
-                                defmt::info!(
-                                    "LC76G $PAIR864 baud={} ack={:?}",
-                                    proto.caps().target_baud,
-                                    ack
-                                );
-                            }
-                            if let Some(len) = epo_frame::format_pair513_save_cfg(&mut cmd_buf) {
-                                let ack = agnss_lc76g::send_pair_and_wait_ack(
-                                    &mut uart,
-                                    &mut line_buf,
-                                    &cmd_buf[..len],
-                                    513,
-                                    350,
-                                )
-                                .await;
-                                defmt::info!("LC76G $PAIR513 save cfg ack={:?}", ack);
-                            }
-                            lc76g_pa::pulse_reset_pin(&mut hw.rst_n).await;
-                            Timer::after_millis(LC76G_POST_RESET_QUIET_MS).await;
-                            uart.set_baudrate(proto.caps().target_baud);
-                            line_buf.reset();
-                            let mut upgraded = wait_for_valid_nmea(
+                                ack
+                            );
+                        }
+                        if let Some(len) = epo_frame::format_pair513_save_cfg(&mut cmd_buf) {
+                            let ack = agnss_lc76g::send_pair_and_wait_ack(
+                                &mut uart,
+                                &mut line_buf,
+                                &cmd_buf[..len],
+                                513,
+                                350,
+                            )
+                            .await;
+                            defmt::info!("LC76G $PAIR513 save cfg ack={:?}", ack);
+                        }
+                        lc76g_pa::pulse_reset_pin(&mut hw.rst_n).await;
+                        Timer::after_millis(LC76G_POST_RESET_QUIET_MS).await;
+                        uart.set_baudrate(proto.caps().target_baud);
+                        line_buf.reset();
+                        let mut upgraded = wait_for_valid_nmea(
+                            &mut uart,
+                            &mut line_buf,
+                            &mut gsv_tracker,
+                            &mut fix_tracker,
+                            600,
+                        )
+                        .await;
+                        if !upgraded {
+                            uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                            upgraded = wait_for_valid_nmea(
                                 &mut uart,
                                 &mut line_buf,
                                 &mut gsv_tracker,
                                 &mut fix_tracker,
-                                600,
+                                LC76G_BOOT_WAIT_TIMEOUT_MS,
                             )
                             .await;
-                            if !upgraded {
-                                uart.write_all(b"$PQTMVERNO*58\r\n").await;
-                                upgraded = wait_for_valid_nmea(
-                                    &mut uart,
-                                    &mut line_buf,
-                                    &mut gsv_tracker,
-                                    &mut fix_tracker,
-                                    LC76G_BOOT_WAIT_TIMEOUT_MS,
-                                )
-                                .await;
-                            }
-                            if !upgraded {
-                                defmt::warn!(
-                                    "LC76G 921600 upgrade unconfirmed, falling back to 115200"
-                                );
-                                uart.set_baudrate(proto.caps().default_baud);
-                                line_buf.reset();
-                            }
-                        } else {
-                            // Neither baud responded yet; keep target_baud (921600) so an already-
-                            // configured module with a slow boot isn't stranded at 115200.
-                            defmt::warn!("LC76G silent during baud probe; staying at 921600");
-                            uart.set_baudrate(proto.caps().target_baud);
+                        }
+                        if !upgraded {
+                            defmt::warn!(
+                                "LC76G 921600 upgrade unconfirmed, falling back to 115200"
+                            );
+                            uart.set_baudrate(proto.caps().default_baud);
                             line_buf.reset();
                         }
+                    } else {
+                        // Neither baud responded yet; keep target_baud (921600) so an already-
+                        // configured module with a slow boot isn't stranded at 115200.
+                        defmt::warn!("LC76G silent during baud probe; staying at 921600");
+                        uart.set_baudrate(proto.caps().target_baud);
+                        line_buf.reset();
                     }
-                    Timer::after_millis(50).await;
                 }
+                Timer::after_millis(50).await;
             }
 
             #[cfg(feature = "sim")]
@@ -542,17 +542,59 @@ pub async fn gnss_task(mut hw: GnssHw) {
             // Sync latest atomic profile in case a BLE switch occurred while waking/sleeping
             sm.set_profile(get_track_profile());
 
-            // Send chip-specific wake init commands ($PQTMCFGMSGRATE/$PAIR062/$PAIR732/$PAIR080/$PAIR513/$PAIR066 or $PCAS03/04/02)
+            // Send chip-specific wake init commands: full config + $PAIR513 + $PAIR066 only on
+            // first wake after MCU boot or when TrackProfile changes; normal subsequent wakes on
+            // LC76G only send volatile `$PAIR732,0`.
             let mut init_cmds = [[0u8; 64]; 8];
             let mut init_lens = [0usize; 8];
-            let count =
-                proto.build_init_commands_for_profile(sm.profile, &mut init_cmds, &mut init_lens);
+            let (count, reboots_module) = proto.build_wake_commands(
+                last_configured_profile,
+                sm.profile,
+                &mut init_cmds,
+                &mut init_lens,
+            );
             for i in 0..count {
                 if init_lens[i] > 0 {
                     uart.write_all(&init_cmds[i][..init_lens[i]]).await;
                     Timer::after_millis(50).await;
                 }
             }
+            last_configured_profile = Some(sm.profile);
+
+            #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
+            if reboots_module {
+                // `$PAIR066` reboots LC76G (~400-800 ms). Wait for reboot to finish and NMEA
+                // output to resume before sending `$PAIR590/$PAIR600` or `$PAIR470`.
+                Timer::after_millis(500).await;
+                line_buf.reset();
+                #[cfg(not(feature = "sim"))]
+                {
+                    let mut reboot_ready = wait_for_valid_nmea(
+                        &mut uart,
+                        &mut line_buf,
+                        &mut gsv_tracker,
+                        &mut fix_tracker,
+                        500,
+                    )
+                    .await;
+                    if !reboot_ready {
+                        uart.write_all(b"$PQTMVERNO*58\r\n").await;
+                        reboot_ready = wait_for_valid_nmea(
+                            &mut uart,
+                            &mut line_buf,
+                            &mut gsv_tracker,
+                            &mut fix_tracker,
+                            500,
+                        )
+                        .await;
+                    }
+                    if !reboot_ready {
+                        defmt::warn!("LC76G post-$PAIR066 reboot NMEA wait timed out");
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "board-v2", feature = "gps-lc76g-pa")))]
+            let _ = reboots_module;
 
             #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
             agnss_lc76g::send_ref_aiding(&mut uart, &mut line_buf).await;
@@ -741,6 +783,10 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             )
                             .await;
                             moving_usable_s = 0;
+                            // Reset Ticker after the 10-30s injection so missed ticks don't
+                            // burst immediately and trigger spurious `IndoorNoSky` sleep.
+                            tick = Ticker::every(Duration::from_secs(1));
+                            continue;
                         }
 
                         let fresh_epe = last_epe.and_then(|(epe, ts)| {
@@ -768,6 +814,9 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             &sm,
                         );
                         let fix_ok = fix_quality.is_valid();
+                        if fix_ok || fix_tracker.has_usable_fix(now_ms) {
+                            had_nav_update = true;
+                        }
 
                         #[cfg(not(feature = "sim"))]
                         if !fix_ok
@@ -869,25 +918,22 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 reason,
                                 next_sniff_in_s,
                             } => {
-                                // Clear any active wake lease on sleep (e.g. low battery),
-                                // while leaving passive forwarding armed if BLE is connected.
-                                crate::nmea_tap_link::clear_wake_lease();
-                                sm.on_tap_off();
-                                {
-                                    let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
-                                    dt.epe_2d_m = None;
-                                    dt.epe_3d_m = None;
-                                    dt.fix_coarse = false;
-                                    dt.sky = nmea_stream::GnssDisplaySnapshot::empty();
-                                }
+                                cleanup_before_sleep(&mut sm).await;
                                 defmt::info!(
-                                    "GPS sleeping: reason={:?}, next_sniff={:?}s, max_snr={}, strong_sats={}",
+                                    "GPS sleeping: reason={:?}, next_sniff={:?}s, max_snr={}, strong_sats={}, save_nv={}",
                                     defmt::Debug2Format(&reason),
                                     next_sniff_in_s,
                                     max_snr,
-                                    strong_sats
+                                    strong_sats,
+                                    had_nav_update
                                 );
-                                send_sleep_and_wait_ack(&mut uart, &mut line_buf, &proto).await;
+                                send_sleep_and_wait_ack(
+                                    &mut uart,
+                                    &mut line_buf,
+                                    &proto,
+                                    had_nav_update,
+                                )
+                                .await;
                                 break;
                             }
                             SmAction::PowerOnGps { .. } | SmAction::None => {}
@@ -921,7 +967,14 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             }
                         }
                         if !sm.is_awake() {
-                            send_sleep_and_wait_ack(&mut uart, &mut line_buf, &proto).await;
+                            cleanup_before_sleep(&mut sm).await;
+                            send_sleep_and_wait_ack(
+                                &mut uart,
+                                &mut line_buf,
+                                &proto,
+                                had_nav_update,
+                            )
+                            .await;
                             break;
                         }
                         #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
@@ -935,6 +988,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             )
                             .await;
                             moving_usable_s = 0;
+                            tick = Ticker::every(Duration::from_secs(1));
                         }
                         #[cfg(not(all(feature = "board-v2", feature = "gps-lc76g-pa")))]
                         let _ = is_agnss_pending;
@@ -1005,12 +1059,12 @@ async fn wait_for_valid_nmea(
             Either::First(Ok(n)) if n > 0 => {
                 let now_ms = Instant::now().as_millis();
                 for &b in &buf[..n] {
-                    if let Some(line) = line_buf.push_byte(b) {
-                        if nmea_stream::verify_nmea_sentence(line) {
-                            let _ = gsv_tracker.feed_sentence(line, now_ms);
-                            fix_tracker.feed_line(line, now_ms);
-                            return true;
-                        }
+                    if let Some(line) = line_buf.push_byte(b)
+                        && nmea_stream::verify_nmea_sentence(line)
+                    {
+                        let _ = gsv_tracker.feed_sentence(line, now_ms);
+                        fix_tracker.feed_line(line, now_ms);
+                        return true;
                     }
                 }
             }
@@ -1024,6 +1078,17 @@ async fn wait_for_valid_nmea(
     }
 }
 
+/// Clear active NMEA tap wake lease and stale live GNSS display telemetry before sleep.
+async fn cleanup_before_sleep(sm: &mut SmCore) {
+    crate::nmea_tap_link::clear_wake_lease();
+    sm.on_tap_off();
+    let mut dt = crate::system_info::DISPLAY_TELEM.lock().await;
+    dt.epe_2d_m = None;
+    dt.epe_3d_m = None;
+    dt.fix_coarse = false;
+    dt.sky = nmea_stream::GnssDisplaySnapshot::empty();
+}
+
 /// Simulator build: no peer answers the sleep ACK, so drain whatever NMEA
 /// is already on the wire and continue instead of waiting out the timeout.
 #[cfg(feature = "sim")]
@@ -1031,10 +1096,13 @@ async fn send_sleep_and_wait_ack(
     uart: &mut sim_uart::SimUart,
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
+    save_nv: bool,
 ) {
-    let mut nv_cmd = [0u8; 64];
-    if let Some(len) = proto.build_nv_save_cmd(&mut nv_cmd) {
-        uart.write_all(&nv_cmd[..len]).await;
+    if save_nv {
+        let mut nv_cmd = [0u8; 64];
+        if let Some(len) = proto.build_nv_save_cmd(&mut nv_cmd) {
+            uart.write_all(&nv_cmd[..len]).await;
+        }
     }
     let mut sleep_cmd = [0u8; 64];
     if let Some(len) = proto.build_sleep_cmd(&mut sleep_cmd) {
@@ -1063,22 +1131,25 @@ async fn send_sleep_and_wait_ack(
     uart: &mut safe_uarte::GnssUart<'_>,
     line_buf: &mut NmeaLineBuffer,
     proto: &impl GnssProtocol,
+    save_nv: bool,
 ) {
     let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::GNSS_SLEEP);
-    let mut nv_cmd = [0u8; 64];
-    if let Some(nv_len) = proto.build_nv_save_cmd(&mut nv_cmd) {
-        uart.write_all(&nv_cmd[..nv_len]).await;
-        match wait_proto_ack(uart, line_buf, NV_SAVE_ACK_TIMEOUT_MS, |line| {
-            proto.nv_save_ack_result(line)
-        })
-        .await
-        {
-            SleepAckOutcome::Ok => defmt::debug!("GPS NV save ACK ($PAIR001,511,0) received"),
-            SleepAckOutcome::Rejected(code) => {
-                defmt::warn!("GPS NV save rejected (code={})", code);
-            }
-            SleepAckOutcome::Timeout => {
-                defmt::debug!("GPS NV save ACK timeout after {}ms", NV_SAVE_ACK_TIMEOUT_MS);
+    if save_nv {
+        let mut nv_cmd = [0u8; 64];
+        if let Some(nv_len) = proto.build_nv_save_cmd(&mut nv_cmd) {
+            uart.write_all(&nv_cmd[..nv_len]).await;
+            match wait_proto_ack(uart, line_buf, NV_SAVE_ACK_TIMEOUT_MS, |line| {
+                proto.nv_save_ack_result(line)
+            })
+            .await
+            {
+                SleepAckOutcome::Ok => defmt::debug!("GPS NV save ACK ($PAIR001,511,0) received"),
+                SleepAckOutcome::Rejected(code) => {
+                    defmt::warn!("GPS NV save rejected (code={})", code);
+                }
+                SleepAckOutcome::Timeout => {
+                    defmt::debug!("GPS NV save ACK timeout after {}ms", NV_SAVE_ACK_TIMEOUT_MS);
+                }
             }
         }
     }

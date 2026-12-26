@@ -639,9 +639,9 @@ fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
     );
     assert_eq!(sm.state, SmState::S2Sleep);
 
-    // Without a valid fix a still device keeps searching while the sky is visible and
-    // only retires at the hard cap; it then sleeps until motion instead of taking the
-    // 20/40/60 sniff backoff.
+    // Without a valid fix, `vehicle_moving` is false even if stale speed > 5 km/h;
+    // a still device retires at `stillness_limit_s` (60 s) instead of waiting for the
+    // full acquisition hard cap, sleeping until motion (no sniff backoff).
     assert_eq!(
         sm.on_user_wake(),
         SmAction::PowerOnGps {
@@ -650,7 +650,8 @@ fn test_gnss_vehicle_speed_prevents_stillness_sleep() {
     );
     assert_eq!(sm.tick_1s(false, 60.0, true), SmAction::None);
     assert_eq!(sm.state, SmState::S1Acquiring);
-    for _ in 0..(L76K_CAPS.acquire_hard_cap_s - 1) {
+    // 1 second of stillness already elapsed during the S1Sniffing -> S1Acquiring promotion tick.
+    for _ in 0..(firmware_sim::gnss::state_machine::STILLNESS_SLEEP_SECS - 2) {
         assert_eq!(sm.tick_1s(false, 60.0, true), SmAction::None);
     }
     assert_eq!(
@@ -835,14 +836,14 @@ fn test_gnss_empty_sky_sleeps_after_no_signal_budget() {
 
 #[test]
 fn test_gnss_visible_sky_without_fix_hits_hard_cap() {
-    // Three weak satellites through a window never converge. The hard cap has to
-    // retire the receiver, and a still device sleeps until motion (no backoff).
+    // Three weak satellites that never converge while moving: the hard cap retires the
+    // receiver into backoff sleep. (A stationary device retires earlier at stillness_limit_s,
+    // covered by `test_gnss_stillness_timeout_in_s1_acquiring_and_s4_reacquire`.)
     let mut sm = SmCore::new(&LC76G_PA_CAPS);
     assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
     assert_eq!(sm.state, SmState::S1Sniffing);
     assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
     assert_eq!(sm.state, SmState::S1Acquiring);
-    assert_eq!(sm.on_motion_change(false), SmAction::None);
 
     for _ in 0..(LC76G_PA_CAPS.acquire_hard_cap_s - 1) {
         assert_eq!(sm.tick_1s(false, 0.0, true), SmAction::None);
@@ -850,8 +851,8 @@ fn test_gnss_visible_sky_without_fix_hits_hard_cap() {
     assert_eq!(
         sm.tick_1s(false, 0.0, true),
         SmAction::PowerOffGps {
-            reason: SleepReason::Stillness,
-            next_sniff_in_s: None,
+            reason: SleepReason::AcquireTimeout,
+            next_sniff_in_s: Some(20),
         }
     );
 }
@@ -4462,4 +4463,414 @@ fn test_internal_kv_roundtrip_persistence_wear_and_corruption_recovery() {
         );
         assert_eq!(foreign_reopened.into_inner().erase_count, erases_after_init);
     });
+}
+
+#[test]
+fn test_internal_kv_transient_storage_error_preserves_existing_keys() {
+    use embedded_storage::nor_flash::ErrorType as StorageErrorType;
+    use embedded_storage_async::nor_flash::{MultiwriteNorFlash, NorFlash, ReadNorFlash};
+    use firmware_sim::storage::internal_kv::{
+        FINDMY_KEY_SIZE, KV_FLASH_END, KV_FLASH_START, KvError, KvStore, MemFlash, MemFlashError,
+    };
+
+    struct TransientReadFaultFlash<const PAGES: usize> {
+        inner: MemFlash<PAGES>,
+        fail_reads_remaining: u32,
+    }
+
+    impl<const PAGES: usize> StorageErrorType for TransientReadFaultFlash<PAGES> {
+        type Error = MemFlashError;
+    }
+
+    impl<const PAGES: usize> ReadNorFlash for TransientReadFaultFlash<PAGES> {
+        const READ_SIZE: usize = 1;
+
+        async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            if self.fail_reads_remaining > 0 {
+                self.fail_reads_remaining -= 1;
+                return Err(MemFlashError::OutOfBounds);
+            }
+            self.inner.read(offset, bytes).await
+        }
+
+        fn capacity(&self) -> usize {
+            self.inner.capacity()
+        }
+    }
+
+    impl<const PAGES: usize> NorFlash for TransientReadFaultFlash<PAGES> {
+        const WRITE_SIZE: usize = 4;
+        const ERASE_SIZE: usize = 4096;
+
+        async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+            self.inner.erase(from, to).await
+        }
+
+        async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.inner.write(offset, bytes).await
+        }
+    }
+
+    impl<const PAGES: usize> MultiwriteNorFlash for TransientReadFaultFlash<PAGES> {}
+
+    pollster::block_on(async {
+        let mut keys = [0u8; FINDMY_KEY_SIZE];
+        for (i, b) in keys.iter_mut().enumerate() {
+            *b = 0x5Au8.wrapping_add(i as u8);
+        }
+
+        // Provision keys on a healthy flash, then simulate reboot.
+        let mut kv = KvStore::new(
+            MemFlash::<10>::new(KV_FLASH_START),
+            KV_FLASH_START..KV_FLASH_END,
+        );
+        kv.write_findmy_keys(&keys).await.unwrap();
+        kv.write_track_profile(2).await.unwrap();
+        let flash = kv.into_inner();
+        let erases_before = flash.erase_count;
+
+        // First read after reboot hits a transient Storage error inside ensure_formatted().
+        let faulty = TransientReadFaultFlash {
+            inner: flash,
+            fail_reads_remaining: 1,
+        };
+        let mut kv_reopened = KvStore::new(faulty, KV_FLASH_START..KV_FLASH_END);
+
+        let first = kv_reopened.read_findmy_keys().await;
+        assert_eq!(
+            first,
+            Err(KvError::Storage),
+            "transient Storage read error must propagate Err(KvError::Storage), not wipe flash"
+        );
+
+        // Next read succeeds and all previously provisioned keys & config are intact.
+        assert_eq!(kv_reopened.read_findmy_keys().await.unwrap(), Some(keys));
+        assert_eq!(kv_reopened.read_track_profile().await.unwrap(), Some(2));
+        let recovered = kv_reopened.into_inner().inner;
+        assert_eq!(
+            recovered.erase_count, erases_before,
+            "transient Storage read error must never call erase_all()"
+        );
+    });
+}
+
+#[test]
+fn test_gnss_stillness_timeout_in_s1_acquiring_and_s4_reacquire() {
+    // 1. S1Acquiring: visible sky (saw_signal=true) without fix while stationary must sleep at 60s.
+    let mut sm = SmCore::new(&LC76G_PA_CAPS);
+    sm.state = SmState::S1Acquiring;
+    sm.moving = false;
+    let mut slept_at = None;
+    for s in 1..=65 {
+        let act = sm.tick_1s_ex(false, 0.0, true, true, false);
+        if matches!(
+            act,
+            SmAction::PowerOffGps {
+                reason: SleepReason::Stillness,
+                next_sniff_in_s: None
+            }
+        ) {
+            slept_at = Some(s);
+            break;
+        }
+    }
+    assert_eq!(
+        slept_at,
+        Some(60),
+        "S1Acquiring must enter Stillness sleep at 60s when stationary with visible sky"
+    );
+
+    // 2. S4Reacquire: lost fix while stationary with visible sky must sleep at 60s stillness.
+    let mut sm2 = SmCore::new(&LC76G_PA_CAPS);
+    sm2.state = SmState::S4Reacquire;
+    sm2.moving = false;
+    let mut slept_at_reacq = None;
+    for s in 1..=65 {
+        let act = sm2.tick_1s_ex(false, 0.0, true, true, false);
+        if matches!(
+            act,
+            SmAction::PowerOffGps {
+                reason: SleepReason::Stillness,
+                next_sniff_in_s: None
+            }
+        ) {
+            slept_at_reacq = Some(s);
+            break;
+        }
+    }
+    assert_eq!(
+        slept_at_reacq,
+        Some(60),
+        "S4Reacquire must enter Stillness sleep at 60s when stationary with visible sky"
+    );
+}
+
+#[test]
+fn test_lfs_find_oldest_pending_gpz_uses_single_dpd_wake() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs = Box::pin(LfsWorkspace::new_zeroed());
+    lfs.as_mut().mount_or_format(&mut bus).unwrap();
+
+    for &(y, m, d) in &[(2025u16, 1u8, 10u8), (2025, 2, 11), (2026, 3, 12)] {
+        let mut cpath = [0u8; 32];
+        let clen = format_track_cpath(y, m, d, b"gpz", &mut cpath);
+        lfs.as_mut().ensure_ym_dirs(&mut bus, y, m).unwrap();
+        lfs.as_mut()
+            .append_bytes(&mut bus, &cpath[..clen + 1], b"trackdata")
+            .unwrap();
+    }
+
+    let wakes_before = bus.wake_transitions;
+    let oldest = lfs
+        .as_mut()
+        .find_oldest_pending_gpz(&mut bus, (2026, 4, 1), None, None);
+    let wakes_used = bus.wake_transitions - wakes_before;
+    assert_eq!(oldest, Some((2025, 1, 10)));
+    assert_eq!(
+        wakes_used, 1,
+        "find_oldest_pending_gpz should reuse a single BusCtx/DPD wake across all dir traversals, got {}",
+        wakes_used
+    );
+    assert!(bus.in_dpd);
+}
+
+#[test]
+fn test_battery_gradual_droop_trips_low_battery_promptly() {
+    use firmware_sim::battery::calc::BatteryEma;
+
+    let mut ema = BatteryEma::new(0.2);
+    let mut guard = LowBatteryGuard::new(V2_CAPS.low_batt_mv, V2_CAPS.low_batt_recover_mv);
+
+    // Steady at 2900 mV, then gradual -25 mV steps (staying below 80 mV fast-step threshold) down to 2775 mV.
+    let mut filtered = ema.update(2900.0);
+    assert!(!guard.update(filtered));
+    for raw in [2875.0f32, 2850.0, 2825.0, 2800.0] {
+        filtered = ema.update(raw);
+        assert!(!guard.update(filtered));
+    }
+    // Now raw drops to 2775 mV (< 2800 mV low_batt_mv), while 0.2 EMA is still ~2800.2 mV.
+    let raw_droop = 2775.0f32;
+    filtered = ema.update(raw_droop);
+    assert!(
+        filtered > V2_CAPS.low_batt_mv as f32,
+        "sanity check: 0.2 EMA should still lag above 2800 mV (got {})",
+        filtered
+    );
+    // Fixed behavior: update_raw_and_filtered trips promptly on raw_mv < low_batt_mv!
+    assert!(
+        guard.update_raw_and_filtered(raw_droop, filtered, false),
+        "gradual droop to {} mV must trip LowBatteryGuard promptly despite EMA lag ({} mV)",
+        raw_droop,
+        filtered
+    );
+    // Recovery still obeys filtered hysteresis until filtered >= 3050 mV
+    assert!(guard.update_raw_and_filtered(2900.0, 2850.0, false));
+    assert!(!guard.update_raw_and_filtered(3100.0, 3050.0, false));
+
+    // While USB powered (VBUS detected), low-battery lock must never trip and clears immediately.
+    assert!(guard.update_raw_and_filtered(2750.0, 2780.0, false));
+    assert!(!guard.update_raw_and_filtered(2750.0, 2780.0, true));
+}
+
+#[test]
+fn test_lc76g_wake_commands_skip_flash_save_and_reboot_when_profile_unchanged() {
+    use firmware_sim::gnss::epo_frame::pair470_probe_responded;
+
+    let lc = Lc76gPaProtocol;
+    let mut cmds = [[0u8; 64]; 8];
+    let mut lens = [0usize; 8];
+
+    // 1. First wake after MCU boot (`None`): full 8-cmd config including $PAIR513 + $PAIR066.
+    let (n1, reboot1) = lc.build_wake_commands(None, TrackProfile::Auto, &mut cmds, &mut lens);
+    assert_eq!(n1, 8);
+    assert!(reboot1);
+    assert_eq!(&cmds[6][..lens[6]], b"$PAIR513*3D\r\n");
+    assert_eq!(&cmds[7][..lens[7]], b"$PAIR066,1,1,1,1,1,0*3B\r\n");
+
+    // 2. Subsequent wake with same profile: only volatile `$PAIR732,0`, no flash write, no reboot.
+    let (n2, reboot2) = lc.build_wake_commands(
+        Some(TrackProfile::Auto),
+        TrackProfile::Auto,
+        &mut cmds,
+        &mut lens,
+    );
+    assert_eq!(n2, 1);
+    assert!(!reboot2);
+    assert_eq!(&cmds[0][..lens[0]], b"$PAIR732,0*20\r\n");
+
+    // 3. Subsequent wake after TrackProfile changed: runs full init once to persist new $PAIR080.
+    let (n3, reboot3) = lc.build_wake_commands(
+        Some(TrackProfile::Auto),
+        TrackProfile::Walk,
+        &mut cmds,
+        &mut lens,
+    );
+    assert_eq!(n3, 8);
+    assert!(reboot3);
+    assert_eq!(&cmds[5][..lens[5]], b"$PAIR080,1*2F\r\n");
+    assert_eq!(&cmds[6][..lens[6]], b"$PAIR513*3D\r\n");
+    assert_eq!(&cmds[7][..lens[7]], b"$PAIR066,1,1,1,1,1,0*3B\r\n");
+
+    // 4. L76K still emits its 4 volatile init commands without reboot.
+    let l76k = L76kProtocol;
+    let (nk, rebootk) = l76k.build_wake_commands(
+        Some(TrackProfile::Auto),
+        TrackProfile::Auto,
+        &mut cmds,
+        &mut lens,
+    );
+    assert_eq!(nk, 4);
+    assert!(!rebootk);
+
+    // 5. $PAIR470 boot-probe response check: all-None timeout must not mark probed_since_boot.
+    assert!(!pair470_probe_responded(&[None, None, None, None]));
+    assert!(pair470_probe_responded(&[
+        Some(Pair470Status {
+            system_id: 0,
+            set_count: 10,
+            fwn: 2400,
+            ftow: 0,
+            lwn: 2401,
+            ltow: 0,
+            fcwn: 2400,
+            fctow: 0,
+            lcwn: 2401,
+            lctow: 0,
+        }),
+        None,
+        None,
+        None,
+    ]));
+}
+
+#[test]
+fn test_v2_lfs_fifo_eviction_and_compound_session_single_dpd_wake() {
+    let mut bus = SimNorFlash::new();
+    let mut lfs = Box::pin(LfsWorkspace::new_zeroed());
+    lfs.as_mut().mount_or_format(&mut bus).unwrap();
+
+    // Compound session: ensure_ym_dirs + append_bytes uses ONE DPD wake instead of two.
+    let chunk = vec![0xA5u8; 32 * 1024]; // 32 KiB per track file
+    let wakes_before = bus.wake_transitions;
+    let mut cpath = [0u8; 36];
+    let clen = format_track_cpath(2025, 1, 1, b"gpsl0", &mut cpath);
+    lfs.as_mut()
+        .with_session(&mut bus, |s| {
+            s.ensure_ym_dirs(2025, 1)?;
+            s.append_bytes(&cpath[..clen + 1], &chunk)
+        })
+        .unwrap();
+    assert_eq!(
+        bus.wake_transitions - wakes_before,
+        1,
+        "compound ensure_ym_dirs + append_bytes must only wake DPD once"
+    );
+    assert!(bus.in_dpd);
+
+    // Write additional tracks across dates (oldest -> newest) + an active protected track.
+    for &(y, m, d, ext) in &[
+        (2025u16, 1u8, 2u8, b"gpz".as_slice()),
+        (2025, 2, 1, b"gpsl0".as_slice()),
+        (2026, 12, 20, b"gpz".as_slice()),
+    ] {
+        let len = format_track_cpath(y, m, d, ext, &mut cpath);
+        lfs.as_mut()
+            .with_session(&mut bus, |s| {
+                s.ensure_ym_dirs(y, m)?;
+                s.append_bytes(&cpath[..len + 1], &chunk)
+            })
+            .unwrap();
+    }
+
+    let free_before = lfs.as_mut().free_bytes(&mut bus).unwrap();
+    // Set target watermark 56 KiB above current free space so at least the two oldest
+    // 32 KiB files (2025-01-01.gpsl0 and 2025-01-02.gpz) must be evicted FIFO.
+    let target_free = free_before + 56 * 1024;
+    let protect = [Some((2026u16, 12u8, 20u8))];
+    let wakes_evict = bus.wake_transitions;
+    let (evicted, free_after) = lfs
+        .as_mut()
+        .evict_oldest_tracks_until_free(&mut bus, target_free, &protect)
+        .unwrap();
+    assert_eq!(
+        bus.wake_transitions - wakes_evict,
+        1,
+        "evict_oldest_tracks_until_free must reuse a single DPD session"
+    );
+    assert_eq!(evicted, 2, "expected 2 oldest files to be evicted FIFO");
+    assert!(
+        free_after >= target_free,
+        "free_after ({}) must reach target_free ({})",
+        free_after,
+        target_free
+    );
+
+    // Verify FIFO order: 2025-01-01 and 2025-01-02 removed, 2025-02-01 and protected 2026-12-20 kept.
+    let l1 = format_track_cpath(2025, 1, 1, b"gpsl0", &mut cpath);
+    assert!(!lfs.as_mut().exists(&mut bus, &cpath[..l1 + 1]));
+    let l2 = format_track_cpath(2025, 1, 2, b"gpz", &mut cpath);
+    assert!(!lfs.as_mut().exists(&mut bus, &cpath[..l2 + 1]));
+    let l3 = format_track_cpath(2025, 2, 1, b"gpsl0", &mut cpath);
+    assert!(lfs.as_mut().exists(&mut bus, &cpath[..l3 + 1]));
+    let l4 = format_track_cpath(2026, 12, 20, b"gpz", &mut cpath);
+    assert!(lfs.as_mut().exists(&mut bus, &cpath[..l4 + 1]));
+
+    // If watermark exceeds total possible space, eviction stops cleanly without deleting protected file.
+    let (evicted2, _) = lfs
+        .as_mut()
+        .evict_oldest_tracks_until_free(&mut bus, FLASH_TOTAL_BYTES, &protect)
+        .unwrap();
+    assert_eq!(
+        evicted2, 1,
+        "only the remaining unprotected 2025-02-01 file should be evicted"
+    );
+    assert!(
+        lfs.as_mut().exists(&mut bus, &cpath[..l4 + 1]),
+        "protected active track must never be evicted"
+    );
+    assert!(bus.in_dpd);
+}
+
+#[test]
+fn test_v2_timestamp_sanity_guard_rejects_glitched_future_and_past_jumps() {
+    use firmware_sim::storage::gpz::TimestampSanityGuard;
+
+    let mut guard = TimestampSanityGuard::new();
+    let base_ts = 1_797_638_400u32; // 2026-12-19T00:00:00Z
+
+    // Reject zero, pre-2025, and 2080 sentinel dates before anchor is established.
+    assert_eq!(guard.check_and_record(0, 10), None);
+    assert_eq!(guard.check_and_record(1_672_531_200, 11), None); // 2023-01-01
+    assert_eq!(guard.check_and_record(3_471_724_800, 12), None); // 2080-01-06
+
+    // Valid initial timestamp establishes anchor.
+    assert_eq!(guard.check_and_record(base_ts, 100), Some((2026, 12, 19)));
+    assert_eq!(
+        guard.check_and_record(base_ts + 5, 105),
+        Some((2026, 12, 19))
+    );
+
+    // Glitched +2 day future jump within 1 second of monotonic time MUST be rejected
+    // without advancing the anchor or rolling TODAY_YMD forward.
+    assert_eq!(
+        guard.check_and_record(base_ts + 2 * 86_400, 106),
+        None,
+        "glitched +2 day timestamp jump must be rejected"
+    );
+    // Glitched -2 hour backward jump MUST also be rejected.
+    assert_eq!(
+        guard.check_and_record(base_ts - 7200, 107),
+        None,
+        "glitched -2 hour backward jump must be rejected"
+    );
+    // Subsequent valid point continues smoothly from the unpoisoned anchor.
+    assert_eq!(
+        guard.check_and_record(base_ts + 10, 110),
+        Some((2026, 12, 19))
+    );
+    // Legitimate midnight rollover with matching monotonic progression succeeds.
+    assert_eq!(
+        guard.check_and_record(base_ts + 86_400, 100 + 86_400),
+        Some((2026, 12, 20))
+    );
 }

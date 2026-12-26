@@ -52,9 +52,9 @@ mod v2_nor {
     };
     use super::gpz::{
         ENCODER_BUFFER_SIZE, FULL_BLOCK_INTERVAL, GpsDataEncoder, GpxPointInternal,
-        format_track_cpath, unix_to_date,
+        MAX_VALID_TRACK_YEAR, MIN_VALID_TRACK_YEAR, TimestampSanityGuard, format_track_cpath,
     };
-    use super::lfs_store::LfsWorkspace;
+    use super::lfs_store::{FIFO_MIN_FREE_BYTES, LfsWorkspace};
     use super::nor_w25q128::{
         CMD_BLOCK_ERASE_64K, CMD_DEEP_POWER_DOWN, CMD_JEDEC_ID, CMD_PAGE_PROGRAM, CMD_READ_DATA,
         CMD_READ_SR1, CMD_RELEASE_POWER_DOWN, CMD_SECTOR_ERASE_4K, CMD_WRITE_ENABLE,
@@ -273,6 +273,7 @@ mod v2_nor {
         present: bool,
         lfs: Pin<&'static mut LfsWorkspace>,
         encoder: GpsDataEncoder,
+        ts_guard: TimestampSanityGuard,
         pending: &'static mut PendingWriteBuf<
             V2_PENDING_FLUSH_THRESHOLD,
             V2_PENDING_CAP,
@@ -366,6 +367,19 @@ mod v2_nor {
         with_lfs_fields(&mut rt.periphs, rt.lfs.as_mut(), f)
     }
 
+    fn update_flash_usage_from_free(free_bytes: u32) {
+        let total = crate::storage::nor_w25q128::FLASH_TOTAL_BYTES;
+        crate::system_info::set_flash_usage_kb(
+            total.saturating_sub(free_bytes) / 1024,
+            total / 1024,
+        );
+    }
+
+    fn set_cached_free(cached_free_bytes: &mut Option<u32>, free: u32) {
+        *cached_free_bytes = Some(free);
+        update_flash_usage_from_free(free);
+    }
+
     /// Initialize W25Q128 LittleFS on `board-v2` (pinned in `.bss`; degrades gracefully if unpopulated).
     pub fn init_nor_flash(periphs: AonFlashPeripherals) {
         let rt = NorRuntime {
@@ -373,6 +387,7 @@ mod v2_nor {
             present: false,
             lfs: Pin::static_mut(LFS_WORKSPACE.take()),
             encoder: GpsDataEncoder::new(FULL_BLOCK_INTERVAL),
+            ts_guard: TimestampSanityGuard::new(),
             pending: PENDING_BUF.take(),
             open_cpath: [0; MAX_PATH_LENGTH + 4],
             open_cpath_len: 0,
@@ -395,17 +410,13 @@ mod v2_nor {
         if let Ok(mut guard) = NOR_RT.try_lock() {
             *guard = Some(rt);
             if let Some(pinned) = guard.as_mut() {
-                match with_lfs(pinned, |lfs, bus| lfs.mount_or_format(bus)) {
-                    Some(Ok(())) => {
+                match with_lfs(pinned, |mut lfs, bus| {
+                    lfs.as_mut().mount_or_format(bus)?;
+                    lfs.free_bytes(bus)
+                }) {
+                    Some(Ok(free)) => {
                         pinned.present = true;
-                        if let Some(Ok(free)) = with_lfs(pinned, |lfs, bus| lfs.free_bytes(bus)) {
-                            pinned.cached_free_bytes = Some(free);
-                            let total = crate::storage::nor_w25q128::FLASH_TOTAL_BYTES;
-                            crate::system_info::set_flash_usage_kb(
-                                total.saturating_sub(free) / 1024,
-                                total / 1024,
-                            );
-                        }
+                        set_cached_free(&mut pinned.cached_free_bytes, free);
                         defmt::info!("W25Q128 LittleFS mounted cleanly (16 MiB, 4 KiB blocks)");
                     }
                     Some(Err(NorError::InvalidJedecId(id))) => {
@@ -429,7 +440,7 @@ mod v2_nor {
     }
 
     pub fn set_gps_time(year: u16, month: u8, day: u8, _hour: u8, _minute: u8, _second: u8) {
-        if year >= 2025 {
+        if (MIN_VALID_TRACK_YEAR..=MAX_VALID_TRACK_YEAR).contains(&year) {
             advance_today_ymd(year, month, day);
         }
     }
@@ -458,20 +469,70 @@ mod v2_nor {
             rt.pending.clear();
             return true;
         }
+        let protect_ymds = [
+            rt.pending.ymd(),
+            unpack_ymd(TODAY_YMD_PACKED.load(Ordering::Relaxed)),
+            rt.open_ymd,
+            rt.compacting_ymd,
+            rt.on_demand_ymd,
+        ];
         let periphs = &mut rt.periphs;
         let lfs = &mut rt.lfs;
         let cached_free_bytes = &mut rt.cached_free_bytes;
         rt.pending.flush_prefix(write_len, |(y, m, d), bytes| {
             let mut cpath = [0u8; 32];
             let clen = format_track_cpath(y, m, d, b"gpz", &mut cpath);
-            let res = with_lfs_fields(periphs, lfs.as_mut(), |mut lfs, bus| {
-                lfs.as_mut().ensure_ym_dirs(bus, y, m)?;
-                lfs.append_bytes(bus, &cpath[..clen + 1], bytes)
+            let res = with_lfs_fields(periphs, lfs.as_mut(), |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    let mut fresh_free: Option<u32> = None;
+                    if cached_free_bytes.is_some_and(|f| f < FIFO_MIN_FREE_BYTES)
+                        && let Ok((evicted, free_after)) =
+                            s.evict_oldest_tracks_until_free(FIFO_MIN_FREE_BYTES, &protect_ymds)
+                    {
+                        fresh_free = Some(free_after);
+                        if evicted > 0 {
+                            defmt::info!(
+                                "W25Q128 FIFO evicted {} old track(s), free={} KiB",
+                                evicted,
+                                free_after / 1024
+                            );
+                        }
+                    }
+
+                    let write_res = s
+                        .ensure_ym_dirs(y, m)
+                        .and_then(|()| s.append_bytes(&cpath[..clen + 1], bytes));
+                    match write_res {
+                        Ok(()) => Ok(fresh_free),
+                        Err(NorError::OutOfSpace) => {
+                            let (evicted, free_after) = s
+                                .evict_oldest_tracks_until_free(
+                                    FIFO_MIN_FREE_BYTES,
+                                    &protect_ymds,
+                                )?;
+                            if evicted == 0 {
+                                return Err(NorError::OutOfSpace);
+                            }
+                            defmt::warn!(
+                                "W25Q128 OutOfSpace recovered: FIFO evicted {} track(s), free={} KiB",
+                                evicted,
+                                free_after / 1024
+                            );
+                            s.ensure_ym_dirs(y, m)?;
+                            s.append_bytes(&cpath[..clen + 1], bytes)?;
+                            Ok(Some(s.free_bytes().unwrap_or(free_after)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
             });
             match res {
-                Some(Ok(())) => {
-                    if let Some(ref mut free) = *cached_free_bytes {
-                        *free = free.saturating_sub(bytes.len() as u32);
+                Some(Ok(fresh_free)) => {
+                    if let Some(free) = fresh_free {
+                        set_cached_free(cached_free_bytes, free);
+                    } else if let Some(cur) = *cached_free_bytes {
+                        let next_free = cur.saturating_sub(bytes.len() as u32);
+                        set_cached_free(cached_free_bytes, next_free);
                     }
                     true
                 }
@@ -498,9 +559,7 @@ mod v2_nor {
         longitude: f64,
         altitude_m: f32,
     ) -> bool {
-        let Some(ymd) = unix_to_date(timestamp) else {
-            return false;
-        };
+        let now_sec = (Instant::now().as_millis() / 1000) as u32;
         let mut guard = NOR_RT.lock().await;
         let Some(rt) = guard.as_mut() else {
             return false;
@@ -508,6 +567,13 @@ mod v2_nor {
         if !rt.present {
             return false;
         }
+        let Some(ymd) = rt.ts_guard.check_and_record(timestamp, now_sec) else {
+            defmt::warn!(
+                "GPS log skipped: invalid or jumping timestamp (ts={})",
+                timestamp
+            );
+            return false;
+        };
 
         if rt.compacting_ymd == Some(ymd) {
             rt.compacting_aborted = true;
@@ -658,14 +724,16 @@ mod v2_nor {
         clen: usize,
         ymd: Option<(u16, u8, u8)>,
     ) -> Option<u32> {
-        if matches!(
-            with_lfs(rt, |lfs, bus| lfs.is_dir(bus, &cpath[..clen + 1])),
-            Some(Ok(true))
-        ) {
-            return None;
-        }
-
-        let size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, &cpath[..clen + 1]))??;
+        let size = with_lfs(rt, |lfs, bus| {
+            lfs.with_session(bus, |s| {
+                if matches!(s.is_dir(&cpath[..clen + 1]), Ok(true)) {
+                    return Ok(None);
+                }
+                Ok(s.file_size(&cpath[..clen + 1]))
+            })
+        })
+        .and_then(|r| r.ok())
+        .flatten()?;
         rt.open_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
         rt.open_cpath_len = clen;
         rt.open_in_ram = false;
@@ -705,7 +773,7 @@ mod v2_nor {
 
         let is_gpz = basename_of(path).ends_with(b".gpz")
             || basename_of(path).ends_with(b".GPZ")
-            || parse_ymd_from_path(path).map_or(false, |(_, g)| g);
+            || parse_ymd_from_path(path).is_some_and(|(_, g)| g);
         let ymd_opt = parse_ymd_from_path(path).map(|(ymd, _)| ymd);
 
         let src_size = {
@@ -716,46 +784,77 @@ mod v2_nor {
             }
             let _ = flush_pending_inner(rt);
 
-            if matches!(
-                with_lfs(rt, |lfs, bus| lfs.is_dir(bus, &cpath[..clen + 1])),
-                Some(Ok(true))
-            ) {
-                return None;
-            }
-
-            let src_size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, &cpath[..clen + 1]))??;
-
-            // If a compacted sibling .gpsl0 already exists, open it directly.
-            if is_gpz {
-                if let Some((y, m, d)) = ymd_opt {
-                    let mut sib_cpath = [0u8; MAX_PATH_LENGTH + 4];
-                    let sib_len = format_track_cpath(y, m, d, b"gpsl0", &mut sib_cpath);
-                    if let Some(sz) =
-                        with_lfs(rt, |lfs, bus| lfs.file_size(bus, &sib_cpath[..sib_len + 1]))
-                            .flatten()
-                    {
-                        rt.open_cpath[..sib_len + 1].copy_from_slice(&sib_cpath[..sib_len + 1]);
-                        rt.open_cpath_len = sib_len;
-                        rt.open_in_ram = false;
-                        rt.open_ram_len = 0;
-                        rt.open_ymd = ymd_opt;
-                        return Some((sz, true));
-                    }
-                }
-            }
-
-            // Single-slot cache hit: same path and snapshot size (in RAM or in /_dl.gl0).
-            let cached_hit = rt.dl_cache.as_ref().and_then(|cache| {
-                if cache.src_cpath_len == clen
-                    && cache.src_cpath[..clen] == cpath[..clen]
-                    && cache.src_size == src_size
-                {
-                    Some((cache.out_size, cache.in_ram))
+            let mut sib_cpath = [0u8; MAX_PATH_LENGTH + 4];
+            let sib_len = if is_gpz && let Some((y, m, d)) = ymd_opt {
+                format_track_cpath(y, m, d, b"gpsl0", &mut sib_cpath)
+            } else {
+                0
+            };
+            let dl_cache_info = rt.dl_cache.as_ref().and_then(|cache| {
+                if cache.src_cpath_len == clen && cache.src_cpath[..clen] == cpath[..clen] {
+                    Some((cache.src_size, cache.out_size, cache.in_ram))
                 } else {
                     None
                 }
             });
-            if let Some((expected_out, in_ram)) = cached_hit {
+            let cached_free_snap = rt.cached_free_bytes;
+
+            // Perform stat + size + sibling check + cache check + optional free_bytes in ONE DPD session.
+            let probe = with_lfs(rt, |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    if matches!(s.is_dir(&cpath[..clen + 1]), Ok(true)) {
+                        return Ok(None);
+                    }
+                    let Some(src_size) = s.file_size(&cpath[..clen + 1]) else {
+                        return Ok(None);
+                    };
+                    let sib_sz = if sib_len > 0 {
+                        s.file_size(&sib_cpath[..sib_len + 1])
+                    } else {
+                        None
+                    };
+                    let dl_flash_sz = if let Some((c_src, _, false)) = dl_cache_info
+                        && c_src == src_size
+                    {
+                        s.file_size(COMP_DL_TMP)
+                    } else {
+                        None
+                    };
+                    let need_free = required_free_bytes_for_snapshot(src_size);
+                    let fresh_free = if is_gpz
+                        && src_size >= ON_DEMAND_MIN_GPZ_BYTES
+                        && src_size > 56 * 1024
+                        && cached_free_snap.is_none_or(|c| c < need_free.saturating_add(64 * 1024))
+                    {
+                        s.free_bytes().ok()
+                    } else {
+                        None
+                    };
+                    Ok(Some((src_size, sib_sz, dl_flash_sz, fresh_free)))
+                })
+            })
+            .and_then(|r| r.ok())
+            .flatten()?;
+
+            let (src_size, sib_sz, dl_flash_sz, fresh_free) = probe;
+            if let Some(free) = fresh_free {
+                set_cached_free(&mut rt.cached_free_bytes, free);
+            }
+
+            // If a compacted sibling .gpsl0 already exists, open it directly.
+            if let Some(sz) = sib_sz {
+                rt.open_cpath[..sib_len + 1].copy_from_slice(&sib_cpath[..sib_len + 1]);
+                rt.open_cpath_len = sib_len;
+                rt.open_in_ram = false;
+                rt.open_ram_len = 0;
+                rt.open_ymd = ymd_opt;
+                return Some((sz, true));
+            }
+
+            // Single-slot cache hit: same path and snapshot size (in RAM or in /_dl.gl0).
+            if let Some((c_src, expected_out, in_ram)) = dl_cache_info
+                && c_src == src_size
+            {
                 if in_ram && (expected_out as usize) <= rt.dl_ram_buf.len() {
                     rt.open_cpath_len = 0;
                     rt.open_in_ram = true;
@@ -768,52 +867,52 @@ mod v2_nor {
                     );
                     return Some((expected_out, true));
                 }
-                if !in_ram {
-                    let cached_sz =
-                        with_lfs(rt, |lfs, bus| lfs.file_size(bus, COMP_DL_TMP)).flatten();
-                    if cached_sz == Some(expected_out) {
-                        let dl_len = COMP_DL_TMP.len() - 1;
-                        rt.open_cpath[..dl_len + 1].copy_from_slice(COMP_DL_TMP);
-                        rt.open_cpath_len = dl_len;
-                        rt.open_in_ram = false;
-                        rt.open_ram_len = 0;
-                        rt.open_ymd = ymd_opt;
-                        defmt::debug!(
-                            "On-demand GPSL0 flash cache hit: {}B -> {}B",
-                            src_size,
-                            expected_out
-                        );
-                        return Some((expected_out, true));
-                    }
+                if !in_ram && dl_flash_sz == Some(expected_out) {
+                    let dl_len = COMP_DL_TMP.len() - 1;
+                    rt.open_cpath[..dl_len + 1].copy_from_slice(COMP_DL_TMP);
+                    rt.open_cpath_len = dl_len;
+                    rt.open_in_ram = false;
+                    rt.open_ram_len = 0;
+                    rt.open_ymd = ymd_opt;
+                    defmt::debug!(
+                        "On-demand GPSL0 flash cache hit: {}B -> {}B",
+                        src_size,
+                        expected_out
+                    );
+                    return Some((expected_out, true));
                 }
             }
 
             let low_batt = crate::battery::is_low_battery();
             if !is_gpz || low_batt || src_size < ON_DEMAND_MIN_GPZ_BYTES {
-                return open_raw_inner(rt, &cpath, clen, ymd_opt).map(|sz| (sz, false));
+                rt.open_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
+                rt.open_cpath_len = clen;
+                rt.open_in_ram = false;
+                rt.open_ram_len = 0;
+                rt.open_ymd = ymd_opt;
+                if rt.open_ymd.is_some() && rt.open_ymd == rt.compacting_ymd {
+                    rt.compacting_aborted = true;
+                }
+                return Some((src_size, false));
             }
 
-            // Avoid expensive full-FS `lfs_fs_size()` traversal when cached free space
-            // comfortably covers the required margin (or when small track fits in RAM).
             let need_free = required_free_bytes_for_snapshot(src_size);
             let free_bytes = if src_size <= 56 * 1024 {
                 rt.cached_free_bytes.or(Some(need_free))
-            } else if let Some(cached) = rt.cached_free_bytes {
-                if cached >= need_free.saturating_add(64 * 1024) {
-                    Some(cached)
-                } else {
-                    let fresh = with_lfs(rt, |lfs, bus| lfs.free_bytes(bus)).and_then(|r| r.ok());
-                    rt.cached_free_bytes = fresh;
-                    fresh
-                }
             } else {
-                let fresh = with_lfs(rt, |lfs, bus| lfs.free_bytes(bus)).and_then(|r| r.ok());
-                rt.cached_free_bytes = fresh;
-                fresh
+                rt.cached_free_bytes
             };
 
             if !should_compact_on_demand(is_gpz, low_batt, src_size, free_bytes) {
-                return open_raw_inner(rt, &cpath, clen, ymd_opt).map(|sz| (sz, false));
+                rt.open_cpath[..clen + 1].copy_from_slice(&cpath[..clen + 1]);
+                rt.open_cpath_len = clen;
+                rt.open_in_ram = false;
+                rt.open_ram_len = 0;
+                rt.open_ymd = ymd_opt;
+                if rt.open_ymd.is_some() && rt.open_ymd == rt.compacting_ymd {
+                    rt.compacting_aborted = true;
+                }
+                return Some((src_size, false));
             }
 
             if rt.compacting_ymd.is_some() {
@@ -959,13 +1058,6 @@ mod v2_nor {
         if !rt.present || rt.open_in_ram || rt.open_cpath_len > 0 {
             return false;
         }
-        if matches!(
-            with_lfs(rt, |lfs, bus| lfs.is_dir(bus, &cpath[..clen + 1])),
-            Some(Ok(true))
-        ) {
-            return false;
-        }
-
         let parsed = parse_ymd_from_path(path);
         if let Some((ymd, _)) = parsed {
             if rt.compacting_ymd == Some(ymd) {
@@ -975,23 +1067,32 @@ mod v2_nor {
                 rt.on_demand_aborted = true;
             }
         }
-        let invalidate_cache = rt.dl_cache.as_ref().map_or(false, |c| {
+        let invalidate_cache = rt.dl_cache.as_ref().is_some_and(|c| {
             (c.src_cpath_len == clen && c.src_cpath[..clen] == cpath[..clen])
                 || (parsed.is_some() && c.ymd == parsed.map(|(ymd, _)| ymd))
         });
+        let remove_dl_tmp = invalidate_cache && !rt.dl_cache.as_ref().is_some_and(|c| c.in_ram);
 
-        let removed = matches!(
-            with_lfs(rt, |lfs, bus| { lfs.remove_path(bus, &cpath[..clen + 1]) }),
-            Some(Ok(()))
-        );
-        if removed {
-            rt.cached_free_bytes = None;
-            if invalidate_cache {
-                let was_in_ram = rt.dl_cache.as_ref().map_or(false, |c| c.in_ram);
-                rt.dl_cache = None;
-                if !was_in_ram {
-                    let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, COMP_DL_TMP));
+        let remove_res = with_lfs(rt, |lfs, bus| {
+            lfs.with_session(bus, |s| {
+                if matches!(s.is_dir(&cpath[..clen + 1]), Ok(true)) {
+                    return Err(NorError::BusError);
                 }
+                s.remove_path(&cpath[..clen + 1])?;
+                if remove_dl_tmp {
+                    let _ = s.remove_path(COMP_DL_TMP);
+                }
+                Ok(s.free_bytes().ok())
+            })
+        });
+        if let Some(Ok(fresh_free)) = remove_res {
+            if let Some(free) = fresh_free {
+                set_cached_free(&mut rt.cached_free_bytes, free);
+            } else {
+                rt.cached_free_bytes = None;
+            }
+            if invalidate_cache {
+                rt.dl_cache = None;
             }
             if let Some((ymd, true)) = parsed
                 && rt.pending.ymd() == Some(ymd)
@@ -999,8 +1100,10 @@ mod v2_nor {
                 rt.pending.clear();
                 rt.encoder.clear();
             }
+            true
+        } else {
+            false
         }
-        removed
     }
 
     #[allow(dead_code)]
@@ -1049,16 +1152,24 @@ mod v2_nor {
         if !rt.present {
             return None;
         }
-        let size = with_lfs(rt, |lfs, bus| lfs.file_size(bus, EPO_TMP_PATH)).flatten()?;
-        let committed = with_lfs(rt, |mut lfs, bus| {
-            match lfs.as_mut().remove_path(bus, EPO_BIN_PATH) {
-                Ok(()) | Err(NorError::NotFound) => {}
-                Err(e) => return Err(e),
-            }
-            lfs.rename_path(bus, EPO_TMP_PATH, EPO_BIN_PATH)
+        let committed = with_lfs(rt, |lfs, bus| {
+            lfs.with_session(bus, |s| {
+                let size = s.file_size(EPO_TMP_PATH).ok_or(NorError::NotFound)?;
+                match s.remove_path(EPO_BIN_PATH) {
+                    Ok(()) | Err(NorError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+                s.rename_path(EPO_TMP_PATH, EPO_BIN_PATH)?;
+                Ok((size, s.free_bytes().ok()))
+            })
         });
         match committed {
-            Some(Ok(())) => Some(size),
+            Some(Ok((size, fresh_free))) => {
+                if let Some(free) = fresh_free {
+                    set_cached_free(&mut rt.cached_free_bytes, free);
+                }
+                Some(size)
+            }
             _ => None,
         }
     }
@@ -1066,10 +1177,10 @@ mod v2_nor {
     #[allow(dead_code)]
     pub async fn epo_abort_write() {
         let mut guard = NOR_RT.lock().await;
-        if let Some(rt) = guard.as_mut() {
-            if rt.present {
-                let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, EPO_TMP_PATH));
-            }
+        if let Some(rt) = guard.as_mut()
+            && rt.present
+        {
+            let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, EPO_TMP_PATH));
         }
     }
 
@@ -1101,9 +1212,19 @@ mod v2_nor {
     #[allow(dead_code)]
     pub async fn epo_remove_staged() {
         let mut guard = NOR_RT.lock().await;
-        if let Some(rt) = guard.as_mut() {
-            if rt.present {
-                let _ = with_lfs(rt, |lfs, bus| lfs.remove_path(bus, EPO_BIN_PATH));
+        if let Some(rt) = guard.as_mut()
+            && rt.present
+        {
+            let fresh_free = with_lfs(rt, |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    let _ = s.remove_path(EPO_BIN_PATH);
+                    Ok(s.free_bytes().ok())
+                })
+            })
+            .and_then(|r| r.ok())
+            .flatten();
+            if let Some(free) = fresh_free {
+                set_cached_free(&mut rt.cached_free_bytes, free);
             }
         }
     }
@@ -1147,11 +1268,14 @@ mod v2_nor {
             {
                 return Err(NorError::Aborted);
             }
-            let mut flush = |bytes: &[u8]| -> Result<(), NorError> {
-                with_lfs(rt, |lfs, bus| lfs.append_bytes(bus, path_cstr, bytes))
-                    .ok_or(NorError::BusError)?
-            };
-            Ok(f(&mut flush))
+            with_lfs(rt, |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    let mut flush =
+                        |bytes: &[u8]| -> Result<(), NorError> { s.append_bytes(path_cstr, bytes) };
+                    Ok(f(&mut flush))
+                })
+            })
+            .ok_or(NorError::BusError)?
         }
 
         async fn write_new_bytes(&mut self, path_cstr: &[u8], data: &[u8]) -> Result<(), NorError> {
@@ -1196,32 +1320,39 @@ mod v2_nor {
             }
             let aborted =
                 rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending.ymd() == Some(ymd);
-            with_lfs(rt, |mut lfs, bus| {
-                if aborted {
-                    let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
-                    if !tmp_pay_cstr.is_empty() {
-                        let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+            let fresh_free = with_lfs(rt, |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    if aborted {
+                        let _ = s.remove_path(tmp_out_cstr);
+                        if !tmp_pay_cstr.is_empty() {
+                            let _ = s.remove_path(tmp_pay_cstr);
+                        }
+                        return Err(NorError::Aborted);
                     }
-                    return Err(NorError::Aborted);
-                }
-                if lfs.as_mut().exists(bus, dst_cstr) {
-                    let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
-                    if !tmp_pay_cstr.is_empty() {
-                        let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+                    if s.exists(dst_cstr) {
+                        let _ = s.remove_path(tmp_out_cstr);
+                        if !tmp_pay_cstr.is_empty() {
+                            let _ = s.remove_path(tmp_pay_cstr);
+                        }
+                        return Err(NorError::AlreadyExists);
                     }
-                    return Err(NorError::AlreadyExists);
-                }
-                lfs.as_mut().rename_path(bus, tmp_out_cstr, dst_cstr)?;
-                if !tmp_pay_cstr.is_empty() {
-                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
-                }
-                match lfs.as_mut().remove_path(bus, src_cstr) {
-                    Ok(()) | Err(NorError::NotFound) => Ok(()),
-                    Err(e) => Err(e),
-                }
+                    s.rename_path(tmp_out_cstr, dst_cstr)?;
+                    if !tmp_pay_cstr.is_empty() {
+                        let _ = s.remove_path(tmp_pay_cstr);
+                    }
+                    match s.remove_path(src_cstr) {
+                        Ok(()) | Err(NorError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                    Ok(s.free_bytes().ok())
+                })
             })
             .ok_or(NorError::BusError)??;
-            rt.cached_free_bytes = None;
+            if let Some(free) = fresh_free {
+                set_cached_free(&mut rt.cached_free_bytes, free);
+            } else {
+                rt.cached_free_bytes = None;
+            }
             Ok(())
         }
 
@@ -1240,22 +1371,24 @@ mod v2_nor {
             if !aborted && tmp_out_cstr == dst_tmp_cstr && tmp_pay_cstr.is_empty() {
                 return Ok(());
             }
-            with_lfs(rt, |mut lfs, bus| {
-                if aborted {
-                    let _ = lfs.as_mut().remove_path(bus, tmp_out_cstr);
-                    if !tmp_pay_cstr.is_empty() {
-                        let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
+            with_lfs(rt, |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    if aborted {
+                        let _ = s.remove_path(tmp_out_cstr);
+                        if !tmp_pay_cstr.is_empty() {
+                            let _ = s.remove_path(tmp_pay_cstr);
+                        }
+                        return Err(NorError::Aborted);
                     }
-                    return Err(NorError::Aborted);
-                }
-                if tmp_out_cstr != dst_tmp_cstr {
-                    let _ = lfs.as_mut().remove_path(bus, dst_tmp_cstr);
-                    lfs.as_mut().rename_path(bus, tmp_out_cstr, dst_tmp_cstr)?;
-                }
-                if !tmp_pay_cstr.is_empty() {
-                    let _ = lfs.as_mut().remove_path(bus, tmp_pay_cstr);
-                }
-                Ok(())
+                    if tmp_out_cstr != dst_tmp_cstr {
+                        let _ = s.remove_path(dst_tmp_cstr);
+                        s.rename_path(tmp_out_cstr, dst_tmp_cstr)?;
+                    }
+                    if !tmp_pay_cstr.is_empty() {
+                        let _ = s.remove_path(tmp_pay_cstr);
+                    }
+                    Ok(())
+                })
             })
             .ok_or(NorError::BusError)?
         }
@@ -1275,16 +1408,22 @@ mod v2_nor {
             }
             let aborted =
                 rt.compacting_aborted || rt.open_ymd == Some(ymd) || rt.pending.ymd() == Some(ymd);
-            with_lfs(rt, |lfs, bus| {
-                if aborted {
-                    return Err(NorError::Aborted);
-                }
-                match lfs.remove_path(bus, src_cstr) {
-                    Ok(()) | Err(NorError::NotFound) => Ok(()),
-                    Err(e) => Err(e),
-                }
+            let fresh_free = with_lfs(rt, |lfs, bus| {
+                lfs.with_session(bus, |s| {
+                    if aborted {
+                        return Err(NorError::Aborted);
+                    }
+                    match s.remove_path(src_cstr) {
+                        Ok(()) | Err(NorError::NotFound) => Ok(s.free_bytes().ok()),
+                        Err(e) => Err(e),
+                    }
+                })
             })
-            .ok_or(NorError::BusError)?
+            .ok_or(NorError::BusError)??;
+            if let Some(free) = fresh_free {
+                set_cached_free(&mut rt.cached_free_bytes, free);
+            }
+            Ok(())
         }
 
         async fn yield_now(&mut self) {
@@ -1329,8 +1468,9 @@ mod v2_nor {
                         } else {
                             res = Err(NorError::OutOfSpace);
                         }
-                    } else if let Some(ref mut free) = rt.cached_free_bytes {
-                        *free = free.saturating_sub(stats.gpsl0_bytes);
+                    } else if let Some(cur) = rt.cached_free_bytes {
+                        let next_free = cur.saturating_sub(stats.gpsl0_bytes);
+                        set_cached_free(&mut rt.cached_free_bytes, next_free);
                     }
                 }
                 rt.on_demand_active = false;
