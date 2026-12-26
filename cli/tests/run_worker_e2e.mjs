@@ -8,8 +8,8 @@ const cliRoot = path.resolve(__dirname, "..");
 
 async function loadEsbuild() {
   const candidates = [
-    path.join(cliRoot, "node_modules", "esbuild", "lib", "main.js"),
-    path.resolve(cliRoot, "..", "frontend", "node_modules", "esbuild", "lib", "main.js")
+    path.resolve(cliRoot, "..", "frontend", "node_modules", "esbuild", "lib", "main.js"),
+    path.join(cliRoot, "node_modules", "esbuild", "lib", "main.js")
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
@@ -22,10 +22,10 @@ async function loadEsbuild() {
 }
 
 const esbuild = await loadEsbuild();
-const testDir = path.join(cliRoot, "test");
-const outDir = path.join(cliRoot, ".test-dist");
+const outDir = path.join(cliRoot, "target", "worker-e2e-dist");
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
+
 const wasmSrc = path.resolve(
   cliRoot,
   "..",
@@ -33,32 +33,22 @@ const wasmSrc = path.resolve(
   "src",
   "services",
   "gpsl0",
-  "gpsl0_wasm.wasm",
+  "gpsl0_wasm.wasm"
 );
 fs.copyFileSync(wasmSrc, path.join(outDir, "gpsl0_wasm.wasm"));
 
-const testFiles = fs
-  .readdirSync(testDir)
-  .filter((f) => f.endsWith(".test.ts"))
-  .map((f) => path.join(testDir, f));
-
+const outFile = path.join(outDir, "worker_e2e.test.mjs");
 await esbuild.build({
-  entryPoints: testFiles,
-  outdir: outDir,
+  entryPoints: [path.join(__dirname, "worker_e2e.test.ts")],
+  outfile: outFile,
   bundle: true,
   platform: "node",
   format: "esm",
   target: "node20",
-  outExtension: { ".js": ".mjs" },
   logLevel: "silent"
 });
 
-const builtTests = fs
-  .readdirSync(outDir)
-  .filter((f) => f.endsWith(".mjs"))
-  .map((f) => path.join(outDir, f));
-
-const res = spawnSync(process.execPath, ["--test", ...builtTests], {
+const res = spawnSync(process.execPath, ["--test", outFile], {
   stdio: "inherit",
   cwd: cliRoot
 });

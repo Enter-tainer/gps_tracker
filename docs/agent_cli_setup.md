@@ -88,13 +88,17 @@ curl -sS -o /dev/null -D - -H "Accept: application/json" https://<your-traceveil
 
 ## Step 3: Build & Install the `traceveil` CLI
 
-Requires **Node.js >= 20**.
+Requires the **Rust toolchain** (`cargo`).
+
+```bash
+cargo install --path cli   # builds & installs `traceveil` onto your PATH
+```
+
+Or build locally without installing:
 
 ```bash
 cd cli
-npm install
-npm run build
-npm link   # exposes `traceveil` globally on your PATH
+cargo build --release      # binary at cli/target/release/traceveil(.exe)
 ```
 
 Log in and run a query:

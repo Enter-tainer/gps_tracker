@@ -76,27 +76,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli -> cli/target
+
+      - name: Set up Node.js (for Worker E2E test harness)
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: |
-            cli/package-lock.json
-            frontend/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Install frontend dependencies (needed by cli/test/e2e.test.ts worker import)
+      - name: Install frontend dependencies (needed by cli/tests/worker_e2e.test.ts worker import)
         working-directory: frontend
         run: npm ci
 
-      - name: Install CLI dependencies
-        run: npm ci
+      - name: Build Rust CLI
+        run: cargo build --locked
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Run Rust CLI unit tests
+        run: cargo test --locked
 
-      - name: Build
-        run: npm run build
-
-      - name: Test
-        run: npm test
+      - name: Run Worker end-to-end tests against Rust CLI
+        run: node tests/run_worker_e2e.mjs

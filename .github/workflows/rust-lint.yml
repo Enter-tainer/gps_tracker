@@ -11,6 +11,7 @@ on:
     paths:
       - "firmware/**"
       - "gpsl0/**"
+      - "cli/**"
       - "tools/ble_sim/**"
       - "tools/firmware_sim/**"
       - "tools/timezone_tests/**"
@@ -21,6 +22,7 @@ on:
     paths:
       - "firmware/**"
       - "gpsl0/**"
+      - "cli/**"
       - "tools/ble_sim/**"
       - "tools/firmware_sim/**"
       - "tools/timezone_tests/**"
@@ -52,6 +54,7 @@ jobs:
           for dir in \
             firmware \
             gpsl0 \
+            cli \
             tools/ble_sim \
             tools/firmware_sim \
             tools/timezone_tests \
@@ -72,6 +75,9 @@ jobs:
           - name: gpsl0
             dir: gpsl0
             args: --workspace --all-targets --locked
+          - name: cli
+            dir: cli
+            args: --all-targets --locked
           - name: ble-sim
             dir: tools/ble_sim
             args: --all-targets --locked
@@ -111,6 +117,9 @@ jobs:
           - name: gpsl0
             dir: gpsl0
             args: --workspace --locked
+          - name: cli
+            dir: cli
+            args: --locked
           - name: timezone-tests
             dir: tools/timezone_tests
             args: --locked

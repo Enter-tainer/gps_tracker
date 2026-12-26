@@ -292,6 +292,10 @@ traceveil nearby --lat 31.2304 --lon 121.4737 --radius 500 --coord gcj02 --exact
 traceveil where --at 2026-10-03T14:30:00+08:00 --json
 traceveil regions list --level 2 --country CN --sort days --json
 traceveil tracks analyze <track_id> --json
+
+# 4. 按照片 EXIF 拍摄时间自动从云端拉取命中轨迹，零拷贝原地给 RAW（ARW/DNG/NEF 等）与 JPEG 写入 GPS
+traceveil geotag ./photos --dry-run
+traceveil geotag ./photos
 ```
 
 ---
@@ -395,8 +399,8 @@ npm run deploy:cf
 ### 4. 安装命令行工具（Agent CLI & 硬件工具）
 
 ```bash
-# 安装 traceveil AI Agent CLI
-cd cli && npm install && npm run build && npm link
+# 安装原生 Rust traceveil CLI
+cargo install --path cli
 traceveil --help
 
 # 使用 Python 工具链（gt CLI）
@@ -525,7 +529,7 @@ uv run gt casic --help    # CASIC 协议抓包解析
 cd tools && uv run gt uf2 build              # Build v1 app-only UF2 image
 cd tools && uv run gt uf2 build --board v2   # Build v2.1 app-only UF2 image
 cd ../frontend && npm install && npm run dev # Start Traceveil Web Bluetooth console + local UI
-cd ../cli && npm install && npm run build    # Build traceveil AI Agent CLI
+cd ../cli && cargo build --release           # Build native Rust traceveil CLI (queries + RAW geotagging)
 ```
 
 **License**: Code [Apache-2.0](LICENSE) · Hardware [CERN-OHL-S-2.0](hardware/LICENSE-CERN-OHL-S-2.0.txt) · Docs [CC BY 4.0](hardware/LICENSE-CC-BY-4.0.txt).

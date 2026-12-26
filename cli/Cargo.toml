@@ -1,0 +1,36 @@
+[package]
+name = "traceveil"
+version = "0.2.0"
+edition = "2021"
+description = "Fast native CLI for Traceveil GPS tracks, spatial queries, and zero-copy RAW photo geotagging"
+
+[[bin]]
+name = "traceveil"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+gpsl0-core = { path = "../gpsl0/gpsl0-core" }
+indicatif = "0.17"
+quick-xml = "0.37"
+rand = "0.8"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "charset"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+traceveil-etl = { path = "../gpsl0/traceveil-etl" }
+url = "2"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
