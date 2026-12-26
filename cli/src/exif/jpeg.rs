@@ -1,11 +1,8 @@
-#![allow(deprecated)]
 //! Fast JPEG segment scanner and atomic APP1 Exif patcher.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-
-use filetime::FileTime;
 
 use crate::error::{CliError, Result};
 use crate::exif::{malformed, tiff, FileKind, GpsWriteData, PhotoMeta};
@@ -39,6 +36,15 @@ fn read_u8_at(file: &mut File, offset: u64) -> Result<u8> {
 
 /// Stream-scan JPEG segments until the first `APP1` whose payload starts with `Exif\0\0`.
 pub fn read_jpeg_meta(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoMeta> {
+    let mut file = File::open(path)?;
+    read_jpeg_meta_file(path, &mut file, fallback_tz_offset_sec)
+}
+
+pub(crate) fn read_jpeg_meta_file(
+    path: &Path,
+    file: &mut File,
+    fallback_tz_offset_sec: i32,
+) -> Result<PhotoMeta> {
     let empty = || PhotoMeta {
         path: path.to_path_buf(),
         kind: FileKind::Jpeg,
@@ -49,30 +55,29 @@ pub fn read_jpeg_meta(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoM
         has_gps: false,
     };
 
-    let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     if file_len < 4 {
         return Ok(empty());
     }
     let mut soi = [0u8; 2];
-    read_exact_at(&mut file, 0, &mut soi)?;
+    read_exact_at(file, 0, &mut soi)?;
     if soi != [0xFF, 0xD8] {
         return Err(malformed("Invalid JPEG: missing SOI marker"));
     }
 
     let mut pos: u64 = 2;
     while pos < file_len {
-        if read_u8_at(&mut file, pos)? != 0xFF {
+        if read_u8_at(file, pos)? != 0xFF {
             break;
         }
         pos += 1;
-        let mut marker = read_u8_at(&mut file, pos)?;
+        let mut marker = read_u8_at(file, pos)?;
         while marker == 0xFF {
             pos += 1;
             if pos >= file_len {
                 return Ok(empty());
             }
-            marker = read_u8_at(&mut file, pos)?;
+            marker = read_u8_at(file, pos)?;
         }
         pos += 1; // consume marker code
         if marker == 0xD9 || marker == 0xDA {
@@ -85,7 +90,7 @@ pub fn read_jpeg_meta(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoM
             break;
         }
         let mut len_b = [0u8; 2];
-        read_exact_at(&mut file, pos, &mut len_b)?;
+        read_exact_at(file, pos, &mut len_b)?;
         let seg_len = u16::from_be_bytes(len_b) as u64;
         if seg_len < 2 {
             break;
@@ -97,11 +102,11 @@ pub fn read_jpeg_meta(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoM
         }
         if marker == 0xE1 && payload_end - payload_start >= 6 {
             let mut prefix = [0u8; 6];
-            read_exact_at(&mut file, payload_start, &mut prefix)?;
+            read_exact_at(file, payload_start, &mut prefix)?;
             if &prefix == EXIF_HEADER {
                 let tiff_len = (payload_end - payload_start - 6) as usize;
                 let mut tiff_buf = vec![0u8; tiff_len];
-                read_exact_at(&mut file, payload_start + 6, &mut tiff_buf)?;
+                read_exact_at(file, payload_start + 6, &mut tiff_buf)?;
                 let mut cursor = std::io::Cursor::new(tiff_buf.as_slice());
                 let tm = tiff::read_tiff_meta(&mut cursor, 0, fallback_tz_offset_sec)?;
                 return Ok(PhotoMeta {
@@ -190,10 +195,14 @@ fn app1_segment(tiff_bytes: &[u8]) -> Result<Vec<u8>> {
 pub fn patch_jpeg_file(path: &Path, gps: &GpsWriteData, preserve_mtime: bool) -> Result<bool> {
     let times = if preserve_mtime {
         let md = fs::metadata(path)?;
-        Some((
-            FileTime::from_last_access_time(&md),
-            FileTime::from_last_modification_time(&md),
-        ))
+        let mut ft = FileTimes::new();
+        if let Ok(a) = md.accessed() {
+            ft = ft.set_accessed(a);
+        }
+        if let Ok(m) = md.modified() {
+            ft = ft.set_modified(m);
+        }
+        Some(ft)
     } else {
         None
     };
@@ -233,8 +242,8 @@ pub fn patch_jpeg_file(path: &Path, gps: &GpsWriteData, preserve_mtime: bool) ->
 
     write_atomically(path, &output)?;
 
-    if let Some((atime, mtime)) = times {
-        filetime::set_file_times(path, atime, mtime)?;
+    if let Some(ft) = times {
+        OpenOptions::new().write(true).open(path)?.set_times(ft)?;
     }
     Ok(true)
 }
@@ -400,9 +409,14 @@ mod tests {
             let original = build_jpeg(true, big);
             let path = dir.path().join(format!("existing_{big}.jpg"));
             fs::write(&path, &original).unwrap();
-            let fixed = FileTime::from_unix_time(1_700_000_000, 0);
-            filetime::set_file_times(&path, fixed, fixed).unwrap();
-            let before_mtime = FileTime::from_last_modification_time(&fs::metadata(&path).unwrap());
+            let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(FileTimes::new().set_accessed(fixed).set_modified(fixed))
+                .unwrap();
+            let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
 
             let patched_native = patch_jpeg_file(&path, &gps, true).unwrap();
             assert!(patched_native);
@@ -437,7 +451,7 @@ mod tests {
 
             // mtime preserved.
             assert_eq!(
-                FileTime::from_last_modification_time(&fs::metadata(&path).unwrap()),
+                fs::metadata(&path).unwrap().modified().unwrap(),
                 before_mtime
             );
         }

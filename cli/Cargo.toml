@@ -12,7 +12,6 @@ path = "src/main.rs"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-filetime = "0.2"
 gpsl0-core = { path = "../gpsl0/gpsl0-core" }
 indicatif = "0.17"
 quick-xml = "0.37"

@@ -402,7 +402,7 @@ pub fn run(client: &TraceveilClient, cmd: &TracksSubcmd, global: &GlobalOpts) ->
 
             let output_flag = output.as_deref().filter(|s| !s.is_empty());
             let rendered_text = match format {
-                PointsFormat::Gpx => format_gpx(&detail.track, &points),
+                PointsFormat::Gpx => format_gpx(&detail.track.id, &detail.track.title, &points),
                 PointsFormat::Geojson => format_geojson(&detail.track, &points),
                 PointsFormat::Json => {
                     let payload = TrackPointsPayload {

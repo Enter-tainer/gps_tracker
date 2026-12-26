@@ -7,10 +7,11 @@
 //!   parse natively (CR3, HEIC, RAF, ...) or JPEGs whose APP1 segment would overflow.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use chrono::NaiveDateTime;
+use chrono::{FixedOffset, NaiveDateTime};
 use serde::Serialize;
 
 use crate::error::{CliError, Result};
@@ -55,13 +56,12 @@ pub struct GpsWriteData {
     pub utc_ms: i64,
 }
 
-/// Detect a file kind from its leading magic bytes (extension is never consulted here).
-pub fn detect_file_kind(path: &Path) -> Result<FileKind> {
-    let mut f = File::open(path)?;
+/// Detect a file kind from an open reader (consumes up to 4 bytes).
+fn detect_file_kind_reader<R: Read>(r: &mut R) -> Result<FileKind> {
     let mut buf = [0u8; 4];
     let mut filled = 0usize;
     while filled < buf.len() {
-        let n = f.read(&mut buf[filled..])?;
+        let n = r.read(&mut buf[filled..])?;
         if n == 0 {
             break;
         }
@@ -74,6 +74,12 @@ pub fn detect_file_kind(path: &Path) -> Result<FileKind> {
         return Ok(FileKind::Jpeg);
     }
     Ok(FileKind::Other)
+}
+
+/// Detect a file kind from its leading magic bytes (extension is never consulted here).
+pub fn detect_file_kind(path: &Path) -> Result<FileKind> {
+    let mut f = File::open(path)?;
+    detect_file_kind_reader(&mut f)
 }
 
 /// Filter known photo / RAW extensions (case-insensitive).
@@ -109,12 +115,13 @@ pub fn is_candidate_photo_ext(path: &Path) -> bool {
     )
 }
 
-/// Probe a photo's capture timestamp and existing-GPS status.
+/// Probe a photo's capture timestamp and existing-GPS status with a single file open.
 pub fn probe_photo(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoMeta> {
-    let kind = detect_file_kind(path)?;
+    let mut f = File::open(path)?;
+    let kind = detect_file_kind_reader(&mut f)?;
     match kind {
         FileKind::TiffRaw => {
-            let mut f = File::open(path)?;
+            f.seek(SeekFrom::Start(0))?;
             let tm = tiff::read_tiff_meta(&mut f, 0, fallback_tz_offset_sec)?;
             Ok(PhotoMeta {
                 path: path.to_path_buf(),
@@ -126,7 +133,10 @@ pub fn probe_photo(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoMeta
                 has_gps: tm.has_gps,
             })
         }
-        FileKind::Jpeg => jpeg::read_jpeg_meta(path, fallback_tz_offset_sec),
+        FileKind::Jpeg => {
+            f.seek(SeekFrom::Start(0))?;
+            jpeg::read_jpeg_meta_file(path, &mut f, fallback_tz_offset_sec)
+        }
         FileKind::Other => Ok(PhotoMeta {
             path: path.to_path_buf(),
             kind,
@@ -139,43 +149,37 @@ pub fn probe_photo(path: &Path, fallback_tz_offset_sec: i32) -> Result<PhotoMeta
     }
 }
 
+/// Parse a timezone offset (`+08:00`, `-0530`, `+08`, `Z`, `UTC`) into `chrono::FixedOffset`.
+pub fn parse_fixed_offset(raw: &str) -> std::result::Result<FixedOffset, String> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("z") || t.eq_ignore_ascii_case("utc") {
+        return Ok(FixedOffset::east_opt(0).unwrap());
+    }
+    if let Ok(off) = FixedOffset::from_str(t) {
+        return Ok(off);
+    }
+    if t.len() == 5 && (t.starts_with('+') || t.starts_with('-')) {
+        let with_colon = format!("{}:{}", &t[..3], &t[3..]);
+        if let Ok(off) = FixedOffset::from_str(&with_colon) {
+            return Ok(off);
+        }
+    }
+    if (t.starts_with('+') || t.starts_with('-')) && (t.len() == 2 || t.len() == 3) {
+        if let Ok(hours) = t.parse::<i32>() {
+            if (-23..=23).contains(&hours) {
+                return FixedOffset::east_opt(hours * 3600)
+                    .ok_or_else(|| format!("Timezone offset out of range: \"{t}\""));
+            }
+        }
+    }
+    Err(format!(
+        "Invalid timezone offset \"{t}\". Expected e.g. +08:00, -05:00, +0900, or Z."
+    ))
+}
+
 /// Parse an EXIF timezone offset such as `+08:00`, `-0530`, `+08` or `Z` into seconds.
 pub fn parse_offset_seconds(offset: &str) -> Option<i32> {
-    let t = offset.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t.eq_ignore_ascii_case("z") {
-        return Some(0);
-    }
-    let bytes = t.as_bytes();
-    let sign = match bytes[0] {
-        b'+' => 1i32,
-        b'-' => -1i32,
-        _ => return None,
-    };
-    let rest = &t[1..];
-    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
-        (h, m)
-    } else if rest.len() == 4 {
-        (&rest[..2], &rest[2..])
-    } else if rest.len() == 2 {
-        (rest, "0")
-    } else {
-        return None;
-    };
-    if h_str.is_empty() || h_str.len() > 2 || m_str.len() > 2 {
-        return None;
-    }
-    if !h_str.bytes().all(|b| b.is_ascii_digit()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let h: i32 = h_str.parse().ok()?;
-    let m: i32 = m_str.parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(sign * (h * 3600 + m * 60))
+    parse_fixed_offset(offset).ok().map(|o| o.local_minus_utc())
 }
 
 /// Parse fractional-second digits (e.g. `"243"`, `"07"`) into milliseconds.

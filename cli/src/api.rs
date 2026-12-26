@@ -167,25 +167,11 @@ pub(crate) fn insert_header(
 }
 
 pub fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'!'
-            | b'~'
-            | b'*'
-            | b'\''
-            | b'('
-            | b')' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
+    let mut url = url::Url::parse("http://localhost").expect("static base url");
+    if let Ok(mut segs) = url.path_segments_mut() {
+        segs.push(input);
     }
-    out
+    url.path().trim_start_matches('/').to_string()
 }
 
 fn collect_auth_headers(token: &str) -> HashMap<String, String> {

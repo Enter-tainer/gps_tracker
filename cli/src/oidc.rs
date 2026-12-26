@@ -8,7 +8,7 @@ use base64::Engine;
 use chrono::Utc;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -88,72 +88,6 @@ pub enum ManagedDiscoveryResult {
 impl ManagedDiscoveryResult {
     pub fn is_local_dev(&self) -> bool {
         matches!(self, ManagedDiscoveryResult::LocalDev { .. })
-    }
-
-    pub fn local_dev(&self) -> bool {
-        self.is_local_dev()
-    }
-
-    pub fn base_url(&self) -> &str {
-        match self {
-            ManagedDiscoveryResult::LocalDev { base_url } => base_url,
-            ManagedDiscoveryResult::Managed { base_url, .. } => base_url,
-        }
-    }
-
-    pub fn resource(&self) -> Option<&str> {
-        match self {
-            ManagedDiscoveryResult::LocalDev { .. } => None,
-            ManagedDiscoveryResult::Managed { resource, .. } => Some(resource),
-        }
-    }
-
-    pub fn authorization_server(&self) -> Option<&str> {
-        match self {
-            ManagedDiscoveryResult::LocalDev { .. } => None,
-            ManagedDiscoveryResult::Managed {
-                authorization_server,
-                ..
-            } => Some(authorization_server),
-        }
-    }
-
-    pub fn as_meta(&self) -> Option<&OAuthAsMetadata> {
-        match self {
-            ManagedDiscoveryResult::LocalDev { .. } => None,
-            ManagedDiscoveryResult::Managed { as_meta, .. } => Some(as_meta),
-        }
-    }
-}
-
-impl Serialize for ManagedDiscoveryResult {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        match self {
-            ManagedDiscoveryResult::LocalDev { base_url } => {
-                let mut state = serializer.serialize_struct("ManagedDiscoveryResult", 2)?;
-                state.serialize_field("localDev", &true)?;
-                state.serialize_field("baseUrl", base_url)?;
-                state.end()
-            }
-            ManagedDiscoveryResult::Managed {
-                base_url,
-                resource,
-                authorization_server,
-                as_meta,
-            } => {
-                let mut state = serializer.serialize_struct("ManagedDiscoveryResult", 5)?;
-                state.serialize_field("localDev", &false)?;
-                state.serialize_field("baseUrl", base_url)?;
-                state.serialize_field("resource", resource)?;
-                state.serialize_field("authorizationServer", authorization_server)?;
-                state.serialize_field("asMeta", as_meta)?;
-                state.end()
-            }
-        }
     }
 }
 
@@ -1691,10 +1625,12 @@ mod tests {
         });
         let result = discover_managed_oauth(&local_server.base_url).unwrap();
         assert!(result.is_local_dev());
-        assert_eq!(result.base_url(), local_server.base_url);
-        let serialized = serde_json::to_value(&result).unwrap();
-        assert_eq!(serialized["localDev"], true);
-        assert_eq!(serialized["baseUrl"], local_server.base_url);
+        match &result {
+            ManagedDiscoveryResult::LocalDev { base_url } => {
+                assert_eq!(base_url, &local_server.base_url);
+            }
+            other => panic!("expected local dev discovery, got {other:?}"),
+        }
 
         // Full metadata discovery with separate AS server.
         let as_server = MockServer::start(|req: MockRequest| match req.target.as_str() {
@@ -1760,8 +1696,5 @@ mod tests {
             }
             other => panic!("expected managed discovery, got {other:?}"),
         }
-        let json = serde_json::to_value(&discovered).unwrap();
-        assert_eq!(json["localDev"], false);
-        assert_eq!(json["authorizationServer"], as_base);
     }
 }

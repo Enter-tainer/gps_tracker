@@ -826,67 +826,8 @@ fn escape_xml(raw: &str) -> String {
     out
 }
 
-pub trait TrackTitleLike {
-    fn track_id(&self) -> &str;
-    fn track_title(&self) -> &str;
-}
-
-impl TrackTitleLike for AgentTrackItem {
-    fn track_id(&self) -> &str {
-        &self.id
-    }
-
-    fn track_title(&self) -> &str {
-        &self.title
-    }
-}
-
-impl TrackTitleLike for str {
-    fn track_id(&self) -> &str {
-        self
-    }
-
-    fn track_title(&self) -> &str {
-        ""
-    }
-}
-
-impl TrackTitleLike for &str {
-    fn track_id(&self) -> &str {
-        self
-    }
-
-    fn track_title(&self) -> &str {
-        ""
-    }
-}
-
-impl TrackTitleLike for String {
-    fn track_id(&self) -> &str {
-        self.as_str()
-    }
-
-    fn track_title(&self) -> &str {
-        ""
-    }
-}
-
-impl TrackTitleLike for (&str, &str) {
-    fn track_id(&self) -> &str {
-        self.0
-    }
-
-    fn track_title(&self) -> &str {
-        self.1
-    }
-}
-
-pub fn format_gpx<T: TrackTitleLike + ?Sized>(track: &T, points: &[DecodedPoint]) -> String {
-    let title = if track.track_title().is_empty() {
-        track.track_id()
-    } else {
-        track.track_title()
-    };
+pub fn format_gpx(id: &str, title: &str, points: &[DecodedPoint]) -> String {
+    let name = if title.is_empty() { id } else { title };
     let trkpts = points
         .iter()
         .map(|p| {
@@ -902,7 +843,7 @@ pub fn format_gpx<T: TrackTitleLike + ?Sized>(track: &T, points: &[DecodedPoint]
         .join("\n");
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"traceveil-cli\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n  <trk>\n    <name>{}</name>\n    <trkseg>\n{}\n    </trkseg>\n  </trk>\n</gpx>\n",
-        escape_xml(title),
+        escape_xml(name),
         trkpts
     )
 }
@@ -1144,7 +1085,7 @@ mod tests {
         assert_eq!(downsample_points(&decoded, 0).len(), decoded.len());
         assert_eq!(downsample_points(&decoded, 1).len(), 1);
 
-        let gpx = format_gpx(&("t-1", "Morning & Walk"), &sampled);
+        let gpx = format_gpx("t-1", "Morning & Walk", &sampled);
         assert!(gpx.contains("<name>Morning &amp; Walk</name>"));
         assert!(gpx.contains("<trkpt lat=\"39.8980000\""));
         assert!(gpx.contains("</gpx>\n"));

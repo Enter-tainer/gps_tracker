@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -76,12 +77,15 @@ fn strip_cross_origin_sensitive_headers(
     cleaned
 }
 
-fn build_client(timeout_ms: u64) -> Result<Client> {
-    Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-        .map_err(|e| CliError::Message(format!("Failed to construct HTTP client: {e}")))
+fn shared_client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .map_err(|e| format!("Failed to construct HTTP client: {e}"))
+    });
+    res.as_ref().map_err(|e| CliError::Message(e.clone()))
 }
 
 fn raw_request(
@@ -90,9 +94,12 @@ fn raw_request(
     method: &str,
     headers: &HashMap<String, String>,
     body: Option<&[u8]>,
+    timeout_ms: u64,
 ) -> std::result::Result<HttpResponse, reqwest::Error> {
     let parsed_method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET);
-    let mut req = client.request(parsed_method, url);
+    let mut req = client
+        .request(parsed_method, url)
+        .timeout(Duration::from_millis(timeout_ms));
 
     let mut hdr_map = HeaderMap::new();
     for (k, v) in headers {
@@ -133,7 +140,7 @@ fn raw_request(
 
 pub fn http_request(url: &str, init: HttpRequestInit) -> Result<HttpResponse> {
     let attempts = init.attempts.max(1);
-    let client = build_client(init.timeout_ms)?;
+    let client = shared_client()?;
     let mut last_err = String::new();
 
     for i in 0..attempts {
@@ -144,11 +151,12 @@ pub fn http_request(url: &str, init: HttpRequestInit) -> Result<HttpResponse> {
 
         let attempt_res: std::result::Result<HttpResponse, String> = (|| {
             let mut res = raw_request(
-                &client,
+                client,
                 &current_url,
                 &current_method,
                 &current_headers,
                 current_body.as_deref(),
+                init.timeout_ms,
             )
             .map_err(|e| e.to_string())?;
 
@@ -172,11 +180,12 @@ pub fn http_request(url: &str, init: HttpRequestInit) -> Result<HttpResponse> {
                     }
                     current_url = next_url.to_string();
                     res = raw_request(
-                        &client,
+                        client,
                         &current_url,
                         &current_method,
                         &current_headers,
                         current_body.as_deref(),
+                        init.timeout_ms,
                     )
                     .map_err(|e| e.to_string())?;
                 }

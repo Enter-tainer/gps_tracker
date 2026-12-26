@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, Utc};
 use clap::Args;
@@ -12,6 +11,7 @@ use crate::api::{AgentTrackItem, TraceveilClient};
 use crate::commands::tracks::TracksListResponse;
 use crate::commands::GlobalOpts;
 use crate::error::{CliError, Result};
+use crate::exif::parse_fixed_offset;
 use crate::geotag::{
     run_geotag, FetchedTrack, GeotagOptions, GeotagReport, TrackPoint, TrackSource,
 };
@@ -19,32 +19,6 @@ use crate::output::write_json;
 
 const MAX_TRACK_LIST_PAGES: usize = 50;
 const TRACK_LIST_PAGE_LIMIT: usize = 100;
-
-fn parse_fixed_offset(raw: &str) -> std::result::Result<FixedOffset, String> {
-    let s = raw.trim();
-    if s.eq_ignore_ascii_case("Z") || s.eq_ignore_ascii_case("UTC") {
-        return Ok(FixedOffset::east_opt(0).unwrap());
-    }
-    if let Ok(off) = FixedOffset::from_str(s) {
-        return Ok(off);
-    }
-    // Also accept compact "+0800" / "-0500" or "+8" / "-5"
-    if let Ok(hours) = s.parse::<i32>() {
-        if (-14..=14).contains(&hours) {
-            return FixedOffset::east_opt(hours * 3600)
-                .ok_or_else(|| format!("Timezone offset out of range: \"{s}\""));
-        }
-    }
-    if s.len() == 5 && (s.starts_with('+') || s.starts_with('-')) {
-        let with_colon = format!("{}:{}", &s[..3], &s[3..]);
-        if let Ok(off) = FixedOffset::from_str(&with_colon) {
-            return Ok(off);
-        }
-    }
-    Err(format!(
-        "Invalid timezone offset \"{s}\". Expected e.g. +08:00, -05:00, +0900, or Z."
-    ))
-}
 
 #[derive(Debug, Clone, Args)]
 pub struct GeotagArgs {

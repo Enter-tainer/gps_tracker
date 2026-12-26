@@ -1,12 +1,10 @@
-#![allow(deprecated)]
 //! Classic TIFF (II/MM, magic 42) reader and append-only IFD0 relocation writer.
 
-use std::fs::OpenOptions;
+use std::fs::{FileTimes, OpenOptions};
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
-use filetime::FileTime;
 
 use crate::error::{CliError, Result};
 use crate::exif::{malformed, parse_exif_datetime_ms, GpsWriteData};
@@ -599,8 +597,18 @@ pub fn patch_tiff_file_append_only(
 ) -> Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let metadata = file.metadata()?;
-    let atime = FileTime::from_last_access_time(&metadata);
-    let mtime = FileTime::from_last_modification_time(&metadata);
+    let saved_times = if preserve_mtime {
+        let mut ft = FileTimes::new();
+        if let Ok(a) = metadata.accessed() {
+            ft = ft.set_accessed(a);
+        }
+        if let Ok(m) = metadata.modified() {
+            ft = ft.set_modified(m);
+        }
+        Some(ft)
+    } else {
+        None
+    };
     let file_len = metadata.len();
     if file_len
         .checked_add(2048)
@@ -623,10 +631,8 @@ pub fn patch_tiff_file_append_only(
     file.seek(SeekFrom::Start(4))?;
     file.write_all(&endian.pack_u32(plan.new_ifd0_off))?;
     file.flush()?;
-    drop(file);
-
-    if preserve_mtime {
-        filetime::set_file_times(path, atime, mtime)?;
+    if let Some(ft) = saved_times {
+        file.set_times(ft)?;
     }
     Ok(())
 }
@@ -1045,11 +1051,15 @@ mod tests {
                 fs::write(&path, &original).unwrap();
 
                 // Set a known mtime and capture it as the OS reports it.
-                let fixed = FileTime::from_unix_time(1_700_000_000, 0);
-                filetime::set_file_times(&path, fixed, fixed).unwrap();
+                let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(FileTimes::new().set_accessed(fixed).set_modified(fixed))
+                    .unwrap();
                 let before_meta = fs::metadata(&path).unwrap();
-                let before_atime = FileTime::from_last_access_time(&before_meta);
-                let before_mtime = FileTime::from_last_modification_time(&before_meta);
+                let before_mtime = before_meta.modified().unwrap();
 
                 let utc_ms = sample_utc_ms();
                 let gps = sample_gps(utc_ms);
@@ -1118,14 +1128,9 @@ mod tests {
                 assert!(new_ifd0_entries.iter().any(|x| x.tag == 0x0101));
                 assert!(new_ifd0_entries.iter().any(|x| x.tag == 0x8769));
 
-                // mtime (and atime) preserved.
+                // mtime preserved.
                 let after_meta = fs::metadata(&path).unwrap();
-                assert_eq!(
-                    FileTime::from_last_modification_time(&after_meta),
-                    before_mtime
-                );
-                // Note: reading the file after patching can bump atime on some platforms.
-                let _ = before_atime;
+                assert_eq!(after_meta.modified().unwrap(), before_mtime);
             }
         }
     }

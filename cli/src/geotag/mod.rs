@@ -265,7 +265,8 @@ pub fn run_geotag(source: Option<&dyn TrackSource>, opts: &GeotagOptions) -> Res
         session = Some(sess);
     }
 
-    // Step 3: apply --filter (on real EXIF capture time) and skip existing GPS.
+    // Step 3: apply --filter (on time-offset-corrected EXIF capture time) and skip existing GPS.
+    let offset_ms = (opts.time_offset_s * 1000.0).round() as i64;
     let mut eligible: Vec<PhotoMeta> = Vec::new();
     for meta in metas {
         let Some(capture_ms) = meta.capture_utc_ms else {
@@ -277,8 +278,9 @@ pub fn run_geotag(source: Option<&dyn TrackSource>, opts: &GeotagOptions) -> Res
             .as_deref()
             .and_then(exif::parse_offset_seconds)
             .unwrap_or(opts.fallback_tz_offset_sec);
+        let corrected_ms = capture_ms + offset_ms;
         if let Some(expr) = &filter {
-            if !expr.evaluate_utc_ms(capture_ms, tz_sec) {
+            if !expr.evaluate_utc_ms(corrected_ms, tz_sec) {
                 report.skipped_filtered += 1;
                 continue;
             }
@@ -291,7 +293,6 @@ pub fn run_geotag(source: Option<&dyn TrackSource>, opts: &GeotagOptions) -> Res
     }
 
     // Step 4: load tracks from local GPX files, or fetch ranges from the track source.
-    let offset_ms = (opts.time_offset_s * 1000.0).round() as i64;
     let target_times: Vec<i64> = eligible
         .iter()
         .map(|m| m.capture_utc_ms.unwrap_or(0) + offset_ms)
