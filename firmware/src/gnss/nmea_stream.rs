@@ -10,17 +10,15 @@ use nmea::sentences::rmc::RmcStatusOfFix;
 pub const NMEA_MAX_LEN: usize = 128;
 pub const MIN_HDOP_FOR_VALID_FIX: f32 = 2.0;
 pub const MAX_HDOP_WITH_EPE_M: f32 = 3.5;
-/// Largest receiver-reported 2D position error still accepted as a fix. Measured on
-/// LC76GPANR12A06S indoors: 13-15 satellites at HDOP 0.9 still carry a 45-100 m
-/// error estimate, while an open-sky fix converges below 20 m over a few minutes.
-pub const MAX_EPE_2D_FOR_VALID_FIX_M: f32 = 20.0;
-/// Looser limits for *keeping* a fix that is already being tracked. The accuracy
-/// estimate wanders, and a single threshold makes S3 flap against S4 on alternate
-/// seconds; hysteresis keeps the fix across a normal excursion but still requires the
-/// strict budget above to acquire it again after a real loss.
+/// Largest receiver-reported 2D position error still accepted as a `Fine` fix (1 Hz logging).
+/// Higher EPE values (up to 150 m acquire / 180 m hold) still lock as `Coarse` whenever HDOP
+/// meets the V1-parity gate, with `TrackLogGate` filtering stationary drift and decimating writes.
+pub const MAX_EPE_2D_FOR_VALID_FIX_M: f32 = 30.0;
+/// Looser limits for *keeping* a `Fine` fix that is already being tracked. The accuracy
+/// estimate wanders, and a single threshold makes Fine/Coarse flap on alternate seconds.
 pub const MIN_HDOP_TO_HOLD_FIX: f32 = 3.0;
 pub const MAX_HDOP_TO_HOLD_FIX: f32 = 4.5;
-pub const MAX_EPE_2D_TO_HOLD_FIX_M: f32 = 30.0;
+pub const MAX_EPE_2D_TO_HOLD_FIX_M: f32 = 40.0;
 pub const GSV_STALE_TIMEOUT_MS: u64 = 3_500;
 pub const FIX_STALE_TIMEOUT_MS: u64 = 5_000;
 
@@ -34,17 +32,12 @@ pub const HIGH_SPEED_RELAX_KMH: f32 = 20.0;
 /// Profile-aware callers should use `TrackProfile::max_plausible_speed_kmh()`.
 #[allow(dead_code)]
 pub const MAX_PLAUSIBLE_SPEED_KMH: f32 = 1_200.0;
-/// Filled samples required before the rolling average may relax the gate, so one
-/// bogus speed sample right after a wake-up cannot unlock it.
-pub const MIN_SPEED_SAMPLES_FOR_RELAX: usize = 4;
+/// Filled samples required before the 4-sample rolling average may relax the gate, so one
+/// bogus speed sample right after a wake-up cannot unlock it while red-light restarts stay snappy.
+pub const MIN_SPEED_SAMPLES_FOR_RELAX: usize = 3;
 
-/// Minimum satellites required for an urban-canyon `Coarse` fix fallback.
-pub const COARSE_MIN_SATS: u8 = 6;
-/// Seconds of continuous usable fix (while moving) reserved for `Fine` convergence
-/// before falling back to `Coarse`, keeping open-sky cold starts clean.
-pub const COARSE_GRACE_SECS: u32 = 12;
 /// Rolling speed threshold (matches `STILLNESS_VEHICLE_SPEED_KMH`) that counts as
-/// moving for `Coarse` fallback even if the IMU sees a smooth ride.
+/// moving for `TrackLogGate` Coarse logging even if the IMU sees a smooth ride.
 pub const COARSE_VEHICLE_SPEED_KMH: f32 = 5.0;
 /// Minimum seconds between logged track points while in `Coarse` fix mode.
 pub const COARSE_LOG_MIN_INTERVAL_S: u32 = 5;
@@ -55,17 +48,18 @@ pub const COARSE_LOG_EPE_FACTOR: f32 = 0.7;
 /// Fallback EPE assumption when computing `Coarse` distance gate on receivers without `$PQTMEPE`.
 pub const COARSE_DEFAULT_EPE_M: f32 = 40.0;
 
-/// Tiered GNSS fix quality separating full-rate accurate tracking from urban-canyon fallback.
+/// Tiered GNSS fix quality separating full-rate accurate tracking from elevated-EPE fixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FixQuality {
     /// No usable fix.
     #[default]
     None,
-    /// Degraded fix accepted while moving after the fine-fix grace period:
-    /// state machine tracks it (with ALP kept off) and storage logs decimated, distance-gated points.
+    /// V1-parity HDOP fix with elevated `$PQTMEPE` (<= 150 m acquire / 180 m hold):
+    /// state machine stays locked in `S3Tracking` (ALP kept off), while `TrackLogGate`
+    /// suppresses stationary drift and logs moving points decimated & distance-gated.
     Coarse,
-    /// Full-accuracy fix (meets strict/hold EPE+HDOP budget, or high-speed relaxation > 20 km/h):
-    /// logged at 1 Hz and eligible for ALP once still.
+    /// Full-accuracy fix (meets `Fine` EPE+HDOP budget, or high-speed relaxation > 20 km/h):
+    /// logged at 1 Hz and eligible for ALP once stable.
     Fine,
 }
 
@@ -88,8 +82,6 @@ pub struct FixGateContext {
     pub epe_2d_m: Option<f32>,
     pub avg_speed_kmh: f32,
     pub prev_quality: FixQuality,
-    pub imu_moving: bool,
-    pub moving_usable_s: u32,
     pub profile: super::caps::TrackProfile,
 }
 
@@ -592,9 +584,12 @@ impl FixTracker {
 
     /// Classify the current epoch into `None`, `Coarse`, or `Fine`.
     ///
-    /// - `Fine`: matches the profile's strict/hold accuracy budget, or high-speed relaxation (> 20 km/h).
-    /// - `Coarse`: urban-canyon fallback requiring motion (IMU moving or speed > 5 km/h), >= 6 sats,
-    ///   relaxed EPE/HDOP bounds, and either already tracking or past the `COARSE_GRACE_SECS` window.
+    /// - `Fine`: matches the profile's `Fine` accuracy budget (`EPE <= 30 m / 40 m`),
+    ///   or high-speed relaxation (`> 20 km/h`).
+    /// - `Coarse`: V1-parity HDOP gate (`<= 2.0` acquire / `<= 3.0` hold, `>= 4` sats)
+    ///   with a 150 m / 180 m EPE sanity ceiling. Locks immediately without a grace wait
+    ///   and stays locked when stopping at red lights; stationary drift is filtered at
+    ///   storage write time by `TrackLogGate`.
     pub fn classify_fix(&self, ctx: FixGateContext) -> FixQuality {
         let gga_fresh = self
             .last_gga_ms
@@ -630,26 +625,19 @@ impl FixTracker {
             return FixQuality::Fine;
         }
 
-        // Urban-canyon Coarse fallback: only while moving (blocks indoor desk drift),
-        // and only after the initial grace period (or immediately when holding/degrading
-        // from an active S3 tracking session).
-        let moving_enough = ctx.imu_moving || ctx.avg_speed_kmh > COARSE_VEHICLE_SPEED_KMH;
-        let already_tracking = ctx.prev_quality.is_valid();
-        let grace_ok = already_tracking || ctx.moving_usable_s >= COARSE_GRACE_SECS;
-        if moving_enough && grace_ok && self.satellites >= COARSE_MIN_SATS {
-            let (c_hdop_no_epe, c_hdop_with_epe, c_max_epe) =
-                ctx.profile.coarse_budget(already_tracking);
-            if fix_quality_within(
-                true,
-                self.hdop,
-                self.satellites,
-                ctx.epe_2d_m,
-                c_hdop_no_epe,
-                c_hdop_with_epe,
-                c_max_epe,
-            ) {
-                return FixQuality::Coarse;
-            }
+        // V1-parity Coarse fix: HDOP + 150 m / 180 m EPE sanity ceiling, no motion or grace gate.
+        let (c_hdop_no_epe, c_hdop_with_epe, c_max_epe) =
+            ctx.profile.coarse_budget(ctx.prev_quality.is_valid());
+        if fix_quality_within(
+            true,
+            self.hdop,
+            self.satellites,
+            ctx.epe_2d_m,
+            c_hdop_no_epe,
+            c_hdop_with_epe,
+            c_max_epe,
+        ) {
+            return FixQuality::Coarse;
         }
         FixQuality::None
     }
@@ -696,8 +684,6 @@ impl FixTracker {
             } else {
                 FixQuality::None
             },
-            imu_moving: false,
-            moving_usable_s: 0,
             profile,
         })
         .is_fine()
@@ -715,9 +701,10 @@ pub fn approx_distance_m(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: 
 /// Decides whether the current epoch should be written to track storage.
 ///
 /// - `Fine` fixes are logged at full 1 Hz (every unique `fix_ts`).
-/// - `Coarse` fixes log the first anchor immediately after the grace period, then
-///   require both `>= COARSE_LOG_MIN_INTERVAL_S` and displacement `>= clamp(0.7 * EPE, 15, 45) m`
-///   so urban-canyon jitter does not create stationary spiderwebs.
+/// - `Coarse` fixes are suppressed while stationary (`!is_moving`) so indoor desk
+///   and red-light fixes never draw drift spiderwebs. While moving, the first anchor
+///   logs immediately and subsequent points require both `>= COARSE_LOG_MIN_INTERVAL_S`
+///   and displacement `>= clamp(0.7 * EPE, 15, 45) m`.
 #[derive(Clone, Debug, Default)]
 pub struct TrackLogGate {
     last_logged_ts: u32,
@@ -744,12 +731,16 @@ impl TrackLogGate {
         lat: f64,
         lon: f64,
         epe_2d_m: Option<f32>,
+        is_moving: bool,
     ) -> bool {
         if fix_ts == 0 || fix_ts == self.last_logged_ts || !quality.is_valid() {
             return false;
         }
         if quality.is_fine() {
             return true;
+        }
+        if !is_moving {
+            return false;
         }
         let Some((prev_ts, prev_lat, prev_lon)) = self.last_logged_pos else {
             return true;
@@ -912,10 +903,11 @@ pub fn parse_pqtmepe(raw: &[u8]) -> Option<PqtmEpe> {
     }
 }
 
-/// Rolling speed filter (8 samples) used to switch S3 <-> S5 high-speed mode.
+/// Rolling speed filter (4 samples) used for high-speed gate relaxation and vehicle motion.
+/// Short 4 s window keeps red-light restarts snappy (~2-3 s) while still rejecting single-tick spikes.
 #[derive(Clone, Debug)]
 pub struct SpeedAverage {
-    samples: [f32; 8],
+    samples: [f32; 4],
     count: usize,
     index: usize,
 }
@@ -929,7 +921,7 @@ impl Default for SpeedAverage {
 impl SpeedAverage {
     pub const fn new() -> Self {
         Self {
-            samples: [0.0; 8],
+            samples: [0.0; 4],
             count: 0,
             index: 0,
         }
@@ -951,7 +943,7 @@ impl SpeedAverage {
         sum / self.count as f32
     }
 
-    /// Number of filled samples (0..=8) in the rolling window.
+    /// Number of filled samples (0..=4) in the rolling window.
     pub fn sample_count(&self) -> usize {
         self.count
     }

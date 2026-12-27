@@ -106,25 +106,27 @@ impl TrackProfile {
         }
     }
 
-    /// Fix-gate `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` for acquiring or holding a fine fix.
+    /// Fix-gate `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` for acquiring or holding a `Fine` fix
+    /// (full 1 Hz logging and eligible for ALP once stable).
     pub const fn fix_budget(self, hold_fix: bool) -> (f32, f32, f32) {
         match (self, hold_fix) {
-            (Self::Auto | Self::Walk, false) => (2.0, 3.5, 20.0),
-            (Self::Auto | Self::Walk, true) => (3.0, 4.5, 30.0),
+            (Self::Auto | Self::Walk, false) => (2.0, 3.5, 30.0),
+            (Self::Auto | Self::Walk, true) => (3.0, 4.5, 40.0),
             (Self::Flight, false) => (5.0, 6.0, 80.0),
             (Self::Flight, true) => (6.0, 8.0, 100.0),
         }
     }
 
-    /// Relaxed `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` budget for urban-canyon `Coarse`
-    /// fallback while moving (after the fine-fix grace period). Logged decimated & distance-gated
-    /// so city walking keeps a clean trail without introducing indoor drift spiderwebs.
+    /// V1-parity HDOP budget `(hdop_no_epe, hdop_with_epe, max_epe_2d_m)` for `Coarse` fixes
+    /// when receiver-reported `$PQTMEPE` is elevated (in-car, pocket, urban canyon).
+    /// Keeps `S3Tracking` locked with zero grace delay and no drops when stopping at traffic lights,
+    /// while `TrackLogGate` suppresses stationary drift and decimates moving Coarse points.
     pub const fn coarse_budget(self, hold_fix: bool) -> (f32, f32, f32) {
         match (self, hold_fix) {
-            (Self::Auto | Self::Walk, false) => (3.5, 4.0, 60.0),
-            (Self::Auto | Self::Walk, true) => (4.5, 5.0, 80.0),
-            (Self::Flight, false) => (6.0, 8.0, 120.0),
-            (Self::Flight, true) => (8.0, 10.0, 150.0),
+            (Self::Auto | Self::Walk, false) => (2.0, 2.0, 150.0),
+            (Self::Auto | Self::Walk, true) => (3.0, 3.0, 180.0),
+            (Self::Flight, false) => (5.0, 5.0, 150.0),
+            (Self::Flight, true) => (6.0, 6.0, 180.0),
         }
     }
 }
