@@ -34,9 +34,9 @@ use firmware_sim::gnss::epo_frame::{
     plan_flash_epo_set_caps, svid_to_bitmask_prn, validate_epo_record, verify_pair470_against_sent,
 };
 use firmware_sim::gnss::nmea_stream::{
-    COARSE_GRACE_SECS, FixGateContext, FixQuality, FixTracker, GsvSnrTracker, PqtmepeParse,
-    SpeedAverage, TrackLogGate, approx_distance_m, format_nmea_command, is_fix_quality_good,
-    parse_pair_ack, parse_pqtmepe, parse_pqtmepe_status, verify_nmea_sentence,
+    FixGateContext, FixQuality, FixTracker, GsvSnrTracker, PqtmepeParse, SpeedAverage,
+    TrackLogGate, approx_distance_m, format_nmea_command, is_fix_quality_good, parse_pair_ack,
+    parse_pqtmepe, parse_pqtmepe_status, verify_nmea_sentence,
 };
 use firmware_sim::gnss::state_machine::{SleepReason, SmAction, SmCore, SmState};
 use firmware_sim::imu::filter::{MotionEvent, MotionFilter};
@@ -175,9 +175,9 @@ fn test_nmea_pair_pqtmepe_gsv_tracker_and_fix_tracker() {
         PqtmepeParse::NotPqtmepe
     );
 
-    // Fix quality integrates $PQTMEPE: rejects multipath > 15m even when HDOP < 2.0
+    // Fine fix quality integrates $PQTMEPE: rejects multipath > 30m even when HDOP < 2.0
     assert!(is_fix_quality_good(true, 1.5, 6, Some(epe.epe_2d_m)));
-    assert!(!is_fix_quality_good(true, 1.2, 6, Some(28.0)));
+    assert!(!is_fix_quality_good(true, 1.2, 6, Some(31.0)));
     assert!(is_fix_quality_good(true, 2.8, 8, Some(6.0)));
     assert!(is_fix_quality_good(true, 1.8, 6, None));
     assert!(!is_fix_quality_good(true, 2.5, 6, None));
@@ -587,27 +587,27 @@ fn test_gnss_alp_engages_after_stable_fine_tracking() {
     assert_eq!(sm.state, SmState::S4Reacquire);
     assert!(!sm.alp_desired());
 
-    // High-speed (> 20 km/h) without tight EPE never engages ALP...
+    // High-speed (> 20 km/h) without tight EPE (> 30 m) never engages ALP...
     let mut vehicle = SmCore::new(&LC76G_PA_CAPS);
     assert_eq!(vehicle.tick_1s(true, 60.0, true), SmAction::None);
     for _ in 0..(LC76G_PA_CAPS.alp_after_track_s * 2) {
         assert_eq!(
-            vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(35.0), true, true, false),
+            vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(45.0), true, true, false),
             SmAction::None
         );
         assert!(!vehicle.alp_desired());
     }
     assert_eq!(vehicle.state, SmState::S3Tracking);
 
-    // ...while open-sky high-speed with tight EPE (<= 20 m) engages ALP after 30 s,
-    // holds through 25 m hysteresis (<= 30 m), and drops immediately at 35 m.
+    // ...while open-sky high-speed with tight EPE (<= 30 m) engages ALP after 30 s,
+    // holds through 35 m hysteresis (<= 40 m), and drops immediately at 45 m.
     for _ in 0..LC76G_PA_CAPS.alp_after_track_s {
-        let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(12.0), true, true, false);
+        let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(25.0), true, true, false);
     }
     assert!(vehicle.alp_desired());
-    let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(25.0), true, true, false);
-    assert!(vehicle.alp_desired());
     let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(35.0), true, true, false);
+    assert!(vehicle.alp_desired());
+    let _ = vehicle.tick_1s_quality(FixQuality::Fine, 60.0, Some(45.0), true, true, false);
     assert!(!vehicle.alp_desired());
 }
 
@@ -894,24 +894,24 @@ fn test_gnss_high_speed_relaxes_fix_quality() {
     fx.feed_line(&buf[..n], 1_000);
     assert!(!fx.is_fresh_fix_ok(1_500, None, 60.0, false));
 
-    // The rolling average drops implausible samples and needs a filled window.
+    // The 4-sample rolling average needs >=3 samples on wake and recovers quickly after a stop.
     let mut avg = SpeedAverage::new();
     assert_eq!(avg.sample_count(), 0);
-    avg.push(60.0);
-    assert_eq!(avg.sample_count(), 1);
-    for _ in 0..3 {
-        avg.push(60.0);
+    for _ in 0..4 {
+        avg.push(0.0);
     }
     assert_eq!(avg.sample_count(), 4);
-    assert!((avg.average_kmh() - 60.0).abs() < 0.01);
+    assert!((avg.average_kmh() - 0.0).abs() < 0.01);
+    // Accelerating to 35 km/h from a full stop clears >20 km/h by the 3rd sample.
+    avg.push(35.0);
+    avg.push(35.0);
+    avg.push(35.0);
+    assert!(avg.average_kmh() > 20.0);
 }
 
 #[test]
 fn test_gnss_fix_hysteresis_holds_a_wandering_estimate() {
-    // Acquiring a fix uses the strict budget, keeping one uses a looser budget. With a
-    // single threshold an estimate wandering around the line (19 -> 21 -> 19 metres)
-    // drops S3 -> S4 -> S3 on alternate seconds, and every drop resets the track log,
-    // the state machine phase and Adaptive Low Power.
+    // Acquiring a Fine fix uses the strict budget (30 m), keeping one uses a looser budget (40 m).
     let mut fx = FixTracker::new();
     let mut buf = [0u8; 128];
     let n = format_nmea_command(
@@ -927,15 +927,15 @@ fn test_gnss_fix_hysteresis_holds_a_wandering_estimate() {
     .unwrap();
     fx.feed_line(&buf[..n], 1_000);
 
-    // Strict budget: 19 m is a fix, 21 m is not.
-    assert!(fx.is_fresh_fix_ok(1_500, Some(19.0), 0.0, false));
-    assert!(!fx.is_fresh_fix_ok(1_500, Some(21.0), 0.0, false));
-    // Holding: 21 m and 28 m keep the fix that is already tracked...
-    assert!(fx.is_fresh_fix_ok(1_500, Some(21.0), 0.0, true));
-    assert!(fx.is_fresh_fix_ok(1_500, Some(28.0), 0.0, true));
-    // ...but a real degradation drops it, and re-acquiring is strict again.
-    assert!(!fx.is_fresh_fix_ok(1_500, Some(35.0), 0.0, true));
-    assert!(!fx.is_fresh_fix_ok(1_500, Some(21.0), 0.0, false));
+    // Fine acquire budget: 29 m is Fine, 31 m is not Fine.
+    assert!(fx.is_fresh_fix_ok(1_500, Some(29.0), 0.0, false));
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(31.0), 0.0, false));
+    // Fine hold budget: 31 m and 38 m stay Fine...
+    assert!(fx.is_fresh_fix_ok(1_500, Some(31.0), 0.0, true));
+    assert!(fx.is_fresh_fix_ok(1_500, Some(38.0), 0.0, true));
+    // ...but degradation past 40 m drops out of Fine, and re-acquiring Fine requires <= 30 m again.
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(45.0), 0.0, true));
+    assert!(!fx.is_fresh_fix_ok(1_500, Some(31.0), 0.0, false));
 
     // Same hysteresis on HDOP when the module stops reporting an estimate.
     let n = format_nmea_command(
@@ -949,11 +949,11 @@ fn test_gnss_fix_hysteresis_holds_a_wandering_estimate() {
 }
 
 #[test]
-fn test_gnss_coarse_fix_urban_canyon_fallback_and_indoor_rejection() {
+fn test_gnss_coarse_fix_v1_hdop_parity_and_red_light_retention() {
     let mut fx = FixTracker::new();
     let mut buf = [0u8; 128];
     let n = format_nmea_command(
-        b"GNRMC,040143.000,A,3149.334166,N,11706.941670,E,2.50,0.00,010526,,,D,V",
+        b"GNRMC,040143.000,A,3149.334166,N,11706.941670,E,0.00,0.00,010526,,,D,V",
         &mut buf,
     )
     .unwrap();
@@ -965,89 +965,82 @@ fn test_gnss_coarse_fix_urban_canyon_fallback_and_indoor_rejection() {
     .unwrap();
     fx.feed_line(&buf[..n], 1_000);
 
-    let ctx =
-        |epe: f32, prev: FixQuality, imu_moving: bool, moving_s: u32, spd: f32| FixGateContext {
-            now_ms: 1_500,
-            epe_2d_m: Some(epe),
-            avg_speed_kmh: spd,
-            prev_quality: prev,
-            imu_moving,
-            moving_usable_s: moving_s,
-            profile: TrackProfile::Auto,
-        };
+    let ctx = |epe: f32, prev: FixQuality, spd: f32| FixGateContext {
+        now_ms: 1_500,
+        epe_2d_m: Some(epe),
+        avg_speed_kmh: spd,
+        prev_quality: prev,
+        profile: TrackProfile::Auto,
+    };
 
-    // 1. Indoor stationary (12 sats, HDOP 1.2, EPE 45m): NEVER allowed into Coarse even after 60s.
+    // 1. Instant V1-parity Coarse lock at HDOP 1.2, EPE 45 m even at 0 km/h (red light / car cabin).
     assert_eq!(
-        fx.classify_fix(ctx(45.0, FixQuality::None, false, 60, 0.0)),
-        FixQuality::None
-    );
-
-    // 2. Urban canyon walking (moving = true, EPE 45m):
-    //    Blocked during initial grace period so open-sky cold starts stay crisp...
-    assert_eq!(
-        fx.classify_fix(ctx(
-            45.0,
-            FixQuality::None,
-            true,
-            COARSE_GRACE_SECS - 1,
-            4.0
-        )),
-        FixQuality::None
-    );
-    //    ...and promoted to Coarse once grace period elapses.
-    assert_eq!(
-        fx.classify_fix(ctx(45.0, FixQuality::None, true, COARSE_GRACE_SECS, 4.0)),
-        FixQuality::Coarse
-    );
-    //    Smooth slow vehicle (>5 km/h) also unlocks Coarse even if IMU reads still.
-    assert_eq!(
-        fx.classify_fix(ctx(45.0, FixQuality::None, false, COARSE_GRACE_SECS, 8.0)),
+        fx.classify_fix(ctx(45.0, FixQuality::None, 0.0)),
         FixQuality::Coarse
     );
 
-    // 3. Coarse acquire vs hold hysteresis (60 m acquire, 80 m hold):
+    // 2. Coarse EPE sanity cap hysteresis (150 m acquire, 180 m hold):
     assert_eq!(
-        fx.classify_fix(ctx(65.0, FixQuality::None, true, COARSE_GRACE_SECS, 4.0)),
-        FixQuality::None
-    );
-    assert_eq!(
-        fx.classify_fix(ctx(65.0, FixQuality::Coarse, true, 0, 4.0)),
+        fx.classify_fix(ctx(150.0, FixQuality::None, 0.0)),
         FixQuality::Coarse
     );
     assert_eq!(
-        fx.classify_fix(ctx(85.0, FixQuality::Coarse, true, 0, 4.0)),
+        fx.classify_fix(ctx(155.0, FixQuality::None, 0.0)),
+        FixQuality::None
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(175.0, FixQuality::Coarse, 0.0)),
+        FixQuality::Coarse
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(185.0, FixQuality::Coarse, 0.0)),
         FixQuality::None
     );
 
-    // 4. Smooth Fine -> Coarse degradation when entering urban canyon (no 12s re-wait),
-    //    and strict Fine re-entry (<=20 m) to climb back from Coarse to Fine.
+    // 3. Smooth Fine -> Coarse degradation when car stops at red light with EPE 45 m,
+    //    and strict Fine re-entry (<= 30 m) to climb back from Coarse to Fine.
     assert_eq!(
-        fx.classify_fix(ctx(25.0, FixQuality::Fine, true, 0, 4.0)),
+        fx.classify_fix(ctx(35.0, FixQuality::Fine, 0.0)),
         FixQuality::Fine
     );
     assert_eq!(
-        fx.classify_fix(ctx(40.0, FixQuality::Fine, true, 0, 4.0)),
+        fx.classify_fix(ctx(45.0, FixQuality::Fine, 0.0)),
         FixQuality::Coarse
     );
     assert_eq!(
-        fx.classify_fix(ctx(25.0, FixQuality::Coarse, true, 0, 4.0)),
+        fx.classify_fix(ctx(35.0, FixQuality::Coarse, 0.0)),
         FixQuality::Coarse
     );
     assert_eq!(
-        fx.classify_fix(ctx(19.0, FixQuality::Coarse, true, 0, 4.0)),
+        fx.classify_fix(ctx(29.0, FixQuality::Coarse, 0.0)),
         FixQuality::Fine
     );
 
-    // 5. Fewer than 6 satellites cannot unlock Coarse (prevents marginal 4-sat flukes).
+    // 4. V1 parity: 4 satellites with HDOP <= 2.0 passes Coarse, while HDOP 2.5 only holds.
     let n = format_nmea_command(
-        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,05,1.5,10.0,M,0.0,M,,",
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,04,1.8,10.0,M,0.0,M,,",
         &mut buf,
     )
     .unwrap();
     fx.feed_line(&buf[..n], 1_000);
     assert_eq!(
-        fx.classify_fix(ctx(35.0, FixQuality::None, true, COARSE_GRACE_SECS, 4.0)),
+        fx.classify_fix(ctx(60.0, FixQuality::None, 0.0)),
+        FixQuality::Coarse
+    );
+
+    let n = format_nmea_command(
+        b"GNGGA,040143.000,3149.334166,N,11706.941670,E,1,08,2.5,10.0,M,0.0,M,,",
+        &mut buf,
+    )
+    .unwrap();
+    fx.feed_line(&buf[..n], 1_000);
+    assert_eq!(
+        fx.classify_fix(ctx(60.0, FixQuality::None, 0.0)),
         FixQuality::None
+    );
+    assert_eq!(
+        fx.classify_fix(ctx(60.0, FixQuality::Coarse, 0.0)),
+        FixQuality::Coarse
     );
 }
 
@@ -1062,20 +1055,45 @@ fn test_gnss_track_log_gate_decimates_and_distance_gates_coarse() {
         (approx_distance_m(base_lat, base_lon, base_lat + 0.0001, base_lon) - 11.1).abs() < 0.2
     );
 
-    // First Coarse anchor after grace period logs immediately.
-    assert!(gate.should_log(FixQuality::Coarse, 1_000, base_lat, base_lon, Some(40.0)));
+    // Stationary Coarse (indoor desk / red light): NEVER logs drift points!
+    assert!(!gate.should_log(
+        FixQuality::Coarse,
+        999,
+        base_lat,
+        base_lon,
+        Some(45.0),
+        false
+    ));
+
+    // Moving Coarse: first anchor logs immediately.
+    assert!(gate.should_log(
+        FixQuality::Coarse,
+        1_000,
+        base_lat,
+        base_lon,
+        Some(40.0),
+        true
+    ));
     gate.record_logged(1_000, base_lat, base_lon);
 
     // Duplicate timestamp is never logged.
-    assert!(!gate.should_log(FixQuality::Fine, 1_000, base_lat, base_lon, Some(5.0)));
+    assert!(!gate.should_log(
+        FixQuality::Fine,
+        1_000,
+        base_lat,
+        base_lon,
+        Some(5.0),
+        false
+    ));
 
-    // Coarse: moved 50 m but < 5 s elapsed -> decimated.
+    // Coarse: moved 50 m while moving, but < 5 s elapsed -> decimated.
     assert!(!gate.should_log(
         FixQuality::Coarse,
         1_004,
         base_lat + 0.0005,
         base_lon,
-        Some(40.0)
+        Some(40.0),
+        true
     ));
 
     // Coarse: >= 5 s elapsed, EPE=40 m -> min_dist = 28 m. Moving 11 m is suppressed (anti-jitter).
@@ -1084,34 +1102,61 @@ fn test_gnss_track_log_gate_decimates_and_distance_gates_coarse() {
         1_010,
         base_lat + 0.0001,
         base_lon,
-        Some(40.0)
+        Some(40.0),
+        true
     ));
 
-    // Coarse: >= 5 s elapsed AND moved 33.3 m (>= 28 m) -> logged!
+    // Coarse: >= 5 s elapsed AND moved 33.3 m (>= 28 m), but stationary -> suppressed!
+    assert!(!gate.should_log(
+        FixQuality::Coarse,
+        1_010,
+        base_lat + 0.0003,
+        base_lon,
+        Some(40.0),
+        false
+    ));
+
+    // Coarse: >= 5 s elapsed, moved 33.3 m (>= 28 m), AND moving -> logged!
     assert!(gate.should_log(
         FixQuality::Coarse,
         1_010,
         base_lat + 0.0003,
         base_lon,
-        Some(40.0)
+        Some(40.0),
+        true
     ));
     gate.record_logged(1_010, base_lat + 0.0003, base_lon);
 
-    // Switching to Fine resumes full 1 Hz logging immediately.
+    // Switching to Fine resumes full 1 Hz logging immediately even when stationary.
     assert!(gate.should_log(
         FixQuality::Fine,
         1_011,
         base_lat + 0.0003,
         base_lon,
-        Some(10.0)
+        Some(10.0),
+        false
     ));
     gate.record_logged(1_011, base_lat + 0.0003, base_lon);
 
-    // Session reset (after GPS sleep) clears spatial anchor so next Coarse anchor logs immediately,
-    // while still blocking the previous timestamp.
+    // Session reset (after GPS sleep) clears spatial anchor so next moving Coarse anchor logs
+    // immediately, while still blocking the previous timestamp.
     gate.reset_session();
-    assert!(!gate.should_log(FixQuality::Coarse, 1_011, base_lat, base_lon, Some(40.0)));
-    assert!(gate.should_log(FixQuality::Coarse, 1_100, base_lat, base_lon, Some(40.0)));
+    assert!(!gate.should_log(
+        FixQuality::Coarse,
+        1_011,
+        base_lat,
+        base_lon,
+        Some(40.0),
+        true
+    ));
+    assert!(gate.should_log(
+        FixQuality::Coarse,
+        1_100,
+        base_lat,
+        base_lon,
+        Some(40.0),
+        true
+    ));
 }
 
 #[test]

@@ -399,8 +399,8 @@ impl SmCore {
     ///
     /// Both `Coarse` and `Fine` keep the state machine in `S3Tracking`, but Adaptive Low Power
     /// (`stable_track_s`) only advances on a `Fine` fix that is either `<= 20 km/h` (where the
-    /// Fine gate already enforces tight EPE) or backed by a tight EPE (`<= 20 m` to engage,
-    /// `<= 30 m` to hold) at higher speeds.
+    /// Fine gate already enforces tight EPE) or backed by a tight EPE (`<= 30 m` to engage,
+    /// `<= 40 m` to hold) at higher speeds.
     pub fn tick_1s_quality(
         &mut self,
         fix_quality: FixQuality,
@@ -573,7 +573,7 @@ impl SmCore {
                 self.phase_elapsed_s += 1;
                 // Adaptive Low Power engages during active or still `Fine` tracking once stable:
                 // <= 20 km/h already passed the Fine EPE/HDOP gate; above 20 km/h (where high-speed
-                // relaxation bypasses EPE) require tight EPE (20 m acquire / 30 m hold) so ALP
+                // relaxation bypasses EPE) require tight EPE (30 m acquire / 40 m hold) so ALP
                 // backs off immediately in degraded highway/urban corridors.
                 let epe_tight = match epe_2d_m {
                     Some(epe) => {

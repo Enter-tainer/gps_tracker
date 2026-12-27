@@ -1773,8 +1773,9 @@ fn draw_photo_row<DI: WriteOnlyDataCommand>(
 ) {
     let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
     let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+    let pill_w = (tag.len() as u32) * 6 + 2;
     if highlighted {
-        let _ = Rectangle::new(Point::new(1, y), Size::new(20, 9))
+        let _ = Rectangle::new(Point::new(1, y), Size::new(pill_w, 9))
             .into_styled(on_fill)
             .draw(display);
         let _ = Text::with_text_style(tag, Point::new(2, y), inv_text, text_settings).draw(display);
@@ -1790,8 +1791,10 @@ fn draw_photo_row<DI: WriteOnlyDataCommand>(
 
     let mut span = String::<16>::new();
     let _ = write!(span, "{}-{}", s_buf, e_buf);
+    // 4-char tag pill occupies x=1..27; starting at x=30 leaves a 3px gap after the pill
+    // and keeps the 11-char "HH:MM-HH:MM" span (ends x=95) clear of page dots at x=97.
     let _ =
-        Text::with_text_style(&span, Point::new(24, y), *text_style, text_settings).draw(display);
+        Text::with_text_style(&span, Point::new(30, y), *text_style, text_settings).draw(display);
 }
 
 fn render_sun_page<DI: WriteOnlyDataCommand>(
@@ -1938,7 +1941,7 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
             text_style,
             text_settings,
             43,
-            "BLU",
+            "BLUE",
             sp.blue_hour,
             in_blue,
         );
@@ -1947,7 +1950,7 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
             text_style,
             text_settings,
             52,
-            "GLD",
+            "GOLD",
             sp.golden_hour,
             in_gold,
         );
@@ -1957,7 +1960,7 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
             text_style,
             text_settings,
             43,
-            "GLD",
+            "GOLD",
             sp.golden_hour,
             in_gold,
         );
@@ -1966,7 +1969,7 @@ fn render_sun_page<DI: WriteOnlyDataCommand>(
             text_style,
             text_settings,
             52,
-            "BLU",
+            "BLUE",
             sp.blue_hour,
             in_blue,
         );

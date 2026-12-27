@@ -354,7 +354,6 @@ pub async fn gnss_task(mut hw: GnssHw) {
 
         speed_avg.clear();
         log_gate.reset_session();
-        let mut moving_usable_s: u32 = 0;
         #[cfg(feature = "gps-l76k")]
         casic.reset(Instant::now().as_millis());
         let mut fix_tracker = FixTracker::new();
@@ -782,20 +781,35 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 &sm,
                             )
                             .await;
-                            moving_usable_s = 0;
+                            last_epe = None;
                             // Reset Ticker after the 10-30s injection so missed ticks don't
                             // burst immediately and trigger spurious `IndoorNoSky` sleep.
                             tick = Ticker::every(Duration::from_secs(1));
                             continue;
                         }
 
-                        let fresh_epe = last_epe.and_then(|(epe, ts)| {
-                            if now.duration_since(ts).as_millis() <= EPE_STALE_TIMEOUT_MS {
-                                Some(epe)
-                            } else {
-                                None
-                            }
-                        });
+                        // Ignore `$PQTMEPE` when GGA has no active fix or 0 used satellites:
+                        // LC76G can emit numeric/coasting EPE values before GGA locks, which
+                        // would show an EPE figure next to `0` satellites on the OLED.
+                        let gga_has_fix = fix_tracker.gga_fix_valid
+                            && fix_tracker.satellites > 0
+                            && fix_tracker
+                                .last_gga_ms
+                                .map(|t| {
+                                    now_ms.saturating_sub(t) <= nmea_stream::FIX_STALE_TIMEOUT_MS
+                                })
+                                .unwrap_or(false);
+                        let fresh_epe = if gga_has_fix {
+                            last_epe.and_then(|(epe, ts)| {
+                                if now.duration_since(ts).as_millis() <= EPE_STALE_TIMEOUT_MS {
+                                    Some(epe)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
                         let fresh_epe_2d = fresh_epe.map(|e| e.epe_2d_m);
 
                         // Motion is a level: refresh it once per tick so a lost
@@ -808,7 +822,6 @@ pub async fn gnss_task(mut hw: GnssHw) {
                         let (fix_quality, avg_spd, fix_ts, lat, lon, alt) = compute_fix_metrics(
                             &fix_tracker,
                             &mut speed_avg,
-                            &mut moving_usable_s,
                             fresh_epe_2d,
                             now_ms,
                             &sm,
@@ -824,22 +837,31 @@ pub async fn gnss_task(mut hw: GnssHw) {
                             && (now_ms / 1000).is_multiple_of(5)
                         {
                             defmt::debug!(
-                                "GPS fix gate: sats={} hdop={} epe={:?} gga_ok={} rmc_ok={} dt_ok={} mv_s={}",
+                                "GPS fix gate: sats={} hdop={} epe={:?} gga_ok={} rmc_ok={} dt_ok={}",
                                 fix_tracker.satellites,
                                 fix_tracker.hdop,
                                 fresh_epe_2d,
                                 fix_tracker.gga_fix_valid,
                                 fix_tracker.rmc_active,
-                                fix_tracker.has_fresh_datetime(now_ms),
-                                moving_usable_s
+                                fix_tracker.has_fresh_datetime(now_ms)
                             );
                         }
 
                         if fix_ok && fix_ts > 0 {
                             #[cfg(all(feature = "board-v2", feature = "gps-lc76g-pa"))]
                             agnss_lc76g::update_ref_from_fix(fix_ts, lat, lon, alt, now_ms).await;
-                            if log_gate.should_log(fix_quality, fix_ts, lat, lon, fresh_epe_2d)
-                                && storage::append_gpx_point(fix_ts, lat, lon, alt).await
+                            let moving_for_log = sm.is_moving()
+                                || (speed_avg.sample_count()
+                                    >= nmea_stream::MIN_SPEED_SAMPLES_FOR_RELAX
+                                    && avg_spd > nmea_stream::COARSE_VEHICLE_SPEED_KMH);
+                            if log_gate.should_log(
+                                fix_quality,
+                                fix_ts,
+                                lat,
+                                lon,
+                                fresh_epe_2d,
+                                moving_for_log,
+                            ) && storage::append_gpx_point(fix_ts, lat, lon, alt).await
                             {
                                 log_gate.record_logged(fix_ts, lat, lon);
                             }
@@ -987,7 +1009,7 @@ pub async fn gnss_task(mut hw: GnssHw) {
                                 &sm,
                             )
                             .await;
-                            moving_usable_s = 0;
+                            last_epe = None;
                             tick = Ticker::every(Duration::from_secs(1));
                         }
                         #[cfg(not(all(feature = "board-v2", feature = "gps-lc76g-pa")))]
@@ -1307,7 +1329,6 @@ async fn apply_cmd(sm: &mut SmCore, cmd: GnssCmd) {
 fn compute_fix_metrics(
     fix: &FixTracker,
     speed_avg: &mut SpeedAverage,
-    moving_usable_s: &mut u32,
     fresh_epe_2d_m: Option<f32>,
     now_ms: u64,
     sm: &SmCore,
@@ -1333,23 +1354,11 @@ fn compute_fix_metrics(
         0.0
     };
 
-    // Track continuous usable-fix seconds while moving for the urban-canyon Coarse grace window.
-    // Brief pauses decay by 1 s/tick instead of wiping progress, while total fix loss resets to 0.
-    if !fix.has_usable_fix(now_ms) {
-        *moving_usable_s = 0;
-    } else if sm.is_moving() || trusted_spd > nmea_stream::COARSE_VEHICLE_SPEED_KMH {
-        *moving_usable_s = moving_usable_s.saturating_add(1);
-    } else {
-        *moving_usable_s = moving_usable_s.saturating_sub(1);
-    }
-
     let fix_quality = fix.classify_fix(FixGateContext {
         now_ms,
         epe_2d_m: fresh_epe_2d_m,
         avg_speed_kmh: trusted_spd,
         prev_quality: sm.hold_quality(),
-        imu_moving: sm.is_moving(),
-        moving_usable_s: *moving_usable_s,
         profile: sm.profile,
     });
     let fix_valid = fix_quality.is_valid();
