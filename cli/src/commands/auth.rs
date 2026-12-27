@@ -17,7 +17,7 @@ use crate::output::{to_iso_utc, write_json};
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum AuthSubcmd {
-    /// Log in via Cloudflare Access Managed OAuth (PKCE + DCR)
+    /// Log in via Cloudflare Access Managed OAuth (Device Flow by default, or --pkce / --manual)
     Login(AuthLoginArgs),
     /// Check current authentication session status
     Status,
@@ -29,6 +29,9 @@ pub enum AuthSubcmd {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct AuthLoginArgs {
+    /// Force browser PKCE loopback flow instead of RFC 8628 Device Flow
+    #[arg(long)]
+    pub pkce: bool,
     #[arg(long)]
     pub port: Option<u16>,
     #[arg(long = "redirect-host")]
@@ -167,6 +170,7 @@ pub fn run(cmd: &AuthSubcmd, global: &GlobalOpts) -> Result<i32> {
                 redirect_uri: args.redirect_uri.clone(),
                 resource: args.resource.clone(),
                 scope: args.scope.clone(),
+                pkce: args.pkce,
                 manual: args.manual,
                 no_browser: args.no_browser,
                 timeout_sec: None,

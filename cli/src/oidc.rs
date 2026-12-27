@@ -38,6 +38,8 @@ pub struct OAuthAsMetadata {
     #[serde(default)]
     pub token_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation_endpoint: Option<String>,
@@ -45,6 +47,26 @@ pub struct OAuthAsMetadata {
     pub code_challenge_methods_supported: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_types_supported: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DeviceAuthResponse {
+    #[serde(default)]
+    pub device_code: String,
+    #[serde(default)]
+    pub user_code: String,
+    #[serde(default)]
+    pub verification_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -99,6 +121,7 @@ pub struct LoginOptions {
     pub redirect_uri: Option<String>,
     pub resource: Option<String>,
     pub scope: Option<String>,
+    pub pkce: bool,
     pub manual: bool,
     pub no_browser: bool,
     pub timeout_sec: Option<u64>,
@@ -362,7 +385,13 @@ pub fn discover_managed_oauth(raw_url: &str) -> Result<ManagedDiscoveryResult> {
             "Invalid OAuth authorization server metadata from {as_meta_url}: {e}"
         ))
     })?;
-    if as_meta.authorization_endpoint.is_empty() || as_meta.token_endpoint.is_empty() {
+    let has_device = as_meta
+        .device_authorization_endpoint
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    if as_meta.token_endpoint.is_empty()
+        || (as_meta.authorization_endpoint.is_empty() && !has_device)
+    {
         return Err(CliError::Message(format!(
             "OAuth authorization server metadata missing required endpoints at {as_meta_url}"
         )));
@@ -395,6 +424,244 @@ struct RegisteredClient {
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+fn register_device_client(registration_endpoint: &str, resource: &str) -> Result<RegisteredClient> {
+    let attempts = [
+        serde_json::json!({
+            "token_endpoint_auth_method": "none",
+            "grant_types": [DEVICE_GRANT_TYPE, "refresh_token"],
+            "client_name": "Traceveil CLI",
+            "resource": resource
+        }),
+        serde_json::json!({
+            "token_endpoint_auth_method": "none",
+            "grant_types": [DEVICE_GRANT_TYPE, "refresh_token"],
+            "client_name": "Traceveil CLI"
+        }),
+        serde_json::json!({
+            "token_endpoint_auth_method": "none",
+            "grant_types": [DEVICE_GRANT_TYPE],
+            "client_name": "Traceveil CLI"
+        }),
+        serde_json::json!({
+            "redirect_uris": ["http://localhost:8400/callback"],
+            "token_endpoint_auth_method": "none",
+            "grant_types": [DEVICE_GRANT_TYPE, "authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "client_name": "Traceveil CLI",
+            "resource": resource
+        }),
+    ];
+
+    let mut last_err = String::new();
+    for body in attempts {
+        let body_text = serde_json::to_string(&body).map_err(|e| {
+            CliError::Message(format!(
+                "Failed to serialize device client registration: {e}"
+            ))
+        })?;
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        headers.insert("Accept".to_string(), "application/json".to_string());
+        let resp = http_request(
+            registration_endpoint,
+            HttpRequestInit {
+                method: "POST".to_string(),
+                headers,
+                body: Some(body_text.into_bytes()),
+                follow_redirects: true,
+                timeout_ms: 30_000,
+                attempts: 3,
+            },
+        )?;
+        let text = resp.text();
+        if resp.ok() {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(client_id) = value
+                    .get("client_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(RegisteredClient {
+                        client_id: client_id.to_string(),
+                        client_secret: value
+                            .get("client_secret")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    });
+                }
+            }
+        }
+        last_err = format!("HTTP {}: {}", resp.status, truncate_chars(&text, 300));
+    }
+
+    Err(CliError::Message(format!(
+        "Dynamic Client Registration for Device Flow failed ({last_err}). Ensure Managed OAuth and Device Authorization are enabled in Cloudflare Access."
+    )))
+}
+
+fn request_device_code(
+    device_endpoint: &str,
+    client_id: &str,
+    resource: &str,
+    scope: Option<&str>,
+) -> Result<DeviceAuthResponse> {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("client_id", client_id);
+    form.append_pair("resource", resource);
+    if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        form.append_pair("scope", sc);
+    }
+    let body = form.finish();
+
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Content-Type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    );
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    let resp = http_request(
+        device_endpoint,
+        HttpRequestInit {
+            method: "POST".to_string(),
+            headers,
+            body: Some(body.into_bytes()),
+            follow_redirects: true,
+            timeout_ms: 30_000,
+            attempts: 3,
+        },
+    )?;
+    let text = resp.text();
+    let data: DeviceAuthResponse = serde_json::from_str(&text).map_err(|_| {
+        CliError::Message(format!(
+            "Device authorization endpoint returned non-JSON (HTTP {}): {}",
+            resp.status,
+            truncate_chars(&text, 300)
+        ))
+    })?;
+    if !resp.ok()
+        || data.error.as_deref().is_some_and(|e| !e.is_empty())
+        || data.device_code.is_empty()
+        || data.user_code.is_empty()
+        || data.verification_uri.is_empty()
+    {
+        let detail = data
+            .error_description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| data.error.as_deref().filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .unwrap_or_else(|| truncate_chars(&text, 300));
+        return Err(CliError::Message(format!(
+            "Device authorization failed ({}): {detail}",
+            resp.status
+        )));
+    }
+    Ok(data)
+}
+
+fn poll_device_token(
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    device_code: &str,
+    resource: &str,
+    interval_sec: u64,
+    expires_in_sec: u64,
+) -> Result<TokenEndpointResponse> {
+    let mut poll_interval = Duration::from_secs(interval_sec.max(1));
+    let deadline = Instant::now() + Duration::from_secs(expires_in_sec.max(10));
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(CliError::Message(
+                "Device authorization timed out before approval. Please run `traceveil auth login` again."
+                    .to_string(),
+            ));
+        }
+        let sleep_dur = poll_interval.min(deadline.saturating_duration_since(Instant::now()));
+        if !sleep_dur.is_zero() {
+            std::thread::sleep(sleep_dur);
+        }
+
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", DEVICE_GRANT_TYPE);
+        form.append_pair("device_code", device_code);
+        form.append_pair("client_id", client_id);
+        form.append_pair("resource", resource);
+        if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+            form.append_pair("client_secret", secret);
+        }
+        let body = form.finish();
+
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        headers.insert("Accept".to_string(), "application/json".to_string());
+        let resp = http_request(
+            token_endpoint,
+            HttpRequestInit {
+                method: "POST".to_string(),
+                headers,
+                body: Some(body.into_bytes()),
+                follow_redirects: true,
+                timeout_ms: 30_000,
+                attempts: 2,
+            },
+        )?;
+        let text = resp.text();
+        let data: TokenEndpointResponse = match serde_json::from_str(&text) {
+            Ok(d) => d,
+            Err(_) => {
+                return Err(CliError::Message(format!(
+                    "Token endpoint returned non-JSON (HTTP {}): {}",
+                    resp.status,
+                    truncate_chars(&text, 300)
+                )));
+            }
+        };
+
+        if resp.ok() && !data.access_token.is_empty() {
+            return Ok(data);
+        }
+
+        match data.error.as_deref() {
+            Some("authorization_pending") => continue,
+            Some("slow_down") => {
+                poll_interval += Duration::from_secs(5);
+                continue;
+            }
+            Some("expired_token") => {
+                return Err(CliError::Message(
+                    "Device authorization code expired. Please run `traceveil auth login` again."
+                        .to_string(),
+                ));
+            }
+            Some("access_denied") => {
+                return Err(CliError::Message(
+                    "Device authorization was denied by user.".to_string(),
+                ));
+            }
+            _ => {
+                let detail = data
+                    .error_description
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| data.error.as_deref().filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| truncate_chars(&text, 300));
+                return Err(CliError::Message(format!(
+                    "Device token polling failed ({}): {detail}",
+                    resp.status
+                )));
+            }
+        }
+    }
 }
 
 fn register_dynamic_client(
@@ -880,6 +1147,43 @@ pub fn login_with_managed_oauth(opts: LoginOptions) -> Result<StoredCredentials>
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or(disc_resource);
+
+    let wants_pkce = opts.pkce
+        || opts.manual
+        || opts.port.is_some()
+        || opts
+            .redirect_uri
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || opts
+            .redirect_host
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+    if !wants_pkce {
+        if let Some(device_endpoint) = as_meta
+            .device_authorization_endpoint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return login_with_device_flow(
+                &base_url,
+                &resource,
+                &authorization_server,
+                &as_meta,
+                device_endpoint,
+                &opts,
+            );
+        }
+    }
+
+    if as_meta.authorization_endpoint.is_empty() {
+        return Err(CliError::Message(
+            "Authorization server does not advertise authorization_endpoint for PKCE login."
+                .to_string(),
+        ));
+    }
+
     let pkce = generate_pkce_pair();
     let state = generate_state();
 
@@ -1085,6 +1389,111 @@ pub fn login_with_managed_oauth(opts: LoginOptions) -> Result<StoredCredentials>
         registration_endpoint: as_meta.registration_endpoint.as_deref(),
         revocation_endpoint: as_meta.revocation_endpoint.as_deref(),
         redirect_uri: &redirect_uri,
+        tokens: &tokens,
+        previous_refresh_token: None,
+        identity: (&email, &sub),
+    })?;
+    save_credentials(&creds)?;
+    Ok(creds)
+}
+
+fn login_with_device_flow(
+    base_url: &str,
+    resource: &str,
+    authorization_server: &str,
+    as_meta: &OAuthAsMetadata,
+    device_endpoint: &str,
+    opts: &LoginOptions,
+) -> Result<StoredCredentials> {
+    let mut client_id = opts
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_default();
+    let mut client_secret: Option<String> = None;
+
+    if client_id.is_empty() {
+        let Some(registration_endpoint) = as_meta
+            .registration_endpoint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(CliError::Message(
+                "Authorization server does not advertise registration_endpoint and no --client-id was supplied."
+                    .to_string(),
+            ));
+        };
+        let registered = register_device_client(registration_endpoint, resource)?;
+        client_id = registered.client_id;
+        client_secret = registered.client_secret;
+    }
+
+    let device = request_device_code(device_endpoint, &client_id, resource, opts.scope.as_deref())?;
+    let interval = device.interval.unwrap_or(5).max(1);
+    let expires_in = opts
+        .timeout_sec
+        .unwrap_or_else(|| device.expires_in.unwrap_or(600));
+    let browser_url = device
+        .verification_uri_complete
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&device.verification_uri);
+
+    {
+        let mut err_out = io::stderr().lock();
+        let _ = writeln!(
+            err_out,
+            "\nAuthorize Traceveil CLI via Device Flow (RFC 8628):"
+        );
+        let _ = writeln!(err_out, "  Verification URL : {}", device.verification_uri);
+        let _ = writeln!(err_out, "  User Code        : {}", device.user_code);
+        if let Some(complete) = device
+            .verification_uri_complete
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(err_out, "  Direct Link      : {complete}");
+        }
+        let _ = writeln!(
+            err_out,
+            "\nWaiting for browser approval (expires in {expires_in}s, polling every {interval}s)..."
+        );
+        let _ = err_out.flush();
+    }
+
+    if !opts.no_browser {
+        open_browser_url(browser_url);
+    }
+
+    let tokens = poll_device_token(
+        &as_meta.token_endpoint,
+        &client_id,
+        client_secret.as_deref(),
+        &device.device_code,
+        resource,
+        interval,
+        expires_in,
+    )?;
+
+    let (email, sub) = fetch_user_identity(base_url, &tokens.access_token);
+    let issuer = as_meta
+        .issuer
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(authorization_server);
+    let creds = build_credentials(BuildCredentialsParams {
+        base_url,
+        resource,
+        issuer,
+        client_id: &client_id,
+        client_secret: client_secret.as_deref(),
+        authorization_endpoint: &as_meta.authorization_endpoint,
+        token_endpoint: &as_meta.token_endpoint,
+        registration_endpoint: as_meta.registration_endpoint.as_deref(),
+        revocation_endpoint: as_meta.revocation_endpoint.as_deref(),
+        redirect_uri: "",
         tokens: &tokens,
         previous_refresh_token: None,
         identity: (&email, &sub),
@@ -1696,5 +2105,140 @@ mod tests {
             }
             other => panic!("expected managed discovery, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn device_flow_login_discovers_registers_polls_and_saves_credentials() {
+        let _guard = crate::api::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = TempTestDir::new("device_flow");
+        let auth_file = tmp.path().join("oauth.json");
+        let _env = EnvVarGuard::set("TRACEVEIL_AUTH_FILE", &auth_file);
+
+        let poll_count = Arc::new(Mutex::new(0u32));
+        let poll_count_h = Arc::clone(&poll_count);
+        let as_base_slot = Arc::new(Mutex::new(String::new()));
+        let as_base_h = Arc::clone(&as_base_slot);
+
+        let as_server = MockServer::start(move |req: MockRequest| {
+            let as_base = as_base_h.lock().unwrap().clone();
+            match (req.method.as_str(), req.target.as_str()) {
+                ("GET", "/.well-known/oauth-authorization-server") => MockResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "issuer": as_base,
+                        "authorization_endpoint": format!("{as_base}/authorize"),
+                        "token_endpoint": format!("{as_base}/token"),
+                        "device_authorization_endpoint": format!("{as_base}/device_authorization"),
+                        "registration_endpoint": format!("{as_base}/register"),
+                        "revocation_endpoint": format!("{as_base}/revoke"),
+                        "grant_types_supported": [
+                            "authorization_code",
+                            "refresh_token",
+                            "urn:ietf:params:oauth:grant-type:device_code"
+                        ]
+                    }),
+                ),
+                ("POST", "/register") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let grants = body["grant_types"].as_array().unwrap();
+                    assert!(grants.iter().any(|g| g.as_str() == Some(DEVICE_GRANT_TYPE)));
+                    MockResponse::json(201, &serde_json::json!({ "client_id": "dev-client-1" }))
+                }
+                ("POST", "/device_authorization") => {
+                    let form_str = String::from_utf8_lossy(&req.body);
+                    assert!(form_str.contains("client_id=dev-client-1"));
+                    assert!(form_str.contains("resource="));
+                    MockResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "device_code": "dc-xyz",
+                            "user_code": "WXYZ-1234",
+                            "verification_uri": format!("{as_base}/device"),
+                            "verification_uri_complete": format!("{as_base}/device?user_code=WXYZ-1234"),
+                            "expires_in": 60,
+                            "interval": 1
+                        }),
+                    )
+                }
+                ("POST", "/token") => {
+                    let form_str = String::from_utf8_lossy(&req.body);
+                    assert!(form_str.contains(
+                        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+                    ));
+                    assert!(form_str.contains("device_code=dc-xyz"));
+                    let mut n = poll_count_h.lock().unwrap();
+                    *n += 1;
+                    if *n == 1 {
+                        return MockResponse::json(
+                            400,
+                            &serde_json::json!({ "error": "authorization_pending" }),
+                        );
+                    }
+                    MockResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "token_type": "Bearer",
+                            "access_token": "device-access-tok",
+                            "refresh_token": "device-refresh-tok",
+                            "expires_in": 900
+                        }),
+                    )
+                }
+                _ => MockResponse::new(404, Vec::new()),
+            }
+        });
+        *as_base_slot.lock().unwrap() = as_server.base_url.clone();
+
+        let res_base_slot = Arc::new(Mutex::new(String::new()));
+        let res_base_h = Arc::clone(&res_base_slot);
+        let as_base_for_res = as_server.base_url.clone();
+        let resource_server = MockServer::start(move |req: MockRequest| {
+            let rbase = res_base_h.lock().unwrap().clone();
+            match req.target.as_str() {
+                "/api/agent/me" => {
+                    let auth = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                        .map(|(_, v)| v.as_str());
+                    if auth == Some("Bearer device-access-tok") {
+                        return MockResponse::json(
+                            200,
+                            &serde_json::json!({ "email": "device@example.com", "sub": "sub-dev" }),
+                        );
+                    }
+                    MockResponse::new(401, Vec::new()).with_header(
+                        "Www-Authenticate",
+                        format!(
+                            "Bearer resource_metadata=\"{rbase}/.well-known/cloudflare-access-protected-resource/\""
+                        ),
+                    )
+                }
+                "/.well-known/cloudflare-access-protected-resource/" => MockResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "resource": rbase,
+                        "authorization_servers": [as_base_for_res]
+                    }),
+                ),
+                _ => MockResponse::new(404, Vec::new()),
+            }
+        });
+        *res_base_slot.lock().unwrap() = resource_server.base_url.clone();
+
+        let mut opts = LoginOptions::new(&resource_server.base_url);
+        opts.no_browser = true;
+        opts.timeout_sec = Some(15);
+
+        let creds = login_with_managed_oauth(opts).expect("device flow login");
+        assert_eq!(creds.access_token, "device-access-tok");
+        assert_eq!(creds.refresh_token.as_deref(), Some("device-refresh-tok"));
+        assert_eq!(creds.email.as_deref(), Some("device@example.com"));
+        assert_eq!(creds.sub.as_deref(), Some("sub-dev"));
+        assert_eq!(creds.redirect_uri, "");
+        assert_eq!(*poll_count.lock().unwrap(), 2);
+        assert!(auth_file.exists());
     }
 }
