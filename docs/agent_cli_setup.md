@@ -8,19 +8,19 @@ Cloudflare-hosted Traceveil deployment protected by **Cloudflare Access** using
 ## Architecture Overview
 
 ```text
-1. Desktop / Laptop Login (RFC 9728 / RFC 8414 / RFC 7591 + PKCE + RFC 8707)
+1. Default Login — Device Authorization Grant (RFC 9728 / RFC 8414 / RFC 7591 + RFC 8628 + RFC 8707)
    traceveil auth login --url https://gps-fog-tracker.<team>.workers.dev
      -> probes /api/agent/me (Accept: application/json) -> 401 + resource_metadata
      -> fetches Authorization Server metadata (/.well-known/oauth-authorization-server)
-     -> dynamically registers a public PKCE client (localhost / 127.0.0.1 callback)
-     -> opens browser for normal Cloudflare Access login (Email OTP / SSO)
-     -> exchanges code + code_verifier + resource for access_token & refresh_token
+     -> dynamically registers a public device client (no localhost callback port needed)
+     -> prints Verification URL + short User Code (and optionally opens browser)
+     -> approve in any browser (laptop / phone / SSH) via normal Cloudflare Access login
+     -> polls token_endpoint -> stores access_token & long-lived refresh_token
 
-2. Cross-Device / SSH Login (--manual)
+2. Fallback PKCE Loopback / Manual Login (--pkce / --manual)
+   traceveil auth login --url https://gps-fog-tracker.<team>.workers.dev --pkce
    traceveil auth login --url https://gps-fog-tracker.<team>.workers.dev --manual
-     -> prints the authorization URL
-     -> open URL in any browser -> copy the redirected http://localhost:8400/callback?code=... URL
-     -> paste it back into the CLI prompt
+     -> used automatically if device_authorization_endpoint is not advertised
 
 3. Agent Queries (/api/agent/*)
    traceveil stats / tracks / regions / where / nearby
@@ -36,12 +36,12 @@ Cloudflare-hosted Traceveil deployment protected by **Cloudflare Access** using
 In the **Cloudflare Zero Trust Dashboard**:
 
 1. Open **Access** -> **Applications** and select your existing Traceveil application.
-2. Open **Settings / Other settings** -> **OAuth** -> expand **Managed OAuth (Beta)**:
+2. Open **Settings / Other settings** -> **OAuth** -> expand **Managed OAuth**:
    - Turn **Managed OAuth** **ON**.
-   - Turn **Allow localhost clients** **ON**.
-   - Turn **Allow loopback clients** **ON**.
+   - Turn **Allow device authorization** **ON** (recommended — works seamlessly across desktop, SSH, WSL, and containers).
+   - *(Optional)* Turn **Allow localhost clients** / **Allow loopback clients** **ON** if you also want `--pkce` fallback.
    - Recommended lifetimes:
-     - **Grant session duration** (refresh token lifetime): e.g. `7d`–`30d` (or same as session).
+     - **Grant session duration** (refresh token lifetime): e.g. `30d` or `1y`.
      - **Access token lifetime**: default `15m` (CLI silently refreshes with `refresh_token`).
 3. Save the application.
 
@@ -104,10 +104,14 @@ cargo build --release      # binary at cli/target/release/traceveil(.exe)
 Log in and run a query:
 
 ```bash
-# Local browser login:
+# Default RFC 8628 Device Flow (opens verification link automatically; works everywhere):
 traceveil auth login --url https://<your-traceveil-host>
 
-# Remote / SSH / cross-device login:
+# Headless / SSH / cross-device without attempting to open a local browser:
+traceveil auth login --url https://<your-traceveil-host> --no-browser
+
+# Fallback PKCE loopback or manual callback flow:
+traceveil auth login --url https://<your-traceveil-host> --pkce
 traceveil auth login --url https://<your-traceveil-host> --manual
 
 # Check status and query tracks:

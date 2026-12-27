@@ -28,19 +28,16 @@ traceveil auth status --json
 - **Exit code `2`** (`"error": "auth_required"`): Not logged in or session
   expired. **Do NOT try to bypass Cloudflare Access or scrape web pages.** Ask
   the user to authenticate interactively in their terminal via Cloudflare
-  Access Managed OAuth:
-  - Local / desktop browser (opens browser automatically and receives callback on `localhost`):
+  Access Managed OAuth (RFC 8628 Device Flow by default):
+  - Default Device Flow (prints Verification URL + short User Code and opens browser; works on desktop, SSH, and containers):
     ```bash
     traceveil auth login --url https://<your-traceveil-host>
     ```
-  - Remote / SSH / cross-device (no local browser):
+  - Headless / SSH / cross-device (print Verification URL + User Code without launching a local browser):
     ```bash
-    traceveil auth login --url https://<your-traceveil-host> --manual
+    traceveil auth login --url https://<your-traceveil-host> --no-browser
     ```
-    The CLI prints an authorization URL. Have the user open it in any browser,
-    complete Cloudflare Access login, copy the redirected `http://localhost:8400/callback?code=...&state=...`
-    URL from the address bar (the browser page itself failing to load on a remote
-    device is expected), and paste it back into the CLI prompt.
+  - Fallback PKCE loopback (`--pkce`) or manual callback paste (`--manual`) if Device Authorization is not enabled on the Access app.
   Wait until login succeeds, then re-run `traceveil auth status --json`.
 
 *(Note: When stdout is piped by an agent, `traceveil` emits compact JSON
