@@ -672,10 +672,12 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                     } => {
                         passkey_armed.signal(None);
                         ble_auth::clear_confirm_pending();
+                        let existing_bond = gatt_conn.raw().is_bonded_peer();
                         defmt::info!(
-                            "BLE auth: PairingComplete auth={} bonded={}",
+                            "BLE auth: PairingComplete auth={} bonded={} existing_bond={}",
                             security_level.authenticated(),
-                            bond.is_some()
+                            bond.is_some(),
+                            existing_bond
                         );
                         if !security_level.authenticated() {
                             defmt::warn!("BLE auth: rejecting unauthenticated pairing");
@@ -685,7 +687,18 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                                 false,
                                 PairingResultReason::Rejected,
                             );
+                            gatt_conn.raw().disconnect();
                             break;
+                        }
+                        // When an already-bonded peer re-encrypts with its stored LTK after
+                        // `request_security()` while `set_bondable(false)` (outside pairing mode),
+                        // trouble-host finishes its peripheral SMP FSM with `bond: None`.
+                        if bond.is_none() && existing_bond {
+                            defmt::info!("BLE auth: bonded peer re-encrypted cleanly");
+                            LINK_AUTHENTICATED.store(true, Ordering::Release);
+                            auth_ready.signal(());
+                            CONN_PROFILE_WAKE.signal(());
+                            continue;
                         }
                         let Some(bond_info) = bond else {
                             defmt::warn!("BLE auth: rejecting non-bonded pairing");
@@ -695,6 +708,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                                 false,
                                 PairingResultReason::Rejected,
                             );
+                            gatt_conn.raw().disconnect();
                             break;
                         };
                         // Mark authenticated before flash KV write so immediate post-pairing
