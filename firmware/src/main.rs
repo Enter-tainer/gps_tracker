@@ -353,7 +353,9 @@ async fn usb_power_monitor_task(
         vbus.ready();
     }
 
-    let mut hfclk: Option<nrf_mpsl::Hfclk> = if prev_detected {
+    // In normal mode (`!usb_only`), `usb_cdc_task` owns the single MPSL `Hfclk` guard
+    // while VBUS is present. Only hold `hfclk` here in `usb_only` (USB MSC) mode.
+    let mut hfclk: Option<nrf_mpsl::Hfclk> = if usb_only && prev_detected {
         mpsl.request_hfclk().await.ok()
     } else {
         None
@@ -370,7 +372,7 @@ async fn usb_power_monitor_task(
             USB_CONNECTED.store(detected, Ordering::Release);
             vbus.detected(detected);
             if detected {
-                if hfclk.is_none() {
+                if usb_only && hfclk.is_none() {
                     hfclk = mpsl.request_hfclk().await.ok();
                 }
             } else {
