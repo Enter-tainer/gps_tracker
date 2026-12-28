@@ -570,7 +570,16 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             Either::Second(()) => continue,
         };
 
-        defmt::info!("BLE client connected");
+        let pairing_allowed = ble_auth::is_pairing_mode_active();
+        if !pairing_allowed && !conn.is_bonded_peer() {
+            defmt::warn!("BLE auth: rejecting unbonded peer outside pairing mode");
+            conn.disconnect();
+            drop(conn);
+            Timer::after_millis(100).await;
+            continue;
+        }
+
+        defmt::info!("BLE client connected (bonded={})", conn.is_bonded_peer());
         // Pause all advertising sets (notably FindMy Set 1) while BLE is connected.
         // Per BLE 5.x HCI spec, `LeSetAddrResolutionEnable(false)` / `LeAddDeviceToResolvingList`
         // (triggered by trouble-host on PairingComplete when a peer distributes its IRK) fails with
@@ -594,7 +603,6 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         reset_connection_state().await;
         BLE_CONNECTED.store(true, Ordering::Release);
-        let pairing_allowed = ble_auth::is_pairing_mode_active();
         if let Err(err) = gatt_conn.raw().set_bondable(pairing_allowed) {
             defmt::warn!("BLE set_bondable({}) failed: {:?}", pairing_allowed, err);
         }
@@ -741,6 +749,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                             defmt::warn!(
                                 "BLE auth: peer BondLost outside pairing mode -> disconnecting"
                             );
+                            gatt_conn.raw().disconnect();
                             break;
                         }
                     }
