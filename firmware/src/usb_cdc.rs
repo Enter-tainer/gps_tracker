@@ -47,15 +47,53 @@ unsafe impl nrf_usbd::UsbPeripheral for CdcUsbdPeripheral {
     const REGISTERS: *const () = pac::USBD.as_ptr() as *const ();
 }
 
-fn read_vbus_status() -> (bool, bool) {
-    let st = pac::POWER.usbregstatus().read();
-    (st.vbusdetect(), st.outputrdy())
+fn is_vbus_detected() -> bool {
+    pac::POWER.usbregstatus().read().vbusdetect()
 }
 
 fn disable_usbd_hw() {
     pac::USBD.usbpullup().write(|w| w.set_connect(false));
     pac::USBD.enable().write(|w| w.set_enable(false));
     pac::USBD.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
+}
+
+/// Re-enable `USBD` after a previous `disable_usbd_hw()` (mirrors `nrf-usbd`'s
+/// `UsbBus::enable()` including Errata 171 & 187 workarounds) so unplug -> re-plug
+/// enumerates cleanly without rebuilding `UsbDevice`.
+fn reenable_usbd_hw() {
+    unsafe fn poke(addr: u32, val: u32) {
+        unsafe { (addr as *mut u32).write_volatile(val) };
+    }
+    unsafe fn peek(addr: u32) -> u32 {
+        unsafe { (addr as *const u32).read_volatile() }
+    }
+    critical_section::with(|_| unsafe {
+        // Erratum 187 + 171 pre-enable
+        poke(0x4006_EC00, 0x0000_9375);
+        poke(0x4006_ED14, 0x0000_0003);
+        poke(0x4006_EC00, 0x0000_9375);
+        if peek(0x4006_EC00) == 0 {
+            poke(0x4006_EC00, 0x0000_9375);
+        }
+        poke(0x4006_EC14, 0x0000_00C0);
+        poke(0x4006_EC00, 0x0000_9375);
+
+        pac::USBD.enable().write(|w| w.set_enable(true));
+        while !pac::USBD.eventcause().read().ready() {}
+        pac::USBD.eventcause().write(|w| w.set_ready(true));
+
+        // Erratum 171 + 187 post-enable
+        if peek(0x4006_EC00) == 0 {
+            poke(0x4006_EC00, 0x0000_9375);
+        }
+        poke(0x4006_EC14, 0x0000_0000);
+        poke(0x4006_EC00, 0x0000_9375);
+        poke(0x4006_EC00, 0x0000_9375);
+        poke(0x4006_ED14, 0x0000_0000);
+        poke(0x4006_EC00, 0x0000_9375);
+
+        pac::USBD.usbpullup().write(|w| w.set_connect(true));
+    });
 }
 
 fn format_serial_number() -> &'static str {
@@ -97,17 +135,17 @@ pub async fn usb_cdc_task(
 
     loop {
         // Park at 1 Hz with zero HFCLK / USBD power while unplugged.
-        let (detected, ready) = read_vbus_status();
-        if !detected {
+        if !is_vbus_detected() {
             Timer::after_millis(1000).await;
             continue;
         }
-        if !ready {
-            Timer::after_millis(50).await;
+        // Brief VBUS debounce before bringing up HFCLK & USBD.
+        Timer::after_millis(20).await;
+        if !is_vbus_detected() {
             continue;
         }
 
-        defmt::info!("USB CDC: VBUS ready, bringing up console");
+        defmt::info!("USB CDC: VBUS detected, bringing up console");
         let _hfclk = match mpsl.request_hfclk().await {
             Ok(h) => Some(h),
             Err(err) => {
@@ -131,6 +169,8 @@ pub async fn usb_cdc_task(
                 .build();
             serial = Some(port);
             usb_dev = Some(dev);
+        } else {
+            reenable_usbd_hw();
         }
 
         let port = serial.as_mut().unwrap();
@@ -139,7 +179,7 @@ pub async fn usb_cdc_task(
         line_len = 0;
 
         let mut rx_chunk = [0u8; 64];
-        while read_vbus_status().0 {
+        while is_vbus_detected() {
             if dev.poll(&mut [port]) {
                 match port.read(&mut rx_chunk) {
                     Ok(n) if n > 0 => {
@@ -159,8 +199,11 @@ pub async fn usb_cdc_task(
                     }
                     _ => {}
                 }
+            } else if dev.state() == UsbDeviceState::Configured {
+                Timer::after_micros(200).await;
             } else {
-                Timer::after_millis(2).await;
+                // Fast poll during USB enumeration so EP0 SETUP/STATUS never stalls.
+                Timer::after_micros(50).await;
             }
         }
 
@@ -177,7 +220,7 @@ async fn write_all_cdc(
 ) {
     let mut offset = 0usize;
     let mut retries = 0u16;
-    while offset < data.len() && retries < 250 && read_vbus_status().0 {
+    while offset < data.len() && retries < 250 && is_vbus_detected() {
         let _ = dev.poll(&mut [port]);
         match port.write(&data[offset..]) {
             Ok(n) if n > 0 => {
