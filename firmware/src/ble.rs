@@ -2,13 +2,8 @@ use core::cell::RefCell;
 use core::cmp;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use bt_hci::cmd::le::{
-    LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable, LeSetExtAdvParams,
-};
-use bt_hci::param::{
-    AddrKind, AdvChannelMap, AdvEventProps, AdvFilterPolicy, AdvHandle, AdvSet, BdAddr,
-    Duration as HciDuration, ExtDuration as HciExtDuration, Operation, PhyKind as HciPhyKind,
-};
+use bt_hci::cmd::le::LeSetExtAdvEnable;
+use bt_hci::param::{AddrKind, BdAddr};
 use embassy_executor::task;
 use embassy_futures::select::{Either, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
@@ -22,6 +17,7 @@ use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
+use crate::ble_auth::{self, PairingControlCmd, PairingResultReason, PairingUserAction};
 use crate::ble_mux::{
     self, BulkDownState, CH_BULK_DOWN, CH_BULK_UP, CH_RPC, CH_TELEM, DOWN_ABORT, DOWN_CREDIT,
     DOWN_DATA, DOWN_FLAG_PREFER_COMPRESSED, DOWN_FRAME_OVERHEAD, DOWN_MAX_CHUNK_DATA, DOWN_OPEN,
@@ -32,6 +28,7 @@ use crate::ble_mux::{
 };
 use crate::board::{BOARD_CAPS, BoardRevision};
 use crate::protocol::{ProtocolState, RpcEffect, snapshot_sys_info};
+use crate::storage::{BleBondRecord, MAX_BLE_BONDS};
 use crate::system_info::SYSTEM_INFO_SERIALIZED_LEN;
 
 // trouble-host `Server::new_default` enforces a hard 22-byte GAP Device Name limit.
@@ -62,7 +59,7 @@ const FAST_ADV_BOOT_SECS: u64 = 30;
 const FAST_ADV_TRIGGER_SECS: u64 = 10;
 
 pub type BleController = SoftdeviceController<'static>;
-pub type BleResources = HostResources<DefaultPacketPool, 1, 2, 2>;
+pub type BleResources = HostResources<DefaultPacketPool, 1, 2, 2, MAX_BLE_BONDS>;
 pub type BleStack = Stack<'static, BleController, DefaultPacketPool>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,13 +75,18 @@ static TX_BULK_CH: Channel<CriticalSectionRawMutex, Vec<u8, MAX_GATT_PAYLOAD>, 4
 static FINDMY_ADV: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<FindMyAdvData>>> =
     BlockingMutex::new(RefCell::new(None));
 static BLE_RECONFIG_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-static FINDMY_UPDATE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static BLE_RUNNER_RESET_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static FAST_ADV_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+static LINK_AUTHENTICATED: AtomicBool = AtomicBool::new(false);
 static FINDMY_ADV_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_connected() -> bool {
     BLE_CONNECTED.load(Ordering::Relaxed)
+}
+
+pub fn is_authenticated() -> bool {
+    LINK_AUTHENTICATED.load(Ordering::Acquire)
 }
 
 #[allow(dead_code)]
@@ -196,10 +198,15 @@ pub(crate) struct NusService {
     #[characteristic(
         uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
         write,
-        write_without_response
+        write_without_response,
+        permissions(authenticated)
     )]
     rx: Vec<u8, MAX_GATT_PAYLOAD>,
-    #[characteristic(uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e", notify)]
+    #[characteristic(
+        uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
+        notify,
+        permissions(authenticated)
+    )]
     tx: Vec<u8, MAX_GATT_PAYLOAD>,
 }
 
@@ -210,9 +217,116 @@ pub(crate) struct Server {
 
 pub fn init_server() -> Server<'static> {
     let name_bytes = DEVICE_NAME_STORAGE.init(format_device_name_bytes());
+    ble_auth::set_device_name(*name_bytes);
     let name = core::str::from_utf8(name_bytes).unwrap_or("MGT GPS Tracker");
     defmt::info!("BLE device name: {}", name);
     Server::new_default(name).expect("GATT server init")
+}
+
+fn bond_info_to_record(bond: &BondInformation) -> BleBondRecord {
+    let sec_u8 = match bond.security_level {
+        SecurityLevel::NoEncryption => 0,
+        SecurityLevel::Encrypted => 1,
+        SecurityLevel::EncryptedAuthenticated => 2,
+    };
+    let (has_irk, irk) = match bond.identity.irk {
+        Some(k) => (true, k.to_le_bytes()),
+        None => (false, [0u8; 16]),
+    };
+    BleBondRecord {
+        addr_kind: bond.identity.addr.kind.as_raw(),
+        addr: bond.identity.addr.addr.into_inner(),
+        has_irk,
+        irk,
+        ltk: bond.ltk.to_le_bytes(),
+        security_level: sec_u8,
+        is_bonded: bond.is_bonded,
+        seq: 0,
+    }
+}
+
+fn record_to_identity(rec: &BleBondRecord) -> Identity {
+    let addr = Address {
+        kind: AddrKind::new(rec.addr_kind),
+        addr: BdAddr::new(rec.addr),
+    };
+    let irk = if rec.has_irk {
+        IdentityResolvingKey::from_le_bytes(rec.irk)
+    } else {
+        None
+    };
+    Identity { addr, irk }
+}
+
+fn record_to_bond_info(rec: &BleBondRecord) -> BondInformation {
+    let sec = match rec.security_level {
+        2 => SecurityLevel::EncryptedAuthenticated,
+        1 => SecurityLevel::Encrypted,
+        _ => SecurityLevel::NoEncryption,
+    };
+    BondInformation::new(
+        record_to_identity(rec),
+        LongTermKey::from_le_bytes(rec.ltk),
+        sec,
+        rec.is_bonded,
+    )
+}
+
+async fn apply_control_cmd_idle(stack: &'static BleStack, cmd: PairingControlCmd) {
+    match cmd {
+        PairingControlCmd::EnterPairing => {
+            // `enter_pairing_mode` already updated overlay/deadline; fast adv handled by loop.
+            defmt::info!("BLE auth: entered pairing mode");
+        }
+        PairingControlCmd::CancelPairing => {
+            ble_auth::exit_pairing_mode();
+            defmt::info!("BLE auth: exited pairing mode");
+        }
+        PairingControlCmd::ClearBonds => {
+            let (bonds, count) = crate::storage::read_ble_bonds().await;
+            for rec in bonds.into_iter().take(count).flatten() {
+                let _ = stack.remove_bond_information(record_to_identity(&rec));
+            }
+            let cleared = crate::storage::clear_ble_bonds().await;
+            ble_auth::set_bond_count(0);
+            ble_auth::show_bonds_cleared_toast();
+            defmt::info!("BLE auth: cleared {} bonds", cleared);
+        }
+        PairingControlCmd::DeleteBond(idx) => {
+            if let Some(removed) = crate::storage::delete_ble_bond_at(idx).await {
+                let _ = stack.remove_bond_information(record_to_identity(&removed));
+                let (_, count) = crate::storage::read_ble_bonds().await;
+                ble_auth::set_bond_count(count);
+                defmt::info!("BLE auth: deleted bond idx={}, remaining={}", idx, count);
+            } else {
+                defmt::warn!("BLE auth: delete bond idx={} out of range", idx);
+            }
+        }
+    }
+}
+
+/// Load persisted FIFO bonds into `trouble-host` before advertising begins.
+/// If 0 bonds exist, automatically opens the 60s boot pairing window.
+pub async fn load_bonds_at_boot(stack: &'static BleStack) -> usize {
+    let (bonds, count) = crate::storage::read_ble_bonds().await;
+    let mut loaded = 0usize;
+    for rec in bonds.into_iter().take(count).flatten() {
+        let info = record_to_bond_info(&rec);
+        match stack.add_bond_information(info) {
+            Ok(()) => loaded += 1,
+            Err(err) => defmt::warn!("BLE auth: add_bond_information failed: {:?}", err),
+        }
+    }
+    ble_auth::set_bond_count(loaded);
+    defmt::info!("BLE auth: loaded {}/{} bonds from internal KV", loaded, MAX_BLE_BONDS);
+    if loaded == 0 {
+        defmt::info!(
+            "BLE auth: bond table empty -> auto pairing window for {}s",
+            ble_auth::PAIRING_WINDOW_SECS
+        );
+        ble_auth::enter_pairing_mode(ble_auth::PAIRING_WINDOW_SECS);
+    }
+    loaded
 }
 
 pub fn read_ficr_static_random_addr() -> [u8; 6] {
@@ -236,7 +350,6 @@ pub fn set_findmy_adv(data: Option<FindMyAdvData>) {
         *cell.borrow_mut() = data;
     });
     BLE_RECONFIG_SIGNAL.signal(());
-    FINDMY_UPDATE_SIGNAL.signal(());
 }
 
 pub fn request_fast_advertising() {
@@ -290,6 +403,7 @@ pub async fn ble_runner_task(mut runner: Runner<'static, BleController, DefaultP
     loop {
         if let Err(err) = runner.run().await {
             defmt::warn!("BLE runner error: {:?}", err);
+            BLE_RUNNER_RESET_SIGNAL.signal(());
         }
     }
 }
@@ -323,11 +437,21 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
     };
 
     let mut fast_deadline = Some(Instant::now() + Duration::from_secs(FAST_ADV_BOOT_SECS));
+    load_bonds_at_boot(stack).await;
 
     loop {
         BLE_RECONFIG_SIGNAL.reset();
+        if let Some(cmd) = ble_auth::PAIRING_CTRL.try_take() {
+            apply_control_cmd_idle(stack, cmd).await;
+        }
         if FAST_ADV_REQUESTED.swap(false, Ordering::AcqRel) {
             fast_deadline = Some(Instant::now() + Duration::from_secs(FAST_ADV_TRIGGER_SECS));
+        }
+        if let Some(pair_dl) = ble_auth::pairing_deadline() {
+            fast_deadline = Some(match fast_deadline {
+                Some(existing) if existing > pair_dl => existing,
+                _ => pair_dl,
+            });
         }
 
         let in_fast = match fast_deadline {
@@ -415,11 +539,25 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         let stop_fut = async {
-            let _ = select(BLE_RECONFIG_SIGNAL.wait(), deadline_fut).await;
+            let ctrl_cmd = match select3(
+                BLE_RECONFIG_SIGNAL.wait(),
+                ble_auth::PAIRING_CTRL.wait(),
+                deadline_fut,
+            )
+            .await
+            {
+                embassy_futures::select::Either3::Second(cmd) => Some(cmd),
+                _ => None,
+            };
             match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
                 Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
                 Err(err) => defmt::warn!("BLE disable ext adv on stop failed: {:?}", err),
             }
+            if let Some(cmd) = ctrl_cmd {
+                apply_control_cmd_idle(stack, cmd).await;
+            }
+            // Refresh pairing mode expiration so OLED returns to normal when 60s expires.
+            let _ = ble_auth::is_pairing_mode_active();
             Timer::after_millis(25).await;
         };
 
@@ -433,12 +571,18 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         defmt::info!("BLE client connected");
-        // Keep Find My advertising (Set 1) active while BLE is connected and let
-        // `findmy_sync_fut` rotate Set 1's MAC/payload independently on 15-min
-        // boundaries (or key re-provisioning) without touching Set 0 or the ACL link.
-        let mut set1_configured = findmy_opt.is_some();
-        let mut applied_findmy = findmy_opt;
-        FINDMY_UPDATE_SIGNAL.reset();
+        // Pause all advertising sets (notably FindMy Set 1) while BLE is connected.
+        // Per BLE 5.x HCI spec, `LeSetAddrResolutionEnable(false)` / `LeAddDeviceToResolvingList`
+        // (triggered by trouble-host on PairingComplete when a peer distributes its IRK) fails with
+        // `Command Disallowed` if ANY advertising set is enabled, which would crash the HCI runner.
+        // The idle advertising loop immediately re-enables FindMy Set 1 on disconnect.
+        if findmy_opt.is_some() {
+            match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
+                Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
+                Err(err) => defmt::warn!("BLE disable FindMy Set 1 on connect failed: {:?}", err),
+            }
+        }
+        BLE_RUNNER_RESET_SIGNAL.reset();
 
         let gatt_conn = match conn.with_attribute_server(server) {
             Ok(gc) => gc,
@@ -450,6 +594,36 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         reset_connection_state().await;
         BLE_CONNECTED.store(true, Ordering::Release);
+        let pairing_allowed = ble_auth::is_pairing_mode_active();
+        if let Err(err) = gatt_conn.raw().set_bondable(pairing_allowed) {
+            defmt::warn!("BLE set_bondable({}) failed: {:?}", pairing_allowed, err);
+        }
+
+        let passkey_armed: Signal<CriticalSectionRawMutex, Option<(Instant, bool)>> = Signal::new();
+        let auth_ready: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+        // Proactively send SMP Security Request shortly after connect when either:
+        // - peer is already bonded (nudges Windows/WinRT to resume LTK encryption), or
+        // - pairing mode is active (required by Windows Settings "Add Device" & WinRT WebBLE).
+        let sec_req_fut = async {
+            Timer::after_millis(350).await;
+            let raw = gatt_conn.raw();
+            let already_enc = raw.security_level().is_ok_and(|s| s.encrypted());
+            if !already_enc
+                && !ble_auth::is_confirm_pending()
+                && (raw.is_bonded_peer() || ble_auth::is_pairing_mode_active())
+            {
+                defmt::info!(
+                    "BLE auth: sending SMP Security Request (bonded={}, pairing={})",
+                    raw.is_bonded_peer(),
+                    ble_auth::is_pairing_mode_active()
+                );
+                if let Err(err) = raw.request_security() {
+                    defmt::debug!("BLE auth: request_security skipped/err: {:?}", err);
+                }
+            }
+            core::future::pending::<()>().await
+        };
 
         let gatt_fut = async {
             loop {
@@ -457,6 +631,131 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                     GattConnectionEvent::Disconnected { reason } => {
                         defmt::info!("BLE disconnected: {:?}", reason);
                         break;
+                    }
+                    GattConnectionEvent::PassKeyConfirm(passkey) => {
+                        if !ble_auth::is_pairing_mode_active() {
+                            defmt::warn!(
+                                "BLE auth: PassKeyConfirm outside pairing mode -> rejecting"
+                            );
+                            let _ = gatt_conn.pass_key_cancel();
+                            Timer::after_millis(250).await;
+                            break;
+                        }
+                        defmt::info!("BLE auth: PassKeyConfirm {}", passkey);
+                        let dl = ble_auth::show_passkey_confirm(passkey.value());
+                        passkey_armed.signal(Some((dl, true)));
+                    }
+                    GattConnectionEvent::PassKeyDisplay(passkey) => {
+                        if !ble_auth::is_pairing_mode_active() {
+                            defmt::warn!(
+                                "BLE auth: PassKeyDisplay outside pairing mode -> rejecting"
+                            );
+                            let _ = gatt_conn.pass_key_cancel();
+                            Timer::after_millis(250).await;
+                            break;
+                        }
+                        defmt::info!("BLE auth: PassKeyDisplay {}", passkey);
+                        let dl = ble_auth::show_passkey_display(passkey.value());
+                        passkey_armed.signal(Some((dl, false)));
+                    }
+                    GattConnectionEvent::PairingComplete {
+                        security_level,
+                        bond,
+                    } => {
+                        passkey_armed.signal(None);
+                        ble_auth::clear_confirm_pending();
+                        defmt::info!(
+                            "BLE auth: PairingComplete auth={} bonded={}",
+                            security_level.authenticated(),
+                            bond.is_some()
+                        );
+                        if !security_level.authenticated() {
+                            defmt::warn!("BLE auth: rejecting unauthenticated pairing");
+                            ble_auth::show_pairing_result(
+                                false,
+                                ble_auth::bond_count() as usize,
+                                false,
+                                PairingResultReason::Rejected,
+                            );
+                            break;
+                        }
+                        let Some(bond_info) = bond else {
+                            defmt::warn!("BLE auth: rejecting non-bonded pairing");
+                            ble_auth::show_pairing_result(
+                                false,
+                                ble_auth::bond_count() as usize,
+                                false,
+                                PairingResultReason::Rejected,
+                            );
+                            break;
+                        };
+                        // Mark authenticated before flash KV write so immediate post-pairing
+                        // OP_HELLO frames are never dropped while NVMC writes complete.
+                        LINK_AUTHENTICATED.store(true, Ordering::Release);
+                        auth_ready.signal(());
+                        CONN_PROFILE_WAKE.signal(());
+                        let rec = bond_info_to_record(&bond_info);
+                        if let Some(outcome) = crate::storage::upsert_ble_bond_fifo(rec).await {
+                            if let Some(evicted) = outcome.evicted {
+                                defmt::info!(
+                                    "BLE auth: FIFO evicted oldest bond seq={}",
+                                    evicted.seq
+                                );
+                                let _ = stack.remove_bond_information(record_to_identity(&evicted));
+                            }
+                            ble_auth::show_pairing_result(
+                                true,
+                                outcome.count,
+                                outcome.evicted.is_some(),
+                                PairingResultReason::Ok,
+                            );
+                        } else {
+                            defmt::warn!("BLE auth: failed to persist bond in KV");
+                            ble_auth::show_pairing_result(
+                                true,
+                                ble_auth::bond_count() as usize,
+                                false,
+                                PairingResultReason::Ok,
+                            );
+                        }
+                    }
+                    GattConnectionEvent::PairingFailed(err) => {
+                        passkey_armed.signal(None);
+                        ble_auth::clear_confirm_pending();
+                        defmt::warn!("BLE auth: PairingFailed: {:?}", err);
+                        if ble_auth::is_pairing_mode_active() {
+                            ble_auth::show_pairing_result(
+                                false,
+                                ble_auth::bond_count() as usize,
+                                false,
+                                PairingResultReason::Failed,
+                            );
+                        }
+                        break;
+                    }
+                    GattConnectionEvent::BondLost => {
+                        if ble_auth::is_pairing_mode_active() {
+                            defmt::info!("BLE auth: peer BondLost in pairing mode -> allow re-pair");
+                            let _ = gatt_conn.raw().set_bondable(true);
+                        } else {
+                            defmt::warn!(
+                                "BLE auth: peer BondLost outside pairing mode -> disconnecting"
+                            );
+                            break;
+                        }
+                    }
+                    GattConnectionEvent::Encrypted { security_level, .. } => {
+                        if security_level.authenticated() {
+                            defmt::info!("BLE auth: link encrypted & authenticated");
+                            LINK_AUTHENTICATED.store(true, Ordering::Release);
+                            auth_ready.signal(());
+                            CONN_PROFILE_WAKE.signal(());
+                        } else {
+                            defmt::warn!(
+                                "BLE auth: encrypted without MITM auth -> disconnecting"
+                            );
+                            break;
+                        }
                     }
                     GattConnectionEvent::Gatt { event } => match event {
                         GattEvent::Write(write_ev) => {
@@ -468,7 +767,13 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                             if let Ok(reply) = write_ev.accept() {
                                 reply.send().await;
                             }
+                            let link_auth = LINK_AUTHENTICATED.load(Ordering::Acquire)
+                                || gatt_conn
+                                    .raw()
+                                    .security_level()
+                                    .is_ok_and(|s| s.authenticated());
                             if handle == rx_handle
+                                && link_auth
                                 && !payload.is_empty()
                                 && RX_CHANNEL.try_send(payload).is_err()
                             {
@@ -495,6 +800,80 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                         CONN_PARAMS_UPDATED.signal(());
                     }
                     _ => {}
+                }
+            }
+        };
+
+        let passkey_action_fut = async {
+            let mut active: Option<(Instant, bool)> = None;
+            loop {
+                let Some((dl, allow_confirm)) = active else {
+                    active = passkey_armed.wait().await;
+                    continue;
+                };
+                match select3(
+                    ble_auth::PAIRING_USER_ACTION.wait(),
+                    Timer::at(dl),
+                    passkey_armed.wait(),
+                )
+                .await
+                {
+                    embassy_futures::select::Either3::First(PairingUserAction::Confirm) => {
+                        if allow_confirm {
+                            defmt::info!("BLE auth: user confirmed passkey via button");
+                            ble_auth::clear_confirm_pending();
+                            let _ = gatt_conn.pass_key_confirm();
+                            active = None;
+                        }
+                    }
+                    embassy_futures::select::Either3::First(PairingUserAction::Cancel) => {
+                        defmt::info!("BLE auth: user canceled passkey via button");
+                        ble_auth::clear_confirm_pending();
+                        let _ = gatt_conn.pass_key_cancel();
+                        ble_auth::show_pairing_result(
+                            false,
+                            ble_auth::bond_count() as usize,
+                            false,
+                            PairingResultReason::Canceled,
+                        );
+                        active = None;
+                    }
+                    embassy_futures::select::Either3::Second(()) => {
+                        defmt::warn!("BLE auth: passkey confirmation timed out");
+                        ble_auth::clear_confirm_pending();
+                        let _ = gatt_conn.pass_key_cancel();
+                        ble_auth::show_pairing_result(
+                            false,
+                            ble_auth::bond_count() as usize,
+                            false,
+                            PairingResultReason::Timeout,
+                        );
+                        active = None;
+                    }
+                    embassy_futures::select::Either3::Third(next) => {
+                        active = next;
+                    }
+                }
+            }
+        };
+
+        let ctrl_conn_fut = async {
+            loop {
+                let cmd = ble_auth::PAIRING_CTRL.wait().await;
+                match cmd {
+                    PairingControlCmd::ClearBonds | PairingControlCmd::DeleteBond(_) => {
+                        // Re-post so the idle loop executes it after disconnect (idle resolving list).
+                        ble_auth::PAIRING_CTRL.signal(cmd);
+                        defmt::info!("BLE auth: disconnecting to apply bond mutation");
+                        break;
+                    }
+                    PairingControlCmd::EnterPairing => {
+                        let _ = gatt_conn.raw().set_bondable(true);
+                    }
+                    PairingControlCmd::CancelPairing => {
+                        ble_auth::exit_pairing_mode();
+                        let _ = gatt_conn.raw().set_bondable(false);
+                    }
                 }
             }
         };
@@ -595,6 +974,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         };
 
         let link_opt_fut = async {
+            // Keep zero slave latency during LESC pairing / encryption setup.
+            if !LINK_AUTHENTICATED.load(Ordering::Acquire) {
+                auth_ready.wait().await;
+            }
             let _ = select(Timer::after_millis(600), CONN_PROFILE_WAKE.wait()).await;
             let raw_conn = gatt_conn.raw();
             let _ = with_timeout(
@@ -714,24 +1097,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
-        let findmy_sync_fut = async {
-            loop {
-                let desired = FINDMY_ADV.lock(|cell| *cell.borrow());
-                if desired != applied_findmy {
-                    if sync_findmy_set_while_connected(stack, &mut set1_configured, desired).await {
-                        applied_findmy = desired;
-                    } else {
-                        let _ = select(FINDMY_UPDATE_SIGNAL.wait(), Timer::after_secs(5)).await;
-                        continue;
-                    }
-                }
-                FINDMY_UPDATE_SIGNAL.wait().await;
-            }
-        };
-
-        let _ = select3(
-            gatt_fut,
-            select3(rx_fut, bulk_down_fut, findmy_sync_fut),
+        let _ = select4(
+            select3(gatt_fut, ctrl_conn_fut, BLE_RUNNER_RESET_SIGNAL.wait()),
+            select(passkey_action_fut, sec_req_fut),
+            select(rx_fut, bulk_down_fut),
             select3(tx_fut, telem_ticker_fut, link_opt_fut),
         )
         .await;
@@ -741,110 +1110,10 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
     }
 }
 
-async fn sync_findmy_set_while_connected(
-    stack: &'static BleStack,
-    set1_configured: &mut bool,
-    desired: Option<FindMyAdvData>,
-) -> bool {
-    const FINDMY_HANDLE: AdvHandle = AdvHandle::new(1);
-    let set1 = [AdvSet {
-        adv_handle: FINDMY_HANDLE,
-        duration: HciDuration::from_micros(0),
-        max_ext_adv_events: 0,
-    }];
-
-    if *set1_configured {
-        match stack.command(LeSetExtAdvEnable::new(false, &set1)).await {
-            Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
-            Err(err) => {
-                defmt::warn!("FindMy Set 1 disable while connected failed: {:?}", err);
-                return false;
-            }
-        }
-    }
-
-    let Some(fm) = desired else {
-        defmt::info!("FindMy Set 1 stopped while BLE connected");
-        return true;
-    };
-
-    if !*set1_configured {
-        let interval = HciExtDuration::from_micros(FINDMY_ADV_INTERVAL_MS * 1000);
-        let props = AdvEventProps::new()
-            .set_connectable_adv(false)
-            .set_scannable_adv(false)
-            .set_anonymous_adv(false)
-            .set_legacy_adv(true);
-        if let Err(err) = stack
-            .command(LeSetExtAdvParams::new(
-                FINDMY_HANDLE,
-                props,
-                interval,
-                interval,
-                AdvChannelMap::ALL,
-                AddrKind::RANDOM,
-                AddrKind::PUBLIC,
-                BdAddr::default(),
-                AdvFilterPolicy::Unfiltered,
-                0,
-                HciPhyKind::Le1M,
-                0,
-                HciPhyKind::Le1M,
-                0,
-                false,
-            ))
-            .await
-        {
-            defmt::warn!("FindMy Set 1 params while connected failed: {:?}", err);
-            return false;
-        }
-        *set1_configured = true;
-    }
-
-    if let Err(err) = stack
-        .command(LeSetAdvSetRandomAddr::new(
-            FINDMY_HANDLE,
-            BdAddr::new(fm.addr),
-        ))
-        .await
-    {
-        defmt::warn!("FindMy Set 1 random addr while connected failed: {:?}", err);
-        return false;
-    }
-
-    if let Err(err) = stack
-        .command(LeSetExtAdvData::new(
-            FINDMY_HANDLE,
-            Operation::Complete,
-            false,
-            &fm.payload,
-        ))
-        .await
-    {
-        defmt::warn!("FindMy Set 1 adv data while connected failed: {:?}", err);
-        return false;
-    }
-
-    if let Err(err) = stack.command(LeSetExtAdvEnable::new(true, &set1)).await {
-        defmt::warn!("FindMy Set 1 enable while connected failed: {:?}", err);
-        return false;
-    }
-
-    FINDMY_ADV_ACTIVE.store(true, Ordering::Release);
-    defmt::info!(
-        "FindMy Set 1 rotated while BLE connected: MAC={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        fm.addr[5],
-        fm.addr[4],
-        fm.addr[3],
-        fm.addr[2],
-        fm.addr[1],
-        fm.addr[0]
-    );
-    true
-}
-
 async fn reset_connection_state() {
     BLE_CONNECTED.store(false, Ordering::Release);
+    LINK_AUTHENTICATED.store(false, Ordering::Release);
+    ble_auth::clear_confirm_pending();
     RX_CHANNEL.clear();
     TX_CTRL_CH.clear();
     TX_BULK_CH.clear();

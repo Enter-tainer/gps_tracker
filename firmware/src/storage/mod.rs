@@ -14,8 +14,10 @@ pub mod sd_fat;
 pub use internal_kv::init_internal_kv;
 #[allow(unused_imports)]
 pub use internal_kv::{
-    FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, delete_findmy_sk_cache, read_display_brightness,
-    read_findmy_keys, read_findmy_sk_cache, read_track_profile, write_display_brightness,
+    BLE_BOND_RECORD_SIZE, BleBondRecord, BleBondUpsertOutcome, FINDMY_KEY_SIZE,
+    FINDMY_SK_CACHE_SIZE, MAX_BLE_BONDS, clear_ble_bonds, delete_ble_bond_at,
+    delete_findmy_sk_cache, read_ble_bonds, read_display_brightness, read_findmy_keys,
+    read_findmy_sk_cache, read_track_profile, upsert_ble_bond_fifo, write_display_brightness,
     write_findmy_keys, write_findmy_sk_cache, write_track_profile,
 };
 

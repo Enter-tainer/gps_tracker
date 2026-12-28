@@ -225,6 +225,42 @@ class BleStateMachinesTest {
         assertEquals(GattSetupMachine.State.REQUESTING_MTU, failed.state)
     }
 
+    @Test
+    fun gattSetupAuthErrorTransitionsToAwaitingBondAndRetriesCccdOnBonded() {
+        for (status in listOf(5, 15, 137)) {
+            val m = GattSetupMachine()
+            m.reachAwaitingDescriptorWrite()
+            assertEquals(GattSetupMachine.Step.AwaitBond, m.onDescriptorWrite(status))
+            assertEquals(GattSetupMachine.State.AWAITING_BOND, m.state)
+
+            assertEquals(GattSetupMachine.Step.AwaitBond, m.onBondingStarted())
+            assertEquals(GattSetupMachine.Step.WriteCccd, m.onBonded())
+            assertEquals(GattSetupMachine.State.WRITING_CCCD, m.state)
+
+            assertEquals(GattSetupMachine.Step.Wait, m.onCccdWriteStarted(true))
+            assertEquals(GattSetupMachine.Step.BeginHandshake, m.onDescriptorWrite(0))
+            assertEquals(GattSetupMachine.State.HANDSHAKING, m.state)
+        }
+    }
+
+    @Test
+    fun gattSetupBondFailureAndTimeoutTerminateCleanly() {
+        val m = GattSetupMachine()
+        m.reachAwaitingDescriptorWrite()
+        assertEquals(GattSetupMachine.Step.AwaitBond, m.onDescriptorWrite(5))
+        val fail = m.onBondFailed("配对取消")
+        assertTrue(fail is GattSetupMachine.Step.Fail)
+        assertEquals(GattSetupMachine.State.FAILED, m.state)
+
+        val m2 = GattSetupMachine()
+        m2.reachAwaitingDescriptorWrite()
+        assertEquals(GattSetupMachine.Step.AwaitBond, m2.onDescriptorWrite(5))
+        val timeout = m2.onCccdTimeout()
+        assertTrue(timeout is GattSetupMachine.Step.Fail)
+        assertTrue((timeout as GattSetupMachine.Step.Fail).reason.contains("配对超时"))
+        assertEquals(GattSetupMachine.State.FAILED, m2.state)
+    }
+
     // ------------------------------------------------------ DownloadCompletion
 
     @Test

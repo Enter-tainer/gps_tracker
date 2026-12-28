@@ -35,12 +35,100 @@ pub const FINDMY_KEY_SIZE: usize = 68;
 /// FindMy SK cache size: `sk(32) + counter(4) = 36` bytes.
 pub const FINDMY_SK_CACHE_SIZE: usize = 36;
 
+/// Maximum number of bonded BLE peers retained in internal flash (FIFO eviction).
+pub const MAX_BLE_BONDS: usize = 8;
+
+/// Serialized size of one `BleBondRecord`:
+/// `addr_kind(1) + addr(6) + flags(1) + irk(16) + ltk(16) + sec_level(1) + rsv(1) + seq(4) = 46` B.
+pub const BLE_BOND_RECORD_SIZE: usize = 46;
+
 /// Stable 1-byte KV keys. Never repurpose an assigned key ID.
 pub const KEY_FORMAT_MAGIC: u8 = 0x00;
 pub const KEY_FINDMY_KEYS: u8 = 0x01;
 pub const KEY_FINDMY_SK_CACHE: u8 = 0x02;
 pub const KEY_TRACK_PROFILE: u8 = 0x03;
 pub const KEY_DISPLAY_BRIGHTNESS: u8 = 0x04;
+/// BLE bond slots `0x10..=0x17` (one 46 B record per key; fits comfortably in `KV_DATA_BUF_SIZE`).
+pub const KEY_BLE_BOND_BASE: u8 = 0x10;
+
+/// Persistent representation of a bonded BLE peer (transport-agnostic so `firmware_sim`
+/// and `sim` builds compile without linking `trouble-host`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(feature = "host-test"), feature = "ble"),
+    derive(defmt::Format)
+)]
+pub struct BleBondRecord {
+    pub addr_kind: u8,
+    pub addr: [u8; 6],
+    pub has_irk: bool,
+    pub irk: [u8; 16],
+    pub ltk: [u8; 16],
+    /// `0 = NoEncryption`, `1 = Encrypted`, `2 = EncryptedAuthenticated`
+    pub security_level: u8,
+    pub is_bonded: bool,
+    /// Monotonic insertion sequence used for deterministic FIFO eviction.
+    pub seq: u32,
+}
+
+impl BleBondRecord {
+    pub fn to_bytes(&self) -> [u8; BLE_BOND_RECORD_SIZE] {
+        let mut out = [0u8; BLE_BOND_RECORD_SIZE];
+        out[0] = self.addr_kind;
+        out[1..7].copy_from_slice(&self.addr);
+        out[7] = (if self.is_bonded { 0x01 } else { 0 }) | (if self.has_irk { 0x02 } else { 0 });
+        out[8..24].copy_from_slice(&self.irk);
+        out[24..40].copy_from_slice(&self.ltk);
+        out[40] = self.security_level;
+        out[41] = 0;
+        out[42..46].copy_from_slice(&self.seq.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8; BLE_BOND_RECORD_SIZE]) -> Option<Self> {
+        let addr_kind = raw[0];
+        let mut addr = [0u8; 6];
+        addr.copy_from_slice(&raw[1..7]);
+        let flags = raw[7];
+        let is_bonded = (flags & 0x01) != 0;
+        let has_irk = (flags & 0x02) != 0;
+        let mut irk = [0u8; 16];
+        irk.copy_from_slice(&raw[8..24]);
+        let mut ltk = [0u8; 16];
+        ltk.copy_from_slice(&raw[24..40]);
+        let security_level = raw[40];
+        if security_level > 2 {
+            return None;
+        }
+        let seq = u32::from_le_bytes([raw[42], raw[43], raw[44], raw[45]]);
+        Some(Self {
+            addr_kind,
+            addr,
+            has_irk,
+            irk,
+            ltk,
+            security_level,
+            is_bonded,
+            seq,
+        })
+    }
+
+    pub fn matches_identity(&self, other: &Self) -> bool {
+        (self.addr_kind == other.addr_kind && self.addr == other.addr)
+            || (self.has_irk && other.has_irk && self.irk == other.irk)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(feature = "host-test"), feature = "ble"),
+    derive(defmt::Format)
+)]
+pub struct BleBondUpsertOutcome {
+    pub count: usize,
+    pub evicted: Option<BleBondRecord>,
+    pub updated_existing: bool,
+}
 
 /// Partition sentinel written on first format. Any pre-existing foreign data in
 /// `DFU_APP_DATA_RESERVED` (e.g. factory Arduino/CircuitPython LittleFS at `0x000ED000`)
@@ -229,6 +317,171 @@ impl<F: NorFlash + MultiwriteNorFlash> KvStore<F> {
         self.put_bytes(KEY_DISPLAY_BRIGHTNESS, &[mode_id]).await
     }
 
+    async fn read_bond_slots(&mut self) -> Result<[Option<BleBondRecord>; MAX_BLE_BONDS], KvError> {
+        let mut slots = [None; MAX_BLE_BONDS];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let key = KEY_BLE_BOND_BASE + (i as u8);
+            match self.get_fixed::<BLE_BOND_RECORD_SIZE>(key).await {
+                Ok(Some(raw)) => *slot = BleBondRecord::from_bytes(&raw),
+                Ok(None) | Err(KvError::InvalidLength) => *slot = None,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Read all valid BLE bonds sorted in FIFO order (index 0 = oldest, index count-1 = newest).
+    pub async fn read_ble_bonds(
+        &mut self,
+    ) -> Result<([Option<BleBondRecord>; MAX_BLE_BONDS], usize), KvError> {
+        let slots = self.read_bond_slots().await?;
+        let mut ordered = [None; MAX_BLE_BONDS];
+        let mut count = 0usize;
+        for rec in slots.into_iter().flatten() {
+            ordered[count] = Some(rec);
+            count += 1;
+        }
+        // Simple insertion sort by `seq` ascending (N <= 8).
+        for i in 1..count {
+            let cur = ordered[i];
+            let cur_seq = cur.unwrap().seq;
+            let mut j = i;
+            while j > 0 && ordered[j - 1].unwrap().seq > cur_seq {
+                ordered[j] = ordered[j - 1];
+                j -= 1;
+            }
+            ordered[j] = cur;
+        }
+        Ok((ordered, count))
+    }
+
+    /// Insert or update a BLE bond in internal KV with FIFO eviction when all `MAX_BLE_BONDS`
+    /// slots are full.
+    pub async fn upsert_ble_bond_fifo(
+        &mut self,
+        mut record: BleBondRecord,
+    ) -> Result<BleBondUpsertOutcome, KvError> {
+        let slots = self.read_bond_slots().await?;
+        let mut count = 0usize;
+        let mut max_seq = 0u32;
+        let mut existing_slot: Option<(usize, u32)> = None;
+        let mut empty_slot: Option<usize> = None;
+        let mut oldest_slot: Option<(usize, BleBondRecord)> = None;
+
+        for (i, slot) in slots.iter().enumerate() {
+            match *slot {
+                Some(rec) => {
+                    count += 1;
+                    if rec.seq > max_seq {
+                        max_seq = rec.seq;
+                    }
+                    if existing_slot.is_none() && rec.matches_identity(&record) {
+                        existing_slot = Some((i, rec.seq));
+                    }
+                    if oldest_slot.is_none_or(|(_, old)| rec.seq < old.seq) {
+                        oldest_slot = Some((i, rec));
+                    }
+                }
+                None => {
+                    if empty_slot.is_none() {
+                        empty_slot = Some(i);
+                    }
+                }
+            }
+        }
+
+        if let Some((slot_idx, orig_seq)) = existing_slot {
+            record.seq = orig_seq;
+            let raw = record.to_bytes();
+            self.put_bytes(KEY_BLE_BOND_BASE + (slot_idx as u8), &raw)
+                .await?;
+            return Ok(BleBondUpsertOutcome {
+                count,
+                evicted: None,
+                updated_existing: true,
+            });
+        }
+
+        let next_seq = max_seq.saturating_add(1);
+        record.seq = next_seq;
+        let raw = record.to_bytes();
+
+        if let Some(slot_idx) = empty_slot {
+            self.put_bytes(KEY_BLE_BOND_BASE + (slot_idx as u8), &raw)
+                .await?;
+            Ok(BleBondUpsertOutcome {
+                count: count + 1,
+                evicted: None,
+                updated_existing: false,
+            })
+        } else {
+            let (slot_idx, evicted) = oldest_slot.expect("non-empty full table");
+            self.put_bytes(KEY_BLE_BOND_BASE + (slot_idx as u8), &raw)
+                .await?;
+            Ok(BleBondUpsertOutcome {
+                count,
+                evicted: Some(evicted),
+                updated_existing: false,
+            })
+        }
+    }
+
+    /// Delete the `fifo_index`-th bond (0 = oldest). Returns the removed record if present.
+    pub async fn delete_ble_bond_at(
+        &mut self,
+        fifo_index: usize,
+    ) -> Result<Option<BleBondRecord>, KvError> {
+        let slots = self.read_bond_slots().await?;
+        let mut entries: [(usize, BleBondRecord); MAX_BLE_BONDS] = [(
+            0,
+            BleBondRecord {
+                addr_kind: 0,
+                addr: [0; 6],
+                has_irk: false,
+                irk: [0; 16],
+                ltk: [0; 16],
+                security_level: 0,
+                is_bonded: false,
+                seq: 0,
+            },
+        ); MAX_BLE_BONDS];
+        let mut count = 0usize;
+        for (i, slot) in slots.iter().enumerate() {
+            if let Some(rec) = *slot {
+                entries[count] = (i, rec);
+                count += 1;
+            }
+        }
+        if fifo_index >= count {
+            return Ok(None);
+        }
+        for i in 1..count {
+            let cur = entries[i];
+            let mut j = i;
+            while j > 0 && entries[j - 1].1.seq > cur.1.seq {
+                entries[j] = entries[j - 1];
+                j -= 1;
+            }
+            entries[j] = cur;
+        }
+        let (slot_idx, removed) = entries[fifo_index];
+        self.remove(KEY_BLE_BOND_BASE + (slot_idx as u8)).await?;
+        Ok(Some(removed))
+    }
+
+    /// Clear all stored BLE bonds. Returns number of slots cleared.
+    pub async fn clear_ble_bonds(&mut self) -> Result<usize, KvError> {
+        let slots = self.read_bond_slots().await?;
+        let mut cleared = 0usize;
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.is_some() {
+                self.remove(KEY_BLE_BOND_BASE + (i as u8)).await?;
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+
     #[cfg(feature = "host-test")]
     pub fn into_inner(self) -> F {
         let (flash, _cache) = self.map.destroy();
@@ -369,7 +622,10 @@ mod runtime {
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
     use embassy_sync::mutex::Mutex;
 
-    use super::{FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, KvError, KvStore};
+    use super::{
+        BleBondRecord, BleBondUpsertOutcome, FINDMY_KEY_SIZE, FINDMY_SK_CACHE_SIZE, KvError,
+        KvStore, MAX_BLE_BONDS,
+    };
 
     #[cfg(feature = "ble")]
     mod mpsl_backend {
@@ -624,6 +880,74 @@ mod runtime {
                 }
             },
             false
+        )
+    }
+
+    pub async fn read_ble_bonds() -> ([Option<BleBondRecord>; MAX_BLE_BONDS], usize) {
+        with_kv!(
+            guard,
+            kv,
+            {
+                match kv.read_ble_bonds().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log_kv_err("read_ble_bonds", e);
+                        ([None; MAX_BLE_BONDS], 0)
+                    }
+                }
+            },
+            ([None; MAX_BLE_BONDS], 0)
+        )
+    }
+
+    pub async fn upsert_ble_bond_fifo(record: BleBondRecord) -> Option<BleBondUpsertOutcome> {
+        with_kv!(
+            guard,
+            kv,
+            {
+                match kv.upsert_ble_bond_fifo(record).await {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        log_kv_err("upsert_ble_bond_fifo", e);
+                        None
+                    }
+                }
+            },
+            None
+        )
+    }
+
+    pub async fn delete_ble_bond_at(fifo_index: usize) -> Option<BleBondRecord> {
+        with_kv!(
+            guard,
+            kv,
+            {
+                match kv.delete_ble_bond_at(fifo_index).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log_kv_err("delete_ble_bond_at", e);
+                        None
+                    }
+                }
+            },
+            None
+        )
+    }
+
+    pub async fn clear_ble_bonds() -> usize {
+        with_kv!(
+            guard,
+            kv,
+            {
+                match kv.clear_ble_bonds().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log_kv_err("clear_ble_bonds", e);
+                        0
+                    }
+                }
+            },
+            0
         )
     }
 }

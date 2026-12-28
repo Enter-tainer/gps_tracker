@@ -9,6 +9,7 @@
 mod battery;
 #[cfg(feature = "ble")]
 mod ble;
+mod ble_auth;
 mod ble_mux;
 #[cfg(feature = "ble")]
 mod ble_tx;
@@ -37,6 +38,8 @@ mod protocol;
 mod storage;
 mod system_info;
 mod timezone;
+#[cfg(all(not(feature = "sim"), feature = "ble"))]
+mod usb_cdc;
 #[cfg(feature = "board-v1")]
 mod usb_msc;
 
@@ -157,7 +160,7 @@ bind_interrupts!(struct Irqs {
 
 #[cfg(feature = "ble")]
 // `multirole` enables `central_count = 1` by default, so `.central_count(0)` drops the unused central link.
-// 1 peripheral link with `buffer_cfg(251, 251, 8, 8)` (4,288 B) + ext-adv sets (<= 1,920 B) <= 6,208 B; 7168 B (8 B aligned) gives ~1 KiB margin.
+// 1 peripheral link with `buffer_cfg(251, 251, 8, 8)` + ext-adv sets + LE Privacy resolving list.
 const SDC_MEM_SIZE: usize = 7168;
 
 #[cfg(feature = "board-v1")]
@@ -475,13 +478,15 @@ async fn init_ble_and_findmy(
     sdc_p: sdc::Peripherals<'static>,
 ) {
     let rng = RNG_CELL.init(Rng::new(rng_peripheral, Irqs));
+
     let builder = unwrap!(sdc::Builder::new())
         .support_adv()
         .support_ext_adv()
         .support_peripheral()
         .support_dle_peripheral()
         .support_le_2m_phy()
-        .support_phy_update_peripheral();
+        .support_phy_update_peripheral()
+        .support_le_privacy();
     let builder = unwrap!(builder.central_count(0));
     let builder = unwrap!(builder.peripheral_count(1));
     let builder = unwrap!(builder.adv_count(2));
@@ -506,6 +511,7 @@ async fn init_ble_and_findmy(
     let stack = BLE_STACK.init(
         trouble_host::new(sdc, resources)
             .set_random_address(Address::random(device_mac))
+            .set_io_capabilities(trouble_host::IoCapabilities::DisplayYesNo)
             .build(),
     );
     let server = BLE_SERVER.init(ble::init_server());
@@ -687,8 +693,11 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
         let button = Input::new(board.button, Pull::Up);
         spawner.spawn(unwrap!(button::usb_only_button_task(button)));
     } else {
-        let _ = board.usbd;
         disable_usbd_after_bootloader();
+        #[cfg(all(not(feature = "sim"), feature = "ble"))]
+        spawner.spawn(unwrap!(usb_cdc::usb_cdc_task(board.usbd, mpsl)));
+        #[cfg(any(feature = "sim", not(feature = "ble")))]
+        let _ = board.usbd;
         #[cfg(feature = "ble")]
         storage::init_internal_kv(nrf_mpsl::Flash::take(mpsl, board.nvmc));
         #[cfg(feature = "i2c-spi")]
@@ -897,6 +906,11 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
 
     #[cfg(feature = "ble")]
     init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
+
+    #[cfg(all(not(feature = "sim"), feature = "ble"))]
+    spawner.spawn(unwrap!(usb_cdc::usb_cdc_task(board.usbd, mpsl)));
+    #[cfg(any(feature = "sim", not(feature = "ble")))]
+    let _ = board.usbd;
 
     let button = Input::new(board.button, Pull::Up);
     spawner.spawn(unwrap!(button::button_task(button)));

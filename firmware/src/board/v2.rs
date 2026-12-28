@@ -60,6 +60,9 @@ pub struct Board {
     // Hardware Watchdog
     pub wdt: Peri<'static, peripherals::WDT>,
 
+    // USB Device (CDC-ACM console when VBUS detected)
+    pub usbd: Peri<'static, peripherals::USBD>,
+
     // BLE / MPSL resources. Absent when the `ble` feature is off (simulator build),
     // because MPSL and SDC are not linked in at all.
     #[cfg(feature = "ble")]
@@ -113,6 +116,7 @@ impl Board {
             bat_adc: p.P0_31,
             saadc: p.SAADC,
             wdt: p.WDT,
+            usbd: p.USBD,
             #[cfg(feature = "ble")]
             rng: p.RNG,
             #[cfg(feature = "ble")]

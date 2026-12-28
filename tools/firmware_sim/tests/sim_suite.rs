@@ -4511,6 +4511,74 @@ fn test_internal_kv_roundtrip_persistence_wear_and_corruption_recovery() {
 }
 
 #[test]
+fn test_internal_kv_ble_bonds_fifo_eviction_update_and_clear() {
+    use firmware_sim::storage::internal_kv::{
+        BleBondRecord, KV_FLASH_END, KV_FLASH_START, KvStore, MAX_BLE_BONDS, MemFlash,
+    };
+
+    let make_bond = |id: u8, ltk_fill: u8| BleBondRecord {
+        addr_kind: 1,
+        addr: [id, 0x11, 0x22, 0x33, 0x44, 0xC0 | id],
+        has_irk: true,
+        irk: [id; 16],
+        ltk: [ltk_fill; 16],
+        security_level: 2,
+        is_bonded: true,
+        seq: 0,
+    };
+
+    pollster::block_on(async {
+        let flash = MemFlash::<10>::new(KV_FLASH_START);
+        let mut kv = KvStore::new(flash, KV_FLASH_START..KV_FLASH_END);
+
+        let (_, count) = kv.read_ble_bonds().await.unwrap();
+        assert_eq!(count, 0);
+
+        // Fill all 8 FIFO slots.
+        for i in 1..=(MAX_BLE_BONDS as u8) {
+            let out = kv.upsert_ble_bond_fifo(make_bond(i, i * 10)).await.unwrap();
+            assert_eq!(out.count, i as usize);
+            assert_eq!(out.evicted, None);
+            assert!(!out.updated_existing);
+        }
+
+        // Updating an existing peer's LTK keeps count at 8 and evicts nothing.
+        let upd = kv.upsert_ble_bond_fifo(make_bond(3, 0xEE)).await.unwrap();
+        assert_eq!(upd.count, MAX_BLE_BONDS);
+        assert_eq!(upd.evicted, None);
+        assert!(upd.updated_existing);
+
+        // Inserting a 9th peer evicts the oldest (id=1) via FIFO.
+        let evict1 = kv.upsert_ble_bond_fifo(make_bond(9, 0x99)).await.unwrap();
+        assert_eq!(evict1.count, MAX_BLE_BONDS);
+        assert!(!evict1.updated_existing);
+        assert_eq!(evict1.evicted.unwrap().addr[0], 1);
+
+        // Simulate reboot and verify exact FIFO ordering [2, 3(updated), 4, 5, 6, 7, 8, 9].
+        let flash = kv.into_inner();
+        let mut kv = KvStore::new(flash, KV_FLASH_START..KV_FLASH_END);
+        let (bonds, count) = kv.read_ble_bonds().await.unwrap();
+        assert_eq!(count, MAX_BLE_BONDS);
+        let ids: Vec<u8> = bonds.iter().take(count).map(|b| b.unwrap().addr[0]).collect();
+        assert_eq!(ids, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(bonds[1].unwrap().ltk, [0xEE; 16]);
+
+        // Delete FIFO index 0 (oldest = id 2).
+        let removed = kv.delete_ble_bond_at(0).await.unwrap().unwrap();
+        assert_eq!(removed.addr[0], 2);
+        let (bonds, count) = kv.read_ble_bonds().await.unwrap();
+        assert_eq!(count, MAX_BLE_BONDS - 1);
+        assert_eq!(bonds[0].unwrap().addr[0], 3);
+
+        // Clear all bonds.
+        let cleared = kv.clear_ble_bonds().await.unwrap();
+        assert_eq!(cleared, MAX_BLE_BONDS - 1);
+        let (_, count) = kv.read_ble_bonds().await.unwrap();
+        assert_eq!(count, 0);
+    });
+}
+
+#[test]
 fn test_internal_kv_transient_storage_error_preserves_existing_keys() {
     use embedded_storage::nor_flash::ErrorType as StorageErrorType;
     use embedded_storage_async::nor_flash::{MultiwriteNorFlash, NorFlash, ReadNorFlash};

@@ -278,14 +278,50 @@ final class BleManager: NSObject, ObservableObject {
         central.scanForPeripherals(withServices: [serviceUUID], options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: true
         ])
+
+        // Bonded peripherals may already be held connected by iOS bluetoothd (and therefore
+        // not advertising NUS). Retrieve them so the user can always see and connect to them.
+        let alreadyConnected = central.retrieveConnectedPeripherals(withServices: [serviceUUID])
+        let now = Date()
+        for p in alreadyConnected {
+            peripheralsById[p.identifier] = p
+            let cachedName = p.name
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            let resolved = advertisedNamesById[p.identifier] ?? cachedName
+            let displayName = resolved ?? "已配对 NUS 设备 (\(p.identifier.uuidString.prefix(4)))"
+            let hasRealName = resolved != nil
+            let isMgt = resolved.map { Self.isMgtTrackerName($0) } ?? true
+            if !discoveredDevices.contains(where: { $0.id == p.identifier }) {
+                discoveredDevices.append(DiscoveredTracker(
+                    id: p.identifier,
+                    name: displayName,
+                    hasRealName: hasRealName,
+                    isMgtTracker: isMgt,
+                    rssi: -50,
+                    lastSeen: now
+                ))
+            }
+            log("发现已配对/系统已连设备: \(displayName)")
+        }
+        if !alreadyConnected.isEmpty {
+            discoveredDevices.sort { lhs, rhs in
+                if lhs.isMgtTracker != rhs.isMgtTracker { return lhs.isMgtTracker }
+                return lhs.rssi > rhs.rssi
+            }
+        }
+
         scanPruneTask?.cancel()
         scanPruneTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled, let self, isScanning else { break }
+                let connectedIds = Set(
+                    self.central.retrieveConnectedPeripherals(withServices: [self.serviceUUID]).map(\.identifier)
+                )
                 let cutoff = Date().addingTimeInterval(-12.0)
                 let before = discoveredDevices.count
-                discoveredDevices.removeAll { $0.lastSeen < cutoff }
+                discoveredDevices.removeAll { $0.lastSeen < cutoff && !connectedIds.contains($0.id) }
                 if discoveredDevices.count != before {
                     lastScanUiUpdateById = lastScanUiUpdateById.filter { key, _ in
                         self.discoveredDevices.contains { $0.id == key }
