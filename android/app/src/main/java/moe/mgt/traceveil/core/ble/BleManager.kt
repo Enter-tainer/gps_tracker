@@ -145,13 +145,16 @@ data class ActiveDownload(
 internal class GattSetupMachine(
     val mtuTimeoutMs: Long = 1_300L,
     val cccdTimeoutMs: Long = 3_000L,
+    val pairingTimeoutMs: Long = 45_000L,
 ) {
-    enum class State { IDLE, REQUESTING_MTU, WRITING_CCCD, AWAITING_DESCRIPTOR_WRITE, HANDSHAKING, FAILED }
+    enum class State { IDLE, REQUESTING_MTU, WRITING_CCCD, AWAITING_DESCRIPTOR_WRITE, AWAITING_BOND, HANDSHAKING, FAILED }
 
     sealed class Step {
         data object Wait : Step()
 
         data object WriteCccd : Step()
+
+        data object AwaitBond : Step()
 
         data object BeginHandshake : Step()
 
@@ -209,19 +212,60 @@ internal class GattSetupMachine(
     /** onDescriptorWrite for the RX CCCD; `status == 0` is BluetoothGatt.GATT_SUCCESS. */
     fun onDescriptorWrite(status: Int): Step {
         if (state != State.AWAITING_DESCRIPTOR_WRITE) return Step.Wait
-        return if (status == 0) {
-            state = State.HANDSHAKING
-            Step.BeginHandshake
-        } else {
-            state = State.FAILED
-            Step.Fail("开启 RX 通知失败 (status=$status)")
+        return when (status) {
+            0 -> {
+                state = State.HANDSHAKING
+                Step.BeginHandshake
+            }
+            // GATT_INSUFFICIENT_AUTHENTICATION (5), GATT_INSUFFICIENT_ENCRYPTION (15), GATT_AUTH_FAIL (137)
+            5, 15, 137 -> {
+                state = State.AWAITING_BOND
+                Step.AwaitBond
+            }
+            else -> {
+                state = State.FAILED
+                Step.Fail("开启 RX 通知失败 (status=$status)")
+            }
         }
     }
 
+    /** OS entered BOND_BONDING while waiting on encrypted CCCD write. */
+    fun onBondingStarted(): Step {
+        if (state == State.AWAITING_DESCRIPTOR_WRITE || state == State.AWAITING_BOND) {
+            state = State.AWAITING_BOND
+            return Step.AwaitBond
+        }
+        return Step.Wait
+    }
+
+    /** OS transitioned to BOND_BONDED: retry enabling RX notifications over the encrypted link. */
+    fun onBonded(): Step {
+        if (state == State.AWAITING_BOND) {
+            state = State.WRITING_CCCD
+            return Step.WriteCccd
+        }
+        return Step.Wait
+    }
+
+    /** OS pairing was canceled or failed. */
+    fun onBondFailed(reason: String): Step {
+        if (state == State.AWAITING_BOND || state == State.AWAITING_DESCRIPTOR_WRITE) {
+            state = State.FAILED
+            return Step.Fail(reason)
+        }
+        return Step.Wait
+    }
+
     fun onCccdTimeout(): Step {
-        if (state != State.AWAITING_DESCRIPTOR_WRITE) return Step.Wait
+        if (state != State.AWAITING_DESCRIPTOR_WRITE && state != State.AWAITING_BOND) return Step.Wait
+        val msg =
+            if (state == State.AWAITING_BOND) {
+                "蓝牙配对超时：请先超长按追踪器按键 5 秒进入配对模式，核对 6 位码并短按确认"
+            } else {
+                "开启 RX 通知超时"
+            }
         state = State.FAILED
-        return Step.Fail("开启 RX 通知超时")
+        return Step.Fail(msg)
     }
 
     fun reset() {
@@ -394,10 +438,28 @@ class BleManager(
                 context: Context?,
                 intent: Intent?,
             ) {
-                if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
-                when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
-                    BluetoothAdapter.STATE_ON -> onBluetoothAdapterOn()
-                    BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> onBluetoothAdapterOff()
+                when (intent?.action) {
+                    BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                        when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                            BluetoothAdapter.STATE_ON -> onBluetoothAdapterOn()
+                            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> onBluetoothAdapterOff()
+                        }
+                    }
+
+                    BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                        val device =
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                            }
+                        val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                        val prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                        if (device != null) {
+                            scope.launch { onBondStateChanged(device, prevState, bondState) }
+                        }
+                    }
                 }
             }
         }
@@ -500,6 +562,28 @@ class BleManager(
         _discoveredDevices.value = emptyList()
         _isScanning.value = true
         if (!_phase.value.isConnected) _phase.value = ConnectionPhase.Scanning
+
+        // Include bonded/GATT-connected trackers held by Android OS (they pause NUS advertising while connected).
+        try {
+            val now = System.currentTimeMillis()
+            val connectedGatt = bluetoothManager.getConnectedDevices(BluetoothProfile.GATT)
+            for (dev in connectedGatt) {
+                val addr = dev.address ?: continue
+                val name = dev.name?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                if (!isMgtTrackerName(name)) continue
+                scanDevices[addr] = dev
+                advertisedNames[addr] = name
+                lastScanUiUpdate[addr] = now
+                if (_discoveredDevices.value.none { it.id == addr }) {
+                    _discoveredDevices.value =
+                        sortDiscovered(
+                            _discoveredDevices.value +
+                                DiscoveredTracker(addr, name, hasRealName = true, isMgtTracker = true, rssi = -50, lastSeen = now),
+                        )
+                }
+            }
+        } catch (_: SecurityException) {
+        }
 
         val callback =
             object : ScanCallback() {
@@ -820,10 +904,15 @@ class BleManager(
     private fun registerBluetoothStateReceiver() {
         if (bluetoothReceiverRegistered) return
         try {
+            val filter =
+                IntentFilter().apply {
+                    addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                    addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                }
             ContextCompat.registerReceiver(
                 appContext,
                 bluetoothStateReceiver,
-                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                filter,
                 ContextCompat.RECEIVER_EXPORTED,
             )
             bluetoothReceiverRegistered = true
@@ -949,17 +1038,57 @@ class BleManager(
             }
     }
 
-    private fun armCccdTimeout(gatt: BluetoothGatt) {
+    private fun armCccdTimeout(
+        gatt: BluetoothGatt,
+        timeoutMs: Long = gattSetup.cccdTimeoutMs,
+    ) {
         setupCccdTimeoutJob?.cancel()
         val gen = setupGeneration
         setupCccdTimeoutJob =
             scope.launch {
-                delay(gattSetup.cccdTimeoutMs)
+                delay(timeoutMs)
                 if (gen != setupGeneration || gatt !== activeGatt) return@launch
                 setupCccdTimeoutJob = null
                 val step = gattSetup.onCccdTimeout()
                 if (step is GattSetupMachine.Step.Fail) failGattSetup(gatt, step.reason)
             }
+    }
+
+    private fun onBondStateChanged(
+        device: BluetoothDevice,
+        prevState: Int,
+        bondState: Int,
+    ) {
+        val gatt = activeGatt ?: return
+        if (gatt.device?.address != device.address) return
+        when (bondState) {
+            BluetoothDevice.BOND_BONDING -> {
+                if (gattSetup.onBondingStarted() == GattSetupMachine.Step.AwaitBond) {
+                    log("正在配对：请核对追踪器屏幕 6 位码并短按机身按键确认…")
+                    armCccdTimeout(gatt, gattSetup.pairingTimeoutMs)
+                }
+            }
+
+            BluetoothDevice.BOND_BONDED -> {
+                log("蓝牙 LESC 配对完成，正在启用加密通知…", BleLogLevel.OK)
+                if (gattSetup.onBonded() == GattSetupMachine.Step.WriteCccd) {
+                    proceedToCccd(gatt)
+                }
+            }
+
+            BluetoothDevice.BOND_NONE -> {
+                if (prevState == BluetoothDevice.BOND_BONDING || gattSetup.state == GattSetupMachine.State.AWAITING_BOND) {
+                    val step =
+                        gattSetup.onBondFailed(
+                            "蓝牙配对未完成：请先超长按追踪器按键 5 秒进入 60s 配对模式，再核对 6 位码并短按确认",
+                        )
+                    if (step is GattSetupMachine.Step.Fail) {
+                        userDisconnect = true
+                        failGattSetup(gatt, step.reason)
+                    }
+                }
+            }
+        }
     }
 
     /** State is already [GattSetupMachine.State.WRITING_CCCD] when called. */
@@ -1008,7 +1137,16 @@ class BleManager(
             failGattSetup(gatt, step.reason)
             return
         }
-        armCccdTimeout(gatt)
+        val alreadyBonded =
+            try {
+                gatt.device?.bondState == BluetoothDevice.BOND_BONDED
+            } catch (_: SecurityException) {
+                false
+            }
+        if (!alreadyBonded) {
+            log("首次连接需要蓝牙配对：请核对追踪器屏幕 6 位码并短按机身按键确认…")
+        }
+        armCccdTimeout(gatt, if (alreadyBonded) gattSetup.cccdTimeoutMs else gattSetup.pairingTimeoutMs)
     }
 
     private fun failGattSetup(
@@ -1119,6 +1257,17 @@ class BleManager(
                         is GattSetupMachine.Step.BeginHandshake -> {
                             cancelSetupTimers()
                             beginMuxHandshake(connectingName)
+                        }
+
+                        is GattSetupMachine.Step.AwaitBond -> {
+                            log("需要认证配对：请先超长按追踪器按键 5 秒进入配对模式，核对 6 位码并短按按键确认…")
+                            armCccdTimeout(gatt, gattSetup.pairingTimeoutMs)
+                            try {
+                                if (gatt.device?.bondState == BluetoothDevice.BOND_NONE) {
+                                    gatt.device.createBond()
+                                }
+                            } catch (_: SecurityException) {
+                            }
                         }
 
                         is GattSetupMachine.Step.Fail -> {

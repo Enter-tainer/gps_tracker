@@ -18,6 +18,7 @@ import {
   Timer,
   Trash2,
   Upload,
+  Usb,
   X
 } from "lucide-react";
 
@@ -35,6 +36,7 @@ import {
 } from "../services/bleMux.ts";
 import { createBleService } from "../services/bleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
+import { UsbConsolePanel } from "./UsbConsolePanel.tsx";
 import {
   cloneFogPack,
   putFogPackWithRetry,
@@ -92,7 +94,7 @@ type DeviceSyncModalProps = {
   onFogRebuilt?: (pack: FogPackData, regions?: VisitedRegion[]) => void;
 };
 
-type ModalTab = "upload" | "ble" | "antenna" | "findmy" | "logs";
+type ModalTab = "upload" | "ble" | "antenna" | "findmy" | "usb" | "logs";
 type DisplayEntry = FileEntry & { isParent?: boolean };
 
 /** Tabs that display live device/GNSS data (mirrors iOS Dashboard + Signal). */
@@ -1565,6 +1567,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   ? []
                   : ([["upload", "轨迹上传入库", Upload]] as const)),
                 ["findmy", "Find My 密钥", Key],
+                ["usb", "USB 控制台", Usb],
                 ["logs", `运行日志 (${logEntries.length})`, Terminal]
               ] as const
             ).map(([id, label, Icon]) => (
@@ -2271,6 +2274,8 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
               )}
             </div>
           )}
+
+          {activeTab === "usb" && <UsbConsolePanel logger={logger} />}
 
           {activeTab === "logs" && (
             <div className="space-y-2">

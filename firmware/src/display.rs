@@ -122,17 +122,20 @@ const USB_ICON: [u8; 128] = [
 ];
 
 use crate::battery::estimate_battery_level;
+use crate::ble_auth::{self, PairingOverlay, PairingResultReason};
 use crate::display_brightness::{
     AutoBrightnessContext, BrightnessMode, EffectiveBrightness, SolarPhase,
     compute_effective_brightness, compute_solar_panel,
 };
 use crate::gnss as gps;
+use crate::storage::MAX_BLE_BONDS;
 use crate::system_info::{
     DISPLAY_TELEM, DisplayTelemetry, GpsState, SYSTEM_INFO, SystemInfo, flash_usage_kb,
 };
 use crate::timezone::TzCache;
 
 const DISPLAY_UPDATE_INTERVAL_MS: u64 = 500;
+const PAIRING_OVERLAY_UPDATE_INTERVAL_MS: u64 = 250;
 const DISPLAY_TIMEOUT_MS: u64 = 30_000;
 const SCREEN_WIDTH: i32 = 128;
 const PAGE_COUNT: usize = 6;
@@ -245,6 +248,7 @@ pub enum DisplayCommand {
     SetFindMyAddress([u8; 6]),
     ClearFindMyAddress,
     BrightnessChanged,
+    PairingOverlayChanged,
 }
 
 static DISPLAY_COMMANDS: Channel<CriticalSectionRawMutex, DisplayCommand, 8> = Channel::new();
@@ -407,12 +411,13 @@ pub async fn display_task(i2c: SharedI2c) {
 
     loop {
         if display_on {
-            match select(
-                DISPLAY_COMMANDS.receive(),
-                Timer::after_millis(DISPLAY_UPDATE_INTERVAL_MS),
-            )
-            .await
-            {
+            let overlay_now = ble_auth::current_overlay();
+            let tick_ms = if overlay_now != PairingOverlay::None {
+                PAIRING_OVERLAY_UPDATE_INTERVAL_MS
+            } else {
+                DISPLAY_UPDATE_INTERVAL_MS
+            };
+            match select(DISPLAY_COMMANDS.receive(), Timer::after_millis(tick_ms)).await {
                 Either::First(cmd) => {
                     handle_command(
                         cmd,
@@ -431,6 +436,14 @@ pub async fn display_task(i2c: SharedI2c) {
                     .await;
                 }
                 Either::Second(()) => {
+                    let overlay = ble_auth::current_overlay();
+                    if overlay != PairingOverlay::None {
+                        last_activity = Instant::now();
+                        sync_brightness_from_globals(&mut display, &mut last_applied_brightness, 0)
+                            .await;
+                        render_pairing_overlay(&mut display, &text_style, text_settings, overlay);
+                        continue;
+                    }
                     let now_ms = Instant::now().as_millis();
                     let elapsed_ms = now_ms.wrapping_sub(last_activity.as_millis());
                     if elapsed_ms > DISPLAY_TIMEOUT_MS {
@@ -555,11 +568,16 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
 
     loop {
         if !want_on {
-            // 3.3V_SW OLED lease is released; wait for TurnOn/Toggle or metadata updates
+            // 3.3V_SW OLED lease is released; wait for TurnOn/Toggle/PairingOverlay or metadata updates
             loop {
                 match DISPLAY_COMMANDS.receive().await {
                     DisplayCommand::TurnOn | DisplayCommand::Toggle => {
                         break;
+                    }
+                    DisplayCommand::PairingOverlayChanged => {
+                        if ble_auth::current_overlay() != PairingOverlay::None {
+                            break;
+                        }
                     }
                     DisplayCommand::SetFindMyAddress(addr) => {
                         findmy_addr = Some(addr);
@@ -686,6 +704,57 @@ pub async fn display_task(mut oled_p: crate::board::SwOledPeripherals) {
                 let mut usb_mode = false;
 
                 while display_on {
+                    let overlay = ble_auth::current_overlay();
+                    if overlay != PairingOverlay::None {
+                        last_activity = Instant::now();
+                        sync_brightness_from_globals(&mut display, &mut last_applied_brightness, 0)
+                            .await;
+                        render_pairing_overlay(&mut display, &text_style, text_settings, overlay);
+                        match select(
+                            DISPLAY_COMMANDS.receive(),
+                            Timer::after_millis(PAIRING_OVERLAY_UPDATE_INTERVAL_MS),
+                        )
+                        .await
+                        {
+                            Either::First(cmd) => {
+                                handle_command(
+                                    cmd,
+                                    &mut display,
+                                    &mut display_on,
+                                    &mut last_activity,
+                                    &mut last_applied_brightness,
+                                    &mut usb_mode,
+                                    &mut findmy_addr,
+                                    &mut current_page,
+                                    &mut findmy_time_anchor,
+                                    &mut tz_cache,
+                                    &text_style,
+                                    text_settings,
+                                )
+                                .await;
+                            }
+                            Either::Second(_) => {}
+                        }
+                        while let Ok(cmd) = DISPLAY_COMMANDS.try_receive() {
+                            handle_command(
+                                cmd,
+                                &mut display,
+                                &mut display_on,
+                                &mut last_activity,
+                                &mut last_applied_brightness,
+                                &mut usb_mode,
+                                &mut findmy_addr,
+                                &mut current_page,
+                                &mut findmy_time_anchor,
+                                &mut tz_cache,
+                                &text_style,
+                                text_settings,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+
                     let elapsed = Instant::now().duration_since(last_activity).as_millis();
                     if elapsed >= DISPLAY_TIMEOUT_MS {
                         turn_display_off(&mut display, &mut display_on);
@@ -941,6 +1010,34 @@ async fn handle_command<DI: WriteOnlyDataCommand>(
                 sync_brightness_from_globals(display, last_applied_brightness, 0).await;
             }
         }
+        DisplayCommand::PairingOverlayChanged => {
+            let overlay = ble_auth::current_overlay();
+            if overlay != PairingOverlay::None {
+                turn_display_on(display, display_on, last_activity);
+                sync_brightness_from_globals(display, last_applied_brightness, 0).await;
+                render_pairing_overlay(display, text_style, text_settings, overlay);
+            } else if *display_on {
+                *last_activity = Instant::now();
+                sync_brightness_from_globals(display, last_applied_brightness, 0).await;
+                if *usb_mode {
+                    render_usb_mode(display, text_style, text_settings);
+                } else {
+                    let mut info = *SYSTEM_INFO.lock().await;
+                    info.keep_alive_remaining_s = gps::get_keep_alive_remaining_s().await;
+                    render_current_page(
+                        display,
+                        text_style,
+                        text_settings,
+                        &info,
+                        tz_cache,
+                        *current_page,
+                        *findmy_addr,
+                        findmy_time_anchor,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 }
 
@@ -1127,8 +1224,11 @@ fn draw_top_bar<DI: WriteOnlyDataCommand>(
             .draw(display);
     }
 
-    // 2. BLE connected icon
-    if ble_is_connected() {
+    // 2. BLE connected icon (solid when connected, 500ms blink while pairing mode open)
+    let show_ble_icon = ble_is_connected()
+        || (ble_auth::is_pairing_mode_active()
+            && (Instant::now().as_millis() / 500).is_multiple_of(2));
+    if show_ble_icon {
         let bx = bw + 4;
         let _ = Rectangle::new(Point::new(bx, 1), Size::new(1, 9))
             .into_styled(on_fill)
@@ -2098,13 +2198,250 @@ fn render_diag_page<DI: WriteOnlyDataCommand>(
     let d = up / 86_400;
     let h = (up % 86_400) / 3_600;
     let m = (up % 3_600) / 60;
-    let s = up % 60;
     let mut line5 = String::<24>::new();
-    let _ = write!(line5, "UP:{}d {:02}:{:02}:{:02}", d, h, m, s);
+    let _ = write!(
+        line5,
+        "UP:{}d {:02}:{:02} B:{}/{}",
+        d,
+        h,
+        m,
+        ble_auth::bond_count(),
+        MAX_BLE_BONDS
+    );
     let _ =
         Text::with_text_style(&line5, Point::new(2, 52), *text_style, text_settings).draw(display);
 
     draw_page_dots(display, DisplayPage::Diag);
+    flush_display(display);
+}
+
+fn draw_centered_6x9<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text: &str,
+    y: i32,
+    style: MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+) {
+    let w = (text.len() as i32) * 6;
+    let x = ((SCREEN_WIDTH - w) / 2).max(0);
+    let _ = Text::with_text_style(text, Point::new(x, y), style, text_settings).draw(display);
+}
+
+fn draw_progress_bar<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    remaining_ms: u64,
+    total_ms: u64,
+) {
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let _ = Rectangle::new(Point::new(x, y), Size::new(w, h))
+        .into_styled(on_stroke)
+        .draw(display);
+    if total_ms > 0 && w > 2 && h > 2 {
+        let inner_w = w - 2;
+        let fill_w = ((remaining_ms.min(total_ms) * (inner_w as u64)) / total_ms) as u32;
+        if fill_w > 0 {
+            let _ = Rectangle::new(Point::new(x + 1, y + 1), Size::new(fill_w, h - 2))
+                .into_styled(on_fill)
+                .draw(display);
+        }
+    }
+}
+
+fn render_pairing_overlay<DI: WriteOnlyDataCommand>(
+    display: &mut Display<DI>,
+    text_style: &MonoTextStyle<'_, BinaryColor>,
+    text_settings: embedded_graphics::text::TextStyle,
+    overlay: PairingOverlay,
+) {
+    let _ = display.clear(BinaryColor::Off);
+    let on_fill = PrimitiveStyle::with_fill(BinaryColor::On);
+    let on_stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);
+    let inv_text = MonoTextStyle::new(&FONT_6X9, BinaryColor::Off);
+    let big_style = MonoTextStyle::new(&FONT_10X20, BinaryColor::On);
+    let now = Instant::now();
+
+    let draw_header = |disp: &mut Display<DI>, badge: &str, solid: bool, right_text: &str| {
+        let bw = (badge.len() as i32) * 6 + 6;
+        if solid {
+            let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
+                .into_styled(on_fill)
+                .draw(disp);
+            let _ =
+                Text::with_text_style(badge, Point::new(3, 1), inv_text, text_settings).draw(disp);
+        } else {
+            let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
+                .into_styled(on_stroke)
+                .draw(disp);
+            let _ = Text::with_text_style(badge, Point::new(3, 1), *text_style, text_settings)
+                .draw(disp);
+        }
+        if !right_text.is_empty() {
+            let rw = (right_text.len() as i32) * 6;
+            let _ = Text::with_text_style(
+                right_text,
+                Point::new(SCREEN_WIDTH - rw - 2, 1),
+                *text_style,
+                text_settings,
+            )
+            .draw(disp);
+        }
+        let _ = Line::new(Point::new(0, 12), Point::new(SCREEN_WIDTH - 1, 12))
+            .into_styled(on_stroke)
+            .draw(disp);
+    };
+
+    match overlay {
+        PairingOverlay::None => {}
+        PairingOverlay::Waiting {
+            deadline,
+            bond_count,
+            device_name,
+        } => {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis();
+            let rem_s = rem_ms.div_ceil(1000).min(99) as u8;
+            let mut right = String::<8>::new();
+            let _ = write!(right, "{}s", rem_s);
+            draw_header(display, "BLE PAIR", true, &right);
+
+            draw_centered_6x9(display, "READY TO PAIR", 17, *text_style, text_settings);
+            let name_str = core::str::from_utf8(&device_name).unwrap_or("MGT Tracker");
+            draw_centered_6x9(display, name_str, 28, *text_style, text_settings);
+
+            let mut bonds_line = String::<24>::new();
+            if (bond_count as usize) >= MAX_BLE_BONDS {
+                let _ = write!(bonds_line, "BONDS:{}/{} (FIFO)", bond_count, MAX_BLE_BONDS);
+            } else {
+                let _ = write!(bonds_line, "BONDS: {}/{}", bond_count, MAX_BLE_BONDS);
+            }
+            draw_centered_6x9(display, &bonds_line, 39, *text_style, text_settings);
+
+            draw_progress_bar(
+                display,
+                4,
+                50,
+                120,
+                4,
+                rem_ms,
+                ble_auth::PAIRING_WINDOW_SECS * 1000,
+            );
+            draw_centered_6x9(display, "HOLD: CANCEL", 55, *text_style, text_settings);
+        }
+        PairingOverlay::ConfirmPasskey { passkey, deadline } => {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis();
+            let rem_s = rem_ms.div_ceil(1000).min(99) as u8;
+            let mut right = String::<8>::new();
+            let _ = write!(right, "{}s", rem_s);
+            draw_header(display, "CONFIRM?", true, &right);
+
+            let _ = Rectangle::new(Point::new(12, 16), Size::new(104, 26))
+                .into_styled(on_stroke)
+                .draw(display);
+            let mut code = String::<12>::new();
+            let _ = write!(code, "{:03} {:03}", passkey / 1000, passkey % 1000);
+            let cw = (code.len() as i32) * 10;
+            let cx = (SCREEN_WIDTH - cw) / 2;
+            let _ = Text::with_text_style(&code, Point::new(cx, 19), big_style, text_settings)
+                .draw(display);
+
+            draw_progress_bar(
+                display,
+                12,
+                46,
+                104,
+                4,
+                rem_ms,
+                ble_auth::PASSKEY_CONFIRM_TIMEOUT_SECS * 1000,
+            );
+
+            // Bottom action hints: [CLICK] OK    HOLD:NO
+            let _ = Rectangle::new(Point::new(2, 53), Size::new(40, 11))
+                .into_styled(on_fill)
+                .draw(display);
+            let _ = Text::with_text_style("CLICK", Point::new(5, 54), inv_text, text_settings)
+                .draw(display);
+            let _ = Text::with_text_style("OK", Point::new(45, 54), *text_style, text_settings)
+                .draw(display);
+            let _ =
+                Text::with_text_style("HOLD:NO", Point::new(82, 54), *text_style, text_settings)
+                    .draw(display);
+        }
+        PairingOverlay::DisplayPasskey { passkey, deadline } => {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis();
+            let rem_s = rem_ms.div_ceil(1000).min(99) as u8;
+            let mut right = String::<8>::new();
+            let _ = write!(right, "{}s", rem_s);
+            draw_header(display, "ENTER PIN", true, &right);
+
+            let _ = Rectangle::new(Point::new(12, 16), Size::new(104, 26))
+                .into_styled(on_stroke)
+                .draw(display);
+            let mut code = String::<12>::new();
+            let _ = write!(code, "{:03} {:03}", passkey / 1000, passkey % 1000);
+            let cw = (code.len() as i32) * 10;
+            let cx = (SCREEN_WIDTH - cw) / 2;
+            let _ = Text::with_text_style(&code, Point::new(cx, 19), big_style, text_settings)
+                .draw(display);
+
+            draw_progress_bar(
+                display,
+                12,
+                46,
+                104,
+                4,
+                rem_ms,
+                ble_auth::PASSKEY_CONFIRM_TIMEOUT_SECS * 1000,
+            );
+            draw_centered_6x9(
+                display,
+                "TYPE ON HOST  HOLD:NO",
+                54,
+                *text_style,
+                text_settings,
+            );
+        }
+        PairingOverlay::Result {
+            success,
+            bond_count,
+            fifo_evicted,
+            reason,
+            ..
+        } => {
+            if success {
+                draw_header(display, "PAIRED", true, "");
+                draw_centered_6x9(display, "PAIRING OK!", 25, *text_style, text_settings);
+                let mut line = String::<24>::new();
+                if fifo_evicted {
+                    let _ = write!(line, "BONDS: {}/{} (FIFO)", bond_count, MAX_BLE_BONDS);
+                } else {
+                    let _ = write!(line, "BONDS: {}/{}", bond_count, MAX_BLE_BONDS);
+                }
+                draw_centered_6x9(display, &line, 39, *text_style, text_settings);
+            } else {
+                draw_header(display, "FAILED", false, "");
+                draw_centered_6x9(display, "PAIR FAILED", 25, *text_style, text_settings);
+                let reason_str = match reason {
+                    PairingResultReason::Canceled => "(CANCELED)",
+                    PairingResultReason::Timeout => "(TIMEOUT)",
+                    PairingResultReason::Rejected => "(REJECTED)",
+                    PairingResultReason::Failed | PairingResultReason::Ok => "(ERROR)",
+                };
+                draw_centered_6x9(display, reason_str, 39, *text_style, text_settings);
+            }
+        }
+        PairingOverlay::BondsCleared { .. } => {
+            draw_header(display, "BLE AUTH", true, "");
+            draw_centered_6x9(display, "BONDS CLEARED", 26, *text_style, text_settings);
+            let mut line = String::<16>::new();
+            let _ = write!(line, "BONDS: 0/{}", MAX_BLE_BONDS);
+            draw_centered_6x9(display, &line, 40, *text_style, text_settings);
+        }
+    }
+
     flush_display(display);
 }
 

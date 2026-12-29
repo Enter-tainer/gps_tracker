@@ -9,6 +9,7 @@
 mod battery;
 #[cfg(feature = "ble")]
 mod ble;
+mod ble_auth;
 mod ble_mux;
 #[cfg(feature = "ble")]
 mod ble_tx;
@@ -37,13 +38,11 @@ mod protocol;
 mod storage;
 mod system_info;
 mod timezone;
-#[cfg(feature = "board-v1")]
-mod usb_msc;
+#[cfg(all(feature = "board-v2", not(feature = "sim"), feature = "ble"))]
+mod usb_cdc;
 
 #[cfg(feature = "board-v1")]
 use core::cell::RefCell;
-#[cfg(feature = "board-v1")]
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use cortex_m::peripheral::SCB;
 use defmt::unwrap;
@@ -56,19 +55,11 @@ use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::rng::Rng;
 #[cfg(feature = "board-v1")]
 use embassy_nrf::spim;
-#[cfg(feature = "board-v1")]
-use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
 use embassy_nrf::{bind_interrupts, peripherals, twim};
 #[cfg(feature = "board-v1")]
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 #[cfg(feature = "board-v1")]
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-#[cfg(feature = "board-v1")]
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-#[cfg(feature = "board-v1")]
-use embassy_sync::signal::Signal;
-#[cfg(feature = "board-v1")]
-use embassy_time::Timer;
 #[cfg(feature = "ble")]
 use nrf_mpsl::{MultiprotocolServiceLayer, raw as mpsl_raw};
 #[cfg(feature = "ble")]
@@ -157,15 +148,13 @@ bind_interrupts!(struct Irqs {
 
 #[cfg(feature = "ble")]
 // `multirole` enables `central_count = 1` by default, so `.central_count(0)` drops the unused central link.
-// 1 peripheral link with `buffer_cfg(251, 251, 8, 8)` (4,288 B) + ext-adv sets (<= 1,920 B) <= 6,208 B; 7168 B (8 B aligned) gives ~1 KiB margin.
+// 1 peripheral link with `buffer_cfg(251, 251, 8, 8)` + ext-adv sets + LE Privacy resolving list.
 const SDC_MEM_SIZE: usize = 7168;
 
 #[cfg(feature = "board-v1")]
 const SD_SPI_INIT_FREQ: spim::Frequency = spim::Frequency::K250;
 #[cfg(feature = "board-v1")]
 const SD_SPI_RUN_FREQ: spim::Frequency = spim::Frequency::M8;
-#[cfg(feature = "board-v1")]
-const USB_BOOT_FLAG: u8 = 0x01;
 
 #[cfg(feature = "board-v1")]
 static I2C_TX_BUF: StaticCell<[u8; 32]> = StaticCell::new();
@@ -187,53 +176,6 @@ static BLE_RESOURCES: StaticCell<ble::BleResources> = StaticCell::new();
 static BLE_STACK: StaticCell<ble::BleStack> = StaticCell::new();
 #[cfg(feature = "ble")]
 static BLE_SERVER: StaticCell<ble::Server<'static>> = StaticCell::new();
-
-#[cfg(feature = "board-v1")]
-static USB_MODE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-#[cfg(feature = "board-v1")]
-static USB_MODE_REQUESTED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "board-v1")]
-static USB_CONNECTED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(feature = "board-v1")]
-pub(crate) fn request_usb_mode_transition() {
-    if !USB_MODE_REQUESTED.swap(true, Ordering::AcqRel) {
-        defmt::info!("USB mode requested");
-        USB_MODE_SIGNAL.signal(());
-    }
-}
-
-#[cfg(feature = "board-v1")]
-pub(crate) fn usb_connected() -> bool {
-    USB_CONNECTED.load(Ordering::Acquire)
-}
-
-#[cfg(feature = "board-v1")]
-fn set_usb_boot_flag() {
-    nrf_pac::POWER.gpregret().modify(|w| {
-        let cur = w.gpregret();
-        w.set_gpregret(cur | USB_BOOT_FLAG);
-    });
-}
-
-#[cfg(feature = "board-v1")]
-fn take_usb_boot_flag() -> bool {
-    let current = nrf_pac::POWER.gpregret().read().gpregret();
-    if (current & USB_BOOT_FLAG) == 0 {
-        return false;
-    }
-    nrf_pac::POWER.gpregret().modify(|w| {
-        let cur = w.gpregret();
-        w.set_gpregret(cur & !USB_BOOT_FLAG);
-    });
-    true
-}
-
-#[cfg(feature = "board-v1")]
-fn read_usb_power_status() -> (bool, bool) {
-    let status = nrf_pac::POWER.usbregstatus().read();
-    (status.vbusdetect(), status.outputrdy())
-}
 
 #[cfg(not(feature = "sim"))]
 #[cortex_m_rt::exception]
@@ -336,115 +278,6 @@ async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
     mpsl.run().await
 }
 
-#[cfg(all(feature = "board-v1", feature = "ble"))]
-#[embassy_executor::task]
-async fn usb_power_monitor_task(
-    mpsl: &'static MultiprotocolServiceLayer<'static>,
-    vbus: &'static SoftwareVbusDetect,
-    usb_only: bool,
-) -> ! {
-    let (mut prev_detected, mut prev_ready) = read_usb_power_status();
-    USB_CONNECTED.store(prev_detected, Ordering::Release);
-    vbus.detected(prev_detected);
-    if prev_detected && prev_ready {
-        vbus.ready();
-    }
-
-    let mut hfclk: Option<nrf_mpsl::Hfclk> = if prev_detected {
-        mpsl.request_hfclk().await.ok()
-    } else {
-        None
-    };
-
-    let poll_ms = if usb_only { 50 } else { 1000 };
-    loop {
-        Timer::after_millis(poll_ms).await;
-        let (detected, ready) = {
-            let _diag = diag::DiagScope::enter(diag::USB_MON);
-            read_usb_power_status()
-        };
-        if detected != prev_detected {
-            USB_CONNECTED.store(detected, Ordering::Release);
-            vbus.detected(detected);
-            if detected {
-                if hfclk.is_none() {
-                    hfclk = mpsl.request_hfclk().await.ok();
-                }
-            } else {
-                drop(hfclk.take());
-                if usb_only {
-                    SCB::sys_reset();
-                }
-            }
-            prev_detected = detected;
-        }
-        if detected && ready && !prev_ready {
-            vbus.ready();
-        }
-        prev_ready = ready;
-    }
-}
-
-/// Simulator build (no MPSL): VBUS still drives the USB-MSC state machine, but
-/// there is no HFCLK request to make because there is no radio.
-#[cfg(all(feature = "board-v1", not(feature = "ble")))]
-#[embassy_executor::task]
-async fn usb_power_monitor_task(vbus: &'static SoftwareVbusDetect, usb_only: bool) -> ! {
-    let (mut prev_detected, mut prev_ready) = read_usb_power_status();
-    USB_CONNECTED.store(prev_detected, Ordering::Release);
-    vbus.detected(prev_detected);
-    if prev_detected && prev_ready {
-        vbus.ready();
-    }
-
-    let poll_ms = if usb_only { 50 } else { 1000 };
-    loop {
-        Timer::after_millis(poll_ms).await;
-        let (detected, ready) = {
-            let _diag = diag::DiagScope::enter(diag::USB_MON);
-            read_usb_power_status()
-        };
-        if detected != prev_detected {
-            USB_CONNECTED.store(detected, Ordering::Release);
-            vbus.detected(detected);
-            if !detected && usb_only {
-                SCB::sys_reset();
-            }
-            prev_detected = detected;
-        }
-        if detected && ready && !prev_ready {
-            vbus.ready();
-        }
-        prev_ready = ready;
-    }
-}
-
-#[cfg(feature = "board-v1")]
-#[embassy_executor::task]
-async fn usb_mode_task() {
-    loop {
-        USB_MODE_SIGNAL.wait().await;
-        if !usb_connected() {
-            USB_MODE_REQUESTED.store(false, Ordering::Release);
-            continue;
-        }
-
-        display::send_command(display::DisplayCommand::UsbMode);
-        #[cfg(feature = "i2c-spi")]
-        let prep_ok = storage::enter_usb_mode().await;
-        #[cfg(not(feature = "i2c-spi"))]
-        let prep_ok = true;
-
-        if prep_ok {
-            set_usb_boot_flag();
-            Timer::after_millis(100).await;
-            SCB::sys_reset();
-        } else {
-            USB_MODE_REQUESTED.store(false, Ordering::Release);
-        }
-    }
-}
-
 #[cfg(feature = "ble")]
 #[inline]
 fn build_mpsl_lfclk_cfg() -> mpsl_raw::mpsl_clock_lfclk_cfg_t {
@@ -475,13 +308,15 @@ async fn init_ble_and_findmy(
     sdc_p: sdc::Peripherals<'static>,
 ) {
     let rng = RNG_CELL.init(Rng::new(rng_peripheral, Irqs));
+
     let builder = unwrap!(sdc::Builder::new())
         .support_adv()
         .support_ext_adv()
         .support_peripheral()
         .support_dle_peripheral()
         .support_le_2m_phy()
-        .support_phy_update_peripheral();
+        .support_phy_update_peripheral()
+        .support_le_privacy();
     let builder = unwrap!(builder.central_count(0));
     let builder = unwrap!(builder.peripheral_count(1));
     let builder = unwrap!(builder.adv_count(2));
@@ -506,6 +341,7 @@ async fn init_ble_and_findmy(
     let stack = BLE_STACK.init(
         trouble_host::new(sdc, resources)
             .set_random_address(Address::random(device_mac))
+            .set_io_capabilities(trouble_host::IoCapabilities::DisplayYesNo)
             .build(),
     );
     let server = BLE_SERVER.init(ble::init_server());
@@ -607,7 +443,45 @@ async fn main(spawner: Spawner) {
 
 #[cfg(feature = "board-v1")]
 async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
+    disable_usbd_after_bootloader();
+
     let board = board::Board::new(p);
+    let _led = Output::new(board.led, Level::Low, OutputDrive::Standard);
+    power::init(board.v3v3_en);
+
+    start_watchdog(&spawner, board.wdt);
+
+    #[cfg(feature = "i2c-spi")]
+    {
+        let mut sd_spi_config = spim::Config::default();
+        sd_spi_config.frequency = SD_SPI_INIT_FREQ;
+        sd_spi_config.orc = 0xFF;
+        let sd_spi = spim::Spim::new(
+            board.sd_spi,
+            Irqs,
+            board.spi_sck,
+            board.spi_miso,
+            board.spi_mosi,
+            sd_spi_config.clone(),
+        );
+        let sd_cs = Output::new(board.spi_cs, Level::High, OutputDrive::Standard);
+        let sd_ok = {
+            let _diag = diag::DiagScope::enter(diag::BOOT_SD);
+            storage::init_sd_logger(sd_spi, sd_cs, sd_spi_config, SD_SPI_RUN_FREQ)
+        };
+        if !sd_ok {
+            defmt::warn!("SD logger init failed");
+        }
+    }
+    #[cfg(not(feature = "i2c-spi"))]
+    drop((
+        board.sd_spi,
+        board.spi_sck,
+        board.spi_miso,
+        board.spi_mosi,
+        board.spi_cs,
+    ));
+
     #[cfg(feature = "ble")]
     let lfclk_cfg = build_mpsl_lfclk_cfg();
     #[cfg(feature = "ble")]
@@ -620,172 +494,72 @@ async fn run_v1(spawner: Spawner, p: embassy_nrf::Peripherals) {
     #[cfg(feature = "ble")]
     spawner.spawn(unwrap!(mpsl_task(mpsl)));
 
-    let vbus = usb_msc::init_vbus();
-    let (usb_present, _) = read_usb_power_status();
-    USB_CONNECTED.store(usb_present, Ordering::Release);
-    let usb_only = take_usb_boot_flag();
     #[cfg(feature = "ble")]
-    spawner.spawn(unwrap!(usb_power_monitor_task(mpsl, vbus, usb_only)));
-    #[cfg(not(feature = "ble"))]
-    spawner.spawn(unwrap!(usb_power_monitor_task(vbus, usb_only)));
-    spawner.spawn(unwrap!(usb_mode_task()));
+    storage::init_internal_kv(nrf_mpsl::Flash::take(mpsl, board.nvmc));
 
-    let _led = Output::new(board.led, Level::Low, OutputDrive::Standard);
-    power::init(board.v3v3_en);
-
-    start_watchdog(&spawner, board.wdt);
-
-    if usb_only {
-        #[cfg(feature = "ble")]
-        let _ = (board.sdc, board.rng, board.nvmc);
-        #[cfg(feature = "i2c-spi")]
-        {
-            let mut sd_spi_config = spim::Config::default();
-            sd_spi_config.frequency = SD_SPI_INIT_FREQ;
-            sd_spi_config.orc = 0xFF;
-            let sd_spi = spim::Spim::new(
-                board.sd_spi,
-                Irqs,
-                board.spi_sck,
-                board.spi_miso,
-                board.spi_mosi,
-                sd_spi_config.clone(),
-            );
-            let sd_cs = Output::new(board.spi_cs, Level::High, OutputDrive::Standard);
-            let _ = storage::init_sd_logger(sd_spi, sd_cs, sd_spi_config, SD_SPI_RUN_FREQ);
-            spawner.spawn(unwrap!(usb_msc::usb_msc_task(board.usbd, vbus)));
-        }
-        #[cfg(not(feature = "i2c-spi"))]
-        {
-            let _ = board.usbd;
-            let _ = (
-                board.sd_spi,
-                board.spi_sck,
-                board.spi_miso,
-                board.spi_mosi,
-                board.spi_cs,
-            );
-        }
-
-        let _ = (
-            board.gps_en,
-            board.uarte0,
-            board.timer1,
-            board.ppi_ch8,
-            board.ppi_ch9,
-            board.ppi_group1,
-            board.gps_uart_rx,
-            board.gps_uart_tx,
-            board.saadc,
-            board.battery_adc,
-            board.twispi0,
-            board.i2c_sda,
-            board.i2c_scl,
-            board.serial2_rx,
-            board.serial2_tx,
-        );
-        let button = Input::new(board.button, Pull::Up);
-        spawner.spawn(unwrap!(button::usb_only_button_task(button)));
-    } else {
-        let _ = board.usbd;
-        disable_usbd_after_bootloader();
-        #[cfg(feature = "ble")]
-        storage::init_internal_kv(nrf_mpsl::Flash::take(mpsl, board.nvmc));
-        #[cfg(feature = "i2c-spi")]
-        {
-            let mut sd_spi_config = spim::Config::default();
-            sd_spi_config.frequency = SD_SPI_INIT_FREQ;
-            sd_spi_config.orc = 0xFF;
-            let sd_spi = spim::Spim::new(
-                board.sd_spi,
-                Irqs,
-                board.spi_sck,
-                board.spi_miso,
-                board.spi_mosi,
-                sd_spi_config.clone(),
-            );
-            let sd_cs = Output::new(board.spi_cs, Level::High, OutputDrive::Standard);
-            let sd_ok = {
-                let _diag = diag::DiagScope::enter(diag::BOOT_SD);
-                storage::init_sd_logger(sd_spi, sd_cs, sd_spi_config, SD_SPI_RUN_FREQ)
-            };
-            if !sd_ok {
-                defmt::warn!("SD logger init failed");
-            }
-        }
-        #[cfg(not(feature = "i2c-spi"))]
-        drop((
-            board.sd_spi,
-            board.spi_sck,
-            board.spi_miso,
-            board.spi_mosi,
-            board.spi_cs,
-        ));
-
-        #[cfg(feature = "ble")]
-        {
-            let _diag = diag::AsyncDiagScope::enter(diag::BOOT_BLE);
-            init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
-        }
-        // No BLE stack in this build: the RNG peripheral and the SDC/MPSL resource
-        // bundles do not exist, so there is nothing to hand over.
-        #[cfg(not(feature = "ble"))]
-        let _ = &spawner;
-
-        let gps_hw = gnss::GnssHw {
-            uarte: board.uarte0,
-            rx: board.gps_uart_rx,
-            tx: board.gps_uart_tx,
-            en: board.gps_en,
-            timer1: board.timer1,
-            ppi_ch8: board.ppi_ch8,
-            ppi_ch9: board.ppi_ch9,
-            ppi_group1: board.ppi_group1,
-        };
-        // Simulator-only stand-in for the host's `CMD_NMEA_STREAM` request: the
-        // emulator has no BLE link, so the harness arms the tap at boot instead.
-        #[cfg(feature = "sim-nmea-tap")]
-        gnss::set_nmea_tap(
-            gnss::nmea_tap::TAP_MASK_DEFAULT,
-            gnss::nmea_tap::TAP_DEFAULT_SECONDS,
-        )
-        .await;
-        spawner.spawn(unwrap!(gnss::gnss_task(gps_hw)));
-        spawner.spawn(unwrap!(battery::battery_task(
-            board.saadc,
-            board.battery_adc
-        )));
-
-        let button = Input::new(board.button, Pull::Up);
-        spawner.spawn(unwrap!(button::button_task(button)));
-
-        #[cfg(feature = "i2c-spi")]
-        {
-            let i2c = {
-                let mut cfg = twim::Config::default();
-                cfg.sda_pullup = true;
-                cfg.scl_pullup = true;
-                let tx_buf = I2C_TX_BUF.init([0; 32]);
-                twim::Twim::new(
-                    board.twispi0,
-                    Irqs,
-                    board.i2c_sda,
-                    board.i2c_scl,
-                    cfg,
-                    tx_buf,
-                )
-            };
-            let i2c_bus = I2C_BUS.init(BlockingMutex::new(RefCell::new(i2c)));
-            spawner.spawn(unwrap!(imu::imu_task(I2cDevice::new(i2c_bus))));
-            spawner.spawn(unwrap!(bmp280::bmp280_task(I2cDevice::new(i2c_bus))));
-            spawner.spawn(unwrap!(display::display_task(I2cDevice::new(i2c_bus))));
-            spawner.spawn(unwrap!(storage::compaction_task()));
-        }
-        #[cfg(not(feature = "i2c-spi"))]
-        let _ = (board.twispi0, board.i2c_sda, board.i2c_scl);
-
-        let _ = (board.serial2_rx, board.serial2_tx);
+    #[cfg(feature = "ble")]
+    {
+        let _diag = diag::AsyncDiagScope::enter(diag::BOOT_BLE);
+        init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
     }
+    #[cfg(not(feature = "ble"))]
+    let _ = &spawner;
+
+    // `board-v1` keeps USBD disabled in normal mode (pure charging, no USB CDC/MSC).
+    let _ = board.usbd;
+
+    let button = Input::new(board.button, Pull::Up);
+    spawner.spawn(unwrap!(button::button_task(button)));
+    spawner.spawn(unwrap!(battery::battery_task(
+        board.saadc,
+        board.battery_adc
+    )));
+
+    #[cfg(feature = "i2c-spi")]
+    {
+        let i2c = {
+            let mut cfg = twim::Config::default();
+            cfg.sda_pullup = true;
+            cfg.scl_pullup = true;
+            let tx_buf = I2C_TX_BUF.init([0; 32]);
+            twim::Twim::new(
+                board.twispi0,
+                Irqs,
+                board.i2c_sda,
+                board.i2c_scl,
+                cfg,
+                tx_buf,
+            )
+        };
+        let i2c_bus = I2C_BUS.init(BlockingMutex::new(RefCell::new(i2c)));
+        spawner.spawn(unwrap!(imu::imu_task(I2cDevice::new(i2c_bus))));
+        spawner.spawn(unwrap!(bmp280::bmp280_task(I2cDevice::new(i2c_bus))));
+        spawner.spawn(unwrap!(display::display_task(I2cDevice::new(i2c_bus))));
+    }
+    #[cfg(not(feature = "i2c-spi"))]
+    let _ = (board.twispi0, board.i2c_sda, board.i2c_scl);
+
+    let gps_hw = gnss::GnssHw {
+        uarte: board.uarte0,
+        rx: board.gps_uart_rx,
+        tx: board.gps_uart_tx,
+        en: board.gps_en,
+        timer1: board.timer1,
+        ppi_ch8: board.ppi_ch8,
+        ppi_ch9: board.ppi_ch9,
+        ppi_group1: board.ppi_group1,
+    };
+    #[cfg(feature = "sim-nmea-tap")]
+    gnss::set_nmea_tap(
+        gnss::nmea_tap::TAP_MASK_DEFAULT,
+        gnss::nmea_tap::TAP_DEFAULT_SECONDS,
+    )
+    .await;
+    spawner.spawn(unwrap!(gnss::gnss_task(gps_hw)));
+    #[cfg(feature = "i2c-spi")]
+    spawner.spawn(unwrap!(storage::compaction_task()));
+
+    let _ = (board.serial2_rx, board.serial2_tx);
 
     core::future::pending::<()>().await
 }
@@ -897,6 +671,11 @@ async fn run_v2(spawner: Spawner, p: embassy_nrf::Peripherals) {
 
     #[cfg(feature = "ble")]
     init_ble_and_findmy(&spawner, mpsl, board.rng, board.sdc).await;
+
+    #[cfg(all(not(feature = "sim"), feature = "ble"))]
+    spawner.spawn(unwrap!(usb_cdc::usb_cdc_task(board.usbd, mpsl)));
+    #[cfg(any(feature = "sim", not(feature = "ble")))]
+    let _ = board.usbd;
 
     let button = Input::new(board.button, Pull::Up);
     spawner.spawn(unwrap!(button::button_task(button)));

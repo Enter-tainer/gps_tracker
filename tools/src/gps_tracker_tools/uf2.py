@@ -73,30 +73,37 @@ def build_firmware(cargo_args: list[str] | None = None) -> None:
 
 
 def objcopy_to_hex(
-    elf: Path, out_hex: Path, cargo_args: list[str] | None = None
+    elf: Path,
+    out_hex: Path,
+    cargo_args: list[str] | None = None,
+    *,
+    prefer_direct: bool = False,
 ) -> None:
+    elf = elf.resolve()
+    out_hex = out_hex.resolve()
     out_hex.parent.mkdir(parents=True, exist_ok=True)
-    attempts = [
-        [
-            "cargo",
-            "objcopy",
-            "--manifest-path",
-            str(FIRMWARE_DIR / "Cargo.toml"),
-            "--release",
-            "--target",
-            TARGET,
-            "--bin",
-            elf.name,
-            *(cargo_args or []),
-            "--",
-            "-O",
-            "ihex",
-            str(out_hex),
-        ],
+    direct_attempts = [
         ["rust-objcopy", "-O", "ihex", str(elf), str(out_hex)],
         ["llvm-objcopy", "-O", "ihex", str(elf), str(out_hex)],
         ["arm-none-eabi-objcopy", "-O", "ihex", str(elf), str(out_hex)],
     ]
+    cargo_attempt = [
+        "cargo",
+        "objcopy",
+        "--manifest-path",
+        str(FIRMWARE_DIR / "Cargo.toml"),
+        "--release",
+        "--target",
+        TARGET,
+        "--bin",
+        elf.name,
+        *(cargo_args or []),
+        "--",
+        "-O",
+        "ihex",
+        str(out_hex),
+    ]
+    attempts = direct_attempts if prefer_direct else [cargo_attempt, *direct_attempts]
 
     for cmd in attempts:
         try:
@@ -272,6 +279,8 @@ def cmd_build(args) -> int:
     if not args.no_build and args.app_hex is None:
         build_firmware(cargo_args)
         objcopy_to_hex(args.elf, app_hex, cargo_args)
+    elif args.no_build and args.app_hex is None and args.elf.is_file():
+        objcopy_to_hex(args.elf, app_hex, cargo_args, prefer_direct=True)
 
     if not app_hex.is_file():
         raise FileNotFoundError(

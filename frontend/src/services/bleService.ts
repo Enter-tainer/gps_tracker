@@ -662,6 +662,9 @@ export function createBleService(logger: Logger) {
         CONSTANTS.BLE.UART_RX_CHARACTERISTIC_UUID
       );
 
+      logger.log(
+        "正在启用加密通知（首次配对请先超长按追踪器按键 5 秒进入配对模式，核对屏幕 6 位码并短按机身按键）..."
+      );
       await rxCharacteristic.startNotifications();
       rxCharacteristic.addEventListener("characteristicvaluechanged", handleNotify);
 
@@ -688,7 +691,22 @@ export function createBleService(logger: Logger) {
       return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      logger.error(`Error connecting: ${message}`);
+      const lower = message.toLowerCase();
+      if (
+        lower.includes("notallowed") ||
+        lower.includes("security") ||
+        lower.includes("auth") ||
+        lower.includes("encrypt") ||
+        lower.includes("access denied") ||
+        lower.includes("gatt operation failed") ||
+        lower.includes("disconnected")
+      ) {
+        logger.error(
+          `BLE 配对/加密未完成 (${message})。首次连接请先超长按追踪器按键 5 秒进入 60s 配对模式，核对屏幕 6 位码并短按按键确认；Windows 端 Chrome 若未自动弹配对框，请先在「Windows 设置 → 蓝牙 → 添加设备」完成一次配对后再回网页连接；若设备已清空 Bond，请先在系统蓝牙中移除旧设备后重试。`
+        );
+      } else {
+        logger.error(`Error connecting: ${message}`);
+      }
       if (bleDevice?.gatt?.connected) {
         bleDevice.gatt.disconnect();
       } else {
