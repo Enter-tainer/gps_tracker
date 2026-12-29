@@ -156,10 +156,12 @@ mod runtime {
     use crate::Irqs;
     use crate::board::BOARD_CAPS;
     use crate::system_info::{GpsState, SYSTEM_INFO};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use embassy_nrf::Peri;
     use embassy_nrf::peripherals;
     use embassy_nrf::saadc::{ChannelConfig, Config, Oversample, Resolution, Saadc, Time};
+    use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+    use embassy_sync::signal::Signal;
     use embassy_time::{Duration, Timer};
 
     /// Minimum plausible LiPo/system voltage (nRF52840 POR floor is ~1.7V). Readings below this
@@ -168,9 +170,28 @@ mod runtime {
     const LOW_BATT_POLL_SECS: u32 = 30;
 
     static LOW_BATTERY: AtomicBool = AtomicBool::new(false);
+    static BATTERY_PERCENT: AtomicU8 = AtomicU8::new(0);
+    static BATTERY_PERCENT_CHANGED: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
     pub fn is_low_battery() -> bool {
         LOW_BATTERY.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn latest_battery_percent() -> u8 {
+        BATTERY_PERCENT.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_battery_percent_changed() -> u8 {
+        BATTERY_PERCENT_CHANGED.wait().await
+    }
+
+    fn publish_battery_percent(pct: u8) {
+        let prev = BATTERY_PERCENT.swap(pct, Ordering::AcqRel);
+        if prev != pct {
+            BATTERY_PERCENT_CHANGED.signal(pct);
+        }
     }
 
     /// Detect USB power / charging cleanly via nRF52840 `POWER.USBREGSTATUS.VBUSDETECT`.
@@ -241,6 +262,7 @@ mod runtime {
         let low = guard.update_raw_and_filtered(avg_mv, avg_mv, usb);
         LOW_BATTERY.store(low, Ordering::Release);
         let pct = estimate_battery_level(avg_mv).clamp(0.0, 100.0) as u8;
+        publish_battery_percent(pct);
         {
             let mut info = SYSTEM_INFO.lock().await;
             info.battery_voltage = avg_mv / 1000.0;
@@ -322,10 +344,12 @@ mod runtime {
                 notify_low_batt_change(low);
             }
 
+            let pct_u8 = pct.clamp(0.0, 100.0) as u8;
+            publish_battery_percent(pct_u8);
             let is_sleeping = {
                 let mut info = SYSTEM_INFO.lock().await;
                 info.battery_voltage = filtered_mv / 1000.0;
-                info.battery_percent = pct.clamp(0.0, 100.0) as u8;
+                info.battery_percent = pct_u8;
                 info.gps_state == GpsState::S2IdleGpsOff
             };
 
@@ -354,3 +378,5 @@ mod runtime {
 pub use runtime::sample_boot_battery;
 #[cfg(not(feature = "host-test"))]
 pub use runtime::{battery_task, is_low_battery, is_usb_powered};
+#[cfg(all(not(feature = "host-test"), feature = "ble"))]
+pub use runtime::{latest_battery_percent, wait_battery_percent_changed};

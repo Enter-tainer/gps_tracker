@@ -1,6 +1,4 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(feature = "board-v1")]
-use cortex_m::peripheral::SCB;
 use embassy_executor::task;
 use embassy_futures::select::{Either, select};
 use embassy_nrf::gpio::Input;
@@ -11,8 +9,6 @@ use crate::ble_auth;
 use crate::display::{DisplayCommand, send_command};
 use crate::gnss;
 use crate::storage::{self, ListDirOutcome};
-#[cfg(feature = "board-v1")]
-use crate::{request_usb_mode_transition, usb_connected};
 
 const DEBOUNCE_DELAY_MS: u64 = 50;
 const LONG_PRESS_MS: u64 = 2000;
@@ -81,9 +77,7 @@ pub async fn button_task(mut button: Input<'static>) {
             }
         }
 
-        // Tier 2: wait for very long press threshold (~5s)
-        // - board-v1 with USB connected: enter USB MSC mode
-        // - board-v2 (or board-v1 without USB): enter 60s BLE pairing mode
+        // Tier 2: wait for very long press threshold (~5s) -> enter 60s BLE pairing mode
         if button.is_low() {
             let remaining = VERY_LONG_PRESS_MS - LONG_PRESS_MS;
             match select(button.wait_for_high(), Timer::after_millis(remaining)).await {
@@ -96,33 +90,6 @@ pub async fn button_task(mut button: Input<'static>) {
             }
         }
 
-        last_valid = Instant::now().as_millis();
-        Timer::after_millis(1).await;
-    }
-}
-
-#[cfg(feature = "board-v1")]
-#[task]
-pub async fn usb_only_button_task(mut button: Input<'static>) {
-    let mut last_valid = Instant::now().as_millis();
-
-    loop {
-        button.wait_for_falling_edge().await;
-        let now = Instant::now().as_millis();
-        if now.wrapping_sub(last_valid) < DEBOUNCE_DELAY_MS {
-            continue;
-        }
-
-        match select(button.wait_for_high(), Timer::after_millis(LONG_PRESS_MS)).await {
-            Either::First(_) => {
-                defmt::info!("USB mode short press ignored");
-            }
-            Either::Second(_) => {
-                defmt::info!("USB mode long press -> reboot normal");
-                button.wait_for_high().await;
-                SCB::sys_reset();
-            }
-        }
         last_valid = Instant::now().as_millis();
         Timer::after_millis(1).await;
     }
@@ -181,16 +148,8 @@ async fn handle_long_press() {
     send_command(DisplayCommand::ResetTimeout);
 }
 
-/// Very long press (~5s):
-/// - board-v1 with USB connected: enter USB MSC mode
-/// - board-v2 (or board-v1 without USB): enter 60s BLE pairing mode
+/// Very long press (~5s): enter 60s BLE pairing mode on both v1 and v2.
 fn handle_very_long_press() {
-    #[cfg(feature = "board-v1")]
-    if usb_connected() {
-        defmt::info!("Very long press (USB connected) -> request USB MSC mode");
-        request_usb_mode_transition();
-        return;
-    }
     defmt::info!("Very long press -> enter BLE pairing mode");
     ble_auth::request_enter_pairing();
 }

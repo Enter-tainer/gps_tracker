@@ -72,7 +72,7 @@ pub struct BleBondRecord {
 }
 
 impl BleBondRecord {
-    pub fn to_bytes(&self) -> [u8; BLE_BOND_RECORD_SIZE] {
+    pub fn to_bytes(self) -> [u8; BLE_BOND_RECORD_SIZE] {
         let mut out = [0u8; BLE_BOND_RECORD_SIZE];
         out[0] = self.addr_kind;
         out[1..7].copy_from_slice(&self.addr);

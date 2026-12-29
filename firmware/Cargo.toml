@@ -87,7 +87,6 @@ nrf-pac = { version = "0.4.0", features = ["nrf52840"] }
 nmea = { version = "0.7", default-features = false, features = ["GNSS", "defmt-03"] }
 chrono = { version = "0.4", default-features = false }
 static_cell = "2.1"
-usbd-storage = { version = "2.0.0", default-features = false, features = ["bbb", "scsi"], optional = true }
 
 # --- Storage & GPSL0 Compression ---
 embedded-storage = "0.3.1"
@@ -103,7 +102,7 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 # 优化配置：发布模式下尽可能优化体积和速度
 [features]
 default = ["board-v1", "gps-l76k", "i2c-spi", "findmy"]
-board-v1 = ["dep:bmp280-rs", "dep:embedded-sdmmc", "dep:usb-device", "dep:nrf-usbd", "dep:usbd-storage", "dep:usbd-serial"]
+board-v1 = ["dep:bmp280-rs", "dep:embedded-sdmmc"]
 board-v2 = ["embassy-nrf/nfc-pins-as-gpio", "dep:littlefs-rust-core", "dep:usb-device", "dep:nrf-usbd", "dep:usbd-serial"]
 gps-lc76g-pa = []
 gps-l76k = []
@@ -138,7 +137,6 @@ sim-nmea-tap = ["sim"]
 # the `critical-section` implementation that `nrf-mpsl` normally links. This feature is
 # `sim` minus the reset-pin behaviour, for building a diagnostic bin on real hardware.
 diag-single-core = ["cortex-m/critical-section-single-core"]
-extended_addressing = ["usbd-storage?/extended_addressing"]
 
 [profile.release]
 codegen-units = 1

@@ -3,7 +3,7 @@ use core::cmp;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bt_hci::cmd::le::LeSetExtAdvEnable;
-use bt_hci::param::{AddrKind, BdAddr};
+use bt_hci::param::{AddrKind, AdvFilterPolicy, BdAddr};
 use embassy_executor::task;
 use embassy_futures::select::{Either, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
@@ -12,7 +12,7 @@ use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use heapless::Vec;
+use heapless::{String, Vec};
 use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
@@ -210,9 +210,31 @@ pub(crate) struct NusService {
     tx: Vec<u8, MAX_GATT_PAYLOAD>,
 }
 
+/// Standard Battery Service (0x180F) for native OS battery indicator (iOS / Windows / Android).
+#[gatt_service(uuid = service::BATTERY)]
+pub(crate) struct BatteryService {
+    #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, notify)]
+    level: u8,
+}
+
+/// Standard Device Information Service (0x180A) for OS device metadata.
+#[gatt_service(uuid = service::DEVICE_INFORMATION)]
+pub(crate) struct DeviceInformationService {
+    #[characteristic(uuid = characteristic::MANUFACTURER_NAME_STRING, read)]
+    manufacturer_name: String<16>,
+    #[characteristic(uuid = characteristic::MODEL_NUMBER_STRING, read)]
+    model_number: String<16>,
+    #[characteristic(uuid = characteristic::HARDWARE_REVISION_STRING, read)]
+    hardware_revision: String<8>,
+    #[characteristic(uuid = characteristic::FIRMWARE_REVISION_STRING, read)]
+    firmware_revision: String<16>,
+}
+
 #[gatt_server]
 pub(crate) struct Server {
     nus: NusService,
+    bas: BatteryService,
+    dis: DeviceInformationService,
 }
 
 pub fn init_server() -> Server<'static> {
@@ -220,7 +242,36 @@ pub fn init_server() -> Server<'static> {
     ble_auth::set_device_name(*name_bytes);
     let name = core::str::from_utf8(name_bytes).unwrap_or("MGT GPS Tracker");
     defmt::info!("BLE device name: {}", name);
-    Server::new_default(name).expect("GATT server init")
+    let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+        name,
+        appearance: &appearance::outdoor_sports_activity::LOCATION_DISPLAY,
+    }))
+    .expect("GATT server init");
+
+    let mut mfg: String<16> = String::new();
+    let _ = mfg.push_str("MGT Tracker");
+    let mut model: String<16> = String::new();
+    let mut hw_rev: String<8> = String::new();
+    match BOARD_CAPS.revision {
+        BoardRevision::V1 => {
+            let _ = model.push_str("Traceveil V1");
+            let _ = hw_rev.push_str("v1");
+        }
+        BoardRevision::V2 => {
+            let _ = model.push_str("Traceveil V2");
+            let _ = hw_rev.push_str("v2.1");
+        }
+    }
+    let mut fw_rev: String<16> = String::new();
+    let _ = fw_rev.push_str(env!("CARGO_PKG_VERSION"));
+
+    let _ = server.dis.manufacturer_name.set(&server, &mfg);
+    let _ = server.dis.model_number.set(&server, &model);
+    let _ = server.dis.hardware_revision.set(&server, &hw_rev);
+    let _ = server.dis.firmware_revision.set(&server, &fw_rev);
+    let initial_batt = crate::battery::latest_battery_percent();
+    let _ = server.bas.level.set(&server, &initial_batt);
+    server
 }
 
 fn bond_info_to_record(bond: &BondInformation) -> BleBondRecord {
@@ -318,7 +369,11 @@ pub async fn load_bonds_at_boot(stack: &'static BleStack) -> usize {
         }
     }
     ble_auth::set_bond_count(loaded);
-    defmt::info!("BLE auth: loaded {}/{} bonds from internal KV", loaded, MAX_BLE_BONDS);
+    defmt::info!(
+        "BLE auth: loaded {}/{} bonds from internal KV",
+        loaded,
+        MAX_BLE_BONDS
+    );
     if loaded == 0 {
         defmt::info!(
             "BLE auth: bond table empty -> auto pairing window for {}s",
@@ -410,15 +465,38 @@ pub async fn ble_runner_task(mut runner: Runner<'static, BleController, DefaultP
 
 #[task]
 pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>) -> ! {
-    let mut adv_buf = [0u8; 31];
-    let adv_len = AdStructure::encode_slice(
+    // GAP Appearance 0x1441 (Outdoor Sports Activity | Location Display), little-endian.
+    const ADV_APPEARANCE_LE: [u8; 2] = [0x41, 0x14];
+    // Pairing/discoverable ADV payload: Flags = 0x06 (LE General Discoverable | BR/EDR Not Supported).
+    let mut adv_buf_disc = [0u8; 31];
+    let adv_len_disc = AdStructure::encode_slice(
         &[
             AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::Unknown {
+                ty: 0x19,
+                data: &ADV_APPEARANCE_LE,
+            },
             AdStructure::CompleteServiceUuids128(&[NUS_SERVICE_UUID_BYTES]),
         ],
-        &mut adv_buf,
+        &mut adv_buf_disc,
     )
-    .expect("NUS adv encode");
+    .expect("NUS discoverable adv encode");
+    // Idle non-discoverable ADV payload: Flags = 0x04 (BR/EDR Not Supported only).
+    // Hides the tracker from OS Bluetooth Settings ("Add a device") while staying visible to
+    // native CoreBluetooth / Android BluetoothLeScanner apps and Chrome Web BLE service filters.
+    let mut adv_buf_hidden = [0u8; 31];
+    let adv_len_hidden = AdStructure::encode_slice(
+        &[
+            AdStructure::Flags(BR_EDR_NOT_SUPPORTED),
+            AdStructure::Unknown {
+                ty: 0x19,
+                data: &ADV_APPEARANCE_LE,
+            },
+            AdStructure::CompleteServiceUuids128(&[NUS_SERVICE_UUID_BYTES]),
+        ],
+        &mut adv_buf_hidden,
+    )
+    .expect("NUS non-discoverable adv encode");
     let name_bytes = format_device_name_bytes();
     let mut scan_buf = [0u8; 31];
     let scan_len = AdStructure::encode_slice(
@@ -467,32 +545,71 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
         } else {
             NUS_ADV_SLOW_INTERVAL_MS
         };
-        let nus_params = AdvertisementParameters {
-            interval_min: Duration::from_millis(nus_interval_ms),
-            interval_max: Duration::from_millis(nus_interval_ms),
-            own_addr_kind: Some(AddrKind::RANDOM),
-            ..Default::default()
-        };
-
-        let nus_set = AdvertisementSet {
-            params: nus_params,
-            data: Advertisement::ConnectableScannableUndirected {
-                adv_data: &adv_buf[..adv_len],
-                scan_data: &scan_buf[..scan_len],
-            },
-            address: None,
+        let nus_tx_power = if in_fast {
+            TxPower::ZerodBm
+        } else {
+            TxPower::Minus4dBm
         };
 
         let findmy_opt = FINDMY_ADV.lock(|cell| *cell.borrow());
 
-        let advertiser = {
+        let (advertiser, hw_whitelist_active, discoverable_active) = {
             let _diag = crate::diag::AsyncDiagScope::enter(crate::diag::BLE_ADV);
             match stack.command(LeSetExtAdvEnable::new(false, &[])).await {
                 Ok(_) => FINDMY_ADV_ACTIVE.store(false, Ordering::Release),
                 Err(err) => defmt::warn!("BLE disable ext adv before reconfig failed: {:?}", err),
             }
 
-            if let Some(fm) = findmy_opt {
+            let pairing_mode = ble_auth::is_pairing_mode_active();
+            // Hardware Filter Accept List: outside pairing mode (when >=1 bond exists),
+            // drop unbonded CONNECT_IND in the nRF52840 Link Layer radio hardware without
+            // waking the CPU. Bonded RPAs resolve via the hardware Resolving List first.
+            let mut filter_policy = AdvFilterPolicy::Unfiltered;
+            if !pairing_mode {
+                let (bonds, count) = crate::storage::read_ble_bonds().await;
+                let mut whitelist: Vec<Address, MAX_BLE_BONDS> = Vec::new();
+                for rec in bonds.into_iter().take(count).flatten() {
+                    let _ = whitelist.push(Address {
+                        kind: AddrKind::new(rec.addr_kind),
+                        addr: BdAddr::new(rec.addr),
+                    });
+                }
+                if !whitelist.is_empty() {
+                    match peripheral.set_filter_accept_list(&whitelist).await {
+                        Ok(()) => filter_policy = AdvFilterPolicy::FilterConn,
+                        Err(err) => {
+                            defmt::warn!("BLE set_filter_accept_list failed: {:?}", err);
+                        }
+                    }
+                }
+            }
+
+            let discoverable = pairing_mode;
+            let adv_slice = if discoverable {
+                &adv_buf_disc[..adv_len_disc]
+            } else {
+                &adv_buf_hidden[..adv_len_hidden]
+            };
+
+            let nus_params = AdvertisementParameters {
+                interval_min: Duration::from_millis(nus_interval_ms),
+                interval_max: Duration::from_millis(nus_interval_ms),
+                tx_power: nus_tx_power,
+                filter_policy,
+                own_addr_kind: Some(AddrKind::RANDOM),
+                ..Default::default()
+            };
+
+            let nus_set = AdvertisementSet {
+                params: nus_params,
+                data: Advertisement::ConnectableScannableUndirected {
+                    adv_data: adv_slice,
+                    scan_data: &scan_buf[..scan_len],
+                },
+                address: None,
+            };
+
+            let res = if let Some(fm) = findmy_opt {
                 let sets = [
                     nus_set,
                     AdvertisementSet {
@@ -509,7 +626,12 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                 let sets = [nus_set];
                 let mut handles = AdvertisementSet::handles(&sets);
                 peripheral.advertise_ext(&sets, &mut handles).await
-            }
+            };
+            (
+                res,
+                filter_policy == AdvFilterPolicy::FilterConn,
+                discoverable,
+            )
         };
 
         let advertiser = match advertiser {
@@ -525,8 +647,11 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
         defmt::debug!(
-            "BLE advertise_ext active: fast={} findmy={}",
+            "BLE advertise_ext active: fast={} disc={} tx={}dBm wl={} findmy={}",
             in_fast,
+            discoverable_active,
+            nus_tx_power as i8,
+            hw_whitelist_active,
             findmy_opt.is_some()
         );
 
@@ -603,6 +728,8 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
 
         reset_connection_state().await;
         BLE_CONNECTED.store(true, Ordering::Release);
+        let init_batt = crate::battery::latest_battery_percent();
+        let _ = server.bas.level.set(server, &init_batt);
         if let Err(err) = gatt_conn.raw().set_bondable(pairing_allowed) {
             defmt::warn!("BLE set_bondable({}) failed: {:?}", pairing_allowed, err);
         }
@@ -757,7 +884,9 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                     }
                     GattConnectionEvent::BondLost => {
                         if ble_auth::is_pairing_mode_active() {
-                            defmt::info!("BLE auth: peer BondLost in pairing mode -> allow re-pair");
+                            defmt::info!(
+                                "BLE auth: peer BondLost in pairing mode -> allow re-pair"
+                            );
                             let _ = gatt_conn.raw().set_bondable(true);
                         } else {
                             defmt::warn!(
@@ -774,9 +903,7 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
                             auth_ready.signal(());
                             CONN_PROFILE_WAKE.signal(());
                         } else {
-                            defmt::warn!(
-                                "BLE auth: encrypted without MITM auth -> disconnecting"
-                            );
+                            defmt::warn!("BLE auth: encrypted without MITM auth -> disconnecting");
                             break;
                         }
                     }
@@ -1120,9 +1247,16 @@ pub async fn ble_task(stack: &'static BleStack, server: &'static Server<'static>
             }
         };
 
+        let bas_notify_fut = async {
+            loop {
+                let pct = crate::battery::wait_battery_percent_changed().await;
+                let _ = server.bas.level.notify(&gatt_conn, &pct, true).await;
+            }
+        };
+
         let _ = select4(
             select3(gatt_fut, ctrl_conn_fut, BLE_RUNNER_RESET_SIGNAL.wait()),
-            select(passkey_action_fut, sec_req_fut),
+            select3(passkey_action_fut, sec_req_fut, bas_notify_fut),
             select(rx_fut, bulk_down_fut),
             select3(tx_fut, telem_ticker_fut, link_opt_fut),
         )

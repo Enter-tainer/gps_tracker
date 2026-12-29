@@ -1226,7 +1226,8 @@ fn draw_top_bar<DI: WriteOnlyDataCommand>(
 
     // 2. BLE connected icon (solid when connected, 500ms blink while pairing mode open)
     let show_ble_icon = ble_is_connected()
-        || (ble_auth::is_pairing_mode_active() && (Instant::now().as_millis() / 500).is_multiple_of(2));
+        || (ble_auth::is_pairing_mode_active()
+            && (Instant::now().as_millis() / 500).is_multiple_of(2));
     if show_ble_icon {
         let bx = bw + 4;
         let _ = Rectangle::new(Point::new(bx, 1), Size::new(1, 9))
@@ -2270,8 +2271,8 @@ fn render_pairing_overlay<DI: WriteOnlyDataCommand>(
             let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
                 .into_styled(on_fill)
                 .draw(disp);
-            let _ = Text::with_text_style(badge, Point::new(3, 1), inv_text, text_settings)
-                .draw(disp);
+            let _ =
+                Text::with_text_style(badge, Point::new(3, 1), inv_text, text_settings).draw(disp);
         } else {
             let _ = Rectangle::new(Point::new(0, 0), Size::new(bw as u32, 11))
                 .into_styled(on_stroke)
@@ -2365,8 +2366,9 @@ fn render_pairing_overlay<DI: WriteOnlyDataCommand>(
                 .draw(display);
             let _ = Text::with_text_style("OK", Point::new(45, 54), *text_style, text_settings)
                 .draw(display);
-            let _ = Text::with_text_style("HOLD:NO", Point::new(82, 54), *text_style, text_settings)
-                .draw(display);
+            let _ =
+                Text::with_text_style("HOLD:NO", Point::new(82, 54), *text_style, text_settings)
+                    .draw(display);
         }
         PairingOverlay::DisplayPasskey { passkey, deadline } => {
             let rem_ms = deadline.saturating_duration_since(now).as_millis();
@@ -2394,7 +2396,13 @@ fn render_pairing_overlay<DI: WriteOnlyDataCommand>(
                 rem_ms,
                 ble_auth::PASSKEY_CONFIRM_TIMEOUT_SECS * 1000,
             );
-            draw_centered_6x9(display, "TYPE ON HOST  HOLD:NO", 54, *text_style, text_settings);
+            draw_centered_6x9(
+                display,
+                "TYPE ON HOST  HOLD:NO",
+                54,
+                *text_style,
+                text_settings,
+            );
         }
         PairingOverlay::Result {
             success,

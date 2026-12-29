@@ -296,7 +296,11 @@ async fn handle_console_line(
             name,
             ble_auth::bond_count(),
             MAX_BLE_BONDS,
-            if ble_auth::is_pairing_mode_active() { 1 } else { 0 },
+            if ble_auth::is_pairing_mode_active() {
+                1
+            } else {
+                0
+            },
             if crate::ble::is_connected() { 1 } else { 0 },
             if crate::ble::is_authenticated() { 1 } else { 0 },
         );
