@@ -14,6 +14,7 @@ import type {
   RegionLevel,
   SpatialQueryMatch,
   TrackMetadata,
+  UploadBatchMetaPayload,
   UploadTrackMetaPayload,
   VisitedRegion
 } from "../types/track.ts";
@@ -180,6 +181,47 @@ function appendVisitedRegionUpserts(
   if (replaceAll) {
     stmts.push(db.prepare(`DELETE FROM visited_regions`));
   }
+  // INSERT OR REPLACE deletes and re-inserts the whole row even when nothing
+  // changed. A guarded UPSERT keeps D1 row writes proportional to real state
+  // changes (including the three secondary indexes on this table).
+  const updateAssignments = `
+    level = excluded.level,
+    parent_id = excluded.parent_id,
+    country = excluded.country,
+    name_zh = excluded.name_zh,
+    name_en = excluded.name_en,
+    direct_child_count = excluded.direct_child_count,
+    leaf_child_count = excluded.leaf_child_count,
+    lit_direct_children = excluded.lit_direct_children,
+    lit_leaf_children = excluded.lit_leaf_children,
+    area_km2 = excluded.area_km2,
+    explored_cells = excluded.explored_cells,
+    explored_area_km2 = excluded.explored_area_km2,
+    visit_days = excluded.visit_days,
+    track_count = excluded.track_count,
+    heat = excluded.heat,
+    first_ts = excluded.first_ts,
+    last_ts = excluded.last_ts,
+    bbox_json = excluded.bbox_json`;
+  const changedPredicate = `
+    visited_regions.level IS NOT excluded.level OR
+    visited_regions.parent_id IS NOT excluded.parent_id OR
+    visited_regions.country IS NOT excluded.country OR
+    visited_regions.name_zh IS NOT excluded.name_zh OR
+    visited_regions.name_en IS NOT excluded.name_en OR
+    visited_regions.direct_child_count IS NOT excluded.direct_child_count OR
+    visited_regions.leaf_child_count IS NOT excluded.leaf_child_count OR
+    visited_regions.lit_direct_children IS NOT excluded.lit_direct_children OR
+    visited_regions.lit_leaf_children IS NOT excluded.lit_leaf_children OR
+    visited_regions.area_km2 IS NOT excluded.area_km2 OR
+    visited_regions.explored_cells IS NOT excluded.explored_cells OR
+    visited_regions.explored_area_km2 IS NOT excluded.explored_area_km2 OR
+    visited_regions.visit_days IS NOT excluded.visit_days OR
+    visited_regions.track_count IS NOT excluded.track_count OR
+    visited_regions.heat IS NOT excluded.heat OR
+    visited_regions.first_ts IS NOT excluded.first_ts OR
+    visited_regions.last_ts IS NOT excluded.last_ts OR
+    visited_regions.bbox_json IS NOT excluded.bbox_json`;
   // 5 rows * 19 params = 95 < 100 D1 param limit
   const BATCH = 5;
   for (let i = 0; i < regions.length; i += BATCH) {
@@ -214,12 +256,14 @@ function appendVisitedRegionUpserts(
     stmts.push(
       db
         .prepare(
-          `INSERT OR REPLACE INTO visited_regions (
+          `INSERT INTO visited_regions (
             region_id, level, parent_id, country, name_zh, name_en,
             direct_child_count, leaf_child_count, lit_direct_children, lit_leaf_children,
             area_km2, explored_cells, explored_area_km2, visit_days, track_count,
             heat, first_ts, last_ts, bbox_json
-          ) VALUES ${placeholders}`
+          ) VALUES ${placeholders}
+          ON CONFLICT(region_id) DO UPDATE SET ${updateAssignments}
+          WHERE ${changedPredicate}`
         )
         .bind(...params)
     );
@@ -412,8 +456,15 @@ async function handlePutVisitedRegions(
       }
       stmts.push(
         env.TRACKS_DB.prepare(
-          `INSERT OR REPLACE INTO track_regions (region_id, track_id, cell_count, first_ts, last_ts)
-           VALUES ${placeholders}`
+          `INSERT INTO track_regions (region_id, track_id, cell_count, first_ts, last_ts)
+           VALUES ${placeholders}
+           ON CONFLICT(region_id, track_id) DO UPDATE SET
+             cell_count = excluded.cell_count,
+             first_ts = excluded.first_ts,
+             last_ts = excluded.last_ts
+           WHERE track_regions.cell_count IS NOT excluded.cell_count
+              OR track_regions.first_ts IS NOT excluded.first_ts
+              OR track_regions.last_ts IS NOT excluded.last_ts`
         ).bind(...params)
       );
     }
@@ -702,6 +753,242 @@ async function handleSpatialQuery(request: Request, env: Env): Promise<Response>
   return jsonResponse({ matches });
 }
 
+const TRACK_UPSERT_SQL = `
+  INSERT INTO tracks (
+    id, date, title, source_file, point_count, distance_m, duration_s,
+    elev_gain_m, min_ele, max_ele, start_time, end_time,
+    min_lat, max_lat, min_lon, max_lon, r2_key, overview_coords, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    date = excluded.date,
+    title = excluded.title,
+    source_file = excluded.source_file,
+    point_count = excluded.point_count,
+    distance_m = excluded.distance_m,
+    duration_s = excluded.duration_s,
+    elev_gain_m = excluded.elev_gain_m,
+    min_ele = excluded.min_ele,
+    max_ele = excluded.max_ele,
+    start_time = excluded.start_time,
+    end_time = excluded.end_time,
+    min_lat = excluded.min_lat,
+    max_lat = excluded.max_lat,
+    min_lon = excluded.min_lon,
+    max_lon = excluded.max_lon,
+    r2_key = excluded.r2_key,
+    overview_coords = excluded.overview_coords
+  WHERE
+    tracks.date IS NOT excluded.date OR
+    tracks.title IS NOT excluded.title OR
+    tracks.source_file IS NOT excluded.source_file OR
+    tracks.point_count IS NOT excluded.point_count OR
+    tracks.distance_m IS NOT excluded.distance_m OR
+    tracks.duration_s IS NOT excluded.duration_s OR
+    tracks.elev_gain_m IS NOT excluded.elev_gain_m OR
+    tracks.min_ele IS NOT excluded.min_ele OR
+    tracks.max_ele IS NOT excluded.max_ele OR
+    tracks.start_time IS NOT excluded.start_time OR
+    tracks.end_time IS NOT excluded.end_time OR
+    tracks.min_lat IS NOT excluded.min_lat OR
+    tracks.max_lat IS NOT excluded.max_lat OR
+    tracks.min_lon IS NOT excluded.min_lon OR
+    tracks.max_lon IS NOT excluded.max_lon OR
+    tracks.r2_key IS NOT excluded.r2_key OR
+    tracks.overview_coords IS NOT excluded.overview_coords`;
+
+const TRACK_BLOB_UPSERT_SQL = `
+  INSERT INTO track_blobs (track_id, data) VALUES (?, ?)
+  ON CONFLICT(track_id) DO UPDATE SET data = excluded.data
+  WHERE track_blobs.data IS NOT excluded.data`;
+
+function compactTiles(raw: unknown): CompactTrackTileTuple[] {
+  return Array.isArray(raw)
+    ? raw.filter(
+        (t): t is CompactTrackTileTuple =>
+          Array.isArray(t) &&
+          t.length === 4 &&
+          Number.isInteger(t[0]) &&
+          Number.isInteger(t[1]) &&
+          Number.isInteger(t[2]) &&
+          Number.isInteger(t[3])
+      )
+    : [];
+}
+
+function compactTrackRegions(raw: unknown): CompactTrackRegionTuple[] {
+  return Array.isArray(raw)
+    ? raw.filter(
+        (t): t is CompactTrackRegionTuple =>
+          Array.isArray(t) &&
+          t.length === 4 &&
+          Number.isInteger(t[0]) &&
+          Number.isInteger(t[1]) &&
+          Number.isInteger(t[2]) &&
+          Number.isInteger(t[3])
+      )
+    : [];
+}
+
+function normalizeUploadedTrack(
+  rawTrack: TrackMetadata,
+  nowSec: number
+): TrackMetadata {
+  const trackId = sanitizeTrackId(rawTrack.id);
+  return {
+    ...rawTrack,
+    id: trackId,
+    r2_key: `d1://track_blobs/${trackId}`,
+    created_at: rawTrack.created_at || nowSec
+  };
+}
+
+function expectedFogEtagFromRequest(
+  request: Request,
+  form: FormData,
+  parsedMeta: { fogEtag?: string | null }
+): string {
+  const fogEtagFormEntry = form.get("fogEtag");
+  const rawExpectedFogEtag =
+    request.headers.get("If-Match")?.trim() ||
+    (typeof fogEtagFormEntry === "string" ? fogEtagFormEntry.trim() : "") ||
+    (typeof parsedMeta.fogEtag === "string" ? parsedMeta.fogEtag.trim() : "");
+  return rawExpectedFogEtag && rawExpectedFogEtag !== "*"
+    ? normalizeEtag(rawExpectedFogEtag)
+    : "";
+}
+
+async function putUploadedFog(
+  env: Env,
+  request: Request,
+  form: FormData,
+  parsedMeta: { fogEtag?: string | null }
+): Promise<{ newFogEtag: string | null } | { conflict: Response }> {
+  const fogEntry = form.get("fog");
+  const fogBuf =
+    fogEntry && typeof fogEntry !== "string"
+      ? await fogEntry.arrayBuffer()
+      : null;
+  if (!fogBuf || fogBuf.byteLength < 16) {
+    return { newFogEtag: null };
+  }
+  const expectedFogEtagNorm = expectedFogEtagFromRequest(
+    request,
+    form,
+    parsedMeta
+  );
+  const putResult = await env.TRACKS_BUCKET.put(FOG_KEY, fogBuf, {
+    httpMetadata: { contentType: "application/octet-stream" },
+    ...(expectedFogEtagNorm
+      ? { onlyIf: { etagMatches: expectedFogEtagNorm } }
+      : {})
+  });
+  if (!putResult) {
+    const currentEtag = await getCurrentFogHttpEtag(env);
+    return {
+      conflict: jsonResponse({ error: "fog_conflict", currentEtag }, 409)
+    };
+  }
+  return { newFogEtag: formatHttpEtag(putResult.httpEtag || putResult.etag) };
+}
+
+function appendTrackUploadStatements(
+  stmts: D1PreparedStatement[],
+  db: D1Database,
+  track: TrackMetadata,
+  gpsl0Buf: Uint8Array,
+  validTiles: CompactTrackTileTuple[],
+  validTrackRegions: CompactTrackRegionTuple[]
+): void {
+  stmts.push(
+    db
+      .prepare(TRACK_UPSERT_SQL)
+      .bind(
+        track.id,
+        track.date,
+        track.title,
+        track.source_file,
+        track.point_count,
+        track.distance_m,
+        track.duration_s,
+        track.elev_gain_m,
+        track.min_ele,
+        track.max_ele,
+        track.start_time,
+        track.end_time,
+        track.min_lat,
+        track.max_lat,
+        track.min_lon,
+        track.max_lon,
+        track.r2_key,
+        JSON.stringify(track.overview_coords ?? []),
+        track.created_at
+      ),
+    db.prepare(TRACK_BLOB_UPSERT_SQL).bind(track.id, gpsl0Buf),
+    db.prepare(`DELETE FROM track_tiles WHERE track_id = ?`).bind(track.id),
+    db.prepare(`DELETE FROM track_regions WHERE track_id = ?`).bind(track.id)
+  );
+
+  const TILE_BATCH = 15; // 15 rows * 5 bindings = 75 < 100 D1 param limit
+  for (let i = 0; i < validTiles.length; i += TILE_BATCH) {
+    const chunk = validTiles.slice(i, i + TILE_BATCH);
+    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
+    const params: Array<string | number> = [];
+    for (const [tileKey, pointCount, firstTs, lastTs] of chunk) {
+      params.push(tileKey, track.id, pointCount, firstTs, lastTs);
+    }
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO track_tiles (tile_key, track_id, point_count, first_ts, last_ts)
+           VALUES ${placeholders}
+           ON CONFLICT(tile_key, track_id) DO UPDATE SET
+             point_count = excluded.point_count,
+             first_ts = excluded.first_ts,
+             last_ts = excluded.last_ts
+           WHERE track_tiles.point_count IS NOT excluded.point_count
+              OR track_tiles.first_ts IS NOT excluded.first_ts
+              OR track_tiles.last_ts IS NOT excluded.last_ts`
+        )
+        .bind(...params)
+    );
+  }
+
+  for (let i = 0; i < validTrackRegions.length; i += TILE_BATCH) {
+    const chunk = validTrackRegions.slice(i, i + TILE_BATCH);
+    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
+    const params: Array<string | number> = [];
+    for (const [rid, cellCount, firstTs, lastTs] of chunk) {
+      params.push(rid, track.id, cellCount, firstTs, lastTs);
+    }
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO track_regions (region_id, track_id, cell_count, first_ts, last_ts)
+           VALUES ${placeholders}
+           ON CONFLICT(region_id, track_id) DO UPDATE SET
+             cell_count = excluded.cell_count,
+             first_ts = excluded.first_ts,
+             last_ts = excluded.last_ts
+           WHERE track_regions.cell_count IS NOT excluded.cell_count
+              OR track_regions.first_ts IS NOT excluded.first_ts
+              OR track_regions.last_ts IS NOT excluded.last_ts`
+        )
+        .bind(...params)
+    );
+  }
+}
+
+async function executeD1Statements(
+  env: Env,
+  stmts: D1PreparedStatement[]
+): Promise<void> {
+  // Execute in D1 batch slices so large payloads never exceed D1 statement-per-batch caps
+  const STMT_SLICE = 80;
+  for (let i = 0; i < stmts.length; i += STMT_SLICE) {
+    await env.TRACKS_DB.batch(stmts.slice(i, i + STMT_SLICE));
+  }
+}
+
 /**
  * Pure I/O ingest endpoint: all GPX/GPZ decoding, RDP simplification,
  * GPSL0 encoding, and Z15/Z21 fog bitmap merging are pre-computed in the browser
@@ -712,7 +999,6 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
   const form = await request.formData();
   const gpsl0Entry = form.get("gpsl0");
   const metaEntry = form.get("meta");
-  const fogEntry = form.get("fog");
 
   if (!gpsl0Entry || typeof gpsl0Entry === "string") {
     return jsonResponse({ error: "Missing pre-encoded 'gpsl0' binary field" }, 400);
@@ -733,142 +1019,24 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
     return jsonResponse({ error: "Invalid track metadata in 'meta'" }, 400);
   }
 
-  const trackId = sanitizeTrackId(rawTrack.id);
-  const r2Key = `d1://track_blobs/${trackId}`;
   const nowSec = Math.floor(Date.now() / 1000);
-  const track: TrackMetadata = {
-    ...rawTrack,
-    id: trackId,
-    r2_key: r2Key,
-    created_at: rawTrack.created_at || nowSec
-  };
-
-  const validTiles: CompactTrackTileTuple[] = Array.isArray(parsedMeta.tiles)
-    ? parsedMeta.tiles.filter(
-        (t): t is CompactTrackTileTuple =>
-          Array.isArray(t) &&
-          t.length === 4 &&
-          Number.isInteger(t[0]) &&
-          Number.isInteger(t[1]) &&
-          Number.isInteger(t[2]) &&
-          Number.isInteger(t[3])
-      )
-    : [];
-
-  const validTrackRegions: CompactTrackRegionTuple[] = Array.isArray(
-    parsedMeta.trackRegions
-  )
-    ? parsedMeta.trackRegions.filter(
-        (t): t is CompactTrackRegionTuple =>
-          Array.isArray(t) &&
-          t.length === 4 &&
-          Number.isInteger(t[0]) &&
-          Number.isInteger(t[1]) &&
-          Number.isInteger(t[2]) &&
-          Number.isInteger(t[3])
-      )
-    : [];
+  const track = normalizeUploadedTrack(rawTrack, nowSec);
+  const validTiles = compactTiles(parsedMeta.tiles);
+  const validTrackRegions = compactTrackRegions(parsedMeta.trackRegions);
 
   const gpsl0Buf = new Uint8Array(await (gpsl0Entry as File).arrayBuffer());
-  const fogBuf =
-    fogEntry && typeof fogEntry !== "string"
-      ? await (fogEntry as File).arrayBuffer()
-      : null;
+  const fogResult = await putUploadedFog(env, request, form, parsedMeta);
+  if ("conflict" in fogResult) return fogResult.conflict;
 
-  const fogEtagFormEntry = form.get("fogEtag");
-  const rawExpectedFogEtag =
-    request.headers.get("If-Match")?.trim() ||
-    (typeof fogEtagFormEntry === "string" ? fogEtagFormEntry.trim() : "") ||
-    (typeof parsedMeta.fogEtag === "string" ? parsedMeta.fogEtag.trim() : "");
-  const expectedFogEtagNorm =
-    rawExpectedFogEtag && rawExpectedFogEtag !== "*"
-      ? normalizeEtag(rawExpectedFogEtag)
-      : "";
-
-  let newFogEtag: string | null = null;
-  if (fogBuf && fogBuf.byteLength >= 16) {
-    const putResult = await env.TRACKS_BUCKET.put(FOG_KEY, fogBuf, {
-      httpMetadata: { contentType: "application/octet-stream" },
-      ...(expectedFogEtagNorm
-        ? { onlyIf: { etagMatches: expectedFogEtagNorm } }
-        : {})
-    });
-    if (!putResult) {
-      const currentEtag = await getCurrentFogHttpEtag(env);
-      return jsonResponse({ error: "fog_conflict", currentEtag }, 409);
-    }
-    newFogEtag = formatHttpEtag(putResult.httpEtag || putResult.etag);
-  }
-
-  const stmts: D1PreparedStatement[] = [
-    env.TRACKS_DB.prepare(
-      `INSERT OR REPLACE INTO tracks (
-        id, date, title, source_file, point_count, distance_m, duration_s,
-        elev_gain_m, min_ele, max_ele, start_time, end_time,
-        min_lat, max_lat, min_lon, max_lon, r2_key, overview_coords, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      track.id,
-      track.date,
-      track.title,
-      track.source_file,
-      track.point_count,
-      track.distance_m,
-      track.duration_s,
-      track.elev_gain_m,
-      track.min_ele,
-      track.max_ele,
-      track.start_time,
-      track.end_time,
-      track.min_lat,
-      track.max_lat,
-      track.min_lon,
-      track.max_lon,
-      track.r2_key,
-      JSON.stringify(track.overview_coords ?? []),
-      track.created_at
-    ),
-    env.TRACKS_DB.prepare(
-      `INSERT OR REPLACE INTO track_blobs (track_id, data) VALUES (?, ?)`
-    ).bind(track.id, gpsl0Buf),
-    env.TRACKS_DB.prepare(`DELETE FROM track_tiles WHERE track_id = ?`).bind(
-      track.id
-    ),
-    env.TRACKS_DB.prepare(`DELETE FROM track_regions WHERE track_id = ?`).bind(
-      track.id
-    )
-  ];
-
-  const TILE_BATCH = 15; // 15 rows * 5 bindings = 75 < 100 D1 param limit
-  for (let i = 0; i < validTiles.length; i += TILE_BATCH) {
-    const chunk = validTiles.slice(i, i + TILE_BATCH);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
-    const params: Array<string | number> = [];
-    for (const [tileKey, pointCount, firstTs, lastTs] of chunk) {
-      params.push(tileKey, track.id, pointCount, firstTs, lastTs);
-    }
-    stmts.push(
-      env.TRACKS_DB.prepare(
-        `INSERT OR REPLACE INTO track_tiles (tile_key, track_id, point_count, first_ts, last_ts)
-         VALUES ${placeholders}`
-      ).bind(...params)
-    );
-  }
-
-  for (let i = 0; i < validTrackRegions.length; i += TILE_BATCH) {
-    const chunk = validTrackRegions.slice(i, i + TILE_BATCH);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
-    const params: Array<string | number> = [];
-    for (const [rid, cellCount, firstTs, lastTs] of chunk) {
-      params.push(rid, track.id, cellCount, firstTs, lastTs);
-    }
-    stmts.push(
-      env.TRACKS_DB.prepare(
-        `INSERT OR REPLACE INTO track_regions (region_id, track_id, cell_count, first_ts, last_ts)
-         VALUES ${placeholders}`
-      ).bind(...params)
-    );
-  }
+  const stmts: D1PreparedStatement[] = [];
+  appendTrackUploadStatements(
+    stmts,
+    env.TRACKS_DB,
+    track,
+    gpsl0Buf,
+    validTiles,
+    validTrackRegions
+  );
 
   if (Array.isArray(parsedMeta.visitedRegions)) {
     appendVisitedRegionUpserts(
@@ -879,15 +1047,135 @@ async function handleUploadTrack(request: Request, env: Env): Promise<Response> 
     );
   }
 
-  const STMT_SLICE = 80;
-  for (let i = 0; i < stmts.length; i += STMT_SLICE) {
-    await env.TRACKS_DB.batch(stmts.slice(i, i + STMT_SLICE));
-  }
+  await executeD1Statements(env, stmts);
 
   return jsonResponse({
     ok: true,
     track,
-    ...(newFogEtag ? { fogEtag: newFogEtag } : {})
+    ...(fogResult.newFogEtag ? { fogEtag: fogResult.newFogEtag } : {})
+  });
+}
+
+const MAX_BATCH_TRACKS = 100;
+
+/**
+ * Independent bulk-ingest endpoint. One multipart request carries every
+ * track's metadata and GPSL0 blob in the same order, plus at most one final
+ * fog payload and one final visited_regions rollup for the whole batch.
+ */
+async function handleBatchUploadTracks(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const form = await request.formData();
+  const metaEntry = form.get("meta");
+  if (typeof metaEntry !== "string") {
+    return jsonResponse({ error: "Missing 'meta' JSON payload field" }, 400);
+  }
+
+  let parsedMeta: UploadBatchMetaPayload;
+  try {
+    parsedMeta = JSON.parse(metaEntry) as UploadBatchMetaPayload;
+  } catch {
+    return jsonResponse({ error: "Invalid 'meta' JSON payload" }, 400);
+  }
+
+  const rawEntries = parsedMeta?.tracks;
+  if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+    return jsonResponse({ error: "Batch must contain at least one track" }, 400);
+  }
+  if (rawEntries.length > MAX_BATCH_TRACKS) {
+    return jsonResponse(
+      { error: `Batch is limited to ${MAX_BATCH_TRACKS} tracks per request` },
+      400
+    );
+  }
+
+  const gpsl0Entries = form.getAll("gpsl0");
+  if (gpsl0Entries.length !== rawEntries.length) {
+    return jsonResponse(
+      {
+        error: "Each batch track needs one 'gpsl0' binary field in the same order"
+      },
+      400
+    );
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const seenIds = new Set<string>();
+  const prepared: Array<{
+    track: TrackMetadata;
+    gpsl0Buf: Uint8Array;
+    tiles: CompactTrackTileTuple[];
+    trackRegions: CompactTrackRegionTuple[];
+  }> = [];
+
+  for (let i = 0; i < rawEntries.length; i++) {
+    const rawEntry = rawEntries[i];
+    const rawTrack = rawEntry?.track;
+    if (!rawTrack || typeof rawTrack.id !== "string") {
+      return jsonResponse(
+        { error: `Invalid track metadata in 'meta.tracks[${i}]'` },
+        400
+      );
+    }
+    const track = normalizeUploadedTrack(rawTrack, nowSec);
+    if (seenIds.has(track.id)) {
+      return jsonResponse(
+        { error: `Duplicate track id in batch: ${track.id}` },
+        400
+      );
+    }
+    seenIds.add(track.id);
+
+    const gpsl0Entry = gpsl0Entries[i];
+    if (!gpsl0Entry || typeof gpsl0Entry === "string") {
+      return jsonResponse(
+        { error: `Missing 'gpsl0' binary field for batch track ${i}` },
+        400
+      );
+    }
+    prepared.push({
+      track,
+      gpsl0Buf: new Uint8Array(await gpsl0Entry.arrayBuffer()),
+      tiles: compactTiles(rawEntry.tiles),
+      trackRegions: compactTrackRegions(rawEntry.trackRegions)
+    });
+  }
+
+  const fogResult = await putUploadedFog(env, request, form, parsedMeta);
+  if ("conflict" in fogResult) return fogResult.conflict;
+
+  const stmts: D1PreparedStatement[] = [];
+  for (const item of prepared) {
+    appendTrackUploadStatements(
+      stmts,
+      env.TRACKS_DB,
+      item.track,
+      item.gpsl0Buf,
+      item.tiles,
+      item.trackRegions
+    );
+  }
+  // Unlike the single-track path, the client sends only the post-batch
+  // rollup. Each region is visited once, regardless of how many tracks are in
+  // this request.
+  if (Array.isArray(parsedMeta.visitedRegions)) {
+    appendVisitedRegionUpserts(
+      stmts,
+      env.TRACKS_DB,
+      parsedMeta.visitedRegions,
+      false
+    );
+  }
+
+  await executeD1Statements(env, stmts);
+
+  return jsonResponse({
+    ok: true,
+    count: prepared.length,
+    tracks: prepared.map((item) => item.track),
+    ...(fogResult.newFogEtag ? { fogEtag: fogResult.newFogEtag } : {})
   });
 }
 
@@ -975,6 +1263,12 @@ export default {
     }
     if (pathname === "/api/tracks/all-gpsl0" && request.method === "GET") {
       return handleGetAllTracksGpsl0(env, url);
+    }
+    if (
+      pathname === "/api/tracks/batch-upload" &&
+      request.method === "POST"
+    ) {
+      return handleBatchUploadTracks(request, env);
     }
     if (pathname === "/api/tracks/upload" && request.method === "POST") {
       return handleUploadTrack(request, env);

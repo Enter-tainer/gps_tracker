@@ -23,19 +23,22 @@ class MockD1Prepared {
     return new MockD1Prepared(this.db, this.sql, values);
   }
   async first(colName) {
-    const row = this.db.prepare(this.sql).get(...this.params);
+    const row = this.db.sqlite.prepare(this.sql).get(...this.params);
     if (!row) return null;
     return colName ? (row[colName] ?? null) : row;
   }
   async all() {
-    const results = this.db.prepare(this.sql).all(...this.params);
+    const results = this.db.sqlite.prepare(this.sql).all(...this.params);
     return { results, success: true, meta: {} };
   }
   async run() {
-    const res = this.db.prepare(this.sql).run(...this.params);
+    const res = this.db.sqlite.prepare(this.sql).run(...this.params);
+    const changes = Number(res.changes);
+    this.db.changedRows += changes;
+    this.db.statementRuns += 1;
     return {
       success: true,
-      meta: { changes: Number(res.changes), last_row_id: Number(res.lastInsertRowid) }
+      meta: { changes, last_row_id: Number(res.lastInsertRowid) }
     };
   }
 }
@@ -43,12 +46,16 @@ class MockD1Prepared {
 class MockD1Database {
   constructor() {
     this.sqlite = new DatabaseSync(":memory:");
+    this.changedRows = 0;
+    this.statementRuns = 0;
+    this.preparedSql = [];
     for (const mig of ["0001_init.sql", "0002_regions.sql"]) {
       this.sqlite.exec(fs.readFileSync(path.join(FRONTEND_ROOT, "migrations", mig), "utf8"));
     }
   }
   prepare(sql) {
-    return new MockD1Prepared(this.sqlite, sql);
+    this.preparedSql.push(sql);
+    return new MockD1Prepared(this, sql);
   }
   async batch(stmts) {
     const out = [];
@@ -158,6 +165,103 @@ function makeEnv(r2, db, extra = {}) {
 }
 
 const dummyCtx = { waitUntil() {}, passThroughOnException() {} };
+
+function makeTrackRecord(id, overrides = {}) {
+  return {
+    id,
+    date: "2026-01-01",
+    title: id,
+    source_file: `${id}.gl0`,
+    point_count: 10,
+    distance_m: 100,
+    duration_s: 60,
+    elev_gain_m: 5,
+    min_ele: 1,
+    max_ele: 10,
+    start_time: 1767225600,
+    end_time: 1767225660,
+    min_lat: 31.17,
+    max_lat: 31.18,
+    min_lon: 121.48,
+    max_lon: 121.49,
+    r2_key: "",
+    overview_coords: [[[121.48, 31.17], [121.49, 31.18]]],
+    created_at: 1000,
+    ...overrides
+  };
+}
+
+function makeVisitedRegion(rid, overrides = {}) {
+  return {
+    rid,
+    level: 3,
+    parentRid: 1,
+    country: "CN",
+    nameZh: `测试区${rid}`,
+    nameEn: `Test ${rid}`,
+    directChildCount: 0,
+    leafChildCount: 0,
+    litDirectChildren: 0,
+    litLeafChildren: 0,
+    areaKm2: 10,
+    exploredCells: 5,
+    exploredAreaKm2: 1,
+    visitDays: 1,
+    trackCount: 1,
+    heat: 0.5,
+    firstTs: 1000,
+    lastTs: 2000,
+    bbox: [121.4, 31.1, 121.6, 31.2],
+    ...overrides
+  };
+}
+
+function appendUploadEntry(form, entry, fog = null) {
+  form.append(
+    "gpsl0",
+    new Blob([new Uint8Array([0x47, 0x50, 0x53, 0x4c, 0x30, ...Array(12).fill(0)])]),
+    `${entry.track.id}.gpsl0`
+  );
+  if (fog) form.append("fog", new Blob([fog]), "global-fog.bin");
+  return entry;
+}
+
+function makeSingleUploadForm(entry, options = {}) {
+  const form = new FormData();
+  appendUploadEntry(form, entry, options.fog ?? null);
+  form.append(
+    "meta",
+    JSON.stringify({
+      track: entry.track,
+      tiles: entry.tiles ?? [],
+      ...(entry.trackRegions ? { trackRegions: entry.trackRegions } : {}),
+      ...(entry.visitedRegions ? { visitedRegions: entry.visitedRegions } : {}),
+      ...(options.fogEtag ? { fogEtag: options.fogEtag } : {})
+    })
+  );
+  return form;
+}
+
+function makeBatchUploadForm(entries, options = {}) {
+  const form = new FormData();
+  for (const entry of entries) appendUploadEntry(form, entry);
+  if (options.fog) form.append("fog", new Blob([options.fog]), "global-fog.bin");
+  form.append(
+    "meta",
+    JSON.stringify({
+      tracks: entries.map((entry) => ({
+        track: entry.track,
+        tiles: entry.tiles ?? [],
+        ...(entry.trackRegions ? { trackRegions: entry.trackRegions } : {})
+      })),
+      ...(options.visitedRegions
+        ? { visitedRegions: options.visitedRegions }
+        : {}),
+      ...(options.fogEtag ? { fogEtag: options.fogEtag } : {})
+    })
+  );
+  return form;
+}
 
 test("R2 fog: GET /api/fog returns ETag, 304 on If-None-Match, and private, no-cache", async () => {
   const r2 = createMockR2();
@@ -471,6 +575,176 @@ test("GET /api/tracks/all-gpsl0 supports optional ?offset=&limit= pagination", a
   const idLen = view.getUint16(4, true);
   const id = new TextDecoder().decode(new Uint8Array(buf, 6, idLen));
   assert.equal(id, "t2");
+});
+
+test("single upload: guarded UPSERT skips unchanged visited rows and never uses INSERT OR REPLACE", async () => {
+  const r2 = createMockR2();
+  const db = new MockD1Database();
+  const env = makeEnv(r2, db);
+  const visited = makeVisitedRegion(10);
+
+  const first = await workerHandler.fetch(
+    new Request("https://example.test/api/tracks/upload", {
+      method: "POST",
+      body: makeSingleUploadForm({
+        track: makeTrackRecord("t1"),
+        tiles: [[101, 2, 10, 20]],
+        trackRegions: [[10, 1, 10, 20]],
+        visitedRegions: [visited]
+      })
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(first.status, 200);
+  // track + blob + tile + track_region + visited_region
+  assert.equal(db.changedRows, 5);
+
+  db.changedRows = 0;
+  const second = await workerHandler.fetch(
+    new Request("https://example.test/api/tracks/upload", {
+      method: "POST",
+      body: makeSingleUploadForm({
+        track: makeTrackRecord("t2"),
+        tiles: [[102, 2, 30, 40]],
+        trackRegions: [[10, 1, 30, 40]],
+        visitedRegions: [visited]
+      })
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(second.status, 200);
+  // The identical visited row must not be written again.
+  assert.equal(db.changedRows, 4);
+  assert.equal(
+    db.sqlite.prepare("SELECT COUNT(*) AS n FROM visited_regions").get().n,
+    1
+  );
+
+  db.changedRows = 0;
+  const changed = { ...visited, exploredCells: 6 };
+  const third = await workerHandler.fetch(
+    new Request("https://example.test/api/tracks/upload", {
+      method: "POST",
+      body: makeSingleUploadForm({
+        track: makeTrackRecord("t3"),
+        tiles: [[103, 2, 50, 60]],
+        trackRegions: [[10, 1, 50, 60]],
+        visitedRegions: [changed]
+      })
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(third.status, 200);
+  // Only the genuinely changed visited row is updated.
+  assert.equal(db.changedRows, 5);
+  assert.equal(
+    db.sqlite.prepare("SELECT explored_cells FROM visited_regions WHERE region_id = 10").get().explored_cells,
+    6
+  );
+  assert.ok(!db.preparedSql.some((sql) => /INSERT\s+OR\s+REPLACE/i.test(sql)));
+});
+
+test("POST /api/tracks/batch-upload writes all tracks in one request and visited_regions once", async () => {
+  const r2 = createMockR2();
+  const db = new MockD1Database();
+  const env = makeEnv(r2, db);
+  const visitedRegions = [makeVisitedRegion(10), makeVisitedRegion(11)];
+  const entries = [
+    {
+      track: makeTrackRecord("batch-a"),
+      tiles: [[101, 2, 10, 20]],
+      trackRegions: [[10, 1, 10, 20]]
+    },
+    {
+      track: makeTrackRecord("batch-b"),
+      tiles: [[102, 3, 30, 50]],
+      trackRegions: [[11, 2, 30, 50]]
+    }
+  ];
+  const form = makeBatchUploadForm(entries, {
+    visitedRegions,
+    fog: makeFogBytes(2, 20)
+  });
+
+  const resp = await workerHandler.fetch(
+    new Request("https://example.test/api/tracks/batch-upload", {
+      method: "POST",
+      body: form
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(resp.status, 200);
+  const json = await resp.json();
+  assert.equal(json.ok, true);
+  assert.equal(json.count, 2);
+  assert.deepEqual(json.tracks.map((t) => t.id), ["batch-a", "batch-b"]);
+  assert.ok(json.fogEtag);
+  // 2 × (track + blob + tile + track_region) + 2 visited rows = 10.
+  assert.equal(db.changedRows, 10);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM tracks").get().n, 2);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM track_blobs").get().n, 2);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM track_tiles").get().n, 2);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM track_regions").get().n, 2);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM visited_regions").get().n, 2);
+  const visitedSql = db.preparedSql.filter((sql) => /INSERT INTO visited_regions/i.test(sql));
+  assert.equal(visitedSql.length, 1);
+  assert.ok(!db.preparedSql.some((sql) => /INSERT\s+OR\s+REPLACE/i.test(sql)));
+  assert.ok(await r2.get("fog/global-fog.bin"));
+});
+
+test("batch upload rejects duplicate ids before touching R2 or D1", async () => {
+  const r2 = createMockR2();
+  const db = new MockD1Database();
+  const env = makeEnv(r2, db);
+  const form = makeBatchUploadForm(
+    [
+      { track: makeTrackRecord("dup"), tiles: [[1, 1, 1, 2]] },
+      { track: makeTrackRecord("dup"), tiles: [[2, 1, 1, 2]] }
+    ],
+    { fog: makeFogBytes(1, 10) }
+  );
+
+  const resp = await workerHandler.fetch(
+    new Request("https://example.test/api/tracks/batch-upload", {
+      method: "POST",
+      body: form
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(resp.status, 400);
+  assert.match((await resp.json()).error, /Duplicate track id/);
+  assert.equal(db.changedRows, 0);
+  assert.equal(r2.objects.size, 0);
+});
+
+test("batch upload with stale fogEtag returns 409 before any D1 writes", async () => {
+  const r2 = createMockR2();
+  const db = new MockD1Database();
+  const initial = await r2.put("fog/global-fog.bin", makeFogBytes(1, 10));
+  const updated = await r2.put("fog/global-fog.bin", makeFogBytes(2, 20));
+  const env = makeEnv(r2, db);
+  const form = makeBatchUploadForm(
+    [{ track: makeTrackRecord("batch-fog"), tiles: [[1, 1, 1, 2]] }],
+    { fogEtag: initial.httpEtag, fog: makeFogBytes(3, 30) }
+  );
+
+  const resp = await workerHandler.fetch(
+    new Request("https://example.test/api/tracks/batch-upload", {
+      method: "POST",
+      body: form
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(resp.status, 409);
+  assert.equal((await resp.json()).error, "fog_conflict");
+  assert.equal(db.changedRows, 0);
+  assert.equal(r2.objects.get("fog/global-fog.bin").etag, updated.etag);
 });
 
 test("GPX export XML-escapes <name> in both gpsCodec.ts and gpxConverter.ts", () => {

@@ -131,7 +131,7 @@ data class RasterizedTileHeader(
     val tx: Int get() = ((tileKey ushr 16) and 0xFFFFL).toInt()
     val ty: Int get() = (tileKey and 0xFFFFL).toInt()
 
-    /** `[tileKey, pointCount, firstTs, lastTs]` tuple expected by `/api/tracks/upload`. */
+    /** `[tileKey, pointCount, firstTs, lastTs]` tuple expected by both upload endpoints. */
     fun compactTuple(): List<Long> = listOf(tileKey, pointCount, firstTs, lastTs)
 }
 
@@ -274,6 +274,28 @@ data class UploadTrackMetaBody(
 data class UploadTrackResponse(
     val ok: Boolean? = null,
     val track: CloudTrackMetadata? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class UploadBatchTrackBody(
+    val track: CloudTrackMetadata,
+    val tiles: List<List<Long>>,
+    val trackRegions: List<List<Long>>? = null,
+)
+
+/** Payload for `POST /api/tracks/batch-upload`; `visitedRegions` is the final rollup for the whole batch. */
+@Serializable
+data class UploadBatchMetaBody(
+    val tracks: List<UploadBatchTrackBody>,
+    val visitedRegions: List<CloudVisitedRegion>? = null,
+)
+
+@Serializable
+data class UploadBatchResponse(
+    val ok: Boolean? = null,
+    val count: Int? = null,
+    val tracks: List<CloudTrackMetadata>? = null,
     val error: String? = null,
 )
 

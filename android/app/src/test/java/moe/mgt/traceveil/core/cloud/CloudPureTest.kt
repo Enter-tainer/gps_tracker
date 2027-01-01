@@ -673,6 +673,35 @@ class CloudPureTest {
     }
 
     @Test
+    fun batchMultipartBody_keepsBlobOrderAndSingleMetaFogParts() {
+        val meta = "{\"tracks\":[]}".toByteArray()
+        val fog = ByteArray(16) { 0x46 }
+        val body =
+            CloudMultipart.buildBatchUploadBody(
+                boundary = "BATCH",
+                gpsl0Files =
+                    listOf(
+                        "a.gpsl0" to byteArrayOf(1),
+                        "b.gpsl0" to byteArrayOf(2, 3),
+                    ),
+                metaJson = meta,
+                fog = fog,
+            )
+        val text = String(body, Charsets.ISO_8859_1)
+        val first = text.indexOf("name=\"gpsl0\"; filename=\"a.gpsl0\"")
+        val second = text.indexOf("name=\"gpsl0\"; filename=\"b.gpsl0\"")
+        val metaAt = text.indexOf("name=\"meta\"")
+        val fogAt = text.indexOf("name=\"fog\"; filename=\"global-fog.bin\"")
+        assertTrue(first >= 0 && second > first && metaAt > second && fogAt > metaAt)
+        assertEquals(2, Regex("name=\"gpsl0\"").findAll(text).count())
+        assertEquals(1, Regex("name=\"meta\"").findAll(text).count())
+        assertEquals(1, Regex("name=\"fog\"").findAll(text).count())
+        val metaPart = text.substring(metaAt, fogAt)
+        assertFalse(metaPart.contains("Content-Type"))
+        assertTrue(text.endsWith("--BATCH--\r\n"))
+    }
+
+    @Test
     @Suppress("ktlint:standard:max-line-length")
     fun classifyRequestJson_embedsMetaAndExplicitNullParent() {
         val meta = "{\"rows\":[[123,3,null,0,0,1210.4,1,\"CN\",\"浦东新区\",\"Pudong\",121.4,31.0,121.9,31.4]]}".toByteArray()

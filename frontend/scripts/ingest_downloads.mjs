@@ -249,7 +249,7 @@ function main() {
   const sqlLines = [];
   for (const t of tracks) {
     sqlLines.push(
-      `INSERT OR REPLACE INTO tracks (id, date, title, source_file, point_count, distance_m, duration_s, elev_gain_m, min_ele, max_ele, start_time, end_time, min_lat, max_lat, min_lon, max_lon, r2_key, overview_coords, created_at) VALUES (${[
+      `INSERT INTO tracks (id, date, title, source_file, point_count, distance_m, duration_s, elev_gain_m, min_ele, max_ele, start_time, end_time, min_lat, max_lat, min_lon, max_lon, r2_key, overview_coords, created_at) VALUES (${[
         sqlEscape(t.id),
         sqlEscape(t.date),
         sqlEscape(t.title),
@@ -269,7 +269,42 @@ function main() {
         sqlEscape(t.r2_key),
         sqlEscape(JSON.stringify(t.overview_coords)),
         t.created_at
-      ].join(", ")});`
+      ].join(", ")})
+      ON CONFLICT(id) DO UPDATE SET
+        date = excluded.date,
+        title = excluded.title,
+        source_file = excluded.source_file,
+        point_count = excluded.point_count,
+        distance_m = excluded.distance_m,
+        duration_s = excluded.duration_s,
+        elev_gain_m = excluded.elev_gain_m,
+        min_ele = excluded.min_ele,
+        max_ele = excluded.max_ele,
+        start_time = excluded.start_time,
+        end_time = excluded.end_time,
+        min_lat = excluded.min_lat,
+        max_lat = excluded.max_lat,
+        min_lon = excluded.min_lon,
+        max_lon = excluded.max_lon,
+        r2_key = excluded.r2_key,
+        overview_coords = excluded.overview_coords
+      WHERE tracks.date IS NOT excluded.date
+         OR tracks.title IS NOT excluded.title
+         OR tracks.source_file IS NOT excluded.source_file
+         OR tracks.point_count IS NOT excluded.point_count
+         OR tracks.distance_m IS NOT excluded.distance_m
+         OR tracks.duration_s IS NOT excluded.duration_s
+         OR tracks.elev_gain_m IS NOT excluded.elev_gain_m
+         OR tracks.min_ele IS NOT excluded.min_ele
+         OR tracks.max_ele IS NOT excluded.max_ele
+         OR tracks.start_time IS NOT excluded.start_time
+         OR tracks.end_time IS NOT excluded.end_time
+         OR tracks.min_lat IS NOT excluded.min_lat
+         OR tracks.max_lat IS NOT excluded.max_lat
+         OR tracks.min_lon IS NOT excluded.min_lon
+         OR tracks.max_lon IS NOT excluded.max_lon
+         OR tracks.r2_key IS NOT excluded.r2_key
+         OR tracks.overview_coords IS NOT excluded.overview_coords;`
     );
   }
 
@@ -283,13 +318,22 @@ function main() {
       )
       .join(", ");
     sqlLines.push(
-      `INSERT OR REPLACE INTO track_tiles (tile_key, track_id, point_count, first_ts, last_ts) VALUES ${values};`
+      `INSERT INTO track_tiles (tile_key, track_id, point_count, first_ts, last_ts) VALUES ${values}
+       ON CONFLICT(tile_key, track_id) DO UPDATE SET
+         point_count = excluded.point_count,
+         first_ts = excluded.first_ts,
+         last_ts = excluded.last_ts
+       WHERE track_tiles.point_count IS NOT excluded.point_count
+          OR track_tiles.first_ts IS NOT excluded.first_ts
+          OR track_tiles.last_ts IS NOT excluded.last_ts;`
     );
   }
 
   for (const [trackId, hex] of d1BlobRows) {
     sqlLines.push(
-      `INSERT OR REPLACE INTO track_blobs (track_id, data) VALUES (${sqlEscape(trackId)}, X'${hex}');`
+      `INSERT INTO track_blobs (track_id, data) VALUES (${sqlEscape(trackId)}, X'${hex}')
+       ON CONFLICT(track_id) DO UPDATE SET data = excluded.data
+       WHERE track_blobs.data IS NOT excluded.data;`
     );
   }
 
