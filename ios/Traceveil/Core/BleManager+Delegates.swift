@@ -108,9 +108,20 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     nonisolated func centralManager(_: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        let msg = error?.localizedDescription ?? "远端断开"
+        let cbErr = error as? CBError
+        let peerRemovedBond = cbErr?.code == .peerRemovedPairingInformation
+        let msg: String = if peerRemovedBond {
+            "设备配对记录已重置，请前往「设置 → 蓝牙」忽略此设备后重新配对"
+        } else if cbErr?.code == .encryptionTimedOut {
+            "蓝牙加密超时：请先快速三击追踪器进入配对模式后重试"
+        } else {
+            error?.localizedDescription ?? "远端断开"
+        }
         Task { @MainActor in
             guard self.activePeripheral?.identifier == peripheral.identifier else { return }
+            if peerRemovedBond {
+                self.log(msg, level: .error)
+            }
             self.resetTransportState(reason: msg)
         }
     }
@@ -155,8 +166,23 @@ extension BleManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         Task { @MainActor in
             if let error {
-                self.log("开启 RX 通知失败: \(error.localizedDescription)", level: .error)
-                self.disconnectInternal(reason: error.localizedDescription, userInitiated: false)
+                let nsErr = error as NSError
+                let isAuthErr = nsErr.domain == CBATTErrorDomain
+                    && (nsErr.code == CBATTError.insufficientAuthentication.rawValue
+                        || nsErr.code == CBATTError.insufficientEncryption.rawValue)
+                let cbErr = error as? CBError
+                let isPeerRemoved = cbErr?.code == .peerRemovedPairingInformation
+                let msg = if isPeerRemoved {
+                    "设备配对记录已重置，请前往「设置 → 蓝牙」忽略此设备后重新配对"
+                } else if cbErr?.code == .encryptionTimedOut {
+                    "蓝牙加密超时：请先快速三击追踪器进入配对模式后重试"
+                } else if isAuthErr {
+                    "蓝牙配对未通过：请先快速三击追踪器进入 60s 配对模式，核对 6 位码并短按确认"
+                } else {
+                    "开启 RX 通知失败: \(error.localizedDescription)"
+                }
+                self.log(msg, level: .error)
+                self.disconnectInternal(reason: msg, userInitiated: false)
                 return
             }
             guard characteristic.uuid == self.rxUUID, characteristic.isNotifying else { return }
