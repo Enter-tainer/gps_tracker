@@ -372,7 +372,9 @@ async function main() {
 
         fs.writeFileSync(path.join(blobsDir, `${safeFileStem(trackId)}.gpsl0`), oldBytes);
         rollbackLines.push(
-          `INSERT OR REPLACE INTO track_blobs (track_id, data) VALUES (${sqlEscape(trackId)}, X'${oldHex.toUpperCase()}');`
+          `INSERT INTO track_blobs (track_id, data) VALUES (${sqlEscape(trackId)}, X'${oldHex.toUpperCase()}')
+           ON CONFLICT(track_id) DO UPDATE SET data = excluded.data
+           WHERE track_blobs.data IS NOT excluded.data;`
         );
 
         const newBytes = encodeGpsl0(

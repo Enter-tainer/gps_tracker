@@ -57,7 +57,7 @@ private final class MvtTileMemoryCache: @unchecked Sendable {
 }
 
 /// Inputs of one best-effort administrative-region classification pass after a track upload.
-private struct RegionClassificationJob {
+struct RegionClassificationJob {
     let baseUrl: String
     let trackStartTime: Int
     let trackEndTime: Int
@@ -90,6 +90,26 @@ final class CloudSyncStore: ObservableObject {
     private var cachedMvtVersion: String?
     private nonisolated let mvtMemCache = MvtTileMemoryCache()
     private var inFlightMvtTasks: [String: Task<Data, Never>] = [:]
+
+    func setBatchIngestStage(_ stage: String?) {
+        activeIngestStage = stage
+    }
+
+    func beginBatchIngest(_ ids: [UUID]) {
+        ingestingRecordIds.formUnion(ids)
+        syncError = nil
+    }
+
+    func endBatchIngest(_ ids: [UUID]) {
+        ingestingRecordIds.subtract(ids)
+        if ingestingRecordIds.isEmpty {
+            activeIngestStage = nil
+        }
+    }
+
+    func markBatchSynced() {
+        lastSyncedAt = Date()
+    }
 
     private var cacheDir: URL {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -416,23 +436,6 @@ extension CloudSyncStore {
         return finalTrack
     }
 
-    func ingestAllPending(trackStore: LocalTrackStore) async -> (succeeded: Int, failed: Int, lastError: String?) {
-        let pending = trackStore.tracks.filter { !$0.isUploaded }
-        var succeeded = 0
-        var failed = 0
-        var lastErr: String?
-        for rec in pending {
-            do {
-                _ = try await ingestLocalTrack(rec, trackStore: trackStore)
-                succeeded += 1
-            } catch {
-                failed += 1
-                lastErr = error.localizedDescription
-            }
-        }
-        return (succeeded, failed, lastErr)
-    }
-
     // MARK: - On-Demand Cloud Track Points & Spatial Query
 
     func loadCloudTrackPoints(trackId: String) async throws -> [GpsPoint] {
@@ -545,7 +548,7 @@ extension CloudSyncStore {
 
     // MARK: - Private Helpers
 
-    private func fetchFreshFogBytes(baseUrl: String) async throws -> Data {
+    func fetchFreshFogBytes(baseUrl: String) async throws -> Data {
         guard let url = URL(string: "\(baseUrl)/api/fog") else {
             throw CloudAuthError.invalidServerUrl
         }
@@ -665,7 +668,7 @@ extension CloudSyncStore {
         return data.isEmpty ? nil : data
     }
 
-    private func bestEffortClassifyRegions(_ job: RegionClassificationJob) async -> TrackRegionClassificationResult? {
+    func bestEffortClassifyRegions(_ job: RegionClassificationJob) async -> TrackRegionClassificationResult? {
         guard let metaData = await fetchRegionsMetaData(baseUrl: job.baseUrl) else { return nil }
         let version = await fetchMvtVersion(baseUrl: job.baseUrl)
 
@@ -707,7 +710,7 @@ extension CloudSyncStore {
         }.value
     }
 
-    private func upsertTrackLocally(_ track: CloudTrackMetadata, updatedRegions: [CloudVisitedRegion]?) {
+    func upsertTrackLocally(_ track: CloudTrackMetadata, updatedRegions: [CloudVisitedRegion]?) {
         var nextTracks = tracks.filter { $0.id != track.id }
         nextTracks.append(track)
         nextTracks.sort { a, b in
@@ -778,7 +781,7 @@ extension CloudSyncStore {
         return cleaned.isEmpty ? "track-\(Int(Date().timeIntervalSince1970))" : cleaned
     }
 
-    private nonisolated static func inferTrackIdentity(fileName: String, points: [GpsPoint]) -> (id: String, date: String, title: String) {
+    nonisolated static func inferTrackIdentity(fileName: String, points: [GpsPoint]) -> (id: String, date: String, title: String) {
         let base = fileName.replacingOccurrences(of: #"\.(gpx|gpz|gpsl0|gl0)$"#, with: "", options: [.regularExpression, .caseInsensitive])
         var date = ""
         if let regex = try? NSRegularExpression(pattern: #"(\d{4})[-_]?(\d{2})[-_]?(\d{2})"#),

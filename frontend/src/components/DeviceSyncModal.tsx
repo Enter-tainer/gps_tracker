@@ -37,13 +37,13 @@ import { createBleService } from "../services/bleService.ts";
 import { AntennaPanel } from "./AntennaPanel.tsx";
 import {
   cloneFogPack,
-  putFogPackWithRetry,
   rebuildGlobalFogInBrowser,
   runBrowserTrackEtl,
-  uploadPreparedTrackToServer,
+  uploadPreparedTracksBatchWithFogRetry,
   uploadPreparedTrackWithFogRetry
 } from "../services/clientEtl.ts";
-import type { RasterizedTrackTile } from "../services/fogEngine.ts";
+import type { PreparedBrowserTrackUpload } from "../services/clientEtl.ts";
+import { encodeFogPack } from "../services/fogEngine.ts";
 import { createFileService } from "../services/fileService.ts";
 import {
   exportKeysAsJson,
@@ -613,69 +613,31 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         );
       };
 
-      const pendingFogTiles: Array<Map<number, RasterizedTrackTile>> = [];
-      let fogFlushed = false;
+      const prepared: Array<
+        PreparedBrowserTrackUpload & { queueIndex: number }
+      > = [];
 
       for (let i = 0; i < list.length; i++) {
         const f = list[i];
         try {
-          const isFinal = i === list.length - 1;
           const etl = await runBrowserTrackEtl({
             file: f,
             baseFogPack: workingPack,
             existingVisitedRegions: workingRegions ?? undefined,
-            encodeFogBinary: isFinal,
+            encodeFogBinary: false,
             onStage: (stage) => setItemStatus(i, stage)
           });
-
-          setItemStatus(
-            i,
-            isFinal
-              ? `上传预计算 GPSL0 (${(etl.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB) + 迷雾...`
-              : `上传预计算 GPSL0 (${(etl.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB) + ${etl.tiles.length} 个空间瓦片...`
-          );
-
-          let savedTrack: TrackMetadata;
-          let updatedFogPack = etl.fogPack;
-          if (isFinal) {
-            const batchTiles = [...pendingFogTiles, etl.trackTiles];
-            const res = await uploadPreparedTrackWithFogRetry({
-              track: etl.track,
-              gpsl0Bytes: etl.gpsl0Bytes,
-              tiles: etl.tiles,
-              fogPack: etl.fogPack,
-              fogBytes: etl.fogBytes,
-              pendingTrackTiles: batchTiles,
-              trackRegions: etl.trackRegions,
-              visitedRegions: etl.visitedRegions
-            });
-            savedTrack = res.track;
-            updatedFogPack = res.fogPack;
-            fogFlushed = true;
-          } else {
-            const res = await uploadPreparedTrackToServer({
-              track: etl.track,
-              gpsl0Bytes: etl.gpsl0Bytes,
-              tiles: etl.tiles,
-              trackRegions: etl.trackRegions,
-              visitedRegions: etl.visitedRegions
-            });
-            savedTrack = res.track;
-            fogFlushed = false;
-          }
-
-          pendingFogTiles.push(etl.trackTiles);
-          workingPack = updatedFogPack;
+          prepared.push({
+            queueIndex: i,
+            track: etl.track,
+            points: etl.points,
+            gpsl0Bytes: etl.gpsl0Bytes,
+            tiles: etl.tiles,
+            trackTiles: etl.trackTiles,
+            trackRegions: etl.trackRegions
+          });
+          workingPack = etl.fogPack;
           if (etl.visitedRegions) workingRegions = etl.visitedRegions;
-          onTrackUploaded(savedTrack, etl.points, updatedFogPack, etl.visitedRegions);
-          logger.success(
-            `浏览器 ETL 入库成功: ${f.name} (${savedTrack.point_count} 点 · ${(etl.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0 · ${etl.tiles.length} 瓦片)`
-          );
-          setItemStatus(
-            i,
-            `成功 · ${(savedTrack.distance_m / 1000).toFixed(1)} km (${savedTrack.point_count} 点 · ${(etl.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0)`,
-            true
-          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           logger.error(`入库失败 ${f.name}: ${msg}`);
@@ -683,14 +645,85 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         }
       }
 
-      if (pendingFogTiles.length > 0 && !fogFlushed) {
+      if (prepared.length === 1) {
+        const item = prepared[0];
         try {
-          const flushedPack = await putFogPackWithRetry(pendingFogTiles, workingPack);
-          onFogRebuilt?.(flushedPack, workingRegions ?? undefined);
-          logger.log(`已为批量入库成功的 ${pendingFogTiles.length} 条轨迹补写全局迷雾`);
+          setItemStatus(
+            item.queueIndex,
+            `上传预计算 GPSL0 (${(item.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB) + 迷雾...`
+          );
+          const res = await uploadPreparedTrackWithFogRetry({
+            track: item.track,
+            gpsl0Bytes: item.gpsl0Bytes,
+            tiles: item.tiles,
+            fogPack: workingPack,
+            fogBytes: encodeFogPack(workingPack),
+            pendingTrackTiles: [item.trackTiles],
+            trackRegions: item.trackRegions,
+            visitedRegions: workingRegions ?? undefined
+          });
+          onTrackUploaded(
+            res.track,
+            item.points,
+            res.fogPack,
+            workingRegions ?? undefined
+          );
+          logger.success(
+            `浏览器 ETL 入库成功: ${item.track.source_file} (${res.track.point_count} 点 · ${(item.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0 · ${item.tiles.length} 瓦片)`
+          );
+          setItemStatus(
+            item.queueIndex,
+            `成功 · ${(res.track.distance_m / 1000).toFixed(1)} km (${res.track.point_count} 点 · ${(item.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0)`,
+            true
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          logger.error(`补写全局迷雾失败: ${msg}`);
+          logger.error(`入库失败 ${item.track.source_file}: ${msg}`);
+          setItemStatus(item.queueIndex, `失败: ${msg}`, false);
+        }
+      } else if (prepared.length > 1) {
+        for (const item of prepared) {
+          setItemStatus(
+            item.queueIndex,
+            `已准备 ${(item.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB / ${item.tiles.length} 瓦片，等待整批上传...`
+          );
+        }
+        try {
+          const res = await uploadPreparedTracksBatchWithFogRetry({
+            tracks: prepared,
+            visitedRegions: workingRegions ?? undefined,
+            fogPack: workingPack,
+            fogBytes: encodeFogPack(workingPack)
+          });
+          if (res.tracks.length !== prepared.length) {
+            throw new Error(
+              `批量上传返回 ${res.tracks.length}/${prepared.length} 条轨迹`
+            );
+          }
+          for (let i = 0; i < prepared.length; i++) {
+            const item = prepared[i];
+            const savedTrack = res.tracks[i];
+            onTrackUploaded(
+              savedTrack,
+              item.points,
+              res.fogPack,
+              workingRegions ?? undefined
+            );
+            logger.success(
+              `批量入库成功: ${savedTrack.source_file} (${savedTrack.point_count} 点 · ${(item.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0 · ${item.tiles.length} 瓦片)`
+            );
+            setItemStatus(
+              item.queueIndex,
+              `成功 · ${(savedTrack.distance_m / 1000).toFixed(1)} km (${savedTrack.point_count} 点 · ${(item.gpsl0Bytes.byteLength / 1024).toFixed(1)} KB GPSL0)`,
+              true
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.error(`批量入库失败（${prepared.length} 条）: ${msg}`);
+          for (const item of prepared) {
+            setItemStatus(item.queueIndex, `失败: ${msg}`, false);
+          }
         }
       }
       setIsUploading(false);
@@ -701,7 +734,6 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
       existingVisitedRegions,
       fogPack,
       logger,
-      onFogRebuilt,
       onTrackUploaded
     ]
   );

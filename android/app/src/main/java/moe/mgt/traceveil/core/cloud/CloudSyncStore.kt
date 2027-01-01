@@ -87,7 +87,8 @@ data class CloudSyncTimeouts(
  * - refresh `/api/bootstrap` + ETag-aware `/api/fog` into `CloudCache/`
  * - local track ingestion (decode -> GPSL0 v3 -> summary -> Z15/Z21 fog rasterize ->
  *   merge into latest global fog -> best-effort administrative region classification ->
- *   multipart `POST /api/tracks/upload` -> local cache/state update -> mark uploaded)
+ *   single `POST /api/tracks/upload` or batch `POST /api/tracks/batch-upload` ->
+ *   local cache/state update -> mark uploaded)
  * - on-demand `GET /api/tracks/{id}/gpsl0`
  * - `POST /api/query-spatial`
  * - administrative region MVT tile fetching/caching (0..10)
@@ -601,6 +602,16 @@ class CloudSyncStore(
         val title: String,
     )
 
+    private data class PreparedBatchUpload(
+        val record: CloudStoredRecord,
+        val gpsl0Bytes: ByteArray,
+        val trackTilesBin: ByteArray,
+        val tileHeaders: List<RasterizedTileHeader>,
+        val trackId: String,
+        val trackMeta: CloudTrackMetadata,
+        var trackRegions: List<List<Long>>? = null,
+    )
+
     /**
      * Decodes one local record, builds the full cloud upload (GPSL0 v3, stats, fog delta,
      * best-effort region classification), POSTs `/api/tracks/upload`, updates caches/state
@@ -780,24 +791,229 @@ class CloudSyncStore(
         }
     }
 
+    private suspend fun prepareBatchUpload(
+        record: CloudStoredRecord,
+        trackStore: CloudTrackStore,
+        epoch: Long,
+    ): PreparedBatchUpload {
+        setStage("Rust 正在批量解析、压缩并光栅化轨迹…", epoch)
+        val nowSec = clock() / 1000L
+        return withContext(Dispatchers.Default) {
+            val rawData = trackStore.readRawTrack(record)
+            val fileName = record.sourceName
+            val isGpsl0 = isGpsl0Bytes(rawData)
+            val points: List<GpsPoint> = etl.decodeTrack(rawData)
+            if (points.isEmpty()) throw CloudSyncError.EmptyTrack
+            val gpsl0Bytes = if (isGpsl0) rawData else etl.encodeGpsl0V3(points)
+            val summary = etl.computeSummary(points)
+            val trackTilesBin = etl.rasterizeTrackFogBin(points)
+            val tileHeaders = CloudTrackTiles.parseHeaders(trackTilesBin)
+            val inferred = inferTrackIdentity(fileName, points, nowMillis = clock())
+            val trackMeta =
+                CloudTrackMetadata(
+                    id = inferred.id,
+                    date = inferred.date,
+                    title = inferred.title,
+                    sourceFile = fileName,
+                    pointCount = summary.pointCount,
+                    distanceM = summary.distanceM,
+                    durationS = summary.durationS,
+                    elevGainM = summary.elevGainM,
+                    minEle = summary.minEle,
+                    maxEle = summary.maxEle,
+                    startTime = summary.startTime,
+                    endTime = summary.endTime,
+                    minLat = summary.minLat,
+                    maxLat = summary.maxLat,
+                    minLon = summary.minLon,
+                    maxLon = summary.maxLon,
+                    r2Key = "d1://track_blobs/${inferred.id}",
+                    overviewCoords = summary.overviewCoords,
+                    createdAt = nowSec,
+                )
+            PreparedBatchUpload(
+                record = record,
+                gpsl0Bytes = gpsl0Bytes,
+                trackTilesBin = trackTilesBin,
+                tileHeaders = tileHeaders,
+                trackId = inferred.id,
+                trackMeta = trackMeta,
+            )
+        }
+    }
+
+    private suspend fun uploadPreparedBatch(
+        prepared: List<PreparedBatchUpload>,
+        trackStore: CloudTrackStore,
+        epoch: Long,
+    ): List<CloudTrackMetadata> =
+        cloudStateMutex.withLock {
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            setStage("正在拉取最新云端迷雾…", epoch)
+            val token = auth.validAccessToken(forceRefresh = false)
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            val baseUrl = token.baseUrl
+            ensureMvtCacheServer(baseUrl, epoch)
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            var mergedFog = fetchFreshFogBytes(baseUrl)
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+
+            val knownIds = _state.value.tracks.mapTo(HashSet()) { it.id }
+            setStage("正在合并 Z15/Z21 全局迷雾…", epoch)
+            for (item in prepared) {
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                mergedFog =
+                    withContext(Dispatchers.Default) {
+                        etl.mergeFogPack(
+                            baseFog = mergedFog,
+                            trackTilesBin = item.trackTilesBin,
+                            incrementVisitCount = knownIds.add(item.trackId),
+                        )
+                    }
+            }
+
+            var workingVisited = _state.value.visitedRegions
+            var anyRegions = false
+            for (item in prepared) {
+                if (item.tileHeaders.isEmpty()) continue
+                setStage("正在批量匹配全球行政区划…", epoch)
+                val classified =
+                    bestEffortClassifyRegions(
+                        baseUrl = baseUrl,
+                        trackStartTime = item.trackMeta.startTime,
+                        trackEndTime = item.trackMeta.endTime,
+                        trackTilesBin = item.trackTilesBin,
+                        tileHeaders = item.tileHeaders,
+                        existingVisited = workingVisited,
+                        epoch = epoch,
+                    )
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                if (classified != null) {
+                    item.trackRegions = classified.trackRegions
+                    workingVisited = classified.visitedRegions
+                    anyRegions = true
+                }
+            }
+            val visitedOut = workingVisited.takeIf { anyRegions }
+
+            setStage("正在批量上传至云端…", epoch)
+            val metaBody =
+                UploadBatchMetaBody(
+                    tracks =
+                        prepared.map { item ->
+                            UploadBatchTrackBody(
+                                track = item.trackMeta,
+                                tiles = item.tileHeaders.map { it.compactTuple() },
+                                trackRegions = item.trackRegions,
+                            )
+                        },
+                    visitedRegions = visitedOut,
+                )
+            val metaJson =
+                CloudJson
+                    .encodeToString(UploadBatchMetaBody.serializer(), metaBody)
+                    .toByteArray(Charsets.UTF_8)
+            val boundary = CloudMultipart.newBoundary()
+            val multipart =
+                CloudMultipart.buildBatchUploadBody(
+                    boundary = boundary,
+                    gpsl0Files =
+                        prepared.map { item ->
+                            "${item.trackId}.gpsl0" to item.gpsl0Bytes
+                        },
+                    metaJson = metaJson,
+                    fog = mergedFog.takeIf { it.size >= 16 },
+                )
+            val uploadRequest =
+                Request
+                    .Builder()
+                    .url("$baseUrl/api/tracks/batch-upload")
+                    .header("Accept", "application/json")
+                    .post(multipart.toRequestBody("multipart/form-data; boundary=$boundary".toMediaType()))
+                    .build()
+            val uploadRes = executeAuthorized(uploadRequest, timeouts.uploadMs)
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            if (uploadRes.code !in 200..299) {
+                throw CloudSyncError.HttpError(uploadRes.code, uploadRes.body.utf8Text().take(240))
+            }
+            val parsed =
+                try {
+                    CloudJson.decodeFromString(UploadBatchResponse.serializer(), uploadRes.body.utf8Text())
+                } catch (e: Exception) {
+                    throw CloudSyncError.InvalidResponse
+                }
+            val finalTracks = parsed.tracks ?: throw CloudSyncError.InvalidResponse
+            if (finalTracks.size != prepared.size) throw CloudSyncError.InvalidResponse
+
+            currentCoroutineContext().ensureActive()
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            for (i in prepared.indices) {
+                runCatching {
+                    val file = File(tracksCacheDir, "${sanitizeTrackIdForPath(finalTracks[i].id)}.gpsl0")
+                    writeBytesAtomically(file, prepared[i].gpsl0Bytes, epoch)
+                }
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            }
+            saveFogCache(mergedFog, etag = null, epoch = epoch)
+            if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+            for (i in prepared.indices) {
+                upsertTrackLocally(finalTracks[i], visitedOut, epoch)
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                trackStore.markUploaded(prepared[i].record.id, finalTracks[i].id)
+            }
+            _state.update {
+                if (isCacheEpochCurrent(epoch)) it.copy(lastSyncedAtMillis = clock()) else it
+            }
+            finalTracks
+        }
+
     /**
-     * Sequentially ingests every local record whose `isUploaded` is false.
-     * Failures do not stop the batch; returns the counts and the last error message.
+     * Uploads every pending local record in batches through `POST /api/tracks/batch-upload`.
+     * Per-record ETL failures do not stop the rest of the batch; a failed batch request fails all
+     * tracks it carried. Returns the counts and last error message for the unchanged UI.
      */
     suspend fun ingestAllPending(trackStore: CloudTrackStore): IngestAllResult {
         val pending = trackStore.tracks.filter { !it.isUploaded }
+        if (pending.isEmpty()) return IngestAllResult(0, 0, null)
+        if (!auth.isSignedIn) {
+            return IngestAllResult(0, pending.size, CloudAuthError.NotSignedIn.message)
+        }
         var succeeded = 0
         var failed = 0
         var lastError: String? = null
-        for (record in pending) {
+        for (chunk in pending.chunked(BATCH_UPLOAD_LIMIT)) {
+            val epoch = currentCacheEpoch()
+            val prepared = ArrayList<PreparedBatchUpload>(chunk.size)
+            val seenIds = HashSet<String>()
+            for (record in chunk) addIngesting(record.id, epoch)
             try {
-                ingestLocalTrack(record, trackStore)
-                succeeded += 1
+                if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                for (record in chunk) {
+                    if (!isCacheEpochCurrent(epoch)) throw CacheInvalidatedException()
+                    try {
+                        val item = prepareBatchUpload(record, trackStore, epoch)
+                        if (!seenIds.add(item.trackId)) {
+                            throw IllegalStateException("同一批中存在重复轨迹 ID: ${item.trackId}")
+                        }
+                        prepared.add(item)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed += 1
+                        lastError = e.message ?: e.toString()
+                    }
+                }
+                if (prepared.isNotEmpty()) {
+                    val uploaded = uploadPreparedBatch(prepared, trackStore, epoch)
+                    succeeded += uploaded.size
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failed += 1
+                failed += prepared.size
                 lastError = e.message ?: e.toString()
+            } finally {
+                for (record in chunk) removeIngesting(record.id, epoch)
             }
         }
         return IngestAllResult(succeeded, failed, lastError)
@@ -1635,6 +1851,7 @@ class CloudSyncStore(
 
     private companion object {
         const val CACHE_DIR_NAME = "CloudCache"
+        const val BATCH_UPLOAD_LIMIT = 100
         const val MVT_MEMORY_CACHE_LIMIT = 256
         const val MVT_VERSION_FILE = "version.txt"
         const val MVT_SERVER_FILE = "server.txt"

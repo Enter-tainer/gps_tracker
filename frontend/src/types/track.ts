@@ -156,3 +156,17 @@ export type UploadTrackMetaPayload = {
   visitedRegions?: VisitedRegion[];
   fogEtag?: string | null;
 };
+
+export type UploadBatchTrackEntry = {
+  track: TrackMetadata;
+  tiles: CompactTrackTileTuple[];
+  trackRegions?: CompactTrackRegionTuple[];
+};
+
+export type UploadBatchMetaPayload = {
+  /** Same order as the repeated `gpsl0` multipart file fields. */
+  tracks: UploadBatchTrackEntry[];
+  /** Final region rollup for the whole batch; written once after all tracks. */
+  visitedRegions?: VisitedRegion[];
+  fogEtag?: string | null;
+};

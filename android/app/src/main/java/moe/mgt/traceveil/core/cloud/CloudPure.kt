@@ -416,6 +416,30 @@ object CloudTileMath {
 object CloudMultipart {
     fun newBoundary(): String = "----TraceveilAndroid" + UUID.randomUUID().toString().replace("-", "")
 
+    private fun writeField(
+        out: ByteArrayOutputStream,
+        boundary: String,
+        name: String,
+        filename: String?,
+        contentType: String?,
+        data: ByteArray,
+    ) {
+        out.write("--$boundary\r\n".toByteArray(Charsets.UTF_8))
+        val disposition =
+            buildString {
+                append("Content-Disposition: form-data; name=\"").append(name).append('"')
+                if (filename != null) append("; filename=\"").append(filename).append('"')
+            }
+        out.write(disposition.toByteArray(Charsets.UTF_8))
+        out.write("\r\n".toByteArray(Charsets.UTF_8))
+        if (contentType != null) {
+            out.write("Content-Type: $contentType\r\n".toByteArray(Charsets.UTF_8))
+        }
+        out.write("\r\n".toByteArray(Charsets.UTF_8))
+        out.write(data)
+        out.write("\r\n".toByteArray(Charsets.UTF_8))
+    }
+
     /**
      * Builds the `/api/tracks/upload` multipart/form-data body:
      * 1. `gpsl0` (filename `<id>.gpsl0`, Content-Type application/octet-stream)
@@ -431,31 +455,35 @@ object CloudMultipart {
         fog: ByteArray?,
     ): ByteArray {
         val out = ByteArrayOutputStream(gpsl0.size + metaJson.size + (fog?.size ?: 0) + 512)
+        writeField(out, boundary, "gpsl0", gpsl0Filename, "application/octet-stream", gpsl0)
+        writeField(out, boundary, "meta", null, null, metaJson)
+        if (fog != null) writeField(out, boundary, "fog", "global-fog.bin", "application/octet-stream", fog)
+        out.write("--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+        return out.toByteArray()
+    }
 
-        fun field(
-            name: String,
-            filename: String?,
-            contentType: String?,
-            data: ByteArray,
-        ) {
-            out.write("--$boundary\r\n".toByteArray(Charsets.UTF_8))
-            val disposition =
-                buildString {
-                    append("Content-Disposition: form-data; name=\"").append(name).append('"')
-                    if (filename != null) append("; filename=\"").append(filename).append('"')
-                }
-            out.write(disposition.toByteArray(Charsets.UTF_8))
-            out.write("\r\n".toByteArray(Charsets.UTF_8))
-            if (contentType != null) {
-                out.write("Content-Type: $contentType\r\n".toByteArray(Charsets.UTF_8))
-            }
-            out.write("\r\n".toByteArray(Charsets.UTF_8))
-            out.write(data)
-            out.write("\r\n".toByteArray(Charsets.UTF_8))
+    /**
+     * Builds `/api/tracks/batch-upload`: every `gpsl0` blob in metadata order, then one
+     * `meta` JSON and one optional `fog` part. Pair.first is the filename (`<id>.gpsl0`).
+     */
+    fun buildBatchUploadBody(
+        boundary: String,
+        gpsl0Files: List<Pair<String, ByteArray>>,
+        metaJson: ByteArray,
+        fog: ByteArray?,
+    ): ByteArray {
+        val size =
+            gpsl0Files.sumOf { it.second.size } +
+                metaJson.size +
+                (fog?.size ?: 0) +
+                512 +
+                gpsl0Files.size * 160
+        val out = ByteArrayOutputStream(size)
+        for ((filename, data) in gpsl0Files) {
+            writeField(out, boundary, "gpsl0", filename, "application/octet-stream", data)
         }
-        field("gpsl0", gpsl0Filename, "application/octet-stream", gpsl0)
-        field("meta", null, null, metaJson)
-        if (fog != null) field("fog", "global-fog.bin", "application/octet-stream", fog)
+        writeField(out, boundary, "meta", null, null, metaJson)
+        if (fog != null) writeField(out, boundary, "fog", "global-fog.bin", "application/octet-stream", fog)
         out.write("--$boundary--\r\n".toByteArray(Charsets.UTF_8))
         return out.toByteArray()
     }

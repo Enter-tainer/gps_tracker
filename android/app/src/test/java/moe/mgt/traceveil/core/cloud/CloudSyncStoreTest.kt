@@ -176,10 +176,12 @@ class CloudSyncStoreTest {
         var lastClassifyKeys: LongArray? = null
         var lastClassifyReq: ByteArray? = null
         var lastClassifyTiles: ByteArray? = null
+        var decodeError: ((ByteArray) -> Throwable?)? = null
 
         override suspend fun decodeTrack(bytes: ByteArray): List<GpsPoint> {
             decodeCalls++
             lastDecoded = bytes
+            decodeError?.invoke(bytes)?.let { throw it }
             return points
         }
 
@@ -895,7 +897,13 @@ class CloudSyncStoreTest {
     fun ingestAllPending_continuesAfterFailureAndSummarizes() =
         runBlocking {
             clockMs = fixedNowMs
-            val etl = FakeEtl()
+            val etl =
+                FakeEtl().apply {
+                    tiles = ByteArray(4) // no tile headers -> skip optional region classification
+                    decodeError = { bytes ->
+                        if (bytes.contentEquals(byteArrayOf(9))) CloudEtlException("bad etl") else null
+                    }
+                }
             val uploadCalls = AtomicInteger(0)
             val engine =
                 FakeEngine { req, body ->
@@ -904,19 +912,13 @@ class CloudSyncStoreTest {
                             response(req, 200, fgp1(), "application/octet-stream", mapOf("ETag" to "e"))
                         }
 
-                        req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
+                        req.method == "POST" && req.url.encodedPath == "/api/tracks/batch-upload" -> {
                             uploadCalls.incrementAndGet()
-                            val text = String(body, Charsets.ISO_8859_1)
-                            if (text.contains("good.gpz")) {
-                                val id = text.substringAfter("filename=\"").substringBefore(".gpsl0")
-                                response(
-                                    req,
-                                    200,
-                                    """{"ok":true,"track":${trackJson(id = id, date = "2026-05-03", title = "T", source = "good.gpz")}}""",
-                                )
-                            } else {
-                                response(req, 400, """{"error":"bad track"}""")
-                            }
+                            assertTrue(String(body, Charsets.ISO_8859_1).contains("filename=\"good.gpsl0\""))
+                            val uploaded =
+                                trackJson(id = "good", date = "2026-05-03", title = "T", source = "good.gpz")
+                            val payload = """{"ok":true,"count":1,"tracks":[$uploaded]}"""
+                            response(req, 200, payload)
                         }
 
                         req.method == "GET" && req.url.encodedPath == "/api/regions/meta" -> {
@@ -941,17 +943,85 @@ class CloudSyncStoreTest {
             val bad = TestRecord("bad", "bad.gpz")
             val good = TestRecord("good", "good.gpz")
             val done = TestRecord("done", "done.gpz", uploadedTrackId = "remote-done")
-            val trackStore = FakeTrackStore(listOf(bad, good, done)) { ByteArray(0) }
-            // bad.gpz raw contains no GPSL0, but FakeEtl returns points for all; make upload reject "bad.gpz" by name.
+            val trackStore =
+                FakeTrackStore(listOf(bad, good, done)) { rec ->
+                    if (rec.id == "bad") byteArrayOf(9) else byteArrayOf(1)
+                }
             val result = store.ingestAllPending(trackStore)
             assertEquals(1, result.succeeded)
             assertEquals(1, result.failed)
-            assertEquals("云端请求失败 (HTTP 400): {\"error\":\"bad track\"}", result.lastError)
-            assertEquals(2, uploadCalls.get()) // "done" is already uploaded and skipped
+            assertEquals("bad etl", result.lastError)
+            assertEquals(1, uploadCalls.get()) // one request carried the one valid pending track
             assertEquals(listOf("good" to "good"), trackStore.markUploadedCalls)
             assertTrue(store.ingestingRecordIds.isEmpty())
             assertNull(store.activeIngestStage)
             assertEquals(1, store.tracks.size)
+        }
+
+    @Test
+    fun ingestAllPending_uploadsAllPreparedTracksInOneBatchRequest() =
+        runBlocking {
+            clockMs = fixedNowMs
+            val etl =
+                FakeEtl().apply {
+                    tiles = ByteArray(4) // no tile headers -> skip optional region classification
+                }
+            var batchBody = ""
+            val engine =
+                FakeEngine { req, body ->
+                    when {
+                        req.method == "GET" && req.url.encodedPath == "/api/fog" -> {
+                            response(req, 200, fgp1(), "application/octet-stream", mapOf("ETag" to "e"))
+                        }
+
+                        req.method == "POST" && req.url.encodedPath == "/api/tracks/batch-upload" -> {
+                            batchBody = String(body, Charsets.ISO_8859_1)
+                            val firstUploaded =
+                                trackJson(
+                                    id = "20260101",
+                                    date = "2026-01-01",
+                                    title = "2026-01-01",
+                                    source = "20260101.gpz",
+                                )
+                            val secondUploaded =
+                                trackJson(
+                                    id = "20260102",
+                                    date = "2026-01-02",
+                                    title = "2026-01-02",
+                                    source = "20260102.gpz",
+                                )
+                            val payload = """{"ok":true,"count":2,"tracks":[$firstUploaded,$secondUploaded]}"""
+                            response(req, 200, payload)
+                        }
+
+                        else -> {
+                            error("unexpected ${req.method} ${req.url}")
+                        }
+                    }
+                }
+            val cacheDir = newCacheDir()
+            val store = newStore(engine, etl, cacheDir)
+            val first = TestRecord("rec-1", "20260101.gpz")
+            val second = TestRecord("rec-2", "20260102.gpz")
+            val trackStore = FakeTrackStore(listOf(first, second)) { byteArrayOf(1) }
+
+            val result = store.ingestAllPending(trackStore)
+
+            assertEquals(2, result.succeeded)
+            assertEquals(0, result.failed)
+            assertNull(result.lastError)
+            assertEquals(1, engine.countPathSuffix("/api/tracks/batch-upload"))
+            assertEquals(0, engine.countPathSuffix("/api/tracks/upload"))
+            assertEquals(1, engine.countPathSuffix("/api/fog"))
+            assertEquals(2, etl.mergeCalls)
+            assertEquals(2, Regex("name=\"gpsl0\"").findAll(batchBody).count())
+            assertTrue(batchBody.contains("filename=\"20260101.gpsl0\""))
+            assertTrue(batchBody.contains("filename=\"20260102.gpsl0\""))
+            assertTrue(batchBody.contains("\"tracks\":["))
+            assertEquals(listOf("rec-1" to "20260101", "rec-2" to "20260102"), trackStore.markUploadedCalls)
+            assertEquals(listOf("20260102", "20260101"), store.tracks.map { it.id })
+            assertTrue(store.ingestingRecordIds.isEmpty())
+            assertNull(store.activeIngestStage)
         }
 
     // -----------------------------------------------------------------------
@@ -1401,7 +1471,7 @@ class CloudSyncStoreTest {
         }
 
     @Test
-    fun ingestAllPending_uploadTimeout_countsFailureAndContinues() =
+    fun ingestAllPending_uploadTimeoutCountsWholeBatchAsFailed() =
         runBlocking {
             val uploadCalls = AtomicInteger(0)
             val engine =
@@ -1411,18 +1481,10 @@ class CloudSyncStoreTest {
                             response(req, 200, fgp1(), "application/octet-stream")
                         }
 
-                        req.method == "POST" && req.url.encodedPath == "/api/tracks/upload" -> {
-                            val call = uploadCalls.incrementAndGet()
-                            if (call == 1) {
-                                delay(10_000)
-                                response(req, 200, """{"ok":true}""")
-                            } else {
-                                response(
-                                    req,
-                                    200,
-                                    """{"ok":true,"track":${trackJson(id = "good", date = "2026-05-03", title = "Good", source = "good.gpz")}}""",
-                                )
-                            }
+                        req.method == "POST" && req.url.encodedPath == "/api/tracks/batch-upload" -> {
+                            uploadCalls.incrementAndGet()
+                            delay(10_000)
+                            response(req, 200, """{"ok":true,"tracks":[]}""")
                         }
 
                         else -> {
@@ -1447,12 +1509,12 @@ class CloudSyncStoreTest {
             val elapsedMs = (System.nanoTime() - started) / 1_000_000L
 
             assertTrue("timed-out upload should not stall the batch, took ${elapsedMs}ms", elapsedMs < 3_000L)
-            assertEquals(1, result.succeeded)
-            assertEquals(1, result.failed)
+            assertEquals(0, result.succeeded)
+            assertEquals(2, result.failed)
             assertEquals("请求超时", result.lastError)
-            assertEquals(2, uploadCalls.get())
-            assertEquals(listOf("good" to "good"), trackStore.markUploadedCalls)
-            assertEquals(listOf("good"), store.tracks.map { it.id })
+            assertEquals(1, uploadCalls.get())
+            assertTrue(trackStore.markUploadedCalls.isEmpty())
+            assertTrue(store.tracks.isEmpty())
             assertNull(store.activeIngestStage)
             assertTrue(store.ingestingRecordIds.isEmpty())
         }

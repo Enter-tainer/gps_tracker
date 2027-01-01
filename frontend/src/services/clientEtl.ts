@@ -5,6 +5,7 @@ import type {
   FogTileEntry,
   GpsPoint,
   TrackMetadata,
+  UploadBatchMetaPayload,
   UploadTrackMetaPayload,
   VisitedRegion
 } from "../types/track.ts";
@@ -75,6 +76,22 @@ export type BrowserTrackEtlResult = {
   fogBytes?: Uint8Array;
   trackRegions?: CompactTrackRegionTuple[];
   visitedRegions?: VisitedRegion[];
+};
+
+export type PreparedBrowserTrackUpload = {
+  track: TrackMetadata;
+  points: GpsPoint[];
+  gpsl0Bytes: Uint8Array;
+  tiles: CompactTrackTileTuple[];
+  trackTiles: Map<number, RasterizedTrackTile>;
+  trackRegions?: CompactTrackRegionTuple[];
+};
+
+export type BrowserTracksBatchEtlResult = {
+  tracks: PreparedBrowserTrackUpload[];
+  visitedRegions?: VisitedRegion[];
+  fogPack: FogPackData;
+  fogBytes?: Uint8Array;
 };
 
 export function sanitizeTrackId(raw: string): string {
@@ -337,6 +354,188 @@ export async function uploadPreparedTrackToServer(params: {
     setKnownFogEtag(json.fogEtag);
   }
   return { track: json.track, fogEtag: json.fogEtag ?? null };
+}
+
+/**
+ * Prepare several tracks locally without writing to D1. The final region
+ * rollup is computed once for the whole batch, and only one fog binary is
+ * encoded for the single batch-upload request.
+ */
+export async function runBrowserTracksBatchEtl(options: {
+  files: BrowserEtlInputFile[];
+  baseFogPack: FogPackData;
+  existingVisitedRegions?: VisitedRegion[];
+  encodeFogBinary?: boolean;
+  onItemStage?: (index: number, stage: string) => void;
+}): Promise<BrowserTracksBatchEtlResult> {
+  if (options.files.length === 0) {
+    throw new Error("Batch upload needs at least one file");
+  }
+
+  let workingPack = cloneFogPack(options.baseFogPack);
+  let workingRegions = options.existingVisitedRegions;
+  const prepared: PreparedBrowserTrackUpload[] = [];
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < options.files.length; i++) {
+    const file = options.files[i];
+    const etl = await runBrowserTrackEtl({
+      file,
+      baseFogPack: workingPack,
+      existingVisitedRegions: workingRegions,
+      encodeFogBinary: false,
+      onStage: (stage) => options.onItemStage?.(i, stage)
+    });
+    if (seenIds.has(etl.track.id)) {
+      throw new Error(`Duplicate track id in batch: ${etl.track.id}`);
+    }
+    seenIds.add(etl.track.id);
+    prepared.push({
+      track: etl.track,
+      points: etl.points,
+      gpsl0Bytes: etl.gpsl0Bytes,
+      tiles: etl.tiles,
+      trackTiles: etl.trackTiles,
+      trackRegions: etl.trackRegions
+    });
+    workingPack = etl.fogPack;
+    if (etl.visitedRegions) workingRegions = etl.visitedRegions;
+  }
+
+  return {
+    tracks: prepared,
+    visitedRegions: workingRegions,
+    fogPack: workingPack,
+    ...(options.encodeFogBinary === false
+      ? {}
+      : { fogBytes: encodeFogPack(workingPack) })
+  };
+}
+
+/** Submit a complete prepared batch through the dedicated one-request API. */
+export async function uploadPreparedTracksBatchToServer(params: {
+  tracks: PreparedBrowserTrackUpload[];
+  visitedRegions?: VisitedRegion[];
+  fogBytes?: Uint8Array;
+  fogEtag?: string | null;
+}): Promise<{ tracks: TrackMetadata[]; fogEtag: string | null }> {
+  const expectedFogEtag =
+    params.fogBytes !== undefined
+      ? params.fogEtag !== undefined
+        ? params.fogEtag
+        : getKnownFogEtag()
+      : null;
+
+  const meta: UploadBatchMetaPayload = {
+    tracks: params.tracks.map((item) => ({
+      track: item.track,
+      tiles: item.tiles,
+      ...(item.trackRegions ? { trackRegions: item.trackRegions } : {})
+    })),
+    ...(params.visitedRegions
+      ? { visitedRegions: params.visitedRegions }
+      : {}),
+    ...(expectedFogEtag ? { fogEtag: expectedFogEtag } : {})
+  };
+
+  const form = new FormData();
+  for (const item of params.tracks) {
+    form.append(
+      "gpsl0",
+      new Blob([toArrayBuffer(item.gpsl0Bytes)], {
+        type: "application/octet-stream"
+      }),
+      `${item.track.id}.gpsl0`
+    );
+  }
+  form.append("meta", JSON.stringify(meta));
+  if (params.fogBytes) {
+    form.append(
+      "fog",
+      new Blob([toArrayBuffer(params.fogBytes)], {
+        type: "application/octet-stream"
+      }),
+      "global-fog.bin"
+    );
+    if (expectedFogEtag) form.append("fogEtag", expectedFogEtag);
+  }
+
+  const headers: Record<string, string> = {};
+  if (params.fogBytes && expectedFogEtag) {
+    headers["If-Match"] = expectedFogEtag;
+  }
+
+  const resp = await fetch("/api/tracks/batch-upload", {
+    method: "POST",
+    headers,
+    body: form
+  });
+  const json = (await resp.json()) as {
+    ok?: boolean;
+    count?: number;
+    tracks?: TrackMetadata[];
+    fogEtag?: string | null;
+    currentEtag?: string | null;
+    error?: string;
+  };
+  if (resp.status === 409 && json.error === "fog_conflict") {
+    throw new FogConflictError(json.currentEtag ?? null);
+  }
+  if (!resp.ok || !Array.isArray(json.tracks)) {
+    throw new Error(json.error || `HTTP ${resp.status}`);
+  }
+  if (json.fogEtag) setKnownFogEtag(json.fogEtag);
+  return { tracks: json.tracks, fogEtag: json.fogEtag ?? null };
+}
+
+export async function uploadPreparedTracksBatchWithFogRetry(params: {
+  tracks: PreparedBrowserTrackUpload[];
+  visitedRegions?: VisitedRegion[];
+  fogPack: FogPackData;
+  fogBytes?: Uint8Array;
+  maxRetries?: number;
+}): Promise<{
+  tracks: TrackMetadata[];
+  fogPack: FogPackData;
+  fogEtag: string | null;
+}> {
+  const maxRetries = params.maxRetries ?? 3;
+  let workingPack = params.fogPack;
+  let fogBytes = params.fogBytes;
+  let fogEtag = getKnownFogEtag();
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await uploadPreparedTracksBatchToServer({
+        tracks: params.tracks,
+        visitedRegions: params.visitedRegions,
+        fogBytes,
+        fogEtag
+      });
+      return {
+        tracks: res.tracks,
+        fogPack: workingPack,
+        fogEtag: res.fogEtag
+      };
+    } catch (err) {
+      if (
+        !(err instanceof FogConflictError) ||
+        !fogBytes ||
+        attempt >= maxRetries
+      ) {
+        throw err;
+      }
+      const latest = await fetchAndDecodeFogWithEtag();
+      const merged = cloneFogPack(latest.pack);
+      for (const item of params.tracks) {
+        mergeTrackTilesIntoFogPack(merged, item.trackTiles, true);
+      }
+      workingPack = merged;
+      fogBytes = encodeFogPack(merged);
+      fogEtag = latest.etag;
+    }
+  }
+  throw new Error("Exhausted fog conflict retries");
 }
 
 export async function uploadPreparedTrackWithFogRetry(params: {
